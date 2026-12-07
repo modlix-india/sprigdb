@@ -20,8 +20,13 @@ cargo build -p sprigdb -p sprigctl          # target/debug/sprigdb, sprigctl
 tools/live/stack.sh up 1                    # etcd container, controller, gateway 1
 tools/live/stack.sh tenant live             # tenant live, login live.app / sprig-live-app
 tools/live/stack.sh env live                # the addresses, as VAR=value lines
+tools/live/stack.sh pause gw2               # SIGSTOP one gateway: stopped, not dead (it keeps its sockets)
+tools/live/stack.sh cont gw2                # SIGCONT: it runs on from where it stopped
 tools/live/stack.sh down                    # stop; `purge` also deletes target/live-stack
 ```
+
+`pause` and `cont` are for failover tests: a paused leader keeps its lease
+and connections but answers nothing, unlike `kill` (SIGKILL) or `stop`.
 
 `up 3` starts three gateways whose units replicate over Raft, for the
 checkers in `tools/checkers`. Without Raft TLS (`SPRIGDB_ENGINE_RAFT_TLS_DIR`)
@@ -30,14 +35,19 @@ environment, as on a development machine. Ports are on 127.0.0.1 from a base of 
 (`SPRIG_LIVE_PORT`): gateway n's MySQL port is 45000 + 100n + 6, MariaDB +7,
 Redis +9, MongoDB +4, HTTP +1, Kafka +2, AMQP +5, Bolt +0, native +10
 (the SprigDB native protocol, enabled on the stack, TLS optional); `stack.sh port
-<n> <listener>` prints one. The script's header lists every variable. Two
-of them matter for CI's heavy suites:
+<n> <listener>` prints one. The script's header lists every variable. These
+matter most:
 
 - `SPRIG_LIVE_WORKER=1` makes `up` start a worker as well, so sinks and
   scheduled jobs run.
 - `SPRIG_LIVE_GW1_LISTEN` gives some of gateway 1's listeners fixed ports
   as `listener=port` pairs (`mongo=28017,redis=26379`), so a client
   harness keeps the port it expects.
+- `SPRIG_LIVE_LOG` is the controller's and gateways' log filter (default
+  `info`), e.g. `info,sprig_raft::engine_node=debug`. The logs are in
+  `target/live-stack/` (`SPRIG_LIVE_STATE`), one file per process.
+- `SPRIG_LIVE_PLACEMENT=off` makes every node hold every tenant's unit;
+  unset, the product's default (placement on) applies.
 
 ## Suites
 
@@ -47,13 +57,24 @@ tools/live/run.sh redis-engine     # Docker only: a reference Redis 7.4.11
 tools/live/run.sh redis            # + the stack: the gateway's Redis port
 tools/live/run.sh mongo            # + the stack and a reference MongoDB 7.0.48 (8.0.34 won't start on Linux 6.19+), started as a one-member replica set (rs0) because change streams need one
 tools/live/run.sh elle             # three gateways, placement on: Elle list-append on both SQL ports (SE1106)
+tools/live/run.sh elle-sharded     # the same over a table split four ways, clocks skewed; ELLE_PAUSES=1 also pauses unit leaders (SE1614)
 tools/live/run.sh isolation        # three gateways, tenants isoa and isob: no physical name leaks, object settings on every gateway, grants and revokes across gateways
 tools/live/run.sh kafka            # + the stack and its Kafka port: sprig-proto-kafka's 8 live tests (SPRIG_LIVE_GATEWAYS=3: three gateways)
 tools/live/run.sh gateway          # one gateway and a worker: sprig-gateway's live tests that ran on the MariaDB Compose stack before (SE1501)
+tools/live/run.sh rls              # the gateway suite's stack: row-level security over SQL, definer routines, Redis keys and search
 tools/live/run.sh gateway3         # three gateways: the ones that need a second gateway (a forwarded Studio cursor, a drain)
 tools/live/run.sh soak             # soak_live for SPRIG_SOAK_SECONDS (default 600): rebinds, certificate rotation, live settings under load
 tools/live/run.sh logins-notls     # MySQL/MariaDB logins without TLS: mysql 8.4/8.0, mariadb, sysbench, Connector/J (SPRIG_LIVE_GATEWAYS=3: three gateways)
 ```
+
+`logins-notls` runs `logins_notls.sh` against tenant `notls`: the RSA
+exchange and fast cache of `caching_sha2_password`, `FLUSH PRIVILEGES`,
+`mysql_native_password`, `sha256_password` and 1524 for other plugins,
+with MySQL 8.4's and 8.0's `mysql`, MariaDB 11.8's `mariadb`, sysbench,
+and MySQL and MariaDB Connector/J. It needs Docker (the mysql:8.4.11,
+mariadb:11.8.9 and eclipse-temurin:21-jdk images), sysbench, curl,
+openssl and a `mysql` client on the host, and fetches the two driver jars
+from Maven Central once (`NOTLS_JARS` names their folder).
 
 The `gateway` suites make what those tests expected of a private
 deployment: tenants `acme` and `globex` (login `app`, password
@@ -63,6 +84,14 @@ first Redis command), `sink.internal_destinations` covering loopback,
 `api.stream.heartbeat_seconds = 1`, and HTTPS on gateway 1 (`B`+108). The
 binaries they run are `GATEWAY_TESTS` in `run.sh`; `tools/live/stack.sh
 setdc` is the dc-setting command the tests call.
+
+`sink_test_live` (`TEST CONNECTION` and `TEST SINK`) runs in the `gateway`
+suite against acme's AMQP and HTTP ports, a webhook receiver the test
+starts on `B`+176 and a port nobody listens on, `B`+177; both are on
+acme's `sink.destination_allowlist`, with loopback on
+`sink.internal_destinations`. Its PostgreSQL, Kafka and MinIO checks run
+only when `SPRIG_TEST_SINKTEST_PG`, `_KAFKA` and `_S3` (with their
+passwords and keys) name a server; the suite sets none of them.
 
 The `kafka` suite makes what those tests read before it runs them: TLS
 (optional) on the Kafka port, a database, a user with a retained second

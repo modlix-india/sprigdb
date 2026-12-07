@@ -98,13 +98,19 @@ pub(crate) enum JobState {
     Public,
 }
 
-/// One shard's part of a job's backfill.
+/// One shard's part of a job's backfill (N2 M16 step 4).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ShardProgress {
     /// Rows read so far.
     pub rows: u64,
     /// Whether the shard is finished.
     pub done: bool,
+    /// The shard's snapshot (0: not taken yet).
+    #[serde(default)]
+    pub at: u64,
+    /// The last row key read (empty: none yet).
+    #[serde(default)]
+    pub resume: Vec<u8>,
 }
 
 /// One online schema change in flight.
@@ -125,9 +131,13 @@ pub(crate) struct DdlJob {
     /// the rows as of it (step 3).
     #[serde(default)]
     pub write_only_ts: Option<u64>,
-    /// Per shard of the table (0: the tenant's own unit).
+    /// Per shard of the table (0: the tenant's own unit), for the index
+    /// in [`Self::backfilling`].
     #[serde(default)]
     pub shards: BTreeMap<u32, ShardProgress>,
+    /// The index whose entries the backfill is writing.
+    #[serde(default)]
+    pub backfilling: Option<String>,
     /// The node and process carrying it out ([`super::temp::owner`]).
     pub owner: Vec<u8>,
     /// The owner's last heartbeat (ms since the epoch; 0: unknown).
@@ -163,6 +173,7 @@ impl DdlJob {
             indexes: indexes.iter().map(|s| (*s).to_owned()).collect(),
             write_only_ts: None,
             shards: BTreeMap::new(),
+            backfilling: None,
             owner: super::temp::owner(),
             beat_ms: now,
             started_ms: now,
@@ -212,6 +223,7 @@ impl DdlJob {
             indexes,
             write_only_ts: None,
             shards: BTreeMap::new(),
+            backfilling: None,
             owner,
             beat_ms: 0,
             started_ms: 0,
@@ -322,6 +334,39 @@ impl Engine {
         Ok(true)
     }
 
+    /// Changes table `object`'s job with `f` under the record's lock, if
+    /// this process owns it (a heartbeat written meanwhile is kept). Gives
+    /// whether it does.
+    ///
+    /// # Errors
+    /// The store's.
+    pub(crate) async fn update_ddl_job(
+        &self,
+        tenant: u64,
+        object: u32,
+        f: impl FnOnce(&mut DdlJob) + Send,
+    ) -> Result<bool> {
+        let k = Bytes::from(keys::online_mark(tenant, object));
+        let mut tx = self.begin(TxnOptions::default())?;
+        let Some(mut job) = tx
+            .lock_key(&k, LockMode::Exclusive)
+            .await?
+            .flatten()
+            .and_then(|v| DdlJob::decode(object, &v))
+        else {
+            tx.rollback();
+            return Ok(false);
+        };
+        if job.owner != super::temp::owner() {
+            tx.rollback();
+            return Ok(false);
+        }
+        f(&mut job);
+        tx.put(k, Bytes::from(job.encode())).await?;
+        tx.finish().await?;
+        Ok(true)
+    }
+
     /// Table `object`'s job, if one is in flight.
     ///
     /// # Errors
@@ -350,6 +395,25 @@ impl Engine {
                 DdlJob::decode(o, v)
             })
             .collect())
+    }
+
+    /// Ends table `object`'s job with `outcome` (`ok` or `rolled_back`):
+    /// the job counted in `sprig_ddl_jobs_total` and its time in
+    /// `sprig_ddl_job_duration_seconds` (N2 M16 step 6), then its record
+    /// goes. A table without a job ends nothing.
+    ///
+    /// # Errors
+    /// The store's.
+    pub(crate) async fn end_ddl_job(
+        &self,
+        tenant: u64,
+        object: u32,
+        outcome: &'static str,
+    ) -> Result<()> {
+        if let Ok(Some(job)) = self.ddl_job(tenant, object) {
+            record_end(&job, outcome, now_ms());
+        }
+        self.unmark_online(tenant, object).await
     }
 
     /// Whether a split or merge is building over table `object` of `tenant`:
@@ -393,6 +457,185 @@ impl Engine {
     }
 }
 
+/// A job's end in the metrics (N2 M16 step 6): `sprig_ddl_jobs_total
+/// {kind, outcome}` and, when its start is known,
+/// `sprig_ddl_job_duration_seconds {kind}` (from its first start: a job a
+/// new owner took over counts its whole time).
+pub(crate) fn record_end(job: &DdlJob, outcome: &'static str, now_ms: u64) {
+    let kind = job.kind.name();
+    metrics::counter!("sprig_ddl_jobs_total", "kind" => kind, "outcome" => outcome).increment(1);
+    if job.started_ms > 0 {
+        #[allow(clippy::cast_precision_loss)] // milliseconds as seconds
+        let secs = now_ms.saturating_sub(job.started_ms) as f64 / 1000.0;
+        metrics::histogram!("sprig_ddl_job_duration_seconds", "kind" => kind).record(secs);
+    }
+}
+
+/// One shard's progress as `information_schema.SPRIG_DDL_JOBS` shows it:
+/// `shard <n> <p>%` (or `done`), `<rows> rows` when no estimate of the
+/// shard's rows is known (`per_shard`: the table's rows over its shards).
+pub(crate) fn shard_text(shard: u32, p: &ShardProgress, per_shard: Option<u64>) -> String {
+    if p.done {
+        return format!("shard {shard} done ({} rows)", p.rows);
+    }
+    match per_shard {
+        Some(n) if n > 0 => {
+            let pct = (p.rows.saturating_mul(100) / n).min(99);
+            format!("shard {shard} {pct}% ({} rows)", p.rows)
+        }
+        _ => format!("shard {shard} {} rows", p.rows),
+    }
+}
+
+/// One row of `information_schema.SPRIG_DDL_JOBS` (N2 M16 step 6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct JobRow {
+    /// The table's database and name.
+    pub schema: String,
+    /// The table.
+    pub table: String,
+    /// The job.
+    pub job: DdlJob,
+    /// The table's rows, as its statistics know them.
+    pub table_rows: Option<u64>,
+}
+
+/// The columns of `information_schema.SPRIG_DDL_JOBS`, and whether each is
+/// a number.
+pub(crate) const VIEW_COLUMNS: [(&str, bool); 14] = [
+    ("TABLE_SCHEMA", false),
+    ("TABLE_NAME", false),
+    ("JOB_ID", true),
+    ("KIND", false),
+    ("STATE", false),
+    ("INDEXES", false),
+    ("BACKFILLING", false),
+    ("OWNER_NODE", true),
+    ("SECONDS", true),
+    ("HEARTBEAT_AGE", true),
+    ("SHARDS", true),
+    ("SHARDS_DONE", true),
+    ("ROWS_DONE", true),
+    ("PROGRESS", false),
+];
+
+/// The values of `r`'s row of `information_schema.SPRIG_DDL_JOBS` as of
+/// `now_ms`, in [`VIEW_COLUMNS`] order (`None`: NULL).
+pub(crate) fn view_values(r: &JobRow, now_ms: u64) -> Vec<Option<String>> {
+    let j = &r.job;
+    let state = serde_json::to_value(j.state)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default();
+    let owner = j
+        .owner
+        .get(..8)
+        .and_then(|b| b.try_into().ok())
+        .map(u64::from_be_bytes);
+    let secs = |ms: u64| (ms > 0).then(|| (now_ms.saturating_sub(ms) / 1000).to_string());
+    let shards = u64::try_from(j.shards.len()).unwrap_or(u64::MAX);
+    let per_shard = r.table_rows.map(|n| n / shards.max(1));
+    let progress = j
+        .shards
+        .iter()
+        .map(|(s, p)| shard_text(*s, p, per_shard))
+        .collect::<Vec<_>>()
+        .join(", ");
+    vec![
+        Some(r.schema.clone()),
+        Some(r.table.clone()),
+        Some(j.job.to_string()),
+        Some(j.kind.name().to_owned()),
+        Some(state),
+        Some(j.indexes.join(",")),
+        j.backfilling.clone(),
+        owner.map(|n| n.to_string()),
+        secs(j.started_ms),
+        secs(j.beat_ms),
+        Some(shards.to_string()),
+        Some(j.shards.values().filter(|p| p.done).count().to_string()),
+        Some(j.shards.values().map(|p| p.rows).sum::<u64>().to_string()),
+        (!progress.is_empty()).then_some(progress),
+    ]
+}
+
+/// `information_schema.SPRIG_DDL_JOBS` as a derived table of literal rows
+/// (as `SPRIG_SETTINGS` is), the first row typing the columns; an empty
+/// table when there are no rows. `nbe`: the session's
+/// `NO_BACKSLASH_ESCAPES`.
+pub(crate) fn view_select(rows: &[JobRow], now_ms: u64, nbe: bool) -> String {
+    use std::fmt::Write as _;
+    let ty = |num: bool| if num { "UNSIGNED" } else { "CHAR" };
+    if rows.is_empty() {
+        let cols: Vec<String> = VIEW_COLUMNS
+            .iter()
+            .map(|(n, num)| format!("CAST(NULL AS {}) AS `{n}`", ty(*num)))
+            .collect();
+        return format!("(SELECT {} FROM DUAL WHERE 0)", cols.join(", "));
+    }
+    let mut sql = String::from("(");
+    for (i, r) in rows.iter().enumerate() {
+        if i > 0 {
+            sql.push_str(" UNION ALL ");
+        }
+        sql.push_str("SELECT ");
+        for (k, (v, (n, num))) in view_values(r, now_ms).iter().zip(VIEW_COLUMNS).enumerate() {
+            if k > 0 {
+                sql.push_str(", ");
+            }
+            let lit = match v {
+                Some(v) if num => v.clone(),
+                Some(v) => sprig_sql::names::rewrite::sql_string(v, nbe),
+                None => "NULL".to_owned(),
+            };
+            if i == 0 {
+                let _ = write!(sql, "CAST({lit} AS {}) AS `{n}`", ty(num));
+            } else {
+                sql.push_str(&lit);
+            }
+        }
+    }
+    sql.push(')');
+    sql
+}
+
+impl Engine {
+    /// The rows of `information_schema.SPRIG_DDL_JOBS` for `tenant`: each
+    /// job whose table `place` names (its database and name; `None`: not
+    /// shown, a table the session can't see or one that went), with the
+    /// table's rows from its statistics.
+    ///
+    /// # Errors
+    /// The store's.
+    pub(crate) fn ddl_job_rows(
+        &self,
+        tenant: u64,
+        place: &dyn Fn(u32) -> Option<(String, String)>,
+    ) -> Result<Vec<JobRow>> {
+        let mut out = Vec::new();
+        for job in self.ddl_jobs(tenant)? {
+            let Some((schema, table)) = place(job.object) else {
+                continue;
+            };
+            let table_rows = {
+                let mut tx = self.begin(TxnOptions::default())?;
+                let raw = tx.get(&super::stats::record_key(tenant, job.object))?;
+                tx.rollback();
+                raw.and_then(|raw| sprig_plan::stats::TableStats::decode(&raw))
+                    .map(|s| s.rows)
+            };
+            out.push(JobRow {
+                schema,
+                table,
+                job,
+                table_rows,
+            });
+        }
+        out.sort_by(|a, b| (&a.schema, &a.table).cmp(&(&b.schema, &b.table)));
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -406,11 +649,20 @@ mod tests {
             ShardProgress {
                 rows: 9,
                 done: true,
+                at: 41,
+                resume: vec![0, 255, 7],
             },
         );
+        j.backfilling = Some("k1".to_owned());
         let v = j.encode();
         assert!(v.starts_with(MAGIC));
         assert_eq!(DdlJob::decode(7, &v), Some(j.clone()));
+        // A record written before step 4 reads with empty progress fields.
+        let before = br#"DDJ1{"job":1,"object":7,"kind":"add_index","state":"backfill","shards":{"3":{"rows":2,"done":false}},"owner":[1]}"#;
+        let b = DdlJob::decode(7, before).expect("a step-3 record decodes");
+        assert_eq!(b.shards[&3].at, 0);
+        assert!(b.shards[&3].resume.is_empty());
+        assert_eq!(b.backfilling, None);
         // An older mark: owner, then names.
         let mut old = super::super::temp::owner();
         old.extend_from_slice(b"a\nb");
@@ -436,5 +688,66 @@ mod tests {
         // finishes it, as before).
         j.beat_ms = 0;
         assert!(!j.abandoned(now_ms()));
+    }
+
+    #[test]
+    fn the_jobs_view_shows_each_shards_progress() {
+        let mut j = DdlJob::add_indexes(7, &["k"], false);
+        j.state = JobState::Backfill;
+        j.backfilling = Some("k".to_owned());
+        j.started_ms = 1_000;
+        j.beat_ms = 9_000;
+        j.owner = 3u64
+            .to_be_bytes()
+            .iter()
+            .chain(&[0u8; 8])
+            .copied()
+            .collect();
+        for (s, rows, done) in [(0, 400, true), (1, 120, false), (2, 0, false)] {
+            j.shards.insert(
+                s,
+                ShardProgress {
+                    rows,
+                    done,
+                    ..ShardProgress::default()
+                },
+            );
+        }
+        let r = JobRow {
+            schema: "d".into(),
+            table: "t'x".into(),
+            job: j,
+            table_rows: Some(1_200),
+        };
+        let v = view_values(&r, 11_000);
+        assert_eq!(v.len(), VIEW_COLUMNS.len());
+        let at = |n: &str| v[VIEW_COLUMNS.iter().position(|(c, _)| *c == n).unwrap()].clone();
+        assert_eq!(at("KIND").as_deref(), Some("add_index"));
+        assert_eq!(at("STATE").as_deref(), Some("backfill"));
+        assert_eq!(at("OWNER_NODE").as_deref(), Some("3"));
+        assert_eq!(at("SECONDS").as_deref(), Some("10"));
+        assert_eq!(at("HEARTBEAT_AGE").as_deref(), Some("2"));
+        assert_eq!(at("SHARDS_DONE").as_deref(), Some("1"));
+        assert_eq!(at("ROWS_DONE").as_deref(), Some("520"));
+        // 1,200 rows over three shards: 400 each.
+        assert_eq!(
+            at("PROGRESS").as_deref(),
+            Some("shard 0 done (400 rows), shard 1 30% (120 rows), shard 2 0% (0 rows)")
+        );
+        // Without statistics: rows only; never 100% before done.
+        assert_eq!(shard_text(1, &r.job.shards[&1], None), "shard 1 120 rows");
+        let over = ShardProgress {
+            rows: 999,
+            ..ShardProgress::default()
+        };
+        assert_eq!(shard_text(4, &over, Some(10)), "shard 4 99% (999 rows)");
+        let sql = view_select(std::slice::from_ref(&r), 11_000, false);
+        assert!(
+            sql.starts_with("(SELECT CAST('d' AS CHAR) AS `TABLE_SCHEMA`"),
+            "{sql}"
+        );
+        assert!(sql.contains("CAST(10 AS UNSIGNED) AS `SECONDS`"), "{sql}");
+        let empty = view_select(&[], 0, false);
+        assert!(empty.ends_with("FROM DUAL WHERE 0)"), "{empty}");
     }
 }

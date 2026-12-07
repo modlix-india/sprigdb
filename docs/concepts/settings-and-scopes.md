@@ -32,7 +32,7 @@ object        a table, collection, key-value namespace or search index
   database
     tenant
       each ancestor tenant, nearest first
-        cluster (a MariaDB cluster of the earlier layout)
+        cluster (unused on the storage engine)
           data centre
             global
               built-in default

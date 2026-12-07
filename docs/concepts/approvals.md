@@ -38,23 +38,23 @@ SHOW SPRIG RECOMMENDATIONS FOR TABLE orders;
 | `index.drop` | Drop or retire an index | `auto_index.mode` | table |
 | `vector.ann` | Build an approximate-nearest-neighbour (HNSW) graph for a vector index | `vector.auto_ann` | table |
 | `graph.partition` | Partition a graph | `graph.auto_partition` | table |
-| `shard.split` | Split a shard (earlier MariaDB layout) | none now | database |
-| `shard.merge` | Merge shards (earlier MariaDB layout) | none now | database |
-| `shard.move` | Move a shard to another cluster in the DC (earlier MariaDB layout) | none now | database |
+| `shard.split` | Split a shard (not raised today) | none now | database |
+| `shard.merge` | Merge shards (not raised today) | none now | database |
+| `shard.move` | Move a shard (not raised today) | none now | database |
 | `advisor.design` | Choose table groups and distribution keys | `advisor.mode` | database |
 | `advisor.rekey` | Re-key a table group | `advisor.mode` | database |
 | `advisor.reference` | Mark a table as a reference table (today it stays unsharded) | `advisor.mode` | database |
 | `advisor.lookup` | Create a global lookup index | `advisor.mode` | database |
-| `balancer.move` | Move a tenant to another cluster (earlier MariaDB layout) | `balancer.mode` | dc |
+| `balancer.move` | Move a tenant's data (not raised today) | `balancer.mode` | dc |
 | `dc.move` | Move a tenant to another data centre (planned for N3) | none yet | tenant |
 | `standby.create` | Create a standby in another data centre (planned for N3) | `failover.standby_mode` | tenant |
 | `standby.drop` | Drop a standby (planned for N3) | `failover.standby_mode` | tenant |
-| `failover.cluster` | Fail a cluster's writer over (earlier MariaDB layout) | `failover.mode` | dc |
+| `failover.cluster` | Fail a cluster's writer over (not raised today) | `failover.mode` | dc |
 | `failover.dc` | Fail tenants over to another data centre (planned for N3) | `failover.mode` | dc |
 
 A kind's **family** is the part before the dot (`index`, `shard`, `advisor`, …). Filters and settings that take a list of kinds accept families too.
 
-On the storage engine, automatic indexing is the loop that raises recommendations today: `auto_index.mode` takes `auto` or `recommend`, and with `recommend` each accepted index waits in the inbox as an `index.create` item. The unit balancer logs its moves as decisions only when `balancer.mode` is anything but `auto`. The other kinds in the table aren't raised today: the shard, advisor, `balancer.move` and `failover.cluster` kinds belonged to SprigDB's earlier MariaDB-based layout, and moves between data centres, standbys and data-centre failover are planned for N3.
+On the storage engine, automatic indexing is the loop that raises recommendations today: `auto_index.mode` takes `auto` or `recommend`, and with `recommend` each accepted index waits in the inbox as an `index.create` item. The unit balancer logs its moves as decisions only when `balancer.mode` is anything but `auto`. The other kinds in the table aren't raised today: nothing on the storage engine raises the shard, advisor, `balancer.move` and `failover.cluster` kinds (they were raised for MariaDB clusters, which SprigDB no longer has), and moves between data centres, standbys and data-centre failover are planned for N3.
 
 The mode settings of the advisor, sharding, the balancer, standbys and failover are operator-only. Tenant users set `auto_index.mode`, `vector.auto_ann` and `graph.auto_partition`, at the tenant, a database or a table. Each setting's default is in the [settings reference](../reference/settings.md); `auto_index.mode`, `balancer.mode` and `failover.mode` default to `auto`.
 

@@ -102,6 +102,7 @@ fn parts_and_split_values_move_to_the_target_and_the_source_is_untouched() {
         sources: vec![0],
         objects: vec![3],
         targets: vec![Target { lo: 0, shard: 2 }],
+        dist: Vec::new(),
     };
     let mut b = StoreBatch::new();
     b.put(

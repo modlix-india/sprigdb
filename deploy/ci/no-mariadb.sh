@@ -82,6 +82,7 @@ crates/sprig-gateway/src/http/studio/ops.rs	x-sprig-operator	Studio's operator-s
 crates/sprig-vector/src/index.rs	`__sprig`	a doc comment: vector index names may not start with __sprig
 crates/sprig-gateway/src/exec/inherit_tree.rs	_sprig`\.	engine_ctl answers nothing for a statement on a catalog schema's table (sprig-inherit's SQL may still name one); nothing reads MariaDB
 crates/sprig-catalog/src/migrate.rs	.	TEMPORARY: the MariaDB migration runner, called only by sprig-ai's catalog methods (allowed above); it goes with them
+crates/sprig-common/src/names.rs	t\{tenant\}_sprig|`t<tenant>_sprig`	SchemaName::Catalog: the names layer still turns a t<id>_sprig name in a message into ? (defence in depth); it goes with the names layer
 crates/sprig-sql/src/rls/views.rs	__sprig_rls_	the policy views' doc example; the views stay with SE1741 (gateway-side text)
 crates/sprig-ai/src/embedding/store.rs	.	TEMPORARY: sprig-ai's MariaDB catalog methods (the AI session's crate; it removes them when it returns, P3 slice 23)
 crates/sprig-ai/src/retrieval/store.rs	.	TEMPORARY: sprig-ai's MariaDB catalog methods (the AI session's crate; it removes them when it returns, P3 slice 23)

@@ -189,6 +189,36 @@ pub(crate) fn redis_named(db_name: &str, name: &str, lower_case: bool) -> Option
     parse_name(name, lower_case, databases)
 }
 
+/// Makes tenant `t`'s SQL database of `redis.logical_database` when it has
+/// none, so `SELECT ... FROM redis.db0` reads on a new tenant (SE1970).
+/// Called on a `CALL sprig.kv_*` that writes a Redis database and on a
+/// Redis login. The database is made as the tenant's provisioning account
+/// makes one (`inherited::ensure_database`): the caller needs no `CREATE`.
+/// A tenant that has the database (any state) costs a cached catalog read.
+/// A failure is logged and left: the write goes ahead, and the next call
+/// tries again.
+pub(crate) async fn ensure_home(
+    svc: &Arc<crate::tenant::TenantServices>,
+    t: sprig_common::ids::TenantId,
+) {
+    let (home, _) = home();
+    let lctn = |cat: &sprig_catalog::TenantCatalog| crate::inherited::lctn(svc, cat);
+    if let Some(cat) = svc.cache.cached(t)
+        && cat
+            .database(&sprig_catalog::ddl::database_key(&home, lctn(&cat)))
+            .is_some()
+    {
+        return;
+    }
+    match crate::inherited::ensure_database(svc, t, &home).await {
+        Ok(_) => {}
+        Err(e) => {
+            tracing::info!(tenant = %t, database = %home, error = %e,
+                "the SQL database of the Redis databases wasn't made; the next key-value call or Redis login tries again");
+        }
+    }
+}
+
 /// `redis.logical_database` and `redis.databases`, as the Redis front end
 /// last read them.
 #[must_use]

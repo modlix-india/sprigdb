@@ -13,7 +13,8 @@ creates the tenant "demo" with the user "demo.app", and prints the password
 and how to connect with mysql, mariadb, mongosh, redis-cli and a Kafka client.
 The client ports listen on 127.0.0.1 (3306, 3307, 27017, 6379, 9092, 5672,
 7687, 8080); SPRIGDB_QS_PORTS changes them, and SPRIGDB_QS_BIND=0.0.0.0 opens
-them to the network. Data goes to ./sprigdb-data (SPRIGDB_QS_DATA). Ctrl-C
+them to the network. SprigDB's native port (54726) stays off, as by
+default. Data goes to ./sprigdb-data (SPRIGDB_QS_DATA). Ctrl-C
 stops everything; starting again picks the data up. `./bin/sprigdb-quickstart
 --help` lists every option.
 

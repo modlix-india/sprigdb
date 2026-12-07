@@ -274,7 +274,7 @@ impl std::fmt::Debug for Staged {
 }
 
 /// 1412: the statement's definition of the table is no longer the table's.
-fn definition_changed() -> SprigError {
+pub(crate) fn definition_changed() -> SprigError {
     SprigError::standard(
         1412,
         *b"HY000",
@@ -1604,28 +1604,34 @@ impl Engine {
             .await
     }
 
-    /// The backfill of index `name` from one snapshot (N2 M16 step 3,
-    /// SE1663): every row as of `at` (default: the newest timestamp every
-    /// committed write is visible at, taken now) is read through one
-    /// read-only view, with no row locks, and its entry written as a version
-    /// at `at` through the entries' units' logs
-    /// ([`sprig_engine::Engine::ingest_logical`]), `batch` rows at a time,
-    /// pausing `pause` between batches. The index is in `write_only` before
-    /// the caller takes `at` (every write since keeps the entries itself),
-    /// so an entry written at `at` lies under any newer version or delete
-    /// of its key: a row changed after `at` keeps the entry its own write
-    /// made. A unique index is then checked from a newer snapshot: every
-    /// row must find its own entry there, or two rows hold the same values
-    /// (1062, named as the session's server names the key: `mysql` with the
-    /// table's name). `current` gives the table's newest definition version
-    /// before each batch; when it is no longer `def`'s the backfill stops
-    /// (the next build starts it again). Gives the rows and batches.
+    /// The backfill of index `name` (N2 M16 steps 3 and 4, SE1663,
+    /// SE1666): each source shard of the table (the tenant's own unit alone
+    /// when the table isn't split) is read by the node leading it, at a
+    /// snapshot of its own no older than `at` (default: the newest
+    /// timestamp every committed write is visible at, taken now), through
+    /// one read-only view, with no row locks; each row's entry is written
+    /// as a version at the shard's snapshot through the entries' units'
+    /// leaders ([`crate::backfill_peer`]), `batch` rows at a time, paced
+    /// by `ddl.backfill_mb_per_second` per shard, at most
+    /// `ddl.backfill_parallel` shards per node at once, pausing `pause`
+    /// between a shard's calls. The index is in `write_only` before the
+    /// caller takes `at` (every write since keeps the entries itself), so
+    /// an entry written at a later snapshot lies under any newer version or
+    /// delete of its key: a row changed after it keeps the entry its own
+    /// write made. Each shard's progress goes into the job's record: a new
+    /// owner carries on where the shards stood (a shard whose snapshot its
+    /// leader no longer holds starts again). A unique index is then checked
+    /// from a newer snapshot: every row must find its own entry there, or
+    /// two rows hold the same values (1062, named as the session's server
+    /// names the key: `mysql` with the table's name). `current` gives the
+    /// table's newest definition version before each call; when it is no
+    /// longer `def`'s the backfill stops (the next build starts it again).
+    /// Gives the rows and calls.
     ///
     /// # Errors
     /// 1062 for a duplicate; 1412 when the definition changed; 39110 when
-    /// this node doesn't lead every unit of the table, or `at` is older
-    /// than the versions it keeps; the store's.
-    #[allow(clippy::too_many_arguments)]
+    /// a shard's or a unit's leader can't be reached; the store's.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub(crate) async fn backfill_at(
         &self,
         tenant: u64,
@@ -1637,6 +1643,8 @@ impl Engine {
         mysql: bool,
         at: Option<u64>,
     ) -> Result<(u64, u64)> {
+        use super::ddljob::ShardProgress;
+        use crate::backfill_peer as bp;
         let Some(ix) = def
             .indexes
             .iter()
@@ -1646,34 +1654,229 @@ impl Engine {
                 "engine: the table has no index {name} to build"
             )));
         };
-        let batch = batch.max(1);
-        let at = at.unwrap_or_else(|| self.eng.txn_shared().visible_ts().0);
+        let batch = u32::try_from(batch.max(1)).unwrap_or(u32::MAX);
         let object = object_of(def)?;
-        // The job's record shows the snapshot it reads (SE1660).
-        if let Some(mut job) = self.ddl_job(tenant, object)?
-            && job.write_only_ts != Some(at)
-        {
-            job.write_only_ts = Some(at);
-            self.put_ddl_job(tenant, &job).await?;
+        let shards = self
+            .eng
+            .object_map(tenant, object)
+            .map_or_else(|| vec![0], |m| m.shards());
+        // The job's record: a backfill of this index it already holds goes
+        // on from where its shards stood (a new owner, SE1660).
+        let job = self.ddl_job(tenant, object)?;
+        let job_id = job.as_ref().map_or(0, |j| j.job);
+        let resumed = job.as_ref().filter(|j| {
+            at.is_none() && j.write_only_ts.is_some() && j.backfilling.as_deref() == Some(name)
+        });
+        let min_at = match resumed {
+            Some(j) => j.write_only_ts.unwrap_or_default(),
+            None => at.unwrap_or_else(|| self.eng.txn_shared().visible_ts().0),
+        };
+        let mut progress = resumed.map(|j| j.shards.clone()).unwrap_or_default();
+        progress.retain(|s, _| shards.contains(s));
+        for s in &shards {
+            progress.entry(*s).or_default();
         }
-        let job = self.ddl_job(tenant, object)?.map_or(0, |j| j.job);
+        if job.is_some() {
+            let (p, n) = (progress.clone(), name.to_owned());
+            self.update_ddl_job(tenant, object, move |j| {
+                j.write_only_ts = Some(min_at);
+                j.backfilling = Some(n);
+                j.shards = p;
+                j.state = super::ddljob::JobState::Backfill;
+            })
+            .await?;
+        }
+        let mb = crate::reader::tenant_value_latest(&bp::BACKFILL_MB_PER_SECOND, tenant)
+            .await
+            .unwrap_or(bp::BACKFILL_MB_PER_SECOND.default);
+        let parallel = crate::reader::tenant_value_latest(&bp::BACKFILL_PARALLEL, tenant)
+            .await
+            .unwrap_or(bp::BACKFILL_PARALLEL.default);
+        let ceiling = mb.saturating_mul(1 << 20);
+        let parallel = usize::try_from(parallel.max(1)).unwrap_or(1);
+        let slots: Mutex<HashMap<u64, Arc<tokio::sync::Semaphore>>> = Mutex::default();
+        let shared = Mutex::new(progress);
+        let saved = Mutex::new(Instant::now());
+        let calls = AtomicUsize::new(0);
+        let run = |shard: u32| {
+            let (slots, shared, saved, calls) = (&slots, &shared, &saved, &calls);
+            async move {
+                let unit = bp::source_unit(tenant, shard);
+                let slot = {
+                    let mut m = slots.lock().unwrap_or_else(PoisonError::into_inner);
+                    Arc::clone(
+                        m.entry(bp::leader_node(unit))
+                            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(parallel))),
+                    )
+                };
+                let _permit = slot
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| SprigError::internal("engine: a backfill slot closed"))?;
+                let mut p = shared
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(&shard)
+                    .cloned()
+                    .unwrap_or_default();
+                let (mut rate, mut base) = (0u64, 0u64);
+                let mut restarts = 0u32;
+                while !p.done {
+                    if current() != Some(def.version) {
+                        return Err(definition_changed());
+                    }
+                    let req = sprig_api::proto::internal::UnitBackfillRequest {
+                        tenant,
+                        unit,
+                        shard,
+                        job: job_id,
+                        object,
+                        index: def.indexes[ix].name.clone(),
+                        table_version: def.version,
+                        min_at,
+                        at_ts: p.at,
+                        resume_after: p.resume.clone(),
+                        bytes_per_second: rate,
+                        max_bytes_per_second: ceiling,
+                        base_latency_us: base,
+                        budget_ms: u64::try_from(bp::CHUNK.as_millis()).unwrap_or(5000),
+                        batch_rows: batch,
+                    };
+                    let r = bp::chunk_routed(self, def, ix, &req).await?;
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    if r.restart {
+                        // The shard's leader no longer holds its snapshot.
+                        restarts += 1;
+                        if restarts > 3 {
+                            return Err(SprigError::new(
+                                sprig_common::SprigCode::ShardMoved,
+                                format!(
+                                    "ER_SPRIG_SHARD_MOVED: shard {shard}'s backfill lost its snapshot {restarts} times; retry"
+                                ),
+                            ));
+                        }
+                        p = ShardProgress::default();
+                        continue;
+                    }
+                    p.at = r.at_ts;
+                    p.rows += r.rows;
+                    p.resume = r.resume_after;
+                    p.done = r.done;
+                    (rate, base) = (r.bytes_per_second, r.base_latency_us);
+                    shared
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(shard, p.clone());
+                    // The record follows every couple of seconds.
+                    let due = {
+                        let mut t = saved.lock().unwrap_or_else(PoisonError::into_inner);
+                        let due = t.elapsed() >= Duration::from_secs(2);
+                        if due {
+                            *t = Instant::now();
+                        }
+                        due
+                    };
+                    if due && job_id != 0 {
+                        let now = shared
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .clone();
+                        self.update_ddl_job(tenant, object, move |j| j.shards = now)
+                            .await?;
+                    }
+                    if !p.done && !pause.is_zero() {
+                        tokio::time::sleep(pause).await;
+                    }
+                }
+                Ok::<u64, SprigError>(p.rows)
+            }
+        };
+        let rows: u64 = futures::future::try_join_all(shards.iter().map(|s| run(*s)))
+            .await?
+            .into_iter()
+            .sum();
+        if job_id != 0 {
+            let now = shared
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            self.update_ddl_job(tenant, object, move |j| j.shards = now)
+                .await?;
+        }
+        if def.indexes[ix].unique {
+            let rows_per = usize::try_from(batch).unwrap_or(usize::MAX);
+            if let Err(e) = self.verify_unique(tenant, def, ix, rows_per, mysql).await {
+                // A duplicate's entries are one entry for two rows: a later
+                // attempt must not resume from shards marked done.
+                if job_id != 0 {
+                    self.update_ddl_job(tenant, object, |j| {
+                        j.backfilling = None;
+                        j.shards.clear();
+                    })
+                    .await?;
+                }
+                return Err(e);
+            }
+        }
+        Ok((rows, calls.load(Ordering::Relaxed) as u64))
+    }
+
+    /// One call's work on one source shard of index `ix`'s backfill (N2 M16
+    /// step 4, SE1666), on the node leading the shard's unit: its rows at
+    /// the shard's snapshot ([`crate::backfill_peer::pin`]) from after
+    /// `r.resume_after`, `r.batch_rows` at a time, their entries written
+    /// through [`crate::backfill_peer::ingest_routed`] and paced, for about
+    /// `r.budget_ms`. The reply carries the snapshot, the resume point,
+    /// whether the shard is done, and the pace; `restart` when the snapshot
+    /// is no longer readable here.
+    ///
+    /// # Errors
+    /// The store's; the ingest's.
+    pub(crate) async fn backfill_chunk(
+        &self,
+        tenant: u64,
+        def: &TableDef,
+        ix: usize,
+        r: &sprig_api::proto::internal::UnitBackfillRequest,
+    ) -> Result<sprig_api::proto::internal::UnitBackfillReply> {
+        use crate::backfill_peer as bp;
+        let reply = sprig_api::proto::internal::UnitBackfillReply::default;
+        let Some(at) = bp::pin(&self.eng, tenant, r.job, r.shard, r.min_at, r.at_ts)? else {
+            return Ok(sprig_api::proto::internal::UnitBackfillReply {
+                restart: true,
+                ..reply()
+            });
+        };
+        // This node still leads the shard with its commits applied, and the
+        // snapshot (maybe the owner's floor) is no longer ahead of its views.
+        bp::confirm_leading(&self.eng, r.unit).await?;
+        bp::catch_up(&self.eng, at).await?;
+        let sp = self.space(tenant, def).await?;
+        let first = sprig_engine::shards::with_shard(&sp.rows(), r.shard);
+        let end = keys::prefix_end(&first);
+        let mut lo = if r.resume_after.is_empty() {
+            first
+        } else {
+            keys::prefix_end(&r.resume_after)
+        };
         let mut view = super::store::Tx::begin_at(
             &self.eng,
             TxnOptions::default(),
             sprig_engine::keys::Ts(at),
         )?;
         view.fill_cache(false);
-        let (mut rows, mut batches) = (0u64, 0u64);
-        let mut lo: Option<Vec<u8>> = None;
-        loop {
-            if current() != Some(def.version) {
-                return Err(definition_changed());
-            }
-            let sp = self.space(tenant, def).await?;
-            let p = sp.rows();
-            let end = keys::prefix_end(&p);
-            let from = lo.clone().unwrap_or(p);
-            let got = view.scan(&from, &end, false, batch)?;
+        let mut pace = bp::Pace::new(
+            r.bytes_per_second,
+            r.max_bytes_per_second,
+            r.base_latency_us,
+        );
+        let batch = usize::try_from(r.batch_rows.max(1)).unwrap_or(1);
+        let budget = Duration::from_millis(r.budget_ms.clamp(1, 60_000));
+        let started = Instant::now();
+        let (mut rows, mut bytes) = (0u64, 0u64);
+        let mut last = r.resume_after.clone();
+        let done = loop {
+            let got = view.scan(&lo, &end, false, batch)?;
             let mut entries = Vec::with_capacity(got.len());
             for (k, v) in &got {
                 let row = row::decode(def, &sp, k, v)?;
@@ -1682,34 +1885,50 @@ impl Engine {
                         "engine: an index value of the wrong type",
                     ));
                 };
+                bytes += (ik.len() + iv.len()) as u64;
                 entries.push((ik, iv.to_vec()));
             }
-            drop(sp);
             if !entries.is_empty() {
-                let eng = self.eng.clone();
-                tokio::task::spawn_blocking(move || eng.ingest_logical(tenant, job, at, entries))
-                    .await
-                    .map_err(|e| {
-                        SprigError::internal(format!("engine: a backfill batch: {e}"))
-                    })??;
+                let t0 = Instant::now();
+                bp::ingest_routed(&self.eng, tenant, r.job, at, entries).await?;
+                pace.observe(t0.elapsed());
             }
             rows += got.len() as u64;
-            batches += 1;
-            match got.last() {
-                Some((k, _)) if got.len() == batch => lo = Some(keys::prefix_end(k)),
-                _ => break,
+            if let Some((k, _)) = got.last() {
+                last = k.to_vec();
             }
-            if pause.is_zero() {
+            if got.len() < batch {
+                break true;
+            }
+            lo = keys::prefix_end(&last);
+            let wait = pace.wait(bytes, started.elapsed());
+            if wait.is_zero() {
                 tokio::task::yield_now().await;
             } else {
-                tokio::time::sleep(pause).await;
+                tokio::time::sleep(wait).await;
             }
-        }
+            if started.elapsed() >= budget {
+                break false;
+            }
+        };
         view.rollback();
-        if def.indexes[ix].unique {
-            self.verify_unique(tenant, def, ix, batch, mysql).await?;
+        // Rows per source shard, counted on the node that read them (N2 M16
+        // step 6).
+        metrics::counter!("sprig_ddl_backfill_rows_total", "shard" => r.shard.to_string())
+            .increment(rows);
+        if done {
+            bp::unpin(tenant, r.job, r.shard);
         }
-        Ok((rows, batches))
+        Ok(sprig_api::proto::internal::UnitBackfillReply {
+            at_ts: at,
+            rows,
+            bytes,
+            resume_after: last,
+            done,
+            restart: false,
+            bytes_per_second: pace.rate,
+            base_latency_us: pace.base_us,
+        })
     }
 
     /// A unique index's check after its backfill (SE1663): from a snapshot
@@ -1729,8 +1948,14 @@ impl Engine {
         mysql: bool,
     ) -> Result<()> {
         let x = &def.indexes[ix];
-        let at = self.eng.txn_shared().visible_ts();
-        let mut view = super::store::Tx::begin_at(&self.eng, TxnOptions::default(), at)?;
+        // A read-only transaction of its own, not a view at a timestamp:
+        // its reads of shards led on other nodes go to their leaders (or,
+        // with routing off, wait for this replica to catch up), where a
+        // view at a timestamp reads this node's copies as they are.
+        let mut view = self.begin(TxnOptions {
+            read_only: true,
+            ..TxnOptions::default()
+        })?;
         view.fill_cache(false);
         let sp = self.space(tenant, def).await?;
         let p = sp.rows();

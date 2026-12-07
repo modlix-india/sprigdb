@@ -200,6 +200,9 @@ pub(crate) struct Def {
     pub stats_persistent: Option<String>,
     /// `PARTITION BY ...`.
     pub partition: Option<partition::Spec>,
+    /// `SHARDS=n` (N2P-12): split into `n` shards when created. A creation
+    /// instruction, not part of the stored definition (never rendered).
+    pub shards: Option<u64>,
 }
 
 impl Def {
@@ -594,6 +597,9 @@ pub(crate) struct RawCol {
     pub place: Option<Option<String>>,
 }
 
+/// The most shards `SHARDS=n` asks for (one split's most children).
+pub(crate) const MAX_SHARDS: u64 = 4;
+
 /// Table options as read.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Opts {
@@ -605,6 +611,8 @@ pub(crate) struct Opts {
     pub row_format: Option<String>,
     pub key_block_size: Option<u64>,
     pub stats_persistent: Option<String>,
+    /// `SHARDS=n` (N2P-12).
+    pub shards: Option<u64>,
 }
 
 /// One element of a `CREATE TABLE` list.
@@ -1298,6 +1306,10 @@ pub(crate) fn table_options(p: &mut P<'_>, o: &mut Opts) -> Result<(), Fail> {
             p.eat_op("=");
             let v = name_or_string(p)?.to_ascii_uppercase();
             o.row_format = Some(v);
+        } else if p.eat("SHARDS") {
+            // SprigDB's own (N2P-12): split the new table into n shards.
+            p.eat_op("=");
+            o.shards = Some(p.number()?);
         } else if p.eat("KEY_BLOCK_SIZE") {
             p.eat_op("=");
             o.key_block_size = Some(p.number()?);
@@ -1359,6 +1371,17 @@ pub(crate) fn finish(name: String, raw: Raw, cx: &Ctx) -> Result<Def, Fail> {
     {
         return Err(err(1286, "42000", format!("Unknown storage engine '{e}'")));
     }
+    if let Some(n) = opts.shards
+        && !(1..=MAX_SHARDS).contains(&n)
+    {
+        return Err(err(
+            1210,
+            "HY000",
+            format!(
+                "Incorrect arguments to SHARDS: {n} (1 to {MAX_SHARDS}; split a shard again for more)"
+            ),
+        ));
+    }
     let mut def = Def {
         name,
         cols: Vec::new(),
@@ -1372,6 +1395,7 @@ pub(crate) fn finish(name: String, raw: Raw, cx: &Ctx) -> Result<Def, Fail> {
         key_block_size: opts.key_block_size,
         stats_persistent: opts.stats_persistent,
         partition: None,
+        shards: opts.shards,
     };
     let mut keys = Vec::new();
     for rc in rcols {

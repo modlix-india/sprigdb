@@ -70,7 +70,7 @@ Every process exposes Prometheus metrics at `/metrics` on the telemetry port. Th
 
 | Question | Metric |
 |---|---|
-| Are statements failing, and whose fault is it? | `sprig_gateway_statements_total` by `result`: `ok`, `client` or `sprig` (`backend` only for MariaDB backends of the earlier layout) |
+| Are statements failing, and whose fault is it? | `sprig_gateway_statements_total` by `result`: `ok`, `client` or `sprig` |
 | How slow are statements? | `sprig_gateway_query_duration_seconds` |
 | Are connections refused? | `sprig_gateway_connections_rejected_total` by `reason`, `sprig_auth_logins_total` by `outcome`, `sprig_auth_rate_limited_total` |
 | Are statements queueing? | `sprig_gateway_admission_wait_seconds` |

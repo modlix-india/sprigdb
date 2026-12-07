@@ -21,7 +21,7 @@ State as of 5 December 2026.
 | Stage | What it shows | What it needs | State |
 |---|---|---|---|
 | 0: groundwork | An honest README and this roadmap; GitHub Releases and Discussions to follow along | These pages; nothing is announced before Alpha 1 | Drafted, waiting for review |
-| Alpha 1: a single node | One node that speaks seven protocols, checked against the real servers; automatic indexing for SQL | The single-node finish, and a quick start that works on a clean machine in five minutes from one binary or one container image | In progress: the quick start works (`deploy/quickstart`); the finish's last slices are landing |
+| Alpha 1: a single node | One node that speaks seven protocols, checked against the real servers; automatic indexing for SQL | The single-node finish, and a quick start that works on a clean machine in five minutes from one binary or one container image | In progress: the quick start works (`deploy/quickstart`) and the MariaDB-era code is gone; Studio's reads and any-data queries are still being built |
 | Alpha 2: copies and failover | A node dies and the data stays up | Every gate of release N1 (M0 to M10) | In progress: most cloud gates passed; three lines open (below) |
 | Alpha 3: big tenants | One tenant larger than one machine, split and rebalanced online | Every gate of release N2 (M11 to M17) | Started: M11 built, M12 to M17 being built |
 | Several data centres, then 1.0 | The full scope: every protocol, sharding and several data centres, with the benchmark results and a production-readiness statement | Release N3 (M18 to M20), then the launch work | Planned |
@@ -32,7 +32,7 @@ State as of 5 December 2026.
 |---|---|
 | The catalog stored in the engine; every database an engine database | Done |
 | New tenants created entirely on the engine | Done |
-| The code paths from SprigDB's earlier design on top of MariaDB removed from the node, the controller and the worker, then their crates deleted | Most done: the MariaDB-era crates are deleted; the last slices, and a CI guard that keeps MariaDB connections out, are landing |
+| The code paths from SprigDB's earlier design on top of MariaDB removed from the node, the controller and the worker, then their crates deleted | Done: the MariaDB-era crates and code paths are gone, and a CI guard keeps them out |
 | A quick start on a clean machine in five minutes, from one container image or one tarball | Works: `deploy/quickstart` (image and tarball not published yet) |
 | Studio reading every moved table through the public API | In progress |
 | Any data from any connection: SQL over collections, MongoDB over tables, Redis queries, streams joined with tables | First slices built |

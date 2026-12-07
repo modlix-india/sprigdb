@@ -9,7 +9,7 @@ source: the settings registry (sprig-settings)
 
 Every setting SprigDB declares, with its default, the scopes that may set it, hard bounds and when a change applies. Settings resolve from the most specific scope: object, database, tenant and its ancestors, cluster, data center, global, then the built-in default. Read them with `SHOW SPRIG SETTINGS`, change them with `ALTER TENANT|DATABASE|TABLE … SPRIG SET (key = value)` or `sprigctl settings`.
 
-580 settings in 56 groups.
+583 settings in 57 groups.
 
 ## `advisor`
 
@@ -306,6 +306,13 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 | `control.resync_seconds` | int | `300` | dc, global (operator only) | 1 to 86400 | live | Full resync period of every loop |
 | `control.tenant_jobs_per_hour` | int | `12` | dc, global (operator only) | 1 to 10000 | live | Automatic jobs a tenant may start per hour |
 
+## `ddl`
+
+| Key | Type | Default | Scopes | Bounds | Applies | Description |
+|---|---|---|---|---|---|---|
+| `ddl.backfill_mb_per_second` | int | `16` | tenant, dc, global | 1 to 1024 | live | MiB of index entries per second each source shard of an online index build writes at most; lowered by itself while the logs' commit latency is above 1.5 times its level when the build began |
+| `ddl.backfill_parallel` | int | `4` | tenant, dc, global | 1 to 64 | live | Source shards of one online index build that each node backfills at once |
+
 ## `decisions`
 
 | Key | Type | Default | Scopes | Bounds | Applies | Description |
@@ -601,6 +608,7 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 | Key | Type | Default | Scopes | Bounds | Applies | Description |
 |---|---|---|---|---|---|---|
 | `placement.least_busy_weights` | text | `storage=0.4,cpu=0.4,connections=0.2` | dc, global (operator only) | - | live | Spare-capacity weights when no cluster clearly wins (also across DCs) |
+| `placement.presplit` | int | `0` | tenant, dc, global | 0 to 4 | live | Shards each new SQL table of the tenant is split into when it is created (0 or 1: none); for running test suites over shards |
 | `placement.read_copies` | int | `0` | tenant, dc, global | 0 to 16 | live | Extra read-only copies (non-voting learners) of each of the tenant's units, serving reads from copies |
 
 ## `queue`

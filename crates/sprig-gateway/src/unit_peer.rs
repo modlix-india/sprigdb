@@ -22,8 +22,8 @@
 //!       cache, waits for commits at or below rts, read, Uncertain
 //! ```
 //!
-//! `Ingest` (n2-m16) answers `UNIMPLEMENTED` until n2-m16 replaces its
-//! one-line handler.
+//! `Ingest` and `Backfill` (n2-m16 step 4, SE1666) serve an online index
+//! build's backfill: [`crate::backfill_peer`] holds both sides.
 //!
 //! `SPRIGDB_ENGINE_GLOBAL_SNAPSHOT=on|off` overrides the setting (tests,
 //! benchmarks).
@@ -37,8 +37,9 @@ use prost::Message;
 use sprig_api::proto::internal::unit_peer_client::UnitPeerClient;
 use sprig_api::proto::internal::unit_peer_server::{UnitPeer, UnitPeerServer};
 use sprig_api::proto::internal::{
-    UnitGetRequest, UnitIngestReply, UnitIngestRequest, UnitNotLed, UnitReadAt, UnitReadReply,
-    UnitRow, UnitRows, UnitScanRequest, UnitTxnRef, UnitUncertain, unit_read_reply,
+    UnitBackfillReply, UnitBackfillRequest, UnitGetRequest, UnitIngestReply, UnitIngestRequest,
+    UnitNotLed, UnitReadAt, UnitReadReply, UnitRow, UnitRows, UnitScanRequest, UnitTxnRef,
+    UnitUncertain, unit_read_reply,
 };
 use sprig_common::{Result, SprigCode, SprigError};
 use sprig_engine::keys::KeyRange;
@@ -151,7 +152,7 @@ fn export_uncertainty(e: &Engine) {
 pub struct PeerReader;
 
 /// What a call to a leader came back with, besides a reply.
-enum CallErr {
+pub(crate) enum CallErr {
     /// It doesn't lead the unit; the leader it knows, if any.
     NotLed(Option<u64>),
     /// Worth trying again (no answer, or a retryable refusal).
@@ -384,6 +385,67 @@ fn call_node(node: u64, call: Call) -> std::result::Result<UnitReadReply, CallEr
     }
 }
 
+/// A client of node `node`'s `UnitPeer`, and its peer address.
+async fn client(
+    node: u64,
+) -> std::result::Result<(UnitPeerClient<tonic::transport::Channel>, String), CallErr> {
+    let host = crate::forward::host().ok_or_else(|| {
+        CallErr::Fatal(SprigError::new(
+            SprigCode::ShardMoved,
+            "ER_SPRIG_SHARD_MOVED: this node has no peer service to reach the unit's leader",
+        ))
+    })?;
+    let addr = crate::forward::peer_addr(host, node)
+        .await
+        .map_err(CallErr::Retry)?;
+    let ch = crate::forward::channel(host, &addr).map_err(CallErr::Retry)?;
+    let c = UnitPeerClient::new(ch)
+        .max_decoding_message_size(MAX_MESSAGE)
+        .max_encoding_message_size(MAX_MESSAGE);
+    Ok((c, addr))
+}
+
+/// A failed call's status, sorted; a channel that didn't answer is
+/// dropped.
+fn call_failed(addr: &str, s: &tonic::Status) -> CallErr {
+    let e = status_err(s);
+    if matches!(e, CallErr::Retry(_)) && s.details().is_empty() {
+        crate::forward::forget_channel(addr);
+    }
+    e
+}
+
+/// `Ingest` to node `node`'s `UnitPeer` (n2-m16 step 4), within `timeout`.
+pub(crate) async fn call_ingest(
+    node: u64,
+    req: UnitIngestRequest,
+    timeout: Duration,
+) -> std::result::Result<UnitIngestReply, CallErr> {
+    let (mut c, addr) = client(node).await?;
+    let mut req = tonic::Request::new(req);
+    req.set_timeout(timeout);
+    c.ingest(req)
+        .await
+        .map(tonic::Response::into_inner)
+        .map_err(|s| call_failed(&addr, &s))
+}
+
+/// `Backfill` to node `node`'s `UnitPeer` (n2-m16 step 4), within
+/// `timeout`.
+pub(crate) async fn call_backfill(
+    node: u64,
+    req: UnitBackfillRequest,
+    timeout: Duration,
+) -> std::result::Result<UnitBackfillReply, CallErr> {
+    let (mut c, addr) = client(node).await?;
+    let mut req = tonic::Request::new(req);
+    req.set_timeout(timeout);
+    c.backfill(req)
+        .await
+        .map(tonic::Response::into_inner)
+        .map_err(|s| call_failed(&addr, &s))
+}
+
 /// A status from a leader, sorted for [`route`].
 fn status_err(s: &tonic::Status) -> CallErr {
     if s.code() == tonic::Code::FailedPrecondition
@@ -528,9 +590,31 @@ impl UnitPeer for UnitPeerService {
 
     async fn ingest(
         &self,
-        _request: tonic::Request<UnitIngestRequest>,
+        request: tonic::Request<UnitIngestRequest>,
     ) -> std::result::Result<tonic::Response<UnitIngestReply>, tonic::Status> {
-        Err(tonic::Status::unimplemented("served from n2-m16"))
+        let r = request.into_inner();
+        let unit = r.unit;
+        crate::backfill_peer::check_ingest(&r).map_err(|w| denied(&w))?;
+        let eng = node_engine::engine().map_err(|e| sprig_api::status::to_status(&e))?;
+        led_here(unit).await?;
+        match crate::backfill_peer::serve_ingest(eng, r).await {
+            Ok(applied_index) => Ok(tonic::Response::new(UnitIngestReply { applied_index })),
+            Err(e) => Err(refusal(unit, &e).await),
+        }
+    }
+
+    async fn backfill(
+        &self,
+        request: tonic::Request<UnitBackfillRequest>,
+    ) -> std::result::Result<tonic::Response<UnitBackfillReply>, tonic::Status> {
+        let r = request.into_inner();
+        let unit = r.unit;
+        crate::backfill_peer::check_backfill(&r).map_err(|w| denied(&w))?;
+        led_here(unit).await?;
+        match crate::backfill_peer::serve_backfill(r).await {
+            Ok(reply) => Ok(tonic::Response::new(reply)),
+            Err(e) => Err(refusal(unit, &e).await),
+        }
     }
 }
 

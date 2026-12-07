@@ -186,7 +186,7 @@ The DBA assistant checks schemas with SprigDB's own rules, not the model's guess
 | Part | Holds |
 |---|---|
 | `findings` | Each one with a level: `error` (won't run as written, with the error code), `change` (runs, but SprigDB does something different, such as `ENGINE=MyISAM` becoming InnoDB or a `FULLTEXT` key becoming a search index), or `note` |
-| `groups`, `reference`, `unsharded`, `pins` | Table groups along your foreign keys, small code tables to pin `REFERENCE`, and the `SPRIG PIN` statements for them. These belong to SprigDB's earlier MariaDB-based layout: on a tenant whose data is on the storage engine, pins and the sharding advisor aren't built (see [Sharding in SQL](../sql/sharding.md)), so skip them |
+| `groups`, `reference`, `unsharded`, `pins` | Table groups along your foreign keys, small code tables to pin `REFERENCE`, and the `SPRIG PIN` statements for them. Skip them: the storage engine has no table groups or pins yet, and `SPRIG PIN` answers 39960 (see [Sharding in SQL](../sql/sharding.md)) |
 | `load_order` | The tables, parents first |
 | `plan` | The import steps: dump options, the port to load through, pins, loading, checks. On the storage engine skip the pins step and the `SPRIG SHOW ADVICE` check: neither is built there |
 

@@ -68,7 +68,7 @@ Topology: 1 DC; this DC has 3 gateways, 1 worker, 3 engine nodes (3 active) and 
 Versions: SprigDB 0.9.0.
 ```
 
-The topology counts the DC's storage-engine nodes by state (`active`, `draining`, `dead`, `removed`, as `sprigctl node list` shows them) and its units by how many voters each has. A DC whose engine doesn't replicate reads `no replicated engine nodes`. MariaDB clusters of the earlier layout are added, with their kinds and server versions (`and 1 MariaDB cluster (1 galera of 3 nodes)`, `Versions: SprigDB 0.9.0; MariaDB 11.8.2.`), only where the DC still has some in service.
+The topology counts the DC's storage-engine nodes by state (`active`, `draining`, `dead`, `removed`, as `sprigctl node list` shows them) and its units by how many voters each has. A DC whose engine doesn't replicate reads `no replicated engine nodes`.
 
 with the assistants' system prompt, and, for advice, the results of the docs search it asks for (operator pages of this release's docs).
 

@@ -11,23 +11,23 @@ This page covers embeddings: storing them, computing distances, and finding the 
 
 > **On SprigDB's own storage engine** (every database created since the engine replaced MariaDB), `VECTOR(n)` columns and `VECTOR INDEX`, [embedded columns](#embedded-columns) and `AI_EMBED`, `$vectorSearch` on MongoDB collections, and the Vectors API all work. The functions `VEC_DISTANCE_COSINE(a, b)`, `VEC_DISTANCE_EUCLIDEAN(a, b)`, `VEC_FromText('[...]')` and `VEC_ToText(v)` also take binary strings of little-endian 32-bit floats. Two vectors of different lengths give `NULL`, and so does the cosine distance of a zero vector; a binary string that isn't a whole number of floats is error 4206, and text that isn't a JSON array of numbers error 4205.
 
-Some sections also describe SprigDB's earlier MariaDB-based layout, where vectors are MariaDB rows with MariaDB's vector index (an HNSW graph); they say so. Sections marked "on the storage engine" say what differs there, and `$vectorSearch` on engine collections is described [below](#on-the-storage-engine).
+`$vectorSearch` on collections is described [below](#on-the-storage-engine).
 
 Your application can create embeddings with the model of its choice and store them as arrays of 32-bit floats. Or a SQL table can declare an [embedded column](#embedded-columns), which SprigDB fills itself with its bundled embedding model.
 
 ## How vectors are stored
 
-In the earlier layout, every form of vector is MariaDB rows:
+Vectors are 32-bit floats, in three forms:
 
-| Where the vector lives | What MariaDB holds | Index |
-|---|---|---|
-| A column of a SQL table | Your table, with a `VECTOR(n)` column | MariaDB's `VECTOR INDEX` on the column, if you create one |
-| A field of a MongoDB document | The collection's table; the vector is a numeric array inside the document's JSON | A hidden side table with a `VECTOR INDEX`, once the collection holds 1,000 vectors |
-| A standalone vector index (Vectors API) | One table per index, named after the index: `id`, `v VECTOR(n)`, and the item's metadata stored as a document | MariaDB's `VECTOR INDEX`, built at creation, automatically once the index is large enough, or never |
+| Where the vector lives | Index |
+|---|---|
+| A `VECTOR(n)` column of a SQL table | A `VECTOR INDEX` on the column, if you create one |
+| A field of a MongoDB document | A `vectorSearch` index on the collection |
+| A standalone vector index (Vectors API) | The index itself |
 
-Vectors are 32-bit floats. MariaDB computes two distances:
+Two distances are computed:
 
-| Distance | MariaDB function | Value |
+| Distance | SQL function | Value |
 |---|---|---|
 | Euclidean | `VEC_DISTANCE_EUCLIDEAN` | The straight-line distance |
 | Cosine | `VEC_DISTANCE_COSINE` | 1 − cosine similarity, from 0 (same direction) to 2 (opposite) |
@@ -279,7 +279,7 @@ ORDER BY VEC_DISTANCE(embedding, VEC_FromText(?))
 LIMIT 10;
 ```
 
-`VEC_DISTANCE` takes the index's distance, and `ORDER BY ... LIMIT` reads the index's graph (`EXPLAIN` shows the index). Rows not filled yet aren't in the graph, so the graph's answers leave them out; an exact search (no index, or another distance) puts their `NULL` distances first unless you filter them out as above. A new generation's switch keeps the index (its name, `M`, `DISTANCE` and `IGNORED`, not a comment on it), and the graph is built again over the new vectors. On a sharded table of the earlier layout each shard answers and the gateway merges the results, as for any vector column.
+`VEC_DISTANCE` takes the index's distance, and `ORDER BY ... LIMIT` reads the index's graph (`EXPLAIN` shows the index). Rows not filled yet aren't in the graph, so the graph's answers leave them out; an exact search (no index, or another distance) puts their `NULL` distances first unless you filter them out as above. A new generation's switch keeps the index (its name, `M`, `DISTANCE` and `IGNORED`, not a comment on it), and the graph is built again over the new vectors.
 
 ### Changing the model or the source
 
@@ -370,7 +370,7 @@ MongoDB clients search vectors the way MongoDB Atlas does: create a search index
 
 ### On the storage engine
 
-Collections stored on SprigDB's storage engine take the same commands and stage, with these differences from the rest of this section, which describes the earlier MariaDB layout:
+Collections take the commands and stage below, with these rules, which win where the rest of this section says otherwise:
 
 - **Definitions.** An index may have up to 16 `vector` fields and any number of `filter` fields, and a collection up to 4 `vectorSearch` indexes (39740 past that). `indexingMethod: "flat"` makes a field exact-only. `hnswOptions` (`maxEdges` 16 to 64, `numEdgeCandidates` 100 to 3200) shape the graph. `quantization` is checked and kept, but the graph holds 32-bit floats and results are ranked exactly. `nestedRoot`, automated-embedding fields and full-text `search` indexes fail with 39662. The definition is kept with the collection, together with its checked form, so a later SprigDB version reads an existing index the way it was accepted.
 - **Index commands.** `updateSearchIndex` and `dropSearchIndex` take `name`, `id`, or both. Given both, they must name the same index: otherwise `updateSearchIndex` fails with 27 `IndexNotFound` and `dropSearchIndex` drops nothing. `updateSearchIndex` keeps the index's `id` and builds its graph again from the documents.
@@ -609,7 +609,7 @@ The metadata filter is translated to SQL where it can be. Paths that might hold 
 | `off` | Never. Every search is exact. |
 | `auto` | Built in the background once the index holds `vector.ann_min_rows` items, then validated: 20 of the index's own vectors are searched with and without the graph, and the graph is kept only if recall at 10 reaches `vector.min_recall`. Otherwise it is dropped and searches stay exact. |
 
-On the earlier MariaDB-based layout, building or dropping a graph copies the table, because MariaDB can't add a vector index in place. While an `auto` graph is being built, searches stay exact. The check runs after upserts and searches on the gateway that served them.
+While an `auto` graph is being built, searches stay exact. The check runs after upserts and searches on the gateway that served them.
 
 `vector.auto_ann` controls the `auto` mode: `on` (the default) builds as described, `off` never builds, and `approve` or `recommend` send the build through [approvals](../concepts/approvals.md) first. While an approval is pending, the gateway asks again at most once a minute.
 

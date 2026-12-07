@@ -58,6 +58,12 @@ pub struct RaftSimConfig {
     pub membership: bool,
     /// Leader transfers in the background.
     pub transfers: bool,
+    /// With `transfers`: most are asked while their target can't hear the
+    /// others (a one-way cut of every other node to it, so the transfer
+    /// runs out, as in `sim_ddl` seed 47,994,375), or over a jittery or
+    /// echoing link to it (its `MsgTimeoutNow` overtaken or repeated
+    /// late; SE1990, SE1991).
+    pub cut_transfers: bool,
     /// Now and then, cut a group's current leader off from every other
     /// node for a while.
     pub isolate_leaders: bool,
@@ -100,6 +106,7 @@ impl Default for RaftSimConfig {
             faults: 10,
             membership: true,
             transfers: true,
+            cut_transfers: false,
             isolate_leaders: true,
             slow_disks: true,
             max_rate_ppm: 20_000,
@@ -206,8 +213,10 @@ struct Records {
     /// (group, term) -> the node that led it.
     leaders: BTreeMap<(GroupId, u64), NodeId>,
     leases: BTreeMap<GroupId, Vec<LeaseUse>>,
-    /// (group, term) -> when its leader stopped using the lease (true time).
-    lease_ends: BTreeMap<(GroupId, u64), Duration>,
+    /// (group, term) -> when its leader stopped using the lease (true
+    /// time): it may start again after a transfer that didn't move the
+    /// leadership (SE1990).
+    lease_ends: BTreeMap<(GroupId, u64), Vec<Duration>>,
     unmapped_leases: u64,
     /// With freezes: each node's (freeze, thaw) true times, and the true
     /// times frames were delivered to it (SE1821's open window).
@@ -320,8 +329,7 @@ impl Observer for NodeObserver {
         // lies before a freeze for a clock that stopped (SE1843).
         let _ = at;
         let t = self.clock.true_now();
-        let e = r.lease_ends.entry((group, term)).or_insert(t);
-        *e = (*e).min(t);
+        r.lease_ends.entry((group, term)).or_default().push(t);
     }
 
     fn on_lease_read(&self, group: GroupId, term: u64, start: Instant, now: Instant) {
@@ -438,6 +446,9 @@ pub struct RunStats {
     /// Thaws whose node found no stop within 5 s (no peer's frame could show
     /// it: cut off, or every peer restarted or itself frozen meanwhile).
     pub thaws_unfenced: u64,
+    /// Group terms whose leader used a lease again after it gave one up
+    /// for a transfer that didn't move the leadership (SE1990).
+    pub leases_after_transfers: u64,
 }
 
 /// A simulated cluster.
@@ -979,7 +990,54 @@ impl RaftCluster {
             let to = *rng.pick(&others);
             self.world
                 .record(format!("raft g{g} transfer n{lid} -> n{to}"));
+            if !self.cfg.cut_transfers {
+                let _ = leader.transfer_leader(g, to);
+                continue;
+            }
+            // The target cut off from the others' frames, or a jittery or
+            // echoing link from the leader to it, for a while around the
+            // transfer (SE1990, SE1991).
+            let net = self.world.net();
+            let rest: Vec<Node> = (1..=self.cfg.nodes)
+                .filter(|n| *n != to)
+                .map(name)
+                .collect();
+            let fault = match rng.below(4) {
+                0 | 1 => {
+                    self.world
+                        .record(format!("raft g{g} n{to} hears no one (transfer)"));
+                    Some(net.cut_one_way(&rest, &[name(to)]))
+                }
+                2 => {
+                    self.world
+                        .record(format!("raft g{g} jittery link n{lid}-n{to} (transfer)"));
+                    Some(net.degrade(
+                        &name(lid),
+                        &name(to),
+                        crate::faults::LinkFault {
+                            latency: Duration::from_millis(rng.range(1..30)),
+                            jitter: Duration::from_millis(rng.range(50..400)),
+                            loss: 0.0,
+                        },
+                    ))
+                }
+                _ => {
+                    self.world
+                        .record(format!("raft g{g} echoing link n{lid}->n{to} (transfer)"));
+                    Some(net.echo(
+                        &[name(lid)],
+                        &[name(to)],
+                        rng.duration(Duration::from_millis(50), Duration::from_millis(800)),
+                        0,
+                    ))
+                }
+            };
             let _ = leader.transfer_leader(g, to);
+            tokio::time::sleep(rng.duration(Duration::from_millis(200), Duration::from_secs(3)))
+                .await;
+            if let Some(id) = fault {
+                net.heal(id);
+            }
         }
     }
 
@@ -1040,6 +1098,11 @@ impl RaftCluster {
         for g in 1..=self.cfg.groups {
             self.converge(g).await?;
         }
+        if self.cfg.raft.lease_reads {
+            for g in 1..=self.cfg.groups {
+                self.lease_returns(g).await?;
+            }
+        }
         self.check_state()?;
         let windows = self.open_windows();
         let skipped = self.check_linearizable(&windows)?;
@@ -1086,6 +1149,7 @@ impl RaftCluster {
             false_clock_drops: false_clock_drops(&r),
             thaw_fence_ms_max: thaw_fences(&r).0,
             thaws_unfenced: thaw_fences(&r).1,
+            leases_after_transfers: leases_after_transfers(&r),
         })
     }
 
@@ -1136,6 +1200,31 @@ impl RaftCluster {
         let ppm = u32::try_from(self.cfg.max_rate_ppm.clamp(0, 500_000)).unwrap_or(0);
         let slow = 1.0 - f64::from(ppm) / 1e6;
         Duration::from_secs_f64(usable.as_secs_f64() / slow)
+    }
+
+    /// After healing, each group's leader holds its lease again within a few
+    /// heartbeats. A leader transfer that didn't move the leadership kept it
+    /// off for the rest of the term before SE1990 (`sim_ddl` seed 47,994,375:
+    /// every read confirmed leadership with a quorum, and the simulator's
+    /// engine refused them).
+    async fn lease_returns(&self, g: GroupId) -> SimResult {
+        let mut last = String::new();
+        for _ in 0..100 {
+            if let Some((lid, leader)) = self.leader_of(g) {
+                match leader.leader_barrier(g) {
+                    Ok(None) => return Ok(()),
+                    other => {
+                        last = format!(
+                            "n{lid} in term {:?}: {:?}",
+                            leader.status(g).map(|s| s.term),
+                            other.map(|slot| slot.map(|_| "asks a quorum"))
+                        );
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Err(format!("group {g}: no leader holds its lease 10 s after healing ({last})").into())
     }
 
     async fn final_read(&self, g: GroupId, key: u64) -> SimResult {
@@ -1427,14 +1516,30 @@ impl RaftCluster {
         };
         let mut excused = 0u64;
         for (g, uses) in &r.leases {
-            // Per term: the earliest start and the latest believed end.
+            // Per term: the earliest start and the latest believed end. A
+            // lease ends early when its leader starts a transfer or steps
+            // down; no read may use it after that. One started after such
+            // an end (a transfer that didn't move the leadership, SE1990)
+            // runs until the next.
             let mut terms: BTreeMap<u64, (Duration, Duration, NodeId)> = BTreeMap::new();
             for u in uses {
-                let e = terms
-                    .entry(u.term)
-                    .or_insert((u.start, u.start + believed, u.node));
+                let end = r
+                    .lease_ends
+                    .get(&(*g, u.term))
+                    .and_then(|ends| ends.iter().filter(|e| **e >= u.start).min().copied());
+                if let Some(end) = end
+                    && u.at > end
+                {
+                    return Err(format!(
+                        "group {g}: n{} used its term {} lease at {:?}, after it ended at {end:?}",
+                        u.node, u.term, u.at
+                    )
+                    .into());
+                }
+                let until = end.map_or(u.start + believed, |e| e.min(u.start + believed));
+                let e = terms.entry(u.term).or_insert((u.start, until, u.node));
                 e.0 = e.0.min(u.start);
-                e.1 = e.1.max(u.start + believed);
+                e.1 = e.1.max(until);
                 if u.at > u.start + believed && open(u) {
                     excused += 1;
                     self.world.record(format!(
@@ -1461,20 +1566,6 @@ impl RaftCluster {
                     );
                 }
             }
-            // A lease ends early when its leader starts a transfer or
-            // steps down; no read may use it after that.
-            for (t, e) in &mut terms {
-                if let Some(end) = r.lease_ends.get(&(*g, *t)) {
-                    if let Some(u) = uses.iter().find(|u| u.term == *t && u.at > *end) {
-                        return Err(format!(
-                            "group {g}: n{} used its term {t} lease at {:?}, after it ended at {end:?}",
-                            u.node, u.at
-                        )
-                        .into());
-                    }
-                    e.1 = e.1.min(*end);
-                }
-            }
             let terms: Vec<(u64, (Duration, Duration, NodeId))> = terms.into_iter().collect();
             for w in terms.windows(2) {
                 let (t1, (_, end1, n1)) = w[0];
@@ -1490,6 +1581,23 @@ impl RaftCluster {
         }
         Ok(excused)
     }
+}
+
+/// Group terms with a lease use that started after the term's lease was
+/// given up once (a transfer that didn't move the leadership, SE1990).
+fn leases_after_transfers(r: &Records) -> u64 {
+    let mut terms = BTreeSet::new();
+    for (g, uses) in &r.leases {
+        for u in uses {
+            if r.lease_ends
+                .get(&(*g, u.term))
+                .is_some_and(|ends| ends.iter().any(|e| *e < u.start))
+            {
+                terms.insert((*g, u.term));
+            }
+        }
+    }
+    terms.len() as u64
 }
 
 /// Lease drops by cause, in `RunStats::lease_drops` order.

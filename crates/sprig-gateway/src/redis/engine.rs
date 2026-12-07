@@ -142,10 +142,11 @@ impl NodeEngine {
         match crate::node_engine::engine() {
             Ok(engine) => {
                 // On a replicated node, a batch refused after the unit's
-                // leadership moved to another node is answered at once
-                // (SE831): retried here it can't succeed.
+                // leadership moved to another node, or while this node hands
+                // it over, is answered at once (SE831, SE1878): retried here
+                // it can't succeed.
                 let probe: sprig_redis_engine::LeaderProbe =
-                    Arc::new(crate::node_engine::led_elsewhere);
+                    Arc::new(crate::node_engine::retry_elsewhere);
                 let b = Arc::new(Backend::new(
                     Arc::new(EngineUnit::on_engine(engine).with_leader_probe(probe)),
                     self.tenants.clone(),

@@ -286,6 +286,7 @@ fn split_spec() -> SplitSpec {
                 shard: *s,
             })
             .collect(),
+        dist: Vec::new(),
     }
 }
 

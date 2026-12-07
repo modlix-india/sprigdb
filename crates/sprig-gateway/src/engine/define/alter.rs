@@ -831,6 +831,11 @@ fn run(d: &mut Def, clauses: Vec<Clause>, cx: &Ctx) -> Result<(), Fail> {
                 }
             }
             Clause::Options(o) => {
+                if o.shards.is_some() {
+                    return Err(refuse(
+                        "SHARDS in ALTER TABLE (it is given at CREATE TABLE; split an existing table with `sprigctl shard split`)",
+                    ));
+                }
                 if let Some(e) = &o.engine
                     && !e.eq_ignore_ascii_case("InnoDB")
                 {

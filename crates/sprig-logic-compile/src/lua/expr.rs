@@ -408,7 +408,7 @@ impl L<'_, '_> {
             Some(Var::Row { .. } | Var::Elem { .. }) => self.stop(
                 "lua.value",
                 pos,
-                format!("{n} can't be used as a value in the compiled tier"),
+                format!("{n} as a value has no compiled form"),
             ),
             None => self.stop("lua.unknown_name", pos, format!("unknown name {n}")),
         }
@@ -1621,7 +1621,7 @@ impl L<'_, '_> {
                 self.lints.push(crate::Reason::new(
                     "lua.log",
                     &Self::at(e.pos),
-                    "log lines are dropped in the compiled tier",
+                    "log lines are dropped: only a trigger on a stream or queue, or a test run, keeps them",
                 ));
                 Ok(())
             }

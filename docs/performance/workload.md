@@ -18,7 +18,6 @@ For each tenant session, the gateway records every statement it runs:
 - latency, measured from sending the statement to the end of its result, kept as a histogram, so p50, p95 and maximum are available;
 - for **watched** fingerprints, rows examined, for a sample of runs;
 - for watched fingerprints, a few encrypted **parameter samples**, so automatic indexing can plan real statements with and without a candidate index;
-- in the earlier MariaDB layout, transaction footprints for the sharding advisor, and how many shards each run's plan visited.
 
 What is not captured:
 

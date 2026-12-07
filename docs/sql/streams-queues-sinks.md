@@ -27,7 +27,7 @@ CREATE STREAM [IF NOT EXISTS] [db_name.]stream_name
 | Clause | Default | Meaning |
 |---|---|---|
 | `KEY (columns)` | none | The fields that make up the event key. Documents the key, and is checked against the attached group's distribution key |
-| `ATTACHED TO GROUP OF t` | the database's default group | Earlier MariaDB layout only: put the stream's outbox on `t`'s shard. On the storage engine, a publish always commits with the rest of the transaction |
+| `ATTACHED TO GROUP OF t` | none | Accepted and changes nothing: a publish always commits with the rest of the transaction |
 | `PARTITIONS n` | `stream.partitions_default` (12) | Partitions. They can only grow |
 | `RETENTION 'duration'` | 168 hours | How long records stay: a number and a unit, `h`/`hours`, `d`/`days`, `w`/`weeks`, `m`/`minutes` or `ms`; a bare number is hours. Rounded up to whole hours |
 | `CLEANUP` | `delete` | `delete` removes records past retention; `compact` keeps the newest record per key (records need a key, else 39955) |
@@ -125,7 +125,7 @@ Offsets are assigned just after commit, so a record you published a moment ago m
 
 ### Change topics
 
-On the storage engine every table has a change topic, with no setting to turn on: the Kafka topic `<database>.<table>.changes`, with one record per committed row change, served from the node's change log. Reading it needs `SELECT` on the table, and it can't be published to. Reading a change topic from SQL as a stream (`` SELECT ... FROM `orders.changes` ``) isn't built on the engine yet: read it with a Kafka client or a `CHANGES OF` sink. The `stream.change_topic` setting belongs to the earlier MariaDB layout.
+On the storage engine every table has a change topic, with no setting to turn on: the Kafka topic `<database>.<table>.changes`, with one record per committed row change, served from the node's change log. Reading it needs `SELECT` on the table, and it can't be published to. Reading a change topic from SQL as a stream (`` SELECT ... FROM `orders.changes` ``) isn't built on the engine yet: read it with a Kafka client or a `CHANGES OF` sink. There is no `stream.change_topic` setting.
 
 ### Consumer groups and offsets
 

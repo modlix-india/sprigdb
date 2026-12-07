@@ -31,6 +31,17 @@
 //! bytes, was still running.) Files raft-engine rotates away are synced by
 //! raft-engine itself when it closes them, through the same gate.
 //!
+//! **Paced rewrites** (SE1879): raft-engine's purge rewrites the entries a
+//! floor still holds in old files into its rewrite files (`.rewrite`), as
+//! fast as the disk takes them. On a volume with a bandwidth cap that burst
+//! (hundreds of MB in a second or two: the log a move's target still needs
+//! while it restores its snapshot) made every commit's log sync queue
+//! behind it. Writes to rewrite files therefore go through one pacer per
+//! process ([`sprig_common::diskpace::Pacer`]) steered by the Raft logs'
+//! sync delay, as snapshot builds and the backup archive are. Only the
+//! purge thread writes them, so the slower rewrite delays nothing but the
+//! next purge.
+//!
 //! **Simulated syncs** ([`simulate_syncs`], benchmarks only): every sync of
 //! a log in the process sleeps instead of reaching the disk, either all
 //! side by side (a device that runs syncs in parallel) or one after
@@ -44,7 +55,7 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use raft_engine::env::{FileSystem, Handle, Permission, WriteExt};
 
@@ -421,6 +432,8 @@ struct FileCore {
     sim: Option<Arc<SimDisk>>,
     /// Which of its writes finished syncs cover.
     gate: SyncGate,
+    /// A rewrite file whose writes are paced ([`RewritePace`]).
+    paced: bool,
 }
 
 impl FileCore {
@@ -431,6 +444,15 @@ impl FileCore {
     }
 
     fn sync(&self) -> IoResult<()> {
+        let began = self.paced.then(Instant::now);
+        let r = self.sync_now();
+        if let Some(b) = began {
+            rewrite_pace().synced(b.elapsed());
+        }
+        r
+    }
+
+    fn sync_now(&self) -> IoResult<()> {
         // What the simulation counts as synced is what was there before
         // the sync began: writes alongside it may not be covered.
         let len = match &self.sim {
@@ -495,6 +517,9 @@ impl Read for LogIo {
 
 impl Write for LogIo {
     fn write(&mut self, buf: &[u8]) -> IoResult<usize> {
+        if self.h.core.paced {
+            rewrite_pace().before(buf.len());
+        }
         let n = self.h.core.file.write_at(buf, self.offset)?;
         self.offset += n as u64;
         self.h.core.gate.note_write();
@@ -574,14 +599,98 @@ fn prefill() -> bool {
 /// written and synced by its own purge).
 const APPEND_SUFFIX: &str = ".raftlog";
 
+/// raft-engine's rewrite files end so.
+const REWRITE_SUFFIX: &str = ".rewrite";
+
+/// The most bytes a second rewrite files are written at, when the Raft
+/// logs' syncs show no delay (under a delay, slower): the backup archive's
+/// cap (SE1530).
+const REWRITE_CAP: u64 = 160 << 20;
+
+/// A pause this long between rewrite writes starts the next purge's
+/// rewrite afresh, at the pacer's starting rate.
+const REWRITE_IDLE: Duration = Duration::from_secs(10);
+
+/// Whether rewrite files are paced (`SPRIG_LOG_REWRITE_PACE=off` turns it
+/// off).
+fn rewrite_paced() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("SPRIG_LOG_REWRITE_PACE").is_ok_and(|v| v.trim().eq_ignore_ascii_case("off"))
+    })
+}
+
+/// The process's pace for rewrite files (SE1879): a write waits for its
+/// turn at the current rate; every [`sprig_common::diskpace::STEP`] bytes
+/// it lets a running log sync end first, and the rate follows the log
+/// syncs' delay and the rewrite's own syncs.
+#[derive(Debug, Default)]
+struct RewritePace {
+    state: Mutex<PaceState>,
+}
+
+#[derive(Debug, Default)]
+struct PaceState {
+    pacer: Option<sprig_common::diskpace::Pacer>,
+    /// Bytes written since the last step.
+    unstepped: u64,
+    /// The slowest rewrite sync since the last step.
+    slowest_sync: Duration,
+    last_write: Option<Instant>,
+}
+
+fn rewrite_pace() -> &'static RewritePace {
+    static P: OnceLock<RewritePace> = OnceLock::new();
+    P.get_or_init(RewritePace::default)
+}
+
+impl RewritePace {
+    fn before(&self, n: usize) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let s = &mut *guard;
+        let fresh = s.last_write.is_none_or(|t| t.elapsed() >= REWRITE_IDLE);
+        s.last_write = Some(Instant::now());
+        if fresh {
+            s.pacer = None;
+            s.unstepped = 0;
+            s.slowest_sync = Duration::ZERO;
+        }
+        let p = s.pacer.get_or_insert_with(|| {
+            sprig_common::diskpace::Pacer::new(
+                Arc::clone(sprig_common::diskpace::log_syncs()),
+                REWRITE_CAP,
+            )
+        });
+        p.wait(n);
+        s.unstepped += n as u64;
+        if s.unstepped >= sprig_common::diskpace::STEP {
+            s.unstepped = 0;
+            p.yield_to_log();
+            p.stepped(std::mem::take(&mut s.slowest_sync));
+        }
+    }
+
+    fn synced(&self, took: Duration) {
+        let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        s.slowest_sync = s.slowest_sync.max(took);
+    }
+}
+
 impl LogFs {
     fn handle(&self, file: File, path: &Path, writable: bool) -> LogHandle {
+        let paced = writable
+            && path.to_string_lossy().ends_with(REWRITE_SUFFIX)
+            && self.sim.is_none()
+            && self.mode == SyncMode::Full
+            && !simulated_sync()
+            && rewrite_paced();
         let core = Arc::new(FileCore {
             file,
             path: path.to_path_buf(),
             mode: self.mode,
             sim: self.sim.clone(),
             gate: SyncGate::default(),
+            paced,
         });
         if writable && path.to_string_lossy().ends_with(APPEND_SUFFIX) {
             self.append
@@ -823,5 +932,32 @@ mod tests {
             }
             stop.store(true, Ordering::Release);
         });
+    }
+
+    /// Rewrite files are paced (SE1879): 4 MiB written to one takes at
+    /// least what the pacer's starting rate (an eighth of the cap) allows,
+    /// and append files aren't paced.
+    #[test]
+    fn rewrite_files_are_written_at_the_pacers_rate() {
+        let dir = crate::testutil::TempDir::new("rewrite-pace");
+        let fs = LogFs::new(SyncMode::Full, None);
+        let append = Arc::new(fs.create(dir.path().join("1.raftlog")).unwrap());
+        let rewrite = Arc::new(fs.create(dir.path().join("1.rewrite")).unwrap());
+        assert!(!append.core.paced);
+        assert_eq!(rewrite.core.paced, rewrite_paced() && !simulated_sync());
+        if !rewrite.core.paced {
+            return;
+        }
+        let chunk = vec![7u8; 256 << 10];
+        let began = Instant::now();
+        let mut w = fs.new_writer(Arc::clone(&rewrite)).unwrap();
+        for _ in 0..16 {
+            w.write_all(&chunk).unwrap();
+        }
+        rewrite.sync().unwrap();
+        let took = began.elapsed();
+        // 4 MiB at most at 20 MiB/s (rising by 0.6 MiB/s a MiB): >= ~180 ms.
+        assert!(took >= Duration::from_millis(150), "{took:?}");
+        assert_eq!(rewrite.file_size().unwrap(), 4 << 20);
     }
 }

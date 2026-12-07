@@ -36,6 +36,8 @@ sprigctl unit read-copies acme 2   # extra read-only copies of the tenant's unit
 
 `unit list` asks the gateway named by `--endpoint`; the others ask the controller. A move off the leader adds the new node as an extra voter and hands it the leadership in one transfer. With `balancer.mode = auto`, the controller's balancer evens out units and homes per node by itself.
 
+A move that is stuck can't be cancelled by a command; `sprigctl unit balance` lists the pending ones. The unit's leader gives a move up by itself, removes the half-made copy and leaves the unit where it was: after 4 hours, or at once when a node of the unit is lost (`dead`, or taken out with `sprigctl node remove`), since a new copy of the lost one comes first. A copy that runs past 10 minutes is tried again, and the new node keeps what it already received. The node a move gave up on isn't chosen for that unit again for 10 minutes.
+
 ### Rolling upgrades
 
 ```sh

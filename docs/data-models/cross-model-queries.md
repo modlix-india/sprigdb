@@ -54,7 +54,7 @@ In the other direction, MongoDB's `$lookup`, `$graphLookup` and `$unionWith` rea
 
 ## Tables with key-value data
 
-A key-value namespace is a key table plus element tables. Redis databases are namespaces in the tenant's database `redis`. Join a key's value, or a hash's fields, with your tables:
+A key-value namespace is a key table plus element tables. Redis databases are namespaces in the tenant's database `redis`, which the tenant's first Redis login or first `CALL sprig.kv_*` on `redis.db<n>` makes. Join a key's value, or a hash's fields, with your tables:
 
 ```sql
 -- The customer named by each session, from Redis string keys holding JSON
@@ -72,10 +72,10 @@ WHERE h.k = 'customer:7';
 ```
 
 - Keys and values are binary (`VARBINARY` and `LONGBLOB`). Use `CAST(v AS CHAR)` to read a value as text, and `JSON_VALUE(CAST(v AS CHAR), '$.path')` when it holds JSON.
-- The key table shows expired keys until the expiry sweeper removes them, so filter on `expires_at` as above. The `__hash`, `__list`, `__set` and `__zset` views show live keys only.
-- Write through Redis or the `KeyValue` API, so versions, element counts and expiry stay consistent.
+- Keys whose expiry has passed are hidden from every table, as Redis hides them.
+- Write through Redis, the `KeyValue` API or the `CALL sprig.kv_*` procedures (see [Key-value: write it from SQL](key-value.md#write-it-from-sql)); each runs Redis's own command code, so versions, element counts and expiry stay consistent. `INSERT`, `UPDATE` and `DELETE` on the tables are refused (39729).
 
-See [Key-value](key-value.md#read-it-from-sql) for the columns. The automatic indexes it describes for SQL filters on hash fields or JSON values belong to the earlier MariaDB layout; on the storage engine, automatic indexing doesn't index Redis keys yet.
+See [Key-value](key-value.md#read-it-from-sql) for the columns. Automatic indexing doesn't index Redis keys yet: a filter on a hash field or a JSON value reads every key of the database.
 
 ## Tables with vectors
 
@@ -204,7 +204,7 @@ Here the queue call reaches no queue (`routed` is 0), because no queue `billing`
 | Logic | Yes | A function or procedure called inside a transaction joins it; its `db` calls run in the same transaction |
 | Documents | Yes | `INSERT`, `UPDATE` and `DELETE` on a collection run through the document store in your transaction |
 | Graphs | Yes | `INSERT INTO GRAPH`, `MERGE INTO GRAPH`, `UPDATE GRAPH` and `DELETE ... FROM GRAPH` write a native graph in your transaction, and `GRAPH_TABLE` reads in it see them. See [Graphs](graphs.md#write-a-graph-from-sql) |
-| Key-value | No | The Redis databases' tables are read-only; write keys through Redis or the `KeyValue` API |
+| Key-value | Yes | `CALL sprig.kv_set(...)`, `kv_hset`, `kv_lpush` and the other `kv_*` procedures join your transaction: their keys stay locked until it ends, and a rollback undoes them. See [Key-value](key-value.md#write-it-from-sql) |
 
 The same applies to a REST transaction (`POST /v1/databases/{database}/transactions`, then each statement with its handle) and to [logic](logic.md) code, whose `db.exec`, `db.publish`, `db.commitOffset` and `db.mq.*` calls run in the caller's transaction.
 
@@ -265,7 +265,6 @@ Inside logic code, `db` calls return `JSON` columns parsed, `DECIMAL` values as 
 ## Not supported
 
 - **`$lookup` into SQL tables.** MongoDB pipelines read collections only; join collections with tables in SQL.
-- **Atomic writes to collections or keys from SQL.** SQL can read collections and namespaces, but documents are written through MongoDB or REST and keys through Redis or the `KeyValue` API, each in its own transactions.
 - **Transactions spanning protocols.** A MongoDB, Redis or Bolt transaction can't include a SQL statement, and the reverse.
 - **Analytic models in SQL.** Models are queried through the Analytics API. Plain SQL aggregates work without a model.
 - **Inheritable collections and namespaces.** Only SQL tables can be inheritable. See [Data inheritance](inheritance.md).

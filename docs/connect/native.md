@@ -100,7 +100,7 @@ The procedures:
 - **Sets:** `kv_sadd`, `kv_srem`.
 - **Sorted sets:** `kv_zadd`, `kv_zrem`, `kv_zincr`.
 
-Each returns the Redis reply as a row. Their arguments are in [Key-value: write it from SQL](../data-models/key-value.md#write-it-from-sql).
+Each returns the Redis reply as a row. Their arguments are in [Key-value: write it from SQL](../data-models/key-value.md#write-it-from-sql). On a new tenant the first call on `redis.db<n>` (or the first Redis login) makes the `redis` database the tables read in; before that, `SELECT ... FROM redis.db0` answers 1049.
 
 A native graph is written with graph statements that use `GRAPH_TABLE`'s `MATCH ... WHERE` for the nodes they work on:
 

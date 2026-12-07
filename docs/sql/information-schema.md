@@ -32,7 +32,7 @@ same_name	TABLE_NAME
 | `SCHEMATA` | The persona's system schemas and your databases |
 | `TABLES`, `COLUMNS`, `STATISTICS`, `TABLE_CONSTRAINTS`, `KEY_COLUMN_USAGE`, `REFERENTIAL_CONSTRAINTS`, `CHECK_CONSTRAINTS`, `VIEWS`, `ROUTINES`, `PARAMETERS`, `TRIGGERS`, `EVENTS` and the other per-schema tables | Your objects, with logical names; internal objects hidden |
 | `PROCESSLIST` | Your tenant's sessions on the gateways, from SprigDB's session table: all of them with `PROCESS`, otherwise your own |
-| `GLOBAL_STATUS` | The same rows as `SESSION_STATUS`: your session's counters and your tenant's own figures on this gateway (in the earlier MariaDB layout, refused with 1142) |
+| `GLOBAL_STATUS` | The same rows as `SESSION_STATUS`: your session's counters and your tenant's own figures on this gateway |
 | Server-wide tables (`INNODB_*` and the like) | Refused with 1142 |
 | Tables without schema names (`CHARACTER_SETS`, `COLLATIONS`, `ENGINES`, …) | Passed through |
 
@@ -127,8 +127,7 @@ SHOW ENGINE INNODB MUTEX;
 | Statement | Lists | Reference |
 |---|---|---|
 | `SHOW SPRIG SETTINGS [LIKE …] [FOR …]` | Settings and their sources | [Settings](settings.md#show-sprig-settings) |
-| `SPRIG SHOW PINS`, `SPRIG SHOW ADVICE` | Sharding pins; the sharding advisor's design (earlier MariaDB layout only) | [Sharding](sharding.md#sprig-show-pins) |
-| `SPRIG SHOW LOOKUP INDEXES` | Global lookup indexes of sharded tables (earlier MariaDB layout only) | [Sharding](sharding.md#sprig-show-lookup-indexes) |
+| `SPRIG SHOW PINS`, `SPRIG SHOW ADVICE` | Not on the storage engine: 39960 | [Sharding in SQL](sharding.md) |
 | `SHOW SPRIG RECOMMENDATIONS` | Recommendations awaiting a decision | [EXPLAIN and workload](explain-and-workload.md#show-sprig-recommendations) |
 | `SHOW POLICIES`, `SHOW CREATE POLICY` | Row-level security policies | [Row-level security](row-level-security.md#show-policies) |
 | `SHOW SEARCH INDEXES` | Search indexes and their fields | [Search and vectors](search-and-vectors.md#show-search-indexes) |
@@ -145,7 +144,7 @@ SHOW ENGINE INNODB MUTEX;
 |---|---|---|
 | `information_schema.SPRIG_SETTINGS` | `SETTING_SCOPE`, `TABLE_SCHEMA`, `TABLE_NAME`, `SETTING_NAME`, `VALUE`, `SOURCE_SCOPE`, `BOUNDS`, `CLAMPED` | [Settings](settings.md#information_schemasprig_settings) |
 | `information_schema.SPRIG_ROW_POLICIES` | `TABLE_SCHEMA`, `TABLE_NAME`, `POLICY_NAME`, `POLICY_MODE`, `COMMANDS`, `ROLES`, `USING_EXPR`, `CHECK_EXPR`, `RLS_ENABLED`, `RLS_FORCED` | [Row-level security](row-level-security.md#information_schemasprig_row_policies) |
-| `information_schema.SPRIG_LOOKUP_INDEXES` | `TABLE_SCHEMA`, `TABLE_NAME`, `INDEX_NAME`, `COLUMN_NAME`, `IS_UNIQUE`, `ORIGIN`, `STATE`, `CONFLICTS`, `LOOKUP_ID`, `UPDATED_AT` | [Sharding](sharding.md#sprig-show-lookup-indexes) |
+| `information_schema.SPRIG_LOOKUP_INDEXES` | `TABLE_SCHEMA`, `TABLE_NAME`, `INDEX_NAME`, `COLUMN_NAME`, `IS_UNIQUE`, `ORIGIN`, `STATE`, `CONFLICTS`, `LOOKUP_ID`, `UPDATED_AT` | [Sharding](sharding.md#pins-advice-and-lookup-indexes) |
 
 Both are built per query from the tenant's catalog. They can't be used inside a view or stored program (39051). `SPRIG_SETTINGS` over 10,000 rows fails with 39052.
 

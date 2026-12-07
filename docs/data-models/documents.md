@@ -336,15 +336,13 @@ How expiry runs:
 - Each document is checked again under its lock before it is deleted, so refreshing the date keeps it.
 - Deletes are ordinary deletes: change streams show them as `delete` events.
 
-The `doc.ttl_interval_seconds`, `doc.ttl_tenant_deletes_per_second` and `doc.multi_write_batch` settings and the `sprig_doc_ttl_*` metrics belonged to the TTL job of SprigDB's earlier MariaDB-based layout, and were removed with it.
-
 ### Arrays and multikey queries
 
 An index on a field that holds arrays has one entry per element (a multikey index), so a query on an element value reads only the matching documents. Every candidate is checked with the full filter.
 
 ### Automatic indexes
 
-On the storage engine, [automatic indexing](../concepts/automatic-indexing.md) works from SQL statements only, so it builds no indexes for collections yet. In the earlier MariaDB layout it did, naming them `sprig_auto_<hex>`; `listIndexes` hides such indexes unless you pass `showAutoIndexes: true`.
+[Automatic indexing](../concepts/automatic-indexing.md) works from SQL statements only, so it builds no indexes for collections yet.
 
 ## Validation
 
@@ -546,7 +544,7 @@ See [REST and gRPC](../connect/rest-and-grpc.md) and the [REST API reference](..
 | `sprigCreatePolicy`, `sprigDropPolicy`, `sprigRowSecurity` | Row-level security policies on a collection, with MongoDB filters; see [Row-level security](../security/row-level-security.md) |
 | `sprigCall` | Calls a logic function exposed to MongoDB: `db.runCommand({sprigCall: "quote", args: [7, 3]})`. Inside a transaction the call joins it; a failed validation answers 121. See [Logic](logic.md) |
 | `setQuerySettings`, `removeQuerySettings` | MongoDB's query settings, such as `reject` and `indexHints` |
-| `shardCollection`, `enableSharding` | Answer `ok` and change nothing; collections aren't split into shards on the storage engine yet. The reply's `note` ("SprigDB shards collections itself") is left over from the earlier MariaDB layout and isn't true on the engine |
+| `shardCollection`, `enableSharding` | Answer `ok` and change nothing; collections aren't split into shards on the storage engine yet. Ignore the reply's `note` ("SprigDB shards collections itself"): collections aren't split yet |
 
 ### Explain `findAndModify`
 

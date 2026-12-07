@@ -842,7 +842,7 @@ Missing privileges are MySQL's 1044 (database level), 1142 (table level) and 137
 - **Collections, key-value and search from code.** The `db` interface runs SQL, stream and queue calls only.
 - **`SQL SECURITY DEFINER` functions and procedures**, `SELECT f(…)` of logic functions with non-constant arguments or in queries with `FROM`, and prepared `CALL` of logic functions and procedures.
 - **Rollout of validations, computed columns and schedules**, rollout by session, and automatic stages: those kinds switch at once, and stages move by hand.
-- **The MariaDB tier.** Code compiled into MariaDB routines was the earlier MariaDB-based layout's; `SPRIG_TIER = 'mariadb'` fails with 39868.
+- **A tier other than the engine's.** Code runs only in the engine tier; `SPRIG_TIER = 'mariadb'`, which named a tier that compiled code into MariaDB routines, fails with 39868.
 - **Resuming a paused trigger from the current position.** `ENABLE` always runs what was committed while the trigger was off. To skip it, drop and re-create the trigger: a re-created stream trigger starts at the end of the stream.
 - **Keeping your code's log lines** for functions, procedures, validations, after-commit triggers and computed columns. Only triggers on streams and queues, and test runs, keep them.
 - **`System.Wait` and `System.Print`** in KIRun code.

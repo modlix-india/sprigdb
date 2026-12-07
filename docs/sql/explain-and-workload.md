@@ -48,57 +48,6 @@ EXPLAIN ANALYZE SELECT COUNT(*) FROM orders WHERE total > 20;
 
 `EXPLAIN` of a statement with `MATCH … AGAINST` on a table's `FULLTEXT` key or search index shows its plan, with access type `fulltext` and the key's name. `EXPLAIN` of `sprig_search()` adds its `SEARCH` row.
 
-## EXPLAIN FORMAT=SPRIG (MariaDB layout)
-
-This section describes the router of SprigDB's earlier MariaDB-based layout, which ran statements across shards on MariaDB clusters. Tables on the storage engine aren't routed: use `EXPLAIN`.
-
-```sql
-EXPLAIN FORMAT=SPRIG statement
-```
-
-Shows how SprigDB's router runs a statement on sharded tables: which shards it goes to, and what the gateway does with the rows. A statement that names no sharded table isn't routed and goes to MariaDB unchanged. A statement the router can't run exactly fails here with 39420 `ER_SPRIG_STATEMENT_NOT_DISTRIBUTABLE`, as it would when run; see [Sharding](sharding.md#how-statements-behave-on-sharded-tables).
-
-The result has one row per step, as a tree:
-
-| Column | Meaning |
-|---|---|
-| `id` | The step |
-| `parent` | The step it feeds, or `NULL` for the top |
-| `operator` | What happens |
-| `target` | Where: `gateway`, `group <n>: <k> shards`, or `shard <n>` |
-| `detail` | The SQL sent to each shard, or the step's parameters |
-
-| Operator | Meaning |
-|---|---|
-| `Route` | Run SQL on shards: one (`shard <n>`) or every shard of a group in parallel. `[LIMIT n per shard]` when a limit is pushed down |
-| `MergeSort` | Merge the shards' sorted rows in the gateway, on the `ORDER BY` keys |
-| `Aggregate` | Combine the shards' partial aggregates: group keys, aggregates and `HAVING` |
-| `Limit` | Apply `LIMIT` and `OFFSET` in the gateway |
-| `LookupJoin` | Join two tables of different groups in the gateway: read one side, then look the other up in batches (`router.lookup_batch_size`) |
-| `Lookup` | Find the shards of keys through a lookup index, or ask every shard |
-| `Gather` | Read rows from the shards into the gateway and finish the statement there |
-| `Write` | A write over several shards, in one transaction |
-| `ParentRoute` | Rows of a child table that follow their parent's key to the parent's shards |
-| `IdBlocks` | `AUTO_INCREMENT` values taken from the gateway's ID blocks |
-
-`GRAPH_TABLE` queries show their graph steps in the same table.
-
-```sql
-EXPLAIN FORMAT=SPRIG
-SELECT c.country, SUM(o.total)
-FROM shop.orders o JOIN shop.customers c ON c.id = o.customer_id
-GROUP BY c.country
-ORDER BY 2 DESC
-LIMIT 10;
-```
-
-```text
-id  parent  operator   target              detail
-1   NULL    Limit      gateway             offset 0, count 10
-2   1       MergeSort  gateway             1 keys (weights, PAD SPACE)
-3   2       Aggregate  gateway             1 group keys, 1 aggregates
-4   3       Route      group 3: 4 shards   SELECT c.country, SUM(o.total) … FROM t42_d1_g3_s<n>.orders …
-```
 
 ## Workload fingerprints
 
@@ -160,7 +109,7 @@ See [sprigctl](../tools/sprigctl.md).
 
 ## Recommendations
 
-Automatic indexing can act on its own or only recommend, depending on `auto_index.mode`; recommendations wait in the approvals inbox. (In SprigDB's earlier MariaDB-based layout, the sharding advisor, the balancer and failover raised recommendations too.) Items waiting for a person are **recommendations**. In SQL you list them and decide. See [Approvals](../concepts/approvals.md).
+Automatic indexing can act on its own or only recommend, depending on `auto_index.mode`; recommendations wait in the approvals inbox. Items waiting for a person are **recommendations**. In SQL you list them and decide. See [Approvals](../concepts/approvals.md).
 
 ### SHOW SPRIG RECOMMENDATIONS
 

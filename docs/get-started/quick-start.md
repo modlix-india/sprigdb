@@ -106,6 +106,17 @@ SET greeting hello
 GET greeting
 ```
 
+**Every model from SQL.** On the SQL ports the same data reads, and writes, as tables. The Redis keys are tables of the database `redis` (made at the tenant's first Redis login), the collection is a table with a JSON `doc` column, and the `CALL sprig.kv_*` procedures run Redis commands:
+
+```sql
+SELECT k, CAST(v AS CHAR) FROM redis.db0;
+CALL sprig.kv_set('redis.db0', 'greeting', 'hi');
+SELECT JSON_VALUE(doc, '$.type') FROM shop.events;
+INSERT INTO shop.events (doc) VALUES ('{"type": "order.open", "order": 2}');
+```
+
+Graphs, streams and queues work the same way. See [SDSQL for each model](../connect/native.md#sdsql-for-each-model) and [Cross-model queries](../data-models/cross-model-queries.md).
+
 **Kafka.** A topic is a stream, named `<database>.<stream>`, and isn't created by producing to it. Create one in SQL first:
 
 ```sql
@@ -138,6 +149,8 @@ kafka-console-producer.sh --bootstrap-server 127.0.0.1:9092 --producer.config cl
 Kafka clients connect to the address the node advertises, 127.0.0.1 by default. If your client reaches the node by another name, start it with `SPRIGDB_QS_ADVERTISE=<that name>`.
 
 The same node also speaks AMQP on 5672 and Bolt on 7687, with the same login. See [Connect to SprigDB](../connect/overview.md) for every protocol, and for drivers in your language, [Connect from code](connect-from-code.md).
+
+SprigDB's own protocol, on port 54726 (for `sprig --protocol native` and SprigDB's drivers), is off by default, and the quick start leaves it off. See [Native protocol](../connect/native.md) to turn it on.
 
 TLS is optional on the SQL, MongoDB, Redis and Bolt ports, with a development certificate the node made for itself. These quick-start defaults are for trying SprigDB on your own machine only.
 
@@ -236,7 +249,7 @@ SELECT status, COUNT(*), SUM(total) FROM orders GROUP BY status;
 
 From here on, it's a database. Tenants are isolated from each other: a second tenant's users see none of `acme`'s databases.
 
-The same node also speaks Redis on 45109, MongoDB on 45104, Kafka on 45102, AMQP on 45105, Bolt on 45100 and HTTP on 45101. See [Connect to SprigDB](../connect/overview.md).
+The same node also speaks Redis on 45109, MongoDB on 45104, Kafka on 45102, AMQP on 45105, Bolt on 45100, HTTP on 45101 and the native protocol on 45110 (the stack turns it on; a node's default is off). See [Connect to SprigDB](../connect/overview.md).
 
 The password `sprig-live-app` is for local development only. Never reuse it.
 

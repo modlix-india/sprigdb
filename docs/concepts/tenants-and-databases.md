@@ -100,7 +100,7 @@ Operators can limit the ids a deployment hands out with the global settings `ten
 | `deleting` | Deleted; cleanup is running | Refused |
 | `failed` | Creation gave up after `catalog.bootstrap_timeout_minutes` | Refused |
 
-`sprigctl tenant show` prints the tenant's id, state, ancestry and catalog versions. (`--cluster` on `tenant create`, and the catalog cluster that `tenant show` prints, belong to the earlier MariaDB layout; a data centre with no MariaDB cluster shows `engine-only`.)
+`sprigctl tenant show` prints the tenant's id, state, ancestry and catalog versions. (`--cluster` on `tenant create` and the catalog cluster that `tenant show` prints are left from MariaDB clusters, which SprigDB no longer has: `--cluster` has no use, and `tenant show` prints `engine-only`.)
 
 ## Logins
 

@@ -168,6 +168,8 @@ async fn redis_db(
     cmd: Vec<Bytes>,
     txn: Option<InSession<'_>>,
 ) -> Result<Ran> {
+    // The SQL database they read in, on a new tenant (SE1970).
+    crate::engine::redistable::ensure_home(&caller.svc, tenant).await;
     // Every tenant's Redis databases are on the engine.
     let (listener_db, object_db) =
         super::engine::sql_database(tenant.0, n, true).ok_or_else(no_engine)?;

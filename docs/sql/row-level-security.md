@@ -62,7 +62,7 @@ rows writable    = the same over WITH CHECK; a policy without WITH CHECK uses it
 - `INSERT` and the new row of an `UPDATE` must pass `WITH CHECK`, else the statement fails with 39363 `ER_SPRIG_RLS_CHECK_FAILED`.
 - A table with security enabled and no policies shows no rows to bound users.
 
-SprigDB applies policies twice. The gateway rewrites each statement so every reference to a protected table carries its condition, before the statement is planned. Then the storage engine checks each written row version against the policies' `WITH CHECK`, failing the write with 39363. (`rls.backend_enforcement` chose MariaDB's part in the earlier MariaDB layout; it doesn't apply on the engine.)
+SprigDB applies policies twice. The gateway rewrites each statement so every reference to a protected table carries its condition, before the statement is planned. Then the storage engine checks each written row version against the policies' `WITH CHECK`, failing the write with 39363. (`rls.backend_enforcement` changes nothing on the engine.)
 
 ## CREATE POLICY
 

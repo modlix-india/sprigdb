@@ -284,7 +284,7 @@ Some object-scope settings start work when you set them:
 
 | Key | Effect |
 |---|---|
-| `stream.change_topic` | Earlier MariaDB layout only: on the storage engine every table has its change topic and this isn't a setting. See [Streams, queues and sinks](streams-queues-sinks.md#change-topics) |
+| `stream.change_topic` | Not a setting: every table has its change topic. See [Streams, queues and sinks](streams-queues-sinks.md#change-topics) |
 
 ## When changes apply
 

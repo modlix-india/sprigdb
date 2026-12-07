@@ -125,7 +125,7 @@ With `residency.cross_tenant_messaging_strict = on` (global, operator only), a p
 A controller in each data centre runs a residency loop for the tenants homed there, every 10 seconds while a tenant isn't compliant, and again whenever the directory or a data centre's record changes:
 
 1. re-resolve the allowed set (data-centre tags may have changed);
-2. drop standby records outside the set (left from the earlier MariaDB layout).
+2. drop any standby record outside the set (standbys are planned for N3, so today there are none).
 
 A tenant's home doesn't move: when a change puts the home outside the set, the tenant is reported `violated`, with "the home must move to `<dc>`, and DC moves are not available" in `pending`. Moving a home to another data centre is planned for N3; until then, choose the home with the residency in mind when you create the tenant.
 

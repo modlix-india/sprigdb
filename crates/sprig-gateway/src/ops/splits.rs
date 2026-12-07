@@ -39,8 +39,10 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use sprig_common::{Result, SprigCode, SprigError};
 use sprig_engine::keys;
-use sprig_engine::shards::{self, Phase, SplitCmd, SplitSpec, Target};
+use sprig_engine::keys::typed::KeyColumn;
+use sprig_engine::shards::{self, DistKey, Phase, SplitCmd, SplitSpec, Target};
 use sprig_engine::{Durability, Engine, UnitId};
+use sprig_settings::{Apply, HardBounds, Scopes, Setting};
 
 use crate::node_engine;
 
@@ -58,6 +60,94 @@ const MAX_WAYS: u64 = 4;
 /// (`table`, `collection`, `graph`, ...) by engine object id. Only SQL
 /// tables split (SE585, SE1691); `None` when the catalog couldn't be read.
 pub type Models = HashMap<u32, &'static str>;
+
+/// Each SQL table's primary key by engine object id: its columns' names
+/// (as defined; a hidden key has none) and its parts as the table's keys
+/// encode them. A split's `by` names leading columns of it (N2P-12).
+pub type PrimaryKeys = HashMap<u32, (Vec<String>, Vec<KeyColumn>)>;
+
+/// What a split needs from the tenant's catalog, read before [`handle`].
+#[derive(Debug, Default)]
+pub struct SplitCatalog {
+    /// Each object's model.
+    pub models: Models,
+    /// Each SQL table's primary key.
+    pub keys: PrimaryKeys,
+}
+
+/// The distribution keys a split request names: `"by"` is either the
+/// leading primary-key columns of every table split (`["w_id"]`) or the
+/// same per table (`{"12": ["o_w_id"], "13": ["ol_w_id"]}`). Without
+/// `by` a table splits by its whole key, as before; a table group (more
+/// than one object) needs one, and its tables' keys must be of the same
+/// types so equal values hash alike (SE1617).
+fn dist_keys(
+    by: Option<&Value>,
+    objects: &[u32],
+    pks: &PrimaryKeys,
+) -> Result<Vec<(u32, DistKey)>> {
+    let refuse = |m: String| SprigError::new(SprigCode::SplitNotAllowed, m);
+    let Some(by) = by else {
+        if objects.len() > 1 {
+            return Err(bad(
+                "a table group ('with') needs 'by': the distribution key columns its tables share",
+            ));
+        }
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(objects.len());
+    for &o in objects {
+        let names = match by {
+            Value::Array(a) => a,
+            Value::Object(m) => m
+                .get(&o.to_string())
+                .and_then(Value::as_array)
+                .ok_or_else(|| bad(format!("'by' names no columns for object {o}")))?,
+            _ => return Err(bad("'by' is a list of column names, or one per object id")),
+        };
+        let names: Vec<&str> = names
+            .iter()
+            .map(|n| n.as_str().ok_or_else(|| bad("'by' holds column names")))
+            .collect::<Result<_>>()?;
+        if names.is_empty() {
+            return Err(bad("'by' names no columns"));
+        }
+        let (cols, parts) = pks.get(&o).ok_or_else(|| {
+            refuse(format!(
+                "object {o} has no primary key in the tenant's catalog to distribute by"
+            ))
+        })?;
+        for (i, n) in names.iter().enumerate() {
+            if !cols.get(i).is_some_and(|c| c.eq_ignore_ascii_case(n)) {
+                return Err(refuse(format!(
+                    "'by' must name the leading columns of object {o}'s primary key ({}), in \
+                     order: {n} is not its column {}",
+                    if cols.is_empty() {
+                        "hidden".to_owned()
+                    } else {
+                        cols.join(", ")
+                    },
+                    i + 1
+                )));
+            }
+        }
+        out.push((
+            o,
+            DistKey {
+                cols: parts[..names.len()].to_vec(),
+            },
+        ));
+    }
+    if let Some(((first, d0), rest)) = out.split_first().map(|(f, r)| ((f.0, &f.1), r))
+        && let Some((o, _)) = rest.iter().find(|(_, d)| !d0.same_domain(d))
+    {
+        return Err(refuse(format!(
+            "the tables of a group need distribution keys of the same types: object {o}'s \
+             differ from object {first}'s"
+        )));
+    }
+    Ok(out)
+}
 
 /// The model an engine object id belongs to by its range, for the ids
 /// other models take (`None`: a catalog object's id, counted up from 1).
@@ -488,13 +578,13 @@ pub fn tenant_of(body: &[u8]) -> Option<u64> {
 }
 
 /// Handles `POST /admin/v1/engine/shards:<action>` (`split`, `merge`,
-/// `list`, `abort`). `models` is the tenant's catalog's view of its
-/// objects, which a split needs (`None`: not readable now).
+/// `list`, `abort`). `cat` is the tenant's catalog's view of its objects
+/// and their primary keys, which a split needs (`None`: not readable now).
 ///
 /// # Errors
 /// A bad request, the node doesn't lead the units, the object isn't a SQL
 /// table (39471), or the engine refused.
-pub fn handle(path: &str, body: &[u8], models: Option<&Models>) -> Result<Value> {
+pub fn handle(path: &str, body: &[u8], cat: Option<&SplitCatalog>) -> Result<Value> {
     let action = path.strip_prefix(SHARDS_PATH).unwrap_or("");
     let body: Value = if body.is_empty() {
         json!({})
@@ -512,7 +602,7 @@ pub fn handle(path: &str, body: &[u8], models: Option<&Models>) -> Result<Value>
             &e,
             tenant,
             &body,
-            models.ok_or_else(|| {
+            cat.ok_or_else(|| {
                 crate::tenant::settings_unavailable(
                     &"the tenant's catalog can't be read to check the object",
                 )
@@ -573,7 +663,94 @@ fn list(e: &Engine, tenant: u64) -> Value {
     json!({"tenant": tenant, "jobs": jobs, "objects": maps})
 }
 
-fn split(e: &Engine, tenant: u64, body: &Value, models: &Models) -> Result<Value> {
+/// `placement.presplit`: the shards each SQL table of the tenant is split
+/// into when it is created (N2P-12). For tests that run a suite over
+/// shards; 0 or 1, none.
+pub static PRESPLIT: Setting<u64> = Setting {
+    key: "placement.presplit",
+    default: 0,
+    scopes: Scopes::TREE,
+    // 0..=MAX_WAYS (HardBounds takes i64).
+    hard: HardBounds::range(0, 4),
+    apply: Apply::Live,
+    operator_only: false,
+    owner: 61,
+    doc: "Shards each new SQL table of the tenant is split into when it is created (0 or 1: none); for running test suites over shards",
+};
+sprig_settings::register!(PRESPLIT);
+
+/// How long `CREATE TABLE` waits for a presplit to cut over before it
+/// answers anyway (the split goes on in the background).
+const PRESPLIT_WAIT: Duration = Duration::from_secs(30);
+
+/// The shards a table `tenant` creates is split into: its `SHARDS` table
+/// option, else the tenant's `placement.presplit` (0: none; unreadable
+/// settings, none).
+pub(crate) async fn presplit_ways(tenant: u64, option: Option<u64>) -> u64 {
+    if let Some(n) = option {
+        return n;
+    }
+    crate::reader::tenant_value_latest(&PRESPLIT, tenant)
+        .await
+        .unwrap_or(0)
+}
+
+/// Splits table `object` of `tenant`, created by the statement that just
+/// published it and still empty, into `ways` shards by its whole primary
+/// key (N2P-12's presplit), and waits up to [`PRESPLIT_WAIT`] for the
+/// cutover. Fewer than 2 ways: nothing. More than [`MAX_WAYS`]: that many.
+pub(crate) async fn presplit(tenant: u64, object: u32, ways: u64) -> Result<()> {
+    if ways < 2 {
+        return Ok(());
+    }
+    let e = node_engine::engine()?;
+    if e.object_map(tenant, object).is_some() {
+        return Ok(());
+    }
+    let ways = ways.min(MAX_WAYS);
+    leads_tenant(&e, tenant)?;
+    let spec = SplitSpec {
+        job: now_ms(),
+        tenant,
+        sources: vec![0],
+        objects: vec![object],
+        dist: Vec::new(),
+        targets: points(0, None, ways)
+            .into_iter()
+            .zip(fresh_shards(&e, tenant, ways))
+            .map(|(lo, shard)| Target { lo, shard })
+            .collect(),
+    };
+    let job = e.clone();
+    tokio::task::spawn_blocking(move || start_job(&job, &spec, &[object]).map(drop))
+        .await
+        .map_err(|j| SprigError::internal(format!("presplit: {j}")))??;
+    let t0 = Instant::now();
+    while e.object_map(tenant, object).is_none() {
+        if t0.elapsed() > PRESPLIT_WAIT {
+            tracing::warn!(
+                tenant,
+                object,
+                ways,
+                "presplit: not cut over yet; the table is served meanwhile and the split goes on"
+            );
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tracing::info!(
+        tenant,
+        object,
+        ways,
+        elapsed_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
+        "presplit: a new table split into shards"
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+fn split(e: &Engine, tenant: u64, body: &Value, cat: &SplitCatalog) -> Result<Value> {
+    let models = &cat.models;
     match body
         .get("shard")
         .and_then(Value::as_u64)
@@ -611,6 +788,8 @@ fn split(e: &Engine, tenant: u64, body: &Value, models: &Models) -> Result<Value
                 .zip(ids)
                 .map(|(lo, shard)| Target { lo, shard })
                 .collect(),
+            // The table's map keeps its distribution key (the engine reads it).
+            dist: Vec::new(),
         }
     } else {
         // A table leaves the tenant's unit.
@@ -630,33 +809,55 @@ fn split(e: &Engine, tenant: u64, body: &Value, models: &Models) -> Result<Value
                 .ok_or_else(|| bad("'object' is a table's object id, or \"largest\""))?,
             None => return Err(bad("'object' or 'shard' is required")),
         };
-        if object == 0 || object >= keys::UNVERSIONED_OBJECT_MIN {
-            return Err(SprigError::new(
-                SprigCode::SplitNotAllowed,
-                "only tables split into shards",
-            ));
+        // A table group: more tables split with it, by one distribution key
+        // (N2P-12), so equal key values land in one shard in every table.
+        let mut objects = vec![object];
+        for v in body
+            .get("with")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let o = v
+                .as_u64()
+                .and_then(|o| u32::try_from(o).ok())
+                .ok_or_else(|| bad("'with' holds tables' object ids"))?;
+            if objects.contains(&o) {
+                return Err(bad(format!("object {o} is named twice")));
+            }
+            objects.push(o);
         }
-        if let Some(refused) = not_a_table(object, models.get(&object).copied()) {
-            return Err(refused);
+        for &object in &objects {
+            if object == 0 || object >= keys::UNVERSIONED_OBJECT_MIN {
+                return Err(SprigError::new(
+                    SprigCode::SplitNotAllowed,
+                    "only tables split into shards",
+                ));
+            }
+            if let Some(refused) = not_a_table(object, models.get(&object).copied()) {
+                return Err(refused);
+            }
+            if e.object_map(tenant, object).is_some() {
+                return Err(SprigError::new(
+                    SprigCode::SplitNotAllowed,
+                    format!("object {object} is sharded already: split one of its shards"),
+                ));
+            }
         }
-        if e.object_map(tenant, object).is_some() {
-            return Err(SprigError::new(
-                SprigCode::SplitNotAllowed,
-                "that table is sharded already: split one of its shards",
-            ));
-        }
-        tables = vec![object];
+        let dist = dist_keys(body.get("by"), &objects, &cat.keys)?;
+        tables = objects.clone();
         let ids = fresh_shards(e, tenant, ways);
         SplitSpec {
             job,
             tenant,
             sources: vec![0],
-            objects: vec![object],
+            objects,
             targets: points(0, None, ways)
                 .into_iter()
                 .zip(ids)
                 .map(|(lo, shard)| Target { lo, shard })
                 .collect(),
+            dist,
         }
     };
     start_job(e, &spec, &tables)
@@ -701,6 +902,7 @@ fn merge(e: &Engine, tenant: u64, body: &Value) -> Result<Value> {
         sources: vec![*a, *b],
         objects: Vec::new(),
         targets: vec![Target { lo, shard: id }],
+        dist: Vec::new(),
     };
     start_job(e, &spec, &[object])
 }
@@ -925,6 +1127,71 @@ mod tests {
             reason: String::new(),
         });
         assert_eq!(colocation(&a, &busy), Colocate::Busy);
+    }
+
+    /// SE1617: `by` names leading primary-key columns; a table group's keys
+    /// share one domain.
+    #[test]
+    fn distribution_keys_come_from_leading_primary_key_columns() {
+        use sprig_engine::row::ColumnType;
+        let int = KeyColumn::new(ColumnType::Int {
+            bytes: 4,
+            unsigned: false,
+        });
+        let big = KeyColumn::new(ColumnType::Int {
+            bytes: 8,
+            unsigned: false,
+        });
+        let names = |v: &[&str]| v.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        let pks: PrimaryKeys = [
+            (12, (names(&["o_w_id", "o_id"]), vec![int, int])),
+            (
+                13,
+                (
+                    names(&["ol_w_id", "ol_o_id", "ol_number"]),
+                    vec![int, int, int],
+                ),
+            ),
+            (14, (names(&["id"]), vec![big])),
+            (15, (Vec::new(), vec![big])),
+        ]
+        .into_iter()
+        .collect();
+        // No `by`: one table splits by its whole key, as before.
+        assert!(dist_keys(None, &[12], &pks).unwrap().is_empty());
+        // A group needs one.
+        assert!(dist_keys(None, &[12, 13], &pks).is_err());
+        let one = dist_keys(Some(&json!(["O_W_ID"])), &[12], &pks).unwrap();
+        assert_eq!(one, vec![(12, DistKey { cols: vec![int] })]);
+        let group = dist_keys(
+            Some(&json!({"12": ["o_w_id"], "13": ["ol_w_id"]})),
+            &[12, 13],
+            &pks,
+        )
+        .unwrap();
+        assert_eq!(group.len(), 2);
+        assert!(group[0].1.same_domain(&group[1].1));
+        let refused = |by: Value, objects: &[u32], says: &str| {
+            let e = dist_keys(Some(&by), objects, &pks).expect_err(says);
+            assert!(e.to_string().contains(says), "{e}");
+        };
+        // Not the leading columns, or out of order.
+        refused(json!(["o_id"]), &[12], "is not its column 1");
+        refused(json!(["o_w_id", "x"]), &[12], "is not its column 2");
+        // A hidden primary key has no column to name.
+        refused(json!(["id"]), &[15], "hidden");
+        // Keys of different types don't hash alike.
+        refused(
+            json!({"12": ["o_w_id"], "14": ["id"]}),
+            &[12, 14],
+            "same types",
+        );
+        refused(
+            json!({"12": ["o_w_id"]}),
+            &[12, 13],
+            "no columns for object 13",
+        );
+        refused(json!(["o_w_id"]), &[99], "no primary key");
     }
 
     /// SE1691: only SQL tables split; the refusal names the model and M15.

@@ -10,8 +10,9 @@
 //
 // Built in steps: Get and Scan (n2-m12, seam S3: reads at a timestamp);
 // Lock, Intent, Prepare and Resolve (n2-m13, seam S2: the remote
-// participant); Ingest (n2-m16: backfill entries proposed as one log
-// entry). Messages only grow: new fields take new numbers, none is reused.
+// participant); Ingest and Backfill (n2-m16: backfill entries proposed as
+// one log entry; one source shard's rows read on its leader). Messages only
+// grow: new fields take new numbers, none is reused.
 syntax = "proto3";
 
 package sprig.internal.v1;
@@ -31,6 +32,12 @@ service UnitPeer {
   // split's chunk (versions at `at_ts` under any newer version, idempotent
   // on replay). Not a transaction: no locks, no intents.
   rpc Ingest(UnitIngestRequest) returns (UnitIngestReply);
+  // One bounded piece of an online index build's backfill of one source
+  // shard (n2-m16 step 4): the shard's leader reads its rows at the shard's
+  // snapshot, computes the index entries and sends them to their units'
+  // leaders (Ingest), paced; the caller (the job's owner) calls again with
+  // the reply's resume point until `done`.
+  rpc Backfill(UnitBackfillRequest) returns (UnitBackfillReply);
 }
 
 // The transaction and unit a request is for. Every request carries one; on
@@ -166,4 +173,57 @@ message UnitIngestEntry {
 
 message UnitIngestReply {
   uint64 applied_index = 1;
+}
+
+// Backfill (n2-m16 step 4). Not leader: FAILED_PRECONDITION with
+// `UnitNotLed`, as for reads. The table's definition no longer at
+// `table_version`: 1412. The serving node keeps the shard's snapshot open
+// between calls (for about a minute after the last); when it can no longer
+// read at `at_ts` (a new leader, or a pause past that), the reply says
+// `restart` and the caller starts the shard again from nothing.
+message UnitBackfillRequest {
+  uint64 tenant = 1;
+  // The source shard's unit; its leader serves the call.
+  uint64 unit = 2;
+  // The source shard (0: the tenant's own unit).
+  uint32 shard = 3;
+  // The DDL job id.
+  uint64 job = 4;
+  // The table (its object id), the index by name, and the table's
+  // definition version.
+  uint32 object = 5;
+  string index = 6;
+  uint64 table_version = 7;
+  // The oldest snapshot the shard may read at: the index was write-only
+  // for every write committed after it.
+  uint64 min_at = 8;
+  // The shard's snapshot so far; 0: the serving node takes one.
+  uint64 at_ts = 9;
+  // The last row key read so far; empty: from the shard's first row.
+  bytes resume_after = 10;
+  // The pace: bytes of entries per second now, the setting's ceiling, and
+  // the entries' write latency as the shard's backfill began (0: not
+  // measured yet), in microseconds.
+  uint64 bytes_per_second = 11;
+  uint64 max_bytes_per_second = 12;
+  uint64 base_latency_us = 13;
+  // How long this call may work, and rows per read.
+  uint64 budget_ms = 14;
+  uint32 batch_rows = 15;
+}
+
+message UnitBackfillReply {
+  // The shard's snapshot.
+  uint64 at_ts = 1;
+  // Rows read and bytes of entries written by this call.
+  uint64 rows = 2;
+  uint64 bytes = 3;
+  // The last row key read; `done`: the shard has no more rows.
+  bytes resume_after = 4;
+  bool done = 5;
+  // The snapshot can't be read here: start the shard again.
+  bool restart = 6;
+  // The pace after this call.
+  uint64 bytes_per_second = 7;
+  uint64 base_latency_us = 8;
 }

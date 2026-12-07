@@ -38,7 +38,7 @@ SELECT id FROM articles WHERE MATCH(title, body) AGAINST ('+trail -road "grippy 
 
 `CREATE SEARCH INDEX` on an engine table makes one more index of the same kind as a `FULLTEXT` key, from the index's `TEXT` fields that are columns. It answers `MATCH ... AGAINST` over exactly those columns, `sprig_search()` and the search API over REST and gRPC (`Search.Query`). No separate copy is built: `search.copies`, search workers and `SPRIG_SEARCH_DIR` don't apply to engine tables.
 
-What differs from the rest of this page, which describes the earlier MariaDB-based layout:
+Where the rest of this page describes more than this, these rules apply:
 
 - **Words are InnoDB's:** runs of letters, digits and `_`, 3 to 84 characters, InnoDB's stop words, folded by the first column's collation, no stemming. Fields' `analyzer` and `query_analyzer`, custom analyzers and synonyms aren't applied.
 - **Scores are InnoDB's relevance** of the query's positive words over the index's columns: what `MATCH (cols) AGAINST ('words')` gives the row, not BM25. Boosts and `search.scoring` change nothing, filter clauses don't score, and a query with no words scores 1. A user bound by a row policy gets scores computed from the rows the user may see.
@@ -63,21 +63,6 @@ Each protocol scores the way the product it imitates does, so an application get
 
 Drop-in answers matter more than one scoring model across every protocol, so SprigDB keeps one index kind per surface and doesn't add a second, BM25-scored index beside it.
 
-The rest of this page, from here to [Scoring](#scoring), describes search indexes as they work in SprigDB's earlier MariaDB-based layout. Where it says something different from the two sections above, the sections above apply on the storage engine.
-
-## How search indexes are stored (MariaDB layout)
-
-In the earlier layout, search indexes are the one structure SprigDB keeps outside MariaDB. Each index is a set of Tantivy files on local disk, built from your data and kept up to date from the [change feed](../concepts/change-feed.md). MariaDB stays the source of truth: an index can always be rebuilt from it, and every search reads the matching rows back from MariaDB through your session, so what you get back is current and passes your privileges and row policies.
-
-| Part | Where it lives |
-|---|---|
-| The index definition and custom analyzers | The tenant's catalog in MariaDB |
-| The index's files (a *copy*) | Local disk of workers with the search role, or of gateways when there are no such workers |
-| Snapshots of a copy | A directory on the worker (`SPRIG_SEARCH_SNAPSHOTS`) |
-
-By default each index had two copies, on different workers. Each copy held the whole index. If no worker in the data centre had the search role, each gateway that served the index kept its own copy instead. Queries went to a ready copy, and to the other copy when the first failed.
-
-Text is never stored in the index. Highlights and returned rows always come from MariaDB.
 
 ## Create a search index in SQL
 
@@ -165,40 +150,7 @@ A column of the wrong type fails with 39829. The same name may appear once per k
 
 ### Collections and key-value namespaces
 
-On a collection, fields are paths into the document. Arrays index one value per element.
-
-```sql
-CREATE SEARCH INDEX order_notes ON shop.events (
-  '$.notes' TEXT,
-  '$.customer.name' AUTOCOMPLETE,
-  '$.tags' KEYWORD WITH (facet = true)
-);
-```
-
-On a [key-value namespace](key-value.md), `VALUE '$.path'` indexes a path inside string values that hold JSON, and `VALUE` without a path indexes the whole value as text. Lists, sets and sorted sets aren't indexed; hashes are, by their fields (below).
-
-```sql
-CREATE SEARCH INDEX note_text ON shop.sessions (VALUE '$.note' TEXT);
-```
-
-### Hash fields
-
-`VALUE FIELD 'name'` indexes one field of the namespace's hashes, by its exact name. `AS alias` gives the field another name in queries; without it, the field's own name is used. Each hash is one document holding all its indexed fields, so one query can match words in one field, filter on another and sort by a third.
-
-```sql
-CREATE SEARCH INDEX product_hash ON shop.cache (
-  VALUE FIELD 'name' TEXT WITH (analyzer = 'english', boost = 2),
-  VALUE FIELD 'desc' AS 'description' TEXT WITH (analyzer = 'english_nostem'),
-  VALUE FIELD 'tags' KEYWORD WITH (separator = ',', filter = true, facet = true),
-  VALUE FIELD 'price' NUMBER WITH (filter = true, sort = true)
-) WITH (prefixes = ('product:'));
-```
-
-This index covers the hashes whose keys start with `product:`. A hash with `tags` set to `Outdoor, Shoes` is found by the tags `outdoor` and `shoes`; add `case_sensitive = true` to keep `Outdoor` and `Shoes`. A `NUMBER` field takes the number written in the hash field. A hash that lacks some of the indexed fields is indexed by the ones it has. Hash fields index hashes only: an index with both `VALUE` and `VALUE FIELD` fields indexes string keys by the first and hashes by the second.
-
-A copy of an index with hash fields follows the namespace's key and element tables. Before each commit it reads the keys that changed back from MariaDB and indexes what each holds then, so a change to one field of a hash re-indexes the whole hash, and a key that was deleted or now holds another type leaves the index. The counter `sprig_search_docs_indexed_total{op="reread"}` counts these reads.
-
-Redis's `FT.CREATE` makes indexes of exactly this form on the Redis databases' namespaces (`redis.db0` and so on). See [Search (`FT.*`)](../connect/redis.md#search-ft).
+`CREATE SEARCH INDEX` on a collection or a key-value namespace is accepted, but its searches fail with 39823 on the storage engine. Search collections with MongoDB's `text` and search indexes (see [Query from MongoDB](#query-from-mongodb)), and Redis hashes with `FT.CREATE` and `FT.SEARCH` on database 0 (see [Query from Redis](#query-from-redis)).
 
 ### Inspect indexes
 
@@ -216,19 +168,13 @@ SHOW SEARCH INDEXES FROM products;
 | `Field`, `Kind`, `Analyzer`, `Boost` | The field |
 | `Filter`, `Sort`, `Facet` | `1` when the option is on |
 | `Generation` | Raised each time the index is rebuilt |
-| `State` | Where the copies are and whether they are ready, for example `ready on wkr-1, wkr-2` or `ready in this gateway` |
+| `State` | `ready on this node`, `building on this node` or `failed on this node: ...` |
 
 ### MySQL `FULLTEXT` indexes
 
-Applications and dumps written for MySQL create `FULLTEXT` indexes. What SprigDB does with them depends on `search.fulltext_ddl`:
+Applications and dumps written for MySQL create `FULLTEXT` indexes. `CREATE FULLTEXT INDEX`, `ALTER TABLE ... ADD FULLTEXT` and `FULLTEXT KEY` inside `CREATE TABLE` make the table's own full-text index, as [Full-text search on the storage engine](#full-text-search-on-the-storage-engine) describes; `search.fulltext_ddl` changes nothing.
 
-| Value | Behaviour |
-|---|---|
-| `convert` (default) | `CREATE FULLTEXT INDEX`, `ALTER TABLE ... ADD FULLTEXT` and `FULLTEXT KEY` inside `CREATE TABLE` become search indexes with the `mysql_compat` analyzer. The table is created without a MariaDB `FULLTEXT` index. |
-| `mariadb` | The statement goes to MariaDB, which builds its own `FULLTEXT` index on each shard. |
-| `reject` | The statement fails with 39823. |
-
-`WITH PARSER` fails with 39823. A converted index answers `MATCH` with every committed row, as InnoDB does (see [Freshness](#freshness-and-lag)), so a query right after a write finds it:
+The index answers `MATCH` with every committed row, as InnoDB does (see [Freshness](#freshness-and-lag)), so a query right after a write finds it:
 
 ```sql test
 CREATE TABLE articles (
@@ -256,8 +202,6 @@ id
 1
 2
 ```
-
-`SHOW SEARCH INDEXES FROM articles` now lists `ft_title_body` with flavor `fulltext_compat`, and MariaDB holds no `FULLTEXT` index on the table.
 
 ## Analyzers
 
@@ -330,11 +274,11 @@ SprigDB picks the table's search index whose text fields include every `MATCH` c
 SELECT id FROM articles WHERE MATCH (title, body) AGAINST ('tutorial' WITH QUERY EXPANSION);
 ```
 
-- A table without any search index keeps MariaDB's own `FULLTEXT` behaviour.
+- A table without any search index answers `MATCH` from its `FULLTEXT` keys, as InnoDB does.
 - A table with search indexes, none of which covers the `MATCH` columns, fails with 39821.
 - `MATCH ... AGAINST (?)` works in statements your driver prepares, and in statements prepared in SQL (`PREPARE ... FROM`, then `EXECUTE ... USING`) or run with `EXECUTE IMMEDIATE ... USING`. In a plain text statement, `AGAINST` needs a string literal (39823 otherwise).
 - As a condition, `MATCH` needs every match, up to `search.max_window` (10,000); more fails with 39827. Statements that ask only for the best rows are the exception; see [Top results](#top-results).
-- In the MariaDB layout, scores are BM25 scores, so their values differ from MariaDB's relevance values. On the storage engine they are InnoDB's relevance values (see [How results are scored](#how-results-are-scored)).
+- Scores are InnoDB's relevance values (see [How results are scored](#how-results-are-scored)).
 
 ### Top results
 
@@ -438,7 +382,7 @@ Fuzzy and prefix terms expanded to at most 50 of the most frequent matching term
 
 ### `EXPLAIN`
 
-`EXPLAIN` of a statement with `MATCH` or `sprig_search()` runs the searches, returns MariaDB's plan of the rewritten statement, and adds one row per search with `select_type` `SEARCH`, `type` `fulltext`, `key` the index, `rows` the hits, and `Extra` describing the scan: `SearchScan(index shop.product_text, 2 partitions, consistency ..., scoring ..., copies: ..., ...)`. `FORMAT=JSON` and `FORMAT=TREE` get one more row, `{"sprig_search_scans": [...]}`. For a user bound by a row policy on the object, the hit count and time are left out. See [EXPLAIN and workload](../sql/explain-and-workload.md).
+`EXPLAIN` of a statement with `MATCH` or `sprig_search()` runs the searches, returns the statement's plan, and adds one row per search with `select_type` `SEARCH`, `type` `fulltext`, `key` the index, `rows` the hits, and `Extra` describing the scan: `SearchScan(index shop.product_text, 2 partitions, consistency ..., scoring ..., copies: ..., ...)`. `FORMAT=JSON` and `FORMAT=TREE` get one more row, `{"sprig_search_scans": [...]}`. For a user bound by a row policy on the object, the hit count and time are left out. See [EXPLAIN and workload](../sql/explain-and-workload.md).
 
 ## Query from MongoDB
 
@@ -446,7 +390,7 @@ Fuzzy and prefix terms expanded to at most 50 of the most frequent matching term
 
 **On the storage engine:** `createIndexes` with `"text"` keys keeps the index with the collection (one per collection: its fields, `weights`, `$**`, `default_language`, `language_override`), `listIndexes` shows it as MongoDB does, and `dropIndexes` by name, key or `*` drops it. Each node keeps a full-text index of it that follows every write. Words are MongoDB's: lowercased, the language's stop words left out (MongoDB's own 174 for English), stemmed, diacritics folded, any length, so `run` finds `running` and two-letter words can be searched. `$text` works in `find`, `count` and an aggregation's first `$match`, alone or in a top-level `$and`, and waits until the index holds every committed write. `{ $meta: "textScore" }` is MongoDB's own score, computed from each document as described below; on a test corpus the documents and scores of 18 searches were equal to MongoDB 7.0's. Not on the storage engine yet: `$caseSensitive: true` and `$diacriticSensitive: true`, text keys compound with other keys, and a text index created inside a transaction (all 39662).
 
-In the earlier MariaDB layout, a MongoDB `text` index is a search index of flavor `mongo_text`. One is allowed per collection, as in MongoDB:
+One text index is allowed per collection, as in MongoDB:
 
 ```js
 db.events.createIndex(
@@ -461,9 +405,8 @@ db.events.find(
 ```
 
 - Words are ORed, every quoted phrase is required, and `-word` or `-"phrase"` excludes.
-- `weights` become field boosts. `{ "$**": "text" }` indexes every string.
-- `default_language` picks the analyzer (`none` turns stemming and stop words off). A `language_override` other than `language` fails with 39823, and `$language` must match the index's language (39828 otherwise).
-- `$caseSensitive` and `$diacriticSensitive` work: the search runs as usual, then only documents whose text contains each term and phrase with the same case or accents are kept.
+- `weights` weight each field's part of the score. `{ "$**": "text" }` indexes every string.
+- `default_language` picks the stemming and stop words (`none` turns them off). A `language_override` other than `language` fails with 39823, and `$language` must match the index's language (39828 otherwise).
 - `$text` always waits until the index holds every committed write (`latest`), because MongoDB updates text indexes with the write.
 - Without a text index, `$text` fails with 27 `IndexNotFound`.
 - `{ $meta: "textScore" }` is MongoDB's own score, so values and order match MongoDB's. For the query `shoe`, a document whose field is `"shoe"` scores 1.1, `"shoe shoe"` 1.5 and `"red shoe"` 0.75.
@@ -474,7 +417,7 @@ db.events.find(
 
 **On the storage engine:** `createSearchIndexes` with `type: "search"` keeps the definition with the collection; `$listSearchIndexes` shows it `READY`, `updateSearchIndex` and `dropSearchIndex` work. Its index takes the definition's string fields (every string with `mappings.dynamic: true`), with words lowercased and accents folded, and no stemming or stop words; a field's `analyzer` isn't applied. A first-stage `$search` takes the operators below; `searchScore` is InnoDB's relevance of the operator's words (see [How results are scored](#how-results-are-scored)), and documents come back best first. `$searchMeta` gives an exact `count.lowerBound` and `stringFacet` and `numberFacet` buckets over every match. Not on the storage engine yet: highlights, `searchAfter` and `searchBefore`, `sort`, `scoreDetails` and `returnStoredSource`.
 
-In the earlier MariaDB layout, Atlas-style search indexes use `createSearchIndexes` with `type: "search"` (the default):
+An Atlas-style search index is made with `createSearchIndexes` and `type: "search"` (the default). The paragraph above lists what the storage engine doesn't take yet:
 
 ```js
 db.runCommand({
@@ -507,7 +450,7 @@ db.runCommand({
 | `autocomplete` | `AUTOCOMPLETE` |
 | `document` | Its sub-fields, by dotted path |
 
-`dynamic: true` indexes every string in the document. `analyzer` and `searchAnalyzer` are accepted at index and field level. `listSearchIndexes` and `$listSearchIndexes` report `status: "BUILDING"` and `queryable: false` until a copy is ready. `updateSearchIndex` and `dropSearchIndex` work as in Atlas. Index names are unique per collection; the same name with a different definition fails with 68.
+`dynamic: true` indexes every string in the document. `analyzer` and `searchAnalyzer` are accepted at index and field level. `listSearchIndexes` and `$listSearchIndexes` report it `READY`. `updateSearchIndex` and `dropSearchIndex` work as in Atlas. Index names are unique per collection; the same name with a different definition fails with 68.
 
 `$search` must be the first stage:
 
@@ -615,32 +558,28 @@ gRPC clients call `sprig.v1.Search/Query` on the same port with the same fields.
 
 ## Scoring
 
-On the storage engine, see [How results are scored](#how-results-are-scored). In the earlier MariaDB layout, scores are BM25 (k1 = 1.2, b = 0.75), multiplied by field and query boosts. Each copy holds all of an index's partitions, so by default (`search.scoring = global`) term statistics are summed over every partition and a document scores as it would in one unsharded index. `search.scoring = local` scores each partition with its own statistics, which is cheaper but lets the same document score differently in different partitions.
+Scores are as [How results are scored](#how-results-are-scored) says. Field and query boosts and `search.scoring` change nothing.
 
 MongoDB's `$text` is the exception: its `textScore` uses MongoDB's own formula, from each document alone (see [Text indexes and `$text`](#text-indexes-and-text)).
 
 ## Freshness and lag
 
-On the storage engine, a search reads its index as of every commit of the tenant's unit up to the moment it starts, so it sees every committed write and never a transaction's own uncommitted ones. The three consistencies answer alike there; `search.default_consistency` and the per-search option are still accepted (`stale_ok`, `latest`, `own_writes`).
-
-In the earlier MariaDB layout, copies followed the change feed and committed about every half second, so `stale_ok` could miss the last second of writes and `latest`/`own_writes` waited for them.
+A search reads its index as of every commit of the tenant's unit up to the moment it starts, so it sees every committed write and never a transaction's own uncommitted ones. The three consistencies answer alike there; `search.default_consistency` and the per-search option are still accepted (`stale_ok`, `latest`, `own_writes`).
 
 ## Building and rebuilding
 
-On the storage engine, a node builds a table's search indexes itself, from the table's rows, and keeps them current as it applies each commit. No worker builds them, and there are no copies or snapshots to manage: the search workers of the earlier layout were removed on 2 December 2026. `SHOW SEARCH INDEXES` shows a new index as `building on this node` until it has caught up. `ALTER SEARCH INDEX ... ADD FIELD`, `DROP FIELD` and `REBUILD` build a new generation the same way, and the old generation serves until the new one is ready.
+A node builds a table's search indexes itself, from the table's rows, and keeps them current as it applies each commit. No worker builds them, and there are no copies or snapshots to manage. `SHOW SEARCH INDEXES` shows a new index as `building on this node` until it has caught up. `ALTER SEARCH INDEX ... ADD FIELD`, `DROP FIELD` and `REBUILD` build a new generation the same way, and the old generation serves until the new one is ready.
 
-In the earlier MariaDB layout, a new index or copy was filled from a ready copy on another worker, the newest snapshot, or MariaDB, and followed the change feed; while a copy was being built, searches waited up to `search.wait_timeout_ms`, then failed with 39824, which is safe to retry. `sprigctl search list`, `show` and `rebuild` managed those copies; they went with them. Use `SHOW SEARCH INDEXES` and `ALTER SEARCH INDEX ... REBUILD`.
 
 ## Sharding
 
-On the storage engine, a search index is kept beside its table's data, in each unit that holds the table's rows. When a unit moves to another node, the node that receives it builds the unit's indexes from its rows, so the index needs no change of its own.
+A search index is kept beside its table's data, in each unit that holds the table's rows. When a unit moves to another node, the node that receives it builds the unit's indexes from its rows, so the index needs no change of its own.
 
-In the earlier MariaDB layout, an index's partitions were hash buckets of the keys, not shards, and each copy followed the change feed of every cluster that held the object; the rows that searches return were read back through the normal routing.
 
 ## Security
 
 - A search needs `SELECT` on the indexed object.
-- Copies are built without row-level security, and every hit is read back through your session, so you only get rows you may see. For a user bound by a row policy on the object, counts and facets cover only the rows that user may see; past `search.max_window` matches, such a count fails with 39827. Scores still use statistics over all rows.
+- Indexes are built without row-level security, and every hit is checked through your session, so you only get rows you may see. For a user bound by a row policy on the object, counts and facets cover only the rows that user may see; past `search.max_window` matches, such a count fails with 39827. Scores still use statistics over all rows.
 - Search index files hold the indexed words. On the storage engine they live in the node's engine directory; keep it on an encrypted disk.
 
 ## Settings
@@ -656,7 +595,7 @@ All `search.*` settings are set at dc or global scope and apply live.
 | `search.overfetch_factor` | int | `3` | Page multiplier when hidden rows leave a page short, and for [top results](#top-results) |
 | `search.like_acceleration` | bool | `false` | Serve `LIKE '%...%'` from `SUBSTRING` fields; see [`LIKE` with `SUBSTRING` fields](#like-with-substring-fields) |
 | `search.highlight_chars` | int | `150` | Highlight fragment length |
-| `search.fulltext_ddl` | text | `convert` | MySQL `FULLTEXT` DDL: `convert`, `mariadb` or `reject` |
+| `search.fulltext_ddl` | text | `convert` | No effect: a `FULLTEXT` key is always the table's own index |
 | `search.max_indexes_per_object` | int | `4` | Search indexes per object (1 to 64) |
 
 ## Metrics

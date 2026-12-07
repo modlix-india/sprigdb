@@ -1178,6 +1178,28 @@ impl PassSession {
             }
             Some(Err(e)) => return self.fail(out, &e).await,
         };
+        // `information_schema.SPRIG_DDL_JOBS`: the online schema changes in
+        // flight (N2 M16 step 6), as literal rows.
+        let jobs_owned;
+        let text: &Bytes = if text
+            .windows(14)
+            .any(|w| w.eq_ignore_ascii_case(b"SPRIG_DDL_JOBS"))
+        {
+            let view = match self.tenant.as_deref() {
+                Some(ts) => ddl_jobs_view(ts, &cat, lex.no_backslash_escapes),
+                None => Err(SprigError::internal("no tenant")),
+            };
+            match settings_sql::inline_named(text, &lex, "SPRIG_DDL_JOBS", || view) {
+                None => text,
+                Some(Ok(t)) => {
+                    jobs_owned = Bytes::from(t);
+                    &jobs_owned
+                }
+                Some(Err(e)) => return self.fail(out, &e).await,
+            }
+        } else {
+            text
+        };
         // 3306: MySQL-only executable comments whose body MariaDB
         // understands, and `CAST(? AS JSON)`.
         let expanded;
@@ -2952,6 +2974,40 @@ impl PassSession {
             db: None,
         }
     }
+}
+
+/// `information_schema.SPRIG_DDL_JOBS` for the session (N2 M16 step 6):
+/// the tenant's online schema changes in flight, on the tables the session
+/// sees (any privilege on them, as `SPRIG_SETTINGS` shows them), with each
+/// shard's progress.
+///
+/// # Errors
+/// The store's.
+fn ddl_jobs_view(
+    ts: &crate::tenant::session::TenantSession,
+    cat: &sprig_catalog::TenantCatalog,
+    nbe: bool,
+) -> Result<String> {
+    let place = |object: u32| {
+        let o = cat.objects.iter().find(|o| {
+            o.object_id.0 == u64::from(object)
+                && o.kind == sprig_catalog::ObjectKind::Table
+                && o.state != sprig_catalog::ObjectState::Dropped
+        })?;
+        let d = cat.databases.get(o.db_id)?;
+        crate::tenant::authz::settings_visible(ts, cat, &d.name, d.db_id, Some(o.object_id))
+            .then(|| (d.name.clone(), o.name.clone()))
+    };
+    let rows = match crate::engine::engine() {
+        Ok(eng) => eng.ddl_job_rows(ts.tenant.0, &place)?,
+        // No engine on this node: no jobs.
+        Err(_) => Vec::new(),
+    };
+    Ok(crate::engine::ddljob::view_select(
+        &rows,
+        crate::engine::ddljob::now_ms(),
+        nbe,
+    ))
 }
 
 /// The first table of the servers' `mysql` schema the statement reads

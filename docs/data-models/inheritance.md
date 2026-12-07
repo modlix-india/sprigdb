@@ -241,7 +241,7 @@ SprigDB builds each child's merged view in one of two ways, chosen per share whe
 
 | Mode | How | When |
 |---|---|---|
-| Read-through | The view is computed at query time from the levels' rows; on the storage engine a parent's share is read in the same process | Levels in one tenant, or a parent tenant's share (in the earlier MariaDB layout, only tenants on the same cluster and unsharded) |
+| Read-through | The view is computed at query time from the levels' rows; a parent's share is read in the same process | Levels in one tenant, or a parent tenant's share |
 | Materialized | A copy of the parent's shared rows in the child's database, which the node hosting the tenants keeps up to date from the [change feed](../concepts/change-feed.md), per changed key; the child reads the copy | Long chains |
 
 `inherit.merge` decides: `auto` (default) keeps a share read-through unless it would make more than `inherit.read_through_max_depth` (4) read-through levels since the nearest materialized one, and then materializes it; `materialized` always copies; `read_through` refuses the deep case (39883); `federated` refuses new shares (`ER_SPRIG_SHARE_RESIDENCY_CONFLICT`, 39889). A share keeps the mode it was created with.
@@ -490,7 +490,6 @@ Set them with `SPRIG SET` at the scopes each allows; see [Settings](../sql/setti
 ## Limits and sharding behaviour
 
 - **Tables only.** Inheritable objects are SQL tables. Collections and key-value namespaces can't be inheritable yet.
-- **Read-through across tenants in the earlier layout.** On MariaDB clusters, read-through between tenants needed both databases on the same cluster and unsharded; other placements needed materialized shares (39889 otherwise).
 - **Reads cost more per level.** Each read-through level adds a little to every query on the table, so a point read several levels down takes longer than on a plain table. Materialized shares stop the chain at the copy. A single-table `SELECT` with `key = value` or `key IN (...)` pushes the key into every level.
 - **Instances live in members.** A member's instances use the member's shards, quotas and residency, and move with the member. `CREATE SINK`, `ALTER SINK` and `DROP SINK ... FOR EACH TENANT` reach members homed in other data centres too: the gateway calls a gateway in each member's home data centre (counted in `sprig_inherit_remote_calls_total`), so the sink's instances are created, changed and dropped wherever its members live.
 - **Members in other data centres.** On the storage engine, broadcasts (`INSERT ... FOR ALL TENANTS`) to members homed in another data centre aren't built yet. Otherwise, every `FOR EACH TENANT` statement reaches members homed in other data centres, not only sinks. The gateway asks a gateway in each member's home data centre to act on the members it indexes, and the instances stay where the members live:

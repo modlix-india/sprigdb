@@ -1533,3 +1533,124 @@ async fn kv_sql_calls_obey_rights_and_row_level_security() {
     }
     ck.finish("kv_sql_calls_obey_rights_and_row_level_security");
 }
+
+/// The stack's `sprigctl` (`SPRIG_LIVE_SPRIGCTL`) with `args`: whether it
+/// succeeded, and what it printed.
+fn sprigctl(args: &[&str]) -> (bool, String) {
+    let ctl: Vec<String> = var("SPRIG_LIVE_SPRIGCTL")
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    let out = std::process::Command::new(&ctl[0])
+        .args(&ctl[1..])
+        .args(args)
+        .output()
+        .unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr),
+    )
+}
+
+/// A tenant made now, with login `<name>.app` and password [`PW`].
+fn new_tenant(name: &str) -> String {
+    let (ok, out) = sprigctl(&["tenant", "create", name, "--yes"]);
+    assert!(ok, "tenant create {name}: {out}");
+    for _ in 0..20 {
+        let (ok, _) = sprigctl(&[
+            "tenant",
+            "user",
+            "add",
+            name,
+            "app",
+            "--password",
+            PW,
+            "--native",
+            "--if-not-exists",
+            "--yes",
+        ]);
+        if ok {
+            return format!("{name}.app");
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    panic!("tenant user add {name}: never succeeded");
+}
+
+/// SE1970: on a tenant made now, with no SQL database named by
+/// `redis.logical_database`, a Redis database reads from SQL after the
+/// tenant's first key-value write: a `CALL sprig.kv_*` on 3306, one on the
+/// native port, or a Redis login and `HSET`. Each way gets its own new
+/// tenant.
+#[ignore = "live: needs the stack of tools/live/stack.sh; see the module docs"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kv_sql_fresh_tenant_reads_its_redis_databases() {
+    let mysql = var("SPRIG_LIVE_GW1_MYSQL");
+    let native = var("SPRIG_LIVE_GW1_NATIVE");
+    let redis = var("SPRIG_LIVE_GW1_REDIS");
+    let stamp = at_ms() / 1000 % 1_000_000;
+    let mut ck = Checks::default();
+    let read = "SELECT field, value FROM redis.db0__hash WHERE k = 'h'";
+    let want = Answer::Rows(vec!["f|v".into()]);
+    for via in ["3306", "native", "resp"] {
+        let name = format!("kvfresh{}{stamp}", &via[..1]);
+        let login = new_tenant(&name);
+        let mut w = Wire::login(&mysql, &login, PW).await;
+        let before = w.run("SHOW DATABASES LIKE 'redis'").await;
+        ck.same(
+            &format!("{via}: a new tenant has no redis database"),
+            &before,
+            &Answer::Rows(Vec::new()),
+        );
+        let wrote = match via {
+            "3306" => {
+                let a = w
+                    .run("CALL sprig.kv_hset('redis.db0', 'h', 'f', 'v')")
+                    .await;
+                matches!(a, Answer::Rows(_))
+            }
+            "native" => {
+                let mut n = Native::login(&native, &login, PW).await;
+                let a = n
+                    .run("CALL sprig.kv_hset('redis.db0', 'h', 'f', 'v')")
+                    .await;
+                matches!(a, Answer::Rows(_))
+            }
+            _ => {
+                let mut r = Resp::open(&redis, &login, PW, 0).await;
+                r.words("HSET h f v").await == R::Int(1)
+            }
+        };
+        ck.ok(&format!("{via}: the first write"), wrote, String::new);
+        // A Redis login makes the database off its own path: give it a
+        // moment; a call makes it before it writes.
+        let mut got = w.run(read).await;
+        for _ in 0..50 {
+            if got == want || via != "resp" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            got = w.run(read).await;
+        }
+        ck.same(&format!("{via}: read on 3306"), &got, &want);
+        let mut n = Native::login(&native, &login, PW).await;
+        ck.same(
+            &format!("{via}: read on the native port"),
+            &n.run(read).await,
+            &want,
+        );
+        // The same session, a second call: nothing new to make.
+        let again = w
+            .run("CALL sprig.kv_hset('redis.db0', 'h', 'g', 'w')")
+            .await;
+        ck.ok(
+            &format!("{via}: a second call"),
+            matches!(again, Answer::Rows(_)),
+            || format!("{again:?}"),
+        );
+        drop((w, n));
+        let (ok, out) = sprigctl(&["tenant", "delete", &name, "--yes"]);
+        ck.ok(&format!("{via}: tenant delete"), ok, || out);
+    }
+    ck.finish("kv_sql_fresh_tenant_reads_its_redis_databases");
+}

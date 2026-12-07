@@ -1,0 +1,22 @@
+suite = "ddl"
+seed = 5540703685
+failure = "index 1 ended absent with 12 entries left"
+
+[[plan.faults]]
+at_ms = 7688
+kind = "partition"
+a = ["n2", "n3"]
+b = ["n1"]
+for_ms = 5988
+
+[[plan.faults]]
+at_ms = 18550
+kind = "partition"
+a = ["n2"]
+b = ["n1", "n3"]
+for_ms = 5660
+
+[[plan.faults]]
+at_ms = 21203
+kind = "kill"
+node = "n1"

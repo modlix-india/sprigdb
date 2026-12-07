@@ -246,7 +246,6 @@ The rules:
 | **Metadata, plans and workload** | | |
 | `SET @sprig_show_auto_indexes`, `SET @sprig_show_internal` | Show hidden indexes and objects | [information_schema and SHOW](information-schema.md#what-is-hidden) |
 | `information_schema.SPRIG_SETTINGS`, `information_schema.SPRIG_ROW_POLICIES` | SprigDB's views | [information_schema and SHOW](information-schema.md#sprigdbs-information_schema-views) |
-| `EXPLAIN FORMAT=SPRIG` | Distributed plans (earlier MariaDB layout) | [EXPLAIN and workload](explain-and-workload.md#explain-formatsprig-mariadb-layout) |
 | `SHOW SPRIG RECOMMENDATIONS`, `SPRIG APPROVE \| IGNORE \| SNOOZE RECOMMENDATION` | Decide on recommendations | [EXPLAIN and workload](explain-and-workload.md#recommendations) |
 | **AI assistants** | | |
 | `ASK 'question' [IN DATABASE db] [ROLE data \| dba]` | A proposed query and its explanation, never run | [AI assistants](../tools/assistants.md#ask-in-sql) |

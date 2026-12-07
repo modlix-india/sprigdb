@@ -469,17 +469,7 @@ ORDER BY buyers DESC, product LIMIT 5
 
 ## Sharding
 
-On the storage engine a native graph is stored in the tenant's own unit (shard 1 of the tenant's keys), so it isn't split into shards: every hop reads one node's local entries, in both directions. The rest of this section, and the `graph.*` settings for shards, mirrors and traversal bursts, describe graphs of SprigDB's earlier MariaDB-based layout.
-
-In that layout a native graph is a sharded table group, so it splits, merges and moves between clusters like any other group, online. See [Shards and table groups](../concepts/shards-and-table-groups.md).
-
-- Each node's shard is chosen by a hash of its id. A relationship is stored on its source node's shard, so outgoing hops read one shard per node.
-- Incoming hops read the **mirror** of each relationship on its destination's shard. A background applier keeps mirrors from the change feed, and a read waits for them to include everything the session has committed, or scans every shard instead. A lagging mirror makes a read slower, never wrong. (The `graph.mirror` and `graph.mirror_max_wait_ms` settings of that layout aren't registered in this release.)
-- Writes, the commit check and `DETACH DELETE` always use exact reads.
-- Every read step is planned by the same router as SQL. `EXPLAIN` and `PROFILE` list the graph's shards, clusters and the statements each step ran.
-- `elementId()` (`n:<graph>:<hash>:<id>`) carries the node's routing hash, so lookups by element id go straight to one shard.
-
-Graphs aren't partitioned by property or community yet; placement is by id hash. `ALTER GRAPH` fails with 39901. `sprigctl graph partition <tenant> <db.graph>` reports the share of relationships whose ends are on different shards.
+A native graph is stored in the tenant's own unit, so it isn't split into shards: every hop reads one node's local entries, in both directions. Graphs aren't partitioned by property or community, and `ALTER GRAPH` fails with 39901.
 
 ## Privileges
 

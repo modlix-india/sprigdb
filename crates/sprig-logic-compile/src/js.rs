@@ -565,7 +565,7 @@ fn assigned(b: &[Stmt], out: &mut BTreeSet<LocalId>) {
 }
 
 /// Whether a `catch` can read the error's `message` and `name` in the
-/// compiled tier: the `try` body raises only the code's own error objects
+/// compiled form: the `try` body raises only the code's own error objects
 /// (a database error's text, or a thrown value that isn't an error, can
 /// read differently than in the engine tier).
 fn catch_readable(b: &Block) -> bool {
@@ -1939,7 +1939,7 @@ impl<'s, 'c> L<'s, 'c> {
                         self.lints.push(Reason::new(
                             "js.log",
                             &at,
-                            "log lines are dropped in the compiled tier",
+                            "log lines are dropped: only a trigger on a stream or queue, or a test run, keeps them",
                         ));
                         Ok(())
                     }
@@ -2010,7 +2010,7 @@ impl<'s, 'c> L<'s, 'c> {
             return self.stop(
                 "js.assign",
                 span,
-                format!("{name} can't be assigned in the compiled tier"),
+                format!("assigning {name} has no compiled form"),
             );
         };
         let cur = V {
@@ -3358,7 +3358,7 @@ impl L<'_, '_> {
                     ) => self.stop(
                         "js.value",
                         id.span,
-                        format!("{name} can't be used as a value in the compiled tier"),
+                        format!("{name} as a value has no compiled form"),
                     ),
                     None if name == "undefined" => Ok(V::null()),
                     None => self.stop("js.unknown_name", id.span, format!("unknown name {name}")),

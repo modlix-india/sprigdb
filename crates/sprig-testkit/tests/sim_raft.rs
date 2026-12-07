@@ -36,6 +36,7 @@ fn add(t: &mut RunStats, s: &RunStats) {
     t.false_clock_drops += s.false_clock_drops;
     t.thaw_fence_ms_max = t.thaw_fence_ms_max.max(s.thaw_fence_ms_max);
     t.thaws_unfenced += s.thaws_unfenced;
+    t.leases_after_transfers += s.leases_after_transfers;
 }
 
 /// Whether one seed was asked for (`SPRIG_SIM_SEED`): a suite's totals
@@ -99,6 +100,29 @@ fn raft_gates_with_chunked_snapshots() {
         "no snapshot went in chunks: {t:?}"
     );
     assert!(t.snapshots_resumed > 0, "no transfer resumed: {t:?}");
+}
+
+/// Leader transfers asked while their target hears no one else (they run
+/// out after an election timeout), or over a jittery or echoing link to it
+/// (its `MsgTimeoutNow` overtaken or repeated late). The leader's lease
+/// comes back in the same term once the target accepted a later entry
+/// (SE1990), never overlaps the next leader's, and every leader holds its
+/// lease again after healing (`lease_returns`, checked in every suite with
+/// lease reads). Failed before SE1990: the lease stayed off for the rest
+/// of the term (`sim_ddl` seed 47,994,375, where the engine refused reads).
+#[test]
+fn raft_gates_with_transfers_to_cut_off_targets() {
+    let t = suite(
+        "raft_cut_transfers",
+        RaftSimConfig {
+            cut_transfers: true,
+            ..RaftSimConfig::default()
+        },
+    );
+    assert!(
+        t.leases_after_transfers > 0 || one_seed(),
+        "no lease came back after a transfer: {t:?}"
+    );
 }
 
 /// A frozen VM: a node held with its monotonic clock stopped, thawing

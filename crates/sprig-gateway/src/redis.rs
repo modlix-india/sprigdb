@@ -889,6 +889,13 @@ impl GatewayAuth {
         )
         .map_err(|e| Frame::err(&e.message))?;
         sql.exec.set_claims(claims.clone());
+        // The SQL database the Redis databases read in, on a tenant that
+        // has none yet (SE1970); off the login's path.
+        if let (Some(t), Some(svc)) = (principal.tenant, self.node.services())
+            && !self.reader.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            tokio::spawn(async move { crate::engine::redistable::ensure_home(&svc, t).await });
+        }
         // Row-level security per key on its Redis databases (SE1191).
         *self
             .guard

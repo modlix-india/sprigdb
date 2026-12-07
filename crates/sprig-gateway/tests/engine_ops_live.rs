@@ -1627,8 +1627,10 @@ async fn ops_bound_values_in_text_paths_are_never_sql() {
     // converting them from the client's character set: under any
     // `sql_mode` a hostile value is stored byte for byte and matches
     // nothing it shouldn't; a latin1 client's text arrives as its
-    // characters; gbk, sjis and big5 can't be chosen on an engine-only
-    // tenant (39960), so no value is ever read in them.
+    // characters; gbk, big5 and gb18030 can't be chosen on an engine-only
+    // tenant (39960), so no value is ever read in them. (sjis and cp932 can
+    // since SE1860: their statements are read whole into UTF-8 before any
+    // token is split, so a second byte of 0x5C is never a backslash.)
     use mysql_async::Value as V;
     let mut c = connect("SPRIG_LIVE_GW1_MYSQL").await;
     must(&mut c, "CREATE DATABASE IF NOT EXISTS ops_lit").await;
@@ -1739,8 +1741,8 @@ async fn ops_bound_values_in_text_paths_are_never_sql() {
             .unwrap()
             .unwrap();
         assert_eq!(v, "\u{e9}\u{20ac}", "{port} latin1");
-        // gbk, sjis and big5 can't be the client's character set here.
-        for cs in ["gbk", "sjis", "big5"] {
+        // gbk, big5 and gb18030 can't be the client's character set here.
+        for cs in ["gbk", "big5", "gb18030"] {
             let e = u
                 .query_drop(format!("SET NAMES {cs}"))
                 .await

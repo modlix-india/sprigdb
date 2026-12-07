@@ -1,22 +1,16 @@
 //! The catalog reconciler.
 //!
-//! Every `catalog.reconcile_interval_seconds` the home DC leader compares
-//! each tenant's catalog with its physical side and repairs what diverged,
-//! recording each action as a decision. Every tenant is the engine's
-//! ([`EngineOnlyExecutor`]: no MariaDB schema or object exists, so the
-//! schema and object findings find nothing); the executors over a
-//! tenant's MariaDB cluster and the table-group members read from a
-//! MariaDB catalog went in P3 slice 6:
+//! Every `catalog.reconcile_interval_seconds` the home DC leader resolves
+//! each tenant's stuck DDL jobs, purges old tombstones and counts clamped
+//! setting values, recording each action as a decision. Every tenant is the engine's
+//! ([`EngineOnlyExecutor`]); the comparisons of databases and objects with
+//! a MariaDB cluster's schemas (missing, orphan, dropped and outside
+//! schemas and objects) went with the MariaDB backend (SE1978):
 //!
 //! | Finding (`finding` label) | Action |
 //! |---|---|
 //! | DDL job older than `catalog.stuck_state_minutes` (`stuck_job`) | Finish if the physical state matches, else roll back; drops roll forward ([`DdlEngine::resolve`]) |
 //! | DDL job of a gateway process that has ended, at least a minute old (`stuck_job`) | The same, at once ([`CatalogReconciler::with_owners`]) |
-//! | Shard schema missing (`schema_missing`) | Nothing: an engine database has none on MariaDB (older databases' schemas are still compared) |
-//! | Object missing (`object_missing`), tables excepted (they live in the storage engine) | Alert |
-//! | Physical schema with no catalog entry (`orphan_schema`) | Quarantine; drop after `catalog.orphan_retention_days` if empty |
-//! | Schema of a dropped database still there (`dropped_schema_exists`) | Drop it: the catalog committed the drop |
-//! | Object created outside SprigDB (`outside_object`) | Adopt it ([`DdlEngine::adopt`]) |
 //! | Tombstones past `catalog.tombstone_retention_hours` (`tombstones_purged`) | Purge |
 //! | Setting values clamped or ignored (`clamped_values`) | Count in `sprig_settings_clamped_values` |
 //!
@@ -24,17 +18,14 @@
 //! - a job younger than the stuck age is left alone, unless its owner is a
 //!   gateway process whose `gateway-processes/<token>` key has gone and
 //!   the job is at least a minute old
-//!   ([`OWNER_MIN_AGE`](sprig_catalog::ddl::OWNER_MIN_AGE)); a
-//!   schema in which MariaDB is running DDL right now is left alone
-//!   whatever the job's age ([`DdlExecutor::busy`]);
+//!   ([`OWNER_MIN_AGE`](sprig_catalog::ddl::OWNER_MIN_AGE)); a job
+//!   the executor reports busy is left alone whatever its age
+//!   ([`DdlExecutor::busy`]);
 //! - while a tenant has a young gateway job, its jobs (only) are looked
 //!   at again every [`JOB_RECHECK`] between full passes, so a crashed
 //!   gateway's job goes about a minute after the crash, not at the next
 //!   full pass (`catalog.reconcile_interval_seconds`, 300) or after the
 //!   stuck age (15 minutes);
-//! - a database with any job in flight (its own or one of its objects') is
-//!   not compared: a rename that ran but hasn't been published would look
-//!   like an outside table.
 //!
 //! **Purging by age.** Tables have no `changed_at`, so the loop keeps
 //! marks: on every pass it notes the
@@ -44,10 +35,6 @@
 //! with one mark from the version row itself, so a tenant idle for longer
 //! than the retention is purged on the first pass, and a busy one a
 //! retention after the leader started: late, never early.
-//!
-//! Quarantine of orphan schemas is remembered by this leader only: a new
-//! leader starts the clock again (late, never early). Definition drift and
-//! backend grants are not checked yet.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -56,13 +43,13 @@ use std::time::{Duration, SystemTime};
 use sprig_catalog::cache::{Loaded, TenantCatalog};
 use sprig_catalog::ddl::{
     DdlBackend, DdlEngine, DdlExecutor, DdlIntent, DdlTx, IntentOp, LOWER_CASE_TABLE_NAMES,
-    ORPHAN_RETENTION_DAYS, OwnerCheck, RECONCILE_INTERVAL_SECONDS, Resolution, STUCK_STATE_MINUTES,
-    TOMBSTONE_RETENTION_HOURS, drop_schema, is_gateway_owner, object_key, shard_schemas,
+    OwnerCheck, RECONCILE_INTERVAL_SECONDS, Resolution, STUCK_STATE_MINUTES,
+    TOMBSTONE_RETENTION_HOURS, is_gateway_owner, shard_schemas,
 };
-use sprig_catalog::store::{DbState, ObjectKind, ObjectState, PurgeReport, Snapshot};
+use sprig_catalog::store::{DbState, ObjectKind, PurgeReport, Snapshot};
 use sprig_common::Result;
-use sprig_common::ids::{ClusterId, DbId, DcId, GroupId, ObjectId, TenantId};
-use sprig_common::names::{SchemaName, is_internal_object};
+use sprig_common::ids::{ClusterId, DbId, DcId, TenantId};
+use sprig_common::names::SchemaName;
 use sprig_common::time::Clock;
 use sprig_settings::{LiveSettings, MemSettings, Registry, SettingCtx, TenantScope, Value};
 
@@ -165,16 +152,6 @@ impl ExecutorSource for FixedExecutor {
 pub enum Finding {
     /// A DDL job past the stuck age.
     StuckJob,
-    /// A database's shard schema is missing.
-    SchemaMissing,
-    /// An object in the catalog is missing from its schema.
-    ObjectMissing,
-    /// A physical schema of the tenant with no catalog entry.
-    OrphanSchema,
-    /// A dropped database's schema still exists.
-    DroppedSchemaExists,
-    /// An object created outside SprigDB.
-    OutsideObject,
     /// Tombstones purged.
     TombstonesPurged,
     /// The tenant's count of clamped or ignored setting values changed.
@@ -190,11 +167,6 @@ impl Finding {
     pub const fn label(self) -> &'static str {
         match self {
             Finding::StuckJob => "stuck_job",
-            Finding::SchemaMissing => "schema_missing",
-            Finding::ObjectMissing => "object_missing",
-            Finding::OrphanSchema => "orphan_schema",
-            Finding::DroppedSchemaExists => "dropped_schema_exists",
-            Finding::OutsideObject => "outside_object",
             Finding::TombstonesPurged => "tombstones_purged",
             Finding::ClampedValues => "clamped_values",
             Finding::DeletedTenantDatabase => "deleted_tenant_database",
@@ -213,8 +185,7 @@ pub struct ReconcileDecision {
     /// What it was about: a job, a schema, a database or object name.
     pub subject: String,
     /// What was done: `finished`, `rolled_back`, `rolled_forward`,
-    /// `left`, `alert`, `quarantined`, `dropped`, `adopted`, `purged`,
-    /// `counted`.
+    /// `left`, `dropped`, `purged`, `counted`.
     pub action: &'static str,
     /// Details for people.
     pub detail: String,
@@ -234,7 +205,7 @@ pub struct LogDecisions;
 #[async_trait::async_trait]
 impl DecisionLog for LogDecisions {
     async fn record(&self, d: &ReconcileDecision) {
-        let level_warn = matches!(d.action, "alert" | "left" | "quarantined");
+        let level_warn = d.action == "left";
         if level_warn {
             tracing::warn!(event = "decision", tenant = %d.tenant, finding = d.finding.label(),
                 subject = %d.subject, action = d.action, detail = %d.detail, "catalog reconciler");
@@ -252,8 +223,6 @@ pub struct ReconcileConfig {
     pub interval: Duration,
     /// `catalog.stuck_state_minutes`.
     pub stuck: Duration,
-    /// `catalog.orphan_retention_days`.
-    pub orphan_retention: Duration,
     /// `catalog.tombstone_retention_hours`.
     pub tombstone_retention: Duration,
 }
@@ -263,7 +232,6 @@ impl Default for ReconcileConfig {
         Self {
             interval: Duration::from_secs(RECONCILE_INTERVAL_SECONDS.default),
             stuck: Duration::from_secs(STUCK_STATE_MINUTES.default * 60),
-            orphan_retention: Duration::from_secs(ORPHAN_RETENTION_DAYS.default * 86_400),
             tombstone_retention: Duration::from_secs(TOMBSTONE_RETENTION_HOURS.default * 3600),
         }
     }
@@ -277,10 +245,6 @@ impl ReconcileConfig {
         Self {
             interval: Duration::from_secs(live.get(&RECONCILE_INTERVAL_SECONDS, &ctx)),
             stuck: Duration::from_secs(live.get(&STUCK_STATE_MINUTES, &ctx).saturating_mul(60)),
-            orphan_retention: Duration::from_secs(
-                live.get(&ORPHAN_RETENTION_DAYS, &ctx)
-                    .saturating_mul(86_400),
-            ),
             tombstone_retention: Duration::from_secs(
                 live.get(&TOMBSTONE_RETENTION_HOURS, &ctx)
                     .saturating_mul(3600),
@@ -299,18 +263,6 @@ pub struct PassReport {
     /// Of those, jobs younger than the stuck age whose owner is a gateway
     /// process: looked at again after [`JOB_RECHECK`].
     pub gateway_jobs_waiting: usize,
-    /// Objects adopted.
-    pub adopted: usize,
-    /// Shard schemas missing.
-    pub schemas_missing: Vec<SchemaName>,
-    /// Objects missing, as `database.name`.
-    pub objects_missing: Vec<String>,
-    /// Orphan schemas seen.
-    pub orphans: Vec<SchemaName>,
-    /// Orphan schemas dropped.
-    pub orphans_dropped: Vec<SchemaName>,
-    /// Schemas of dropped databases dropped.
-    pub dropped_schemas: Vec<SchemaName>,
     /// What a purge removed, if one ran.
     pub purged: Option<(u64, PurgeReport)>,
     /// Clamped or ignored setting values, by scope label.
@@ -326,8 +278,6 @@ struct TenantMemory {
     /// (when the version row was written, the version): purge marks.
     marks: Vec<(SystemTime, u64)>,
     purged_to: u64,
-    /// Orphan schemas and when this leader first saw them.
-    orphans: HashMap<SchemaName, SystemTime>,
     last_pass: Option<std::time::Instant>,
     clamped: BTreeMap<&'static str, usize>,
     /// A young gateway job was waiting at the last look.
@@ -348,36 +298,8 @@ where
     fixed: Option<ReconcileConfig>,
     clock: Arc<dyn Clock>,
     memory: Mutex<HashMap<TenantId, TenantMemory>>,
-    /// The groups with shard maps: their shard schemas are
-    /// never orphans. `None`: no shard schema of a non-default group is.
-    group_maps: Option<Arc<dyn GroupMaps>>,
     /// Whose jobs are abandoned; `None`: only the stuck age.
     owners: Option<Arc<dyn OwnerCheck>>,
-}
-
-/// The table groups of a tenant that have shard maps. A split's new shards, a merge's target and a retired source all
-/// belong to such a group: their schemas are the mover's and the sharding
-/// loop's to create and drop, never the reconciler's.
-#[async_trait::async_trait]
-pub trait GroupMaps: Send + Sync {
-    /// Group ids with a shard map (group 0, the catalog's, excluded).
-    ///
-    /// # Errors
-    /// The store's.
-    async fn groups(&self, tenant: TenantId) -> Result<BTreeSet<GroupId>>;
-
-    /// The tables that are members of a table group other than their
-    /// database's default one (and their triggers): they live in the
-    /// group's shard schemas, perhaps on other clusters, never in the
-    /// database's default shard, so a pass doesn't report them missing
-    /// there. `None` when unknown (then nothing is left out).
-    ///
-    /// # Errors
-    /// The catalog's.
-    async fn grouped(&self, tenant: TenantId) -> Result<Option<BTreeSet<ObjectId>>> {
-        let _ = tenant;
-        Ok(None)
-    }
 }
 
 impl<B: DdlBackend> std::fmt::Debug for CatalogReconciler<B>
@@ -434,7 +356,6 @@ where
             fixed: None,
             clock,
             memory: Mutex::new(HashMap::new()),
-            group_maps: None,
             owners: None,
         }
     }
@@ -449,15 +370,6 @@ where
     #[must_use]
     pub fn with_owners(mut self, owners: Arc<dyn OwnerCheck>) -> Self {
         self.owners = Some(owners);
-        self
-    }
-
-    /// Recognises the shard schemas of groups with shard maps in
-    /// `maps`; without it, no shard schema of a group other
-    /// than a database's default group is ever an orphan.
-    #[must_use]
-    pub fn with_group_maps(mut self, maps: Arc<dyn GroupMaps>) -> Self {
-        self.group_maps = Some(maps);
         self
     }
 
@@ -635,234 +547,7 @@ where
             return Ok(report);
         }
 
-        // 2. Databases against their schemas. Members of table groups
-        // live in their groups' shard schemas, not the default one.
-        let grouped: BTreeSet<ObjectId> = match &self.group_maps {
-            Some(m) => match m.grouped(tenant).await {
-                Ok(g) => g.unwrap_or_default(),
-                Err(e) => {
-                    report.errors.push(format!("group members: {e}"));
-                    BTreeSet::new()
-                }
-            },
-            None => BTreeSet::new(),
-        };
-        let held: BTreeSet<DbId> = held_databases(&snap);
-        for db in snap
-            .databases
-            .iter()
-            .filter(|d| d.state == DbState::Active && !held.contains(&d.db_id))
-        {
-            for s in shard_schemas(tenant, db) {
-                if exec.busy(&s).await.unwrap_or(true) {
-                    continue;
-                }
-                let found = match exec.schema(&s).await {
-                    Ok(Some(_)) => match exec.objects(&s).await {
-                        Ok(f) => f,
-                        Err(e) => {
-                            report.errors.push(format!("{s}: {e}"));
-                            continue;
-                        }
-                    },
-                    // Every database is the engine's: a new one has no
-                    // MariaDB schema at all.
-                    Ok(None) => {
-                        report.schemas_missing.push(s);
-                        continue;
-                    }
-                    Err(e) => {
-                        report.errors.push(format!("{s}: {e}"));
-                        continue;
-                    }
-                };
-                let rows: Vec<_> = snap
-                    .objects
-                    .iter()
-                    .filter(|o| o.db_id == db.db_id && o.state != ObjectState::Dropped)
-                    .collect();
-                let known: BTreeSet<(_, String)> = rows
-                    .iter()
-                    .map(|o| (o.namespace, o.name_key.clone()))
-                    .collect();
-                let physical: BTreeSet<(_, String)> = found
-                    .iter()
-                    .map(|p| (p.kind.namespace(), object_key(p.kind, &p.name, lctn)))
-                    .collect();
-                let outside: Vec<_> = found
-                    .iter()
-                    .filter(|p| !is_internal_object(&p.name))
-                    .filter(|p| {
-                        !known.contains(&(p.kind.namespace(), object_key(p.kind, &p.name, lctn)))
-                    })
-                    .cloned()
-                    .collect();
-                for o in rows.iter().filter(|o| {
-                    o.state == ObjectState::Active
-                        && sql_object(o.kind)
-                        // Tables live in the storage engine of the gateway
-                        // nodes, not in the schema: nothing to compare.
-                        && o.kind != ObjectKind::Table
-                        && !grouped.contains(&o.object_id)
-                        && !o.parent_id.is_some_and(|p| grouped.contains(&p))
-                }) {
-                    if !physical.contains(&(o.namespace, o.name_key.clone())) {
-                        let name = format!("{}.{}", db.name, o.name);
-                        self.decide(
-                            tenant,
-                            Finding::ObjectMissing,
-                            name.clone(),
-                            "alert",
-                            format!("{} {name} is in the catalog but not in {s}", o.kind),
-                        )
-                        .await;
-                        report.objects_missing.push(name);
-                    }
-                }
-                if !outside.is_empty() {
-                    match self.engine.adopt(tenant, db, &outside, &*exec, lctn).await {
-                        Ok(Some((v, n))) => {
-                            let names: Vec<String> =
-                                outside.iter().map(|p| p.name.clone()).collect();
-                            self.decide(
-                                tenant,
-                                Finding::OutsideObject,
-                                db.name.clone(),
-                                "adopted",
-                                format!("{n} object(s) at version {v}: {}", names.join(", ")),
-                            )
-                            .await;
-                            report.adopted += n;
-                        }
-                        Ok(None) => {}
-                        Err(e) => report.errors.push(format!("adopting in {s}: {e}")),
-                    }
-                }
-            }
-        }
-
-        // 3. Schemas of dropped databases.
-        for db in snap
-            .databases
-            .iter()
-            .filter(|d| d.state == DbState::Dropped)
-        {
-            for s in shard_schemas(tenant, db) {
-                match exec.schema(&s).await {
-                    Ok(Some(_)) => match exec.execute(&drop_schema(s)).await {
-                        Ok(()) => {
-                            self.decide(
-                                tenant,
-                                Finding::DroppedSchemaExists,
-                                s.to_string(),
-                                "dropped",
-                                format!(
-                                    "database {} was dropped at version {}",
-                                    db.name, db.changed_version
-                                ),
-                            )
-                            .await;
-                            report.dropped_schemas.push(s);
-                        }
-                        Err(e) => report.errors.push(format!("dropping {s}: {e}")),
-                    },
-                    Ok(None) => {}
-                    Err(e) => report.errors.push(format!("{s}: {e}")),
-                }
-            }
-        }
-
-        // 4. Orphan schemas.
-        let expected: BTreeSet<SchemaName> = snap
-            .databases
-            .iter()
-            .flat_map(|d| shard_schemas(tenant, d))
-            .collect();
-        // Shard schemas of table groups (splits, merges, the advisor's
-        // regroup) are known when their group has a shard map; when the
-        // maps can't be read, every one of them is known.
-        let default_groups: BTreeSet<GroupId> = expected
-            .iter()
-            .filter_map(|s| match s {
-                SchemaName::Shard { group, .. } => Some(*group),
-                _ => None,
-            })
-            .collect();
-        let mapped: Option<BTreeSet<GroupId>> = match &self.group_maps {
-            Some(m) => m.groups(tenant).await.ok(),
-            None => None,
-        };
-        let known_group = |s: &SchemaName| match s {
-            SchemaName::Shard { group, .. } if !default_groups.contains(group) => {
-                mapped.as_ref().is_none_or(|m| m.contains(group))
-            }
-            _ => false,
-        };
-        match exec.tenant_schemas(tenant).await {
-            Ok(present) => {
-                let orphans: Vec<SchemaName> = present
-                    .into_iter()
-                    .filter(|s| !expected.contains(s) && !known_group(s))
-                    .collect();
-                let mut fresh = Vec::new();
-                let mut due = Vec::new();
-                {
-                    let mut mem = self.memory();
-                    let m = mem.entry(tenant).or_default();
-                    m.orphans.retain(|s, _| orphans.contains(s));
-                    for s in &orphans {
-                        match m.orphans.get(s) {
-                            None => {
-                                m.orphans.insert(*s, now);
-                                fresh.push(*s);
-                            }
-                            Some(seen)
-                                if now.duration_since(*seen).unwrap_or_default()
-                                    >= cfg.orphan_retention =>
-                            {
-                                due.push(*s);
-                            }
-                            Some(_) => {}
-                        }
-                    }
-                }
-                for s in fresh {
-                    self.decide(
-                        tenant,
-                        Finding::OrphanSchema,
-                        s.to_string(),
-                        "quarantined",
-                        "a physical schema with no catalog entry".to_owned(),
-                    )
-                    .await;
-                }
-                for s in due {
-                    match exec.objects(&s).await {
-                        Ok(objs) if objs.is_empty() => match exec.execute(&drop_schema(s)).await {
-                            Ok(()) => {
-                                self.memory().entry(tenant).or_default().orphans.remove(&s);
-                                self.decide(
-                                    tenant,
-                                    Finding::OrphanSchema,
-                                    s.to_string(),
-                                    "dropped",
-                                    "empty after the quarantine".to_owned(),
-                                )
-                                .await;
-                                report.orphans_dropped.push(s);
-                            }
-                            Err(e) => report.errors.push(format!("dropping {s}: {e}")),
-                        },
-                        Ok(_) => {}
-                        Err(e) => report.errors.push(format!("{s}: {e}")),
-                    }
-                }
-                report.orphans = orphans;
-            }
-            Err(e) => report.errors.push(format!("listing schemas: {e}")),
-        }
-
-        // 5. Purge tombstones past the retention.
+        // 2. Purge tombstones past the retention.
         match backend.version_mark(tenant).await {
             Ok((v, at)) => {
                 let up_to = {
@@ -908,7 +593,7 @@ where
             Err(e) => report.errors.push(format!("version mark: {e}")),
         }
 
-        // 6. Clamped and ignored setting values.
+        // 3. Clamped and ignored setting values.
         match self.clamped(tenant, snap) {
             Ok(counts) => {
                 let changed = {
@@ -1070,20 +755,6 @@ where
     }
 }
 
-/// The SQL kinds the physical comparison covers.
-fn sql_object(kind: ObjectKind) -> bool {
-    matches!(
-        kind,
-        ObjectKind::Table
-            | ObjectKind::View
-            | ObjectKind::Sequence
-            | ObjectKind::Procedure
-            | ObjectKind::Function
-            | ObjectKind::Trigger
-            | ObjectKind::Event
-    )
-}
-
 /// Databases with a job in flight: their own, or one of their objects'.
 /// The databases a DDL job of `snap` works in.
 fn intent_databases(snap: &Snapshot) -> BTreeSet<DbId> {
@@ -1094,21 +765,6 @@ fn intent_databases(snap: &Snapshot) -> BTreeSet<DbId> {
         }
         if let IntentOp::Rename { moves } = &i.op {
             held.extend(moves.iter().map(|m| m.db));
-        }
-    }
-    held
-}
-
-fn held_databases(snap: &Snapshot) -> BTreeSet<DbId> {
-    let mut held = intent_databases(snap);
-    for o in &snap.objects {
-        if o.pending_job_id.is_some() || o.state == ObjectState::Creating {
-            held.insert(o.db_id);
-        }
-    }
-    for d in &snap.databases {
-        if d.state == DbState::Creating {
-            held.insert(d.db_id);
         }
     }
     held

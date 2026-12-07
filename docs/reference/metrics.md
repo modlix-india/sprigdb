@@ -9,7 +9,7 @@ source: the metric macros in the source tree, and docs/metrics-help.toml
 
 Every metric SprigDB records, as exported on each process's telemetry port (`/metrics`, Prometheus text) and through OTLP. Counters end in `_total`; durations are histograms in seconds.
 
-448 metrics in 55 groups.
+450 metrics in 55 groups.
 
 ## `sprig_advisor_*`
 
@@ -165,7 +165,7 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_catalog_changes_total` | counter | `kind` | sprig-catalog | Catalog changes committed (DDL, settings, accounts); `kind` is the kind of change. Unit: count. |
 | `sprig_catalog_load_seconds` | histogram | - | sprig-catalog | Time to load a tenant's catalog into the cache. Unit: seconds. |
 | `sprig_catalog_loads_total` | counter | `kind`, `outcome`, `source` | sprig-catalog | Tenant catalog loads into the cache; `kind` is `full` or `incremental`, `source` the node read from, `outcome` the result. Unit: count. |
-| `sprig_catalog_reconcile_findings_total` | counter | `finding` | sprig-controller | Problems the catalog reconciler found, such as stuck states or orphan schemas; `finding` names the kind. Unit: count. |
+| `sprig_catalog_reconcile_findings_total` | counter | `finding` | sprig-controller | What the catalog reconciler found and acted on: `finding` is `stuck_job`, `tombstones_purged`, `clamped_values` or `deleted_tenant_database`. Unit: count. |
 | `sprig_catalog_version_lag_seconds` | gauge | - | sprig-catalog | How long the most-behind cached tenant catalog has known of a newer version than it holds. Unit: seconds. |
 
 ## `sprig_controller_*`
@@ -193,7 +193,9 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | Metric | Type | Labels | Recorded by | Description |
 |---|---|---|---|---|
 | `sprig_ddl_abandoned_jobs_resolved_total` | counter | `action`, `by`, `owner` | sprig-catalog | Schema-change jobs finished or undone after the process running them stopped; `by` is who resolved it, `owner` is `this_engine` or `gone`, `action` what was done. Unit: count. |
-| `sprig_ddl_jobs_total` | counter | `kind`, `outcome` | sprig-catalog | Schema-change jobs across shards; `kind` is the job kind, `outcome` how it ended (such as `ok` or `rolled_back`). Unit: count. |
+| `sprig_ddl_backfill_rows_total` | counter | `shard` | sprig-gateway | Rows an online index build's backfill read on this node, per source shard it leads; `shard` is the shard number (0: a table that isn't split). Unit: rows. |
+| `sprig_ddl_job_duration_seconds` | histogram | `kind` | sprig-gateway | Time from an online schema change's start to its end, counted where it ended (a job taken over by another node counts from its first start); `kind` is `add_index`, `add_unique`, `drop_index`, `drop_column` or `rewrite`. Unit: seconds. |
+| `sprig_ddl_jobs_total` | counter | `kind`, `outcome` | sprig-catalog, sprig-gateway | Schema-change jobs; `kind` is the job kind (`schema` for a change across MariaDB-era shards; `add_index`, `add_unique`, `drop_index`, `drop_column` or `rewrite` for an online change of an engine table), `outcome` how it ended (`ok` or `rolled_back`). Unit: count. |
 | `sprig_ddl_shard_skew_total` | counter | - | sprig-catalog | Shards whose definition of a table differed from the first shard's after a schema change. Unit: count. |
 | `sprig_ddl_shard_steps_total` | counter | `method`, `outcome` | sprig-catalog | Per-shard steps of schema changes; `method` is the algorithm used (such as instant or inplace), `outcome` `ok` or `error`. Unit: count. |
 

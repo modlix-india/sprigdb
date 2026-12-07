@@ -3,10 +3,36 @@
 //! (`sprigctl shard move` and the mover's `sprigctl job` commands went
 //! with the MariaDB mover in P3 slice 13.)
 
-use clap::{Arg, ArgMatches, Command};
+use clap::{Arg, ArgAction, ArgMatches, Command};
 
 use crate::Failed;
 use crate::client::AdminClient;
+
+/// `--by`: one comma-separated column list for every table, or
+/// `<object>=<columns>` per table.
+fn by_arg(by: &[&String]) -> Result<serde_json::Value, Failed> {
+    let cols =
+        |c: &str| -> Vec<serde_json::Value> { c.split(',').map(|n| n.trim().into()).collect() };
+    if by.iter().any(|b| b.contains('=')) {
+        let mut per = serde_json::Map::new();
+        for b in by {
+            let (o, c) = b
+                .split_once('=')
+                .ok_or_else(|| Failed("--by: give `<object>=<columns>` for every table".into()))?;
+            o.trim()
+                .parse::<u64>()
+                .map_err(|_| Failed(format!("--by {b}: {o} is not an object id")))?;
+            per.insert(o.trim().to_owned(), cols(c).into());
+        }
+        Ok(per.into())
+    } else if let [one] = by {
+        Ok(cols(one).into())
+    } else {
+        Err(Failed(
+            "--by: one column list, or `<object>=<columns>` per table".into(),
+        ))
+    }
+}
 
 /// `sprigctl shard`.
 pub(crate) fn shard_group() -> Command {
@@ -20,7 +46,9 @@ pub(crate) fn shard_group() -> Command {
                 .arg(Arg::new("tenant").required(true).help("The tenant's id"))
                 .arg(Arg::new("object").long("object").help("The table's object id, or `largest` (the largest SQL table not split yet). Only SQL tables split: MongoDB collections, graphs and streams stay in the tenant's unit until N2 M15 (39471)"))
                 .arg(Arg::new("shard").long("shard").help("A shard of a sharded table, to split again"))
-                .arg(Arg::new("ways").long("ways").help("New shards, 2 to 4 (default 2)")),
+                .arg(Arg::new("ways").long("ways").help("New shards, 2 to 4 (default 2)"))
+                .arg(Arg::new("by").long("by").action(ArgAction::Append).help("Distribution key: leading primary-key columns, comma-separated (`w_id`), for every table split; or `<object>=<columns>` once per table of a group. Rows with equal values land in one shard (SE1617)"))
+                .arg(Arg::new("with").long("with").help("More tables (object ids, comma-separated) to split together with --object as a table group; needs --by")),
         )
         .subcommand(
             Command::new("merge")
@@ -65,6 +93,19 @@ pub(crate) async fn run(c: &AdminClient, sub: &ArgMatches) -> Result<(), Failed>
                                     })?
                                     .into();
                             }
+                        }
+                        if let Some(w) = m.get_one::<String>("with") {
+                            let ids = w
+                                .split(',')
+                                .map(|o| o.trim().parse::<u64>())
+                                .collect::<Result<Vec<_>, _>>()
+                                .map_err(|_| Failed("--with is a list of object ids".into()))?;
+                            b["with"] = ids.into();
+                        }
+                        let by: Vec<&String> =
+                            m.get_many::<String>("by").into_iter().flatten().collect();
+                        if !by.is_empty() {
+                            b["by"] = by_arg(&by)?;
                         }
                     }
                     b

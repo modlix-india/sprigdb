@@ -85,6 +85,9 @@ pub(crate) struct Hook {
     /// The routines this statement produced: (schema, function, name, its
     /// catalog text; `None` for one it removed).
     routines: Mutex<Vec<ProducedRoutine>>,
+    /// The tables this statement created, split into shards once it is
+    /// published (N2P-12's presplit): (database, table, its `SHARDS`).
+    created: Mutex<Vec<(DbId, String, Option<u64>)>>,
 }
 
 impl std::fmt::Debug for Hook {
@@ -119,6 +122,7 @@ impl Hook {
             svc: None,
             routine: None,
             routines: Mutex::new(Vec::new()),
+            created: Mutex::new(Vec::new()),
         }
     }
 
@@ -767,6 +771,26 @@ impl Hook {
         {
             super::fulltext::after_ddl(self.tenant.0, ec).await;
             super::vector::after_ddl(self.tenant.0, ec).await;
+            // N2P-12: each table the statement created is split into shards
+            // before it answers (its `SHARDS`, else the tenant's
+            // `placement.presplit`). A split that can't start leaves the
+            // table whole: the statement still succeeded.
+            let created =
+                std::mem::take(&mut *self.created.lock().unwrap_or_else(PoisonError::into_inner));
+            for (db, name, shards) in created {
+                let found = if self.lctn {
+                    ec.by_lower.get(&(db, name.to_lowercase()))
+                } else {
+                    ec.by_name.get(&(db, name.clone()))
+                };
+                let Some(object) = found.and_then(|o| u32::try_from(o.0).ok()) else {
+                    continue;
+                };
+                let ways = crate::ops::splits::presplit_ways(self.tenant.0, shards).await;
+                if let Err(e) = crate::ops::splits::presplit(self.tenant.0, object, ways).await {
+                    tracing::warn!(tenant = %self.tenant, table = %name, ways, error = %e, "presplit: the new table wasn't split; it is served whole");
+                }
+            }
         }
         report
     }
@@ -854,6 +878,11 @@ impl EngineDdl<'_> {
         {
             self.note_dropped([o]);
         }
+        self.hook
+            .created
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((db, name.to_owned(), def.shards));
         self.hook.produce(stmt.schema, name, Some(text));
         Ok(())
     }

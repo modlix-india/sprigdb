@@ -162,8 +162,9 @@ async fn an_online_build_adds_an_index_while_writes_go_on() {
     };
     let backfill = e.backfill_index(TENANT.0, &d1, NAME, 128, Duration::from_millis(1), &current);
     let (done, ()) = tokio::join!(backfill, writer);
-    let (n, batches) = done.unwrap();
-    assert!(n >= 2990 && batches >= 23, "{n} rows in {batches} batches");
+    // One call to the table's one shard (step 4: calls, not batches).
+    let (n, calls) = done.unwrap();
+    assert!(n >= 2990 && calls >= 1, "{n} rows in {calls} calls");
     // Every row has exactly its entry: what a fresh build would write.
     let got = entries(&e, &d1).await;
     let want = expected(&e, &d1).await;
@@ -837,6 +838,7 @@ async fn a_change_waits_for_a_split_of_its_table() {
                 shard: 3,
             },
         ],
+        dist: Vec::new(),
     };
     e.eng
         .propose_split(
@@ -982,7 +984,7 @@ async fn a_backfill_reads_one_snapshot_and_writes_under_newer_versions() {
     .unwrap();
     let version = d1.version;
     let current = move || Some(version);
-    let (rows, batches) = e
+    let (rows, calls) = e
         .backfill_at(
             TENANT.0,
             &d1,
@@ -995,14 +997,17 @@ async fn a_backfill_reads_one_snapshot_and_writes_under_newer_versions() {
         )
         .await
         .unwrap();
-    // Every row of the snapshot was read (the new row wasn't there yet).
+    // Every row of the snapshot was read (the new row wasn't there yet),
+    // in one call to the table's one shard.
     assert_eq!(rows, 400);
-    assert_eq!(batches, 7);
+    assert_eq!(calls, 1);
     // The entries are a fresh build's of the rows as they are now.
     assert_eq!(entries(&e, &d1).await, expected(&e, &d1).await);
-    // Reading at a timestamp older than the versions kept is refused.
+    // A floor older than the versions kept: the shard reads at a newer
+    // snapshot (any after write_only will do, SE1666), with the same
+    // entries.
     e.eng.set_gc_watermark(sprig_engine::keys::Ts(at + 1));
-    let r = e
+    let (rows, _) = e
         .backfill_at(
             TENANT.0,
             &d1,
@@ -1013,6 +1018,132 @@ async fn a_backfill_reads_one_snapshot_and_writes_under_newer_versions() {
             false,
             Some(at),
         )
-        .await;
-    assert_eq!(r.err().map(|e| e.protocol().mysql_errno), Some(39110));
+        .await
+        .unwrap();
+    assert_eq!(rows, 400);
+    assert_eq!(entries(&e, &d1).await, expected(&e, &d1).await);
+    // A shard's snapshot is pinned until it is done; one older than the
+    // versions kept can't be pinned again (the owner starts it over).
+    let bp = crate::backfill_peer::pin;
+    let now = e.eng.txn_shared().visible_ts().0;
+    assert_eq!(bp(&e.eng, TENANT.0, 5, 2, at, 0).unwrap(), Some(now));
+    assert_eq!(bp(&e.eng, TENANT.0, 5, 2, at, now).unwrap(), Some(now));
+    assert_eq!(crate::backfill_peer::pinned(TENANT.0, 5), 1);
+    assert_eq!(bp(&e.eng, TENANT.0, 5, 3, 0, at).unwrap(), None);
+    crate::backfill_peer::unpin(TENANT.0, 5, 2);
+    assert_eq!(crate::backfill_peer::pinned(TENANT.0, 5), 0);
+}
+
+/// Splits `object` of the test tenant into shards 2 to 5 and cuts it over.
+fn split_four(e: &Engine, object: u32) {
+    use sprig_engine::shards::{SplitCmd, SplitSpec, Target};
+    let unit = sprig_engine::Engine::unit_of_tenant(TENANT.0);
+    let step = |cmd: &SplitCmd| {
+        e.eng
+            .propose_split(unit, cmd, sprig_engine::Durability::Local)
+            .unwrap()
+            .wait_applied()
+            .unwrap();
+    };
+    step(&SplitCmd::Build(SplitSpec {
+        job: 9,
+        tenant: TENANT.0,
+        sources: vec![0],
+        objects: vec![object],
+        dist: Vec::new(),
+        targets: (0..4u64)
+            .map(|i| Target {
+                lo: i << 62,
+                shard: 2 + u32::try_from(i).unwrap(),
+            })
+            .collect(),
+    }));
+    let mut after = Vec::new();
+    while let Some((from, to)) = e.eng.next_split_chunk(unit, &after, 1 << 12).unwrap() {
+        step(&SplitCmd::Chunk {
+            job: 9,
+            from,
+            to: to.clone(),
+        });
+        after = to;
+    }
+    e.eng
+        .propose_cutover(unit, 9, vec![1], 0, sprig_engine::Durability::Local)
+        .unwrap()
+        .wait_applied()
+        .unwrap();
+}
+
+/// SE1666: a split table's index is built shard by shard: each source
+/// shard read at a snapshot of its own, its entries placed where their own
+/// keys route, the job's record following each shard. A new owner carries
+/// on where the shards stood; a shard whose snapshot is gone starts over.
+#[tokio::test]
+async fn a_split_tables_backfill_runs_shard_by_shard_and_resumes() {
+    use crate::engine::ddljob::JobState;
+    let (e, mut f, _d) = sysbench(300).await;
+    let object = crate::engine::object_of(&def_of(&f)).unwrap();
+    split_four(&e, object);
+    assert_eq!(
+        e.eng.object_map(TENANT.0, object).map(|m| m.shards()),
+        Some(vec![2, 3, 4, 5])
+    );
+    change(
+        &e,
+        &mut f,
+        &with_key(true),
+        &format!("ALTER TABLE sbtest1 ADD INDEX {NAME} (k) IGNORED"),
+        true,
+    )
+    .await;
+    e.mark_online(TENANT.0, object, &[NAME], false)
+        .await
+        .unwrap();
+    let d1 = def_of(&f);
+    let version = d1.version;
+    let current = move || Some(version);
+    let (rows, calls) = e
+        .backfill(TENANT.0, &d1, NAME, 16, Duration::ZERO, &current, false)
+        .await
+        .unwrap();
+    assert_eq!(rows, 300);
+    assert_eq!(calls, 4, "one call per shard");
+    let (got, want) = (entries(&e, &d1).await, expected(&e, &d1).await);
+    assert_eq!(got.len(), 300);
+    assert_eq!(got, want);
+    let job = e.ddl_job(TENANT.0, object).unwrap().unwrap();
+    assert_eq!(job.state, JobState::Backfill);
+    assert_eq!(job.backfilling.as_deref(), Some(NAME));
+    assert_eq!(
+        job.shards.keys().copied().collect::<Vec<_>>(),
+        vec![2, 3, 4, 5]
+    );
+    assert!(job.shards.values().all(|p| p.done && p.at > 0));
+    assert_eq!(job.shards.values().map(|p| p.rows).sum::<u64>(), 300);
+    assert_eq!(crate::backfill_peer::pinned(TENANT.0, job.job), 0);
+    // A new owner: done shards are skipped.
+    let (rows, calls) = e
+        .backfill(TENANT.0, &d1, NAME, 16, Duration::ZERO, &current, false)
+        .await
+        .unwrap();
+    assert_eq!((rows, calls), (300, 0));
+    // Shard 3 was mid-way at a snapshot no longer kept: it starts over.
+    let n3 = job.shards[&3].rows;
+    e.update_ddl_job(TENANT.0, object, |j| {
+        let p = j.shards.get_mut(&3).unwrap();
+        p.done = false;
+        p.at = 1;
+        p.rows = 1;
+        p.resume = b"not a row".to_vec();
+    })
+    .await
+    .unwrap();
+    e.eng.set_gc_watermark(e.eng.txn_shared().visible_ts());
+    let (rows, calls) = e
+        .backfill(TENANT.0, &d1, NAME, 16, Duration::ZERO, &current, false)
+        .await
+        .unwrap();
+    assert_eq!(calls, 2, "the refused call, then the shard again");
+    assert_eq!(rows, 300, "shard 3's {n3} rows read again, not added to");
+    assert_eq!(entries(&e, &d1).await, expected(&e, &d1).await);
 }

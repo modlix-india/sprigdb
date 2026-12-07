@@ -594,3 +594,34 @@ fn a_drop_moves_a_write_only_key_to_delete_only() {
     let k3 = &d3.keys[d3.key("k").unwrap()];
     assert!(k3.ignored && !super::delete_only(k3));
 }
+
+/// `SHARDS=n` (N2P-12): read at `CREATE TABLE`, never part of the stored
+/// definition, 1 to 4, and refused by `ALTER TABLE`.
+#[test]
+fn shards_is_a_creation_option() {
+    let Ok(Created::Def(d)) = create(
+        "create table s1 (id bigint primary key, v int) engine=InnoDB shards=4",
+        &cx(),
+    ) else {
+        panic!()
+    };
+    assert_eq!(d.shards, Some(4));
+    let s = render(&d);
+    assert!(!s.to_ascii_uppercase().contains("SHARDS"), "{s}");
+    let Ok(Created::Def(plain)) = create("create table s2 (id bigint primary key)", &cx()) else {
+        panic!()
+    };
+    assert_eq!(plain.shards, None);
+    for (sql, says) in [
+        ("create table s3 (id int primary key) shards=0", "1210"),
+        ("create table s3 (id int primary key) shards 5", "1210"),
+    ] {
+        assert!(
+            shown(sql).starts_with(&format!("ERROR {says}:")),
+            "{sql}: {}",
+            shown(sql)
+        );
+    }
+    let e = alter(&d, "alter table s1 shards=2", &cx()).unwrap_err();
+    assert!(e.message.contains("SHARDS in ALTER TABLE"), "{}", e.message);
+}

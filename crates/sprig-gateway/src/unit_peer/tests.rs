@@ -288,7 +288,8 @@ async fn malformed_requests_are_refused() {
         .ingest(tonic::Request::new(UnitIngestRequest::default()))
         .await
         .unwrap_err();
-    assert_eq!(err.code(), tonic::Code::Unimplemented);
+    // No tenant: refused at the tenant wall (n2-m16 step 4 serves Ingest).
+    assert_eq!(err.code(), tonic::Code::PermissionDenied);
 }
 
 #[test]

@@ -11,10 +11,13 @@
 //!   the table's users once, briefly); every write from then on keeps it,
 //!   a unique one refusing duplicates among the rows written since, and no
 //!   plan reads it. The table gets an online build mark naming them.
-//! backfill   Engine::backfill: a batch of rows per transaction, rows read
-//!            with shared locks (a write to one of them waits for its
-//!            batch), the table never held; a unique index's entry another
-//!            row already holds is a duplicate (1062)
+//! backfill   Engine::backfill (SE1663, SE1666): each source shard read
+//!            on its leader at a snapshot taken after write_only, no row
+//!            locks, the table never held; each entry written as a version
+//!            at that snapshot through its unit's leader, paced by
+//!            ddl.backfill_mb_per_second per shard and ddl.backfill_parallel
+//!            shards per node; a unique index then checked from a newer
+//!            snapshot (two rows with the same values: 1062)
 //! public     ALTER INDEX k NOT IGNORED, a metadata-only change; plans may
 //!            read it; the mark goes
 //! the client gets the statement's own OK then (affected rows, info)
@@ -42,6 +45,12 @@
 //! record (`drop_index` / `drop_column`) names them meanwhile: drops roll
 //! forward, so a drop a stopped gateway left is finished by whoever takes
 //! the job over. A statement that fails puts the indexes back as they were.
+//!
+//! Every job's end is counted (`sprig_ddl_jobs_total {kind, outcome}`, with
+//! `sprig_ddl_job_duration_seconds`; N2 M16 step 6), each shard leader
+//! counts the rows its backfill reads (`sprig_ddl_backfill_rows_total
+//! {shard}`), and `information_schema.SPRIG_DDL_JOBS` shows the jobs in
+//! flight with each shard's progress (`engine::ddljob::view_select`).
 
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
@@ -309,14 +318,14 @@ impl PassSession {
                 if let Err(e) = undrop(&st).await {
                     tracing::warn!(tenant = %st.tenant, db = %st.db, table = %st.table, error = %e, "a failed drop's indexes weren't put back");
                 }
-                if let Err(e) = eng.unmark_online(st.tenant.0, st.object).await {
+                if let Err(e) = eng.end_ddl_job(st.tenant.0, st.object, "rolled_back").await {
                     tracing::warn!(tenant = %st.tenant, error = %e, "a drop's job record wasn't removed");
                 }
                 return Ok(step);
             }
             (Ok(step), Some(ok)) => (step, ok),
         };
-        if let Err(e) = eng.unmark_online(st.tenant.0, st.object).await {
+        if let Err(e) = eng.end_ddl_job(st.tenant.0, st.object, "ok").await {
             tracing::warn!(tenant = %st.tenant, error = %e, "a drop's job record wasn't removed");
         }
         if status.contains(StatusFlags::MORE_RESULTS_EXISTS) {
@@ -398,7 +407,7 @@ async fn drop_states(
         if let Err(e2) = undrop(&staged).await {
             tracing::warn!(%tenant, db, table, error = %e2, "a drop's indexes weren't put back");
         }
-        if let Err(e2) = eng.unmark_online(tenant.0, object).await {
+        if let Err(e2) = eng.end_ddl_job(tenant.0, object, "rolled_back").await {
             tracing::warn!(%tenant, error = %e2, "a drop's job record wasn't removed");
         }
         return Err(e);
@@ -533,7 +542,7 @@ async fn roll_drop_forward(
     }
     match crate::engine::engine() {
         Ok(eng) => {
-            if let Err(e) = eng.unmark_online(tenant.0, object).await {
+            if let Err(e) = eng.end_ddl_job(tenant.0, object, "ok").await {
                 tracing::warn!(%tenant, object, error = %e, "a drop's job record wasn't removed");
             }
         }
@@ -738,8 +747,9 @@ async fn finish(
             tracing::warn!(%tenant, db, table, error = %e2, "an unfinished online index wasn't dropped");
         }
     }
+    let outcome = if r.is_ok() { "ok" } else { "rolled_back" };
     if let Some(o) = object
-        && let Err(e) = eng.unmark_online(tenant.0, o).await
+        && let Err(e) = eng.end_ddl_job(tenant.0, o, outcome).await
     {
         tracing::warn!(%tenant, db, table, error = %e, "an online build mark wasn't removed");
     }
@@ -811,7 +821,7 @@ async fn resume_named(
         .map(String::as_str)
         .collect();
     if rest.is_empty() {
-        eng.unmark_online(tenant.0, object).await
+        eng.end_ddl_job(tenant.0, object, "ok").await
     } else if let Some(mut job) = eng.ddl_job(tenant.0, object)? {
         job.indexes = rest.iter().map(|s| (*s).to_owned()).collect();
         eng.put_ddl_job(tenant.0, &job).await
@@ -924,7 +934,7 @@ pub(in crate::exec) fn resume_once(svc: &Arc<TenantServices>, cat: &TenantCatalo
                     }
                 }
                 _ => {
-                    if let Err(e) = eng.unmark_online(tenant.0, object).await {
+                    if let Err(e) = eng.end_ddl_job(tenant.0, object, "ok").await {
                         tracing::warn!(%tenant, object, error = %e, "an online build mark wasn't removed");
                     }
                 }

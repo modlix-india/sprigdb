@@ -44,7 +44,7 @@ CREATE STREAM [IF NOT EXISTS] [db.]name
 | Clause | Default | Meaning |
 |---|---|---|
 | `KEY (column, ...)` | none | Names the event key. Shown by `SHOW STREAMS`. It doesn't fill the key for you: you still give `key` on every publish |
-| `ATTACHED TO GROUP OF table` | none | Kept for the earlier MariaDB layout, where it placed the stream's outbox with `table`. On the storage engine every publish already commits with the rest of the tenant's writes |
+| `ATTACHED TO GROUP OF table` | none | Accepted and changes nothing: every publish already commits with the rest of the tenant's writes |
 | `PARTITIONS n` | `stream.partitions_default` (12) | Number of partitions, at least 1 |
 | `RETENTION 'text'` | 168 hours | How long records are kept: `'72 hours'`, `'7 days'`, `'2 weeks'`, `'90 minutes'` (rounded up to whole hours), or a bare number of hours |
 | `CLEANUP delete` or `compact` | `delete` | `delete` removes old records by time and size. `compact` also keeps only the latest record of each key; see [Compaction](#compaction) |
@@ -315,7 +315,7 @@ CreateTopics, DeleteTopics, CreatePartitions and IncrementalAlterConfigs run the
 | `max.message.bytes` | 1 MiB | The largest record |
 | `cleanup.policy` | `delete` | `delete` or `compact`, not both. Same as `CLEANUP` |
 
-  Deleting a config resets it. Replication and segment configs that tools often send (`min.insync.replicas`, `segment.*`, `compression.type`, `delete.retention.ms` and others) are accepted and ignored; any other config is `INVALID_CONFIG`. DescribeConfigs lists a synonym for some configs (`stream.retention_hours` and the like): these name settings of SprigDB's earlier MariaDB-based layout, which aren't settings on the storage engine. Broker configs read as an empty list and can't be altered.
+  Deleting a config resets it. Replication and segment configs that tools often send (`min.insync.replicas`, `segment.*`, `compression.type`, `delete.retention.ms` and others) are accepted and ignored; any other config is `INVALID_CONFIG`. DescribeConfigs lists a synonym for some configs (`stream.retention_hours` and the like): these name settings that SprigDB no longer has. Broker configs read as an empty list and can't be altered.
 - A change topic can't be created, deleted or altered through Kafka: it follows its table.
 
 ## Exactly-once consume and write
@@ -347,7 +347,7 @@ Logic code calls the same thing with `db.commitOffset(group, stream, partition, 
 
 ## Streams fed from table changes
 
-A **change topic** is a stream that SprigDB fills with every committed change of a table. On the storage engine every table has one, with nothing to turn on: the Kafka topic `<database>.<table>.changes`, such as `shop.orders.changes`, one read-only partition served from the node's change log. The `stream.change_topic` setting of the earlier MariaDB layout isn't a setting on the engine.
+A **change topic** is a stream that SprigDB fills with every committed change of a table. On the storage engine every table has one, with nothing to turn on: the Kafka topic `<database>.<table>.changes`, such as `shop.orders.changes`, one read-only partition served from the node's change log. There is no `stream.change_topic` setting.
 
 Each record is one row change, in commit order. Its key is the JSON of the row's primary key, such as `{"order_id":7001}`, so all changes of one row land on one partition in order. Its value is a JSON envelope:
 

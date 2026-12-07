@@ -2414,6 +2414,7 @@ pub(crate) fn view_def(
         key_block_size: None,
         stats_persistent: None,
         partition: None,
+        shards: None,
     })
 }
 

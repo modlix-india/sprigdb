@@ -1493,7 +1493,7 @@ impl<'s, 'c> L<'s, 'c> {
                     return self.stop(
                         "lua.table",
                         t.pos,
-                        format!("{n}.{field} can't be assigned in the compiled tier"),
+                        format!("assigning {n}.{field} has no compiled form"),
                     );
                 };
                 let found = r

@@ -9,11 +9,11 @@ sidebar:
 
 This page is the SQL reference for full-text search and vectors; for the models, see [Search](../data-models/search.md) and [Vectors](../data-models/vectors.md).
 
-**On SprigDB's storage engine today:** full-text search is a table's `FULLTEXT` key with `MATCH … AGAINST`, answered as InnoDB answers it (see [Full-text search on the storage engine](../data-models/search.md#full-text-search-on-the-storage-engine)). A search index (`CREATE SEARCH INDEX`) is an index of the same kind: it answers `MATCH` over exactly its `TEXT` columns, `sprig_search()` and the search API, with InnoDB's words and relevance, not BM25, and no field analyzers (see [Search indexes on the storage engine](../data-models/search.md#search-indexes-on-the-storage-engine)). Vectors: `VECTOR(n)` columns, `VECTOR INDEX` and the `VEC_*` functions work as in MariaDB 11.8 (see [Vectors](../data-models/vectors.md#sql-tables)), plus [embedded columns](#embedded-columns). The sections below that describe search-index copies, analyzers and BM25 describe SprigDB's earlier MariaDB-based layout.
+**On SprigDB's storage engine today:** full-text search is a table's `FULLTEXT` key with `MATCH … AGAINST`, answered as InnoDB answers it (see [Full-text search on the storage engine](../data-models/search.md#full-text-search-on-the-storage-engine)). A search index (`CREATE SEARCH INDEX`) is an index of the same kind: it answers `MATCH` over exactly its `TEXT` columns, `sprig_search()` and the search API, with InnoDB's words and relevance, not BM25, and no field analyzers (see [Search indexes on the storage engine](../data-models/search.md#search-indexes-on-the-storage-engine)). Vectors: `VECTOR(n)` columns, `VECTOR INDEX` and the `VEC_*` functions work as in MariaDB 11.8 (see [Vectors](../data-models/vectors.md#sql-tables)), plus [embedded columns](#embedded-columns). Analyzers, boosts and BM25, below, are accepted in definitions and queries but not applied.
 
 ## Search indexes
 
-In the earlier layout, a search index lives outside MariaDB, in partitions that SprigDB's workers keep up to date from the change feed. It can always be rebuilt from the table. Searches return keys, which SprigDB turns back into SQL over the table, so privileges, row-level security and sharding apply to the rows you get.
+A search index is kept beside its table's data and follows every commit. It can always be rebuilt from the table. Every hit is checked through your session, so privileges and row-level security apply to the rows you get.
 
 ### CREATE SEARCH INDEX
 
@@ -35,7 +35,7 @@ kind:
 
 | Kind | Indexes | Use for |
 |---|---|---|
-| `TEXT` (`STRING`) | Analysed text with positions; on the storage engine InnoDB's words and relevance, in the MariaDB layout BM25 | Words and phrases |
+| `TEXT` (`STRING`) | Analysed text with positions; InnoDB's words and relevance | Words and phrases |
 | `KEYWORD` (`TOKEN`) | The exact value | Filters, sorts, facets on codes and tags |
 | `NUMBER` (`NUMERIC`) | A number | Ranges, sorts |
 | `DATE` | A date | Ranges, sorts |
@@ -87,7 +87,7 @@ CREATE SEARCH INDEX products_text ON products (
 );
 ```
 
-For a collection, name document paths: `CREATE SEARCH INDEX events_text ON events ('$.title' TEXT, '$.tags' KEYWORD)`. For a key-value namespace, name the value: `CREATE SEARCH INDEX notes_text ON notes (VALUE TEXT)` or `VALUE '$.body' TEXT` for JSON values. For hashes, name their fields: `VALUE FIELD 'title' TEXT, VALUE FIELD 'tags' KEYWORD WITH (separator = ',')` (see [Hash fields](../data-models/search.md#hash-fields)).
+On a collection or a key-value namespace, `CREATE SEARCH INDEX` is accepted, but its searches fail with 39823 on the storage engine: search collections with MongoDB's `text` and search indexes, and Redis hashes with `FT.SEARCH` (see [Collections and key-value namespaces](../data-models/search.md#collections-and-key-value-namespaces)).
 
 A new index fills from the table's existing rows in the background, then follows changes, typically within about a second (see [Search](../data-models/search.md#freshness-and-lag)).
 
@@ -227,7 +227,7 @@ The statement then runs as usual. A table without any search index keeps MariaDB
 
 | Mode | Query text |
 |---|---|
-| Natural language (default) | Words, any of which may match, ranked by relevance (InnoDB's on the storage engine, BM25 in the MariaDB layout) |
+| Natural language (default) | Words, any of which may match, ranked by InnoDB's relevance |
 | Boolean | MySQL's operators: `+word` (required), `-word` (excluded), `"phrase"`, `word*` (prefix), `( )`, and `>word`, `<word`, `~word`, which become boosts of 1.5, 0.67 and 0.5 |
 
 `WITH QUERY EXPANSION` fails with 39823. A placeholder (`?`) in `AGAINST` works in a statement your driver prepares, and in one prepared in SQL with `PREPARE ... FROM` or run with `EXECUTE IMMEDIATE ... USING`. A table with search indexes none of which covers the columns fails with 39821 `ER_SPRIG_SEARCH_NO_INDEX_FOR_MATCH`.
@@ -243,7 +243,7 @@ WHERE MATCH (name, description) AGAINST ('+shoe -trail' IN BOOLEAN MODE)
   AND price < 100;
 ```
 
-On the storage engine the scores are InnoDB's relevance values, whichever index serves `MATCH`, and `WITH QUERY EXPANSION` works as on the servers. In the earlier MariaDB layout they are BM25 scores, so compare them only with each other there.
+On the storage engine the scores are InnoDB's relevance values, whichever index serves `MATCH`, and `WITH QUERY EXPANSION` works as on the servers.
 
 As a condition, `MATCH` reads every hit, up to `search.max_window` (default 10,000); more fails with 39827 `ER_SPRIG_SEARCH_WINDOW_EXCEEDED`. A `SELECT` on one table that asks for the best rows of one search (`ORDER BY` the `MATCH` or its alias `DESC`, with a literal `LIMIT`) reads the search a page at a time instead: it is faster on common words and doesn't fail because a word matches too many rows. See [Top results](../data-models/search.md#top-results) for the exact rules.
 
@@ -302,11 +302,11 @@ ORDER BY s.score DESC;
 
 ### EXPLAIN of searches
 
-`EXPLAIN` of a statement with `MATCH` or `sprig_search()` returns MariaDB's plan of the rewritten statement, then one `SEARCH` row per search with the index, partitions, consistency, the parsed query, and the hit count and time. With `FORMAT=JSON` or `FORMAT=TREE`, the searches are in one `{"sprig_search_scans": [...]}` row. The hit count and time are left out when a row-level security policy binds you on the object, because they would count hidden rows. See [EXPLAIN and workload](explain-and-workload.md).
+`EXPLAIN` of a statement with `MATCH` or `sprig_search()` returns the statement's plan, then one `SEARCH` row per search with the index, partitions, consistency, the parsed query, and the hit count and time. With `FORMAT=JSON` or `FORMAT=TREE`, the searches are in one `{"sprig_search_scans": [...]}` row. The hit count and time are left out when a row-level security policy binds you on the object, because they would count hidden rows. See [EXPLAIN and workload](explain-and-workload.md).
 
 ## Vectors
 
-In the earlier layout, vector columns, indexes and functions are MariaDB's, on both ports: SprigDB passes them to MariaDB and makes nearest-neighbour queries work across shards. On the storage engine, SprigDB can fill a vector column itself ([embedded columns](#embedded-columns)), and the distance functions run as exact scans.
+`VECTOR(n)` columns, `VECTOR INDEX` and the `VEC_*` functions work as in MariaDB 11.8, on both ports, and SprigDB can fill a vector column itself ([embedded columns](#embedded-columns)).
 
 ### Vector columns and indexes
 

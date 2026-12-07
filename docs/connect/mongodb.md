@@ -203,7 +203,7 @@ db.getSiblingDB("admin").createUser({
 | Users and roles | see [above](#users-and-roles) | partly |
 | Query settings | `setQuerySettings`, `removeQuerySettings`, `$querySettings`, `$queryStats` | yes |
 | SprigDB extensions | `sprigCall` (logic functions), `sprigCreatePolicy`, `sprigDropPolicy`, `sprigRowSecurity` | yes |
-| Sharding | `shardCollection`, `enableSharding` | answer `ok` and change nothing; collections aren't split into shards on the storage engine yet. The reply's `note` ("SprigDB shards collections itself") is left over from the earlier MariaDB layout and isn't true on the engine |
+| Sharding | `shardCollection`, `enableSharding` | answer `ok` and change nothing; collections aren't split into shards on the storage engine yet. Ignore the reply's `note` ("SprigDB shards collections itself"): collections aren't split yet |
 | `mapReduce`, `eval`, `geoNear` | | no: 115 `CommandNotSupported` |
 | Replication and server administration, such as `replSetGetStatus`, `fsync` and `shutdown` | | no: 59 `CommandNotFound` |
 
@@ -244,7 +244,7 @@ SprigDB's own AI operators, `$aiEmbed`, `$aiClassify`, `$aiExtract`, `$aiSummari
 | `collation` | yes; an index without one takes the collection's default |
 | TTL (`expireAfterSeconds`) | yes: expired documents are deleted in the background; see [Documents](../data-models/documents.md#ttl-indexes) |
 
-On the storage engine, automatic indexing works from SQL statements only, so it creates no indexes for collections yet. (In the earlier MariaDB layout it did, and `listIndexes` hid them unless you passed `showAutoIndexes: true`.) See [Automatic indexing](../concepts/automatic-indexing.md).
+Automatic indexing works from SQL statements only, so it creates no indexes for collections yet. See [Automatic indexing](../concepts/automatic-indexing.md).
 
 ### Validation
 

@@ -1813,6 +1813,55 @@ pub(crate) fn led_elsewhere(unit: u64) -> bool {
     })
 }
 
+/// The units this node is handing over to another node now (a move's
+/// drained leadership transfer, SE830/SE1878).
+static HANDING_OFF: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+
+/// Marks `unit` as being handed over by this node until dropped
+/// ([`handing_off`]).
+pub(crate) struct HandingOff(u64);
+
+impl HandingOff {
+    /// Marks `unit` until the guard drops.
+    pub(crate) fn start(unit: u64) -> Self {
+        HANDING_OFF
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(unit);
+        Self(unit)
+    }
+}
+
+impl Drop for HandingOff {
+    fn drop(&mut self) {
+        let mut v = HANDING_OFF
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(i) = v.iter().position(|u| *u == self.0) {
+            v.swap_remove(i);
+        }
+    }
+}
+
+/// Whether this node is handing `unit`'s leadership to another node now:
+/// from the start of a move's drain until the new leader is known here.
+pub(crate) fn handing_off(unit: u64) -> bool {
+    HANDING_OFF
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&unit)
+}
+
+/// Whether a write on `unit` refused as retryable here should go back to
+/// the client at once (TRYAGAIN) rather than be retried in place: another
+/// node leads the unit ([`led_elsewhere`]), or this node is handing it over
+/// ([`handing_off`]), so no write can commit here until the new leader
+/// takes it, and the client's own retry then reaches the new leader
+/// (SE1878).
+pub(crate) fn retry_elsewhere(unit: u64) -> bool {
+    handing_off(unit) || led_elsewhere(unit)
+}
+
 /// [`led_elsewhere`] for `tenant`'s unit.
 pub(crate) fn tenant_led_elsewhere(tenant: u64) -> bool {
     led_elsewhere(sprig_engine::Engine::unit_of_tenant(tenant).0)
@@ -2615,5 +2664,25 @@ mod tests {
             .collect();
         assert_eq!(leads, vec![Some(2), Some(3), Some(1)]);
         assert_eq!(preferred_leader(&voters, 7), None);
+    }
+
+    /// A unit this node hands over sends its refused writes back to their
+    /// clients at once until the hand-off ends; other units keep retrying
+    /// in place (SE1878).
+    #[test]
+    fn a_unit_being_handed_over_retries_elsewhere_until_the_guard_drops() {
+        // Unit ids no other test hands over.
+        let (a, b) = (u64::MAX - 11, u64::MAX - 12);
+        assert!(!handing_off(a) && !retry_elsewhere(a));
+        let ga = HandingOff::start(a);
+        assert!(handing_off(a) && retry_elsewhere(a));
+        assert!(!handing_off(b), "only the unit being handed over");
+        {
+            let _gb = HandingOff::start(b);
+            assert!(handing_off(a) && handing_off(b));
+        }
+        assert!(handing_off(a) && !handing_off(b));
+        drop(ga);
+        assert!(!handing_off(a) && !retry_elsewhere(a));
     }
 }

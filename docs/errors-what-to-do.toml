@@ -141,7 +141,7 @@ what_to_do = "Retry the statement or transaction: it runs where the unit is led 
 
 [ER_SPRIG_MOVE_TARGET_INCOMPATIBLE]
 meaning = "The move's target cluster can't take the shard: it already has a schema with the same name, or lacks a capability the shard uses."
-what_to_do = "Not raised any more: the mover of the earlier MariaDB-based layout, which moved tenants and shards between MariaDB clusters, was removed."
+what_to_do = "Not raised any more: it came from a mover of data between MariaDB clusters, which SprigDB no longer has."
 
 [ER_SPRIG_BINLOG_CORRUPT]
 meaning = "A binlog event read from MariaDB failed its checksum or couldn't be decoded, so the change feed or mover stopped at that position."
@@ -157,7 +157,7 @@ what_to_do = "Follow the hint in the message: set the replication account (`spri
 
 [ER_SPRIG_JOB_NOT_FOUND]
 meaning = "No mover job with that id exists in the data centre."
-what_to_do = "Not raised any more: the mover of the earlier MariaDB-based layout, which moved tenants and shards between MariaDB clusters, was removed."
+what_to_do = "Not raised any more: it came from a mover of data between MariaDB clusters, which SprigDB no longer has."
 
 [ER_SPRIG_SHARD_LOCKED]
 meaning = "Another job (a move, split, merge or schema change) already holds the tenant or shard, so a second one can't start."
@@ -165,7 +165,7 @@ what_to_do = "Wait for the job named in the message to finish (`sprigctl shard l
 
 [ER_SPRIG_JOB_STATE_INVALID]
 meaning = "The job's state doesn't allow the request, such as cancelling a move after its cutover committed, or asking for a cutover before the job is ready."
-what_to_do = "Not raised any more: the mover of the earlier MariaDB-based layout, which moved tenants and shards between MariaDB clusters, was removed."
+what_to_do = "Not raised any more: it came from a mover of data between MariaDB clusters, which SprigDB no longer has."
 
 [ER_SPRIG_JOB_LEASE_LOST]
 meaning = "The worker running a job lost it: its lease expired (`mover.job_lease_seconds`) or another worker took the job over with a newer fencing token."
@@ -177,7 +177,7 @@ what_to_do = "Let the job restart. To prevent it, keep binlogs at least `cluster
 
 [ER_SPRIG_MOVE_CUTOVER_ABORTED]
 meaning = "A cutover attempt was aborted: it ran over `mover.cutover_max_hold_ms`, the fence failed, or the shard map changed under it. The source stays authoritative and the job retries after `mover.cutover_retry_seconds`."
-what_to_do = "Not raised any more: the mover of the earlier MariaDB-based layout, which moved tenants and shards between MariaDB clusters, was removed."
+what_to_do = "Not raised any more: it came from a mover of data between MariaDB clusters, which SprigDB no longer has."
 
 [ER_SPRIG_MOVE_VERIFY_FAILED]
 meaning = "After copying, verification still found a table on the target different from the source after `mover.verify_max_repairs` repair rounds; the move stopped before cutover and the source stays authoritative."
@@ -353,7 +353,7 @@ what_to_do = "Check the group's shards with `sprigctl shard list <tenant>`; wait
 
 [ER_SPRIG_SHARDED_TENANT_MOVE]
 meaning = "A whole-tenant move was asked for a tenant whose tables are in table groups; moving the tenant whole would leave the groups' shard maps behind, so it is refused."
-what_to_do = "Not raised any more: the mover of the earlier MariaDB-based layout, which moved tenants and shards between MariaDB clusters, was removed."
+what_to_do = "Not raised any more: it came from a mover of data between MariaDB clusters, which SprigDB no longer has."
 
 [ER_SPRIG_STATEMENT_NOT_DISTRIBUTABLE]
 meaning = "The router has no exact plan for the statement across shards, so it refuses rather than return an answer that differs from one MariaDB. The reason code in the message says why (`window_function`, `join_condition`, `cross_cluster`, ...)."
@@ -529,7 +529,7 @@ what_to_do = "Retry with backoff; once failover re-routes the tenant, writes suc
 
 [ER_SPRIG_FAILOVER_REFUSED]
 meaning = "A manual failover can't run: the old home still holds its DC lease (it looks healthy), the target data centre isn't allowed or holds no standby of every unit, or possible data loss wasn't accepted."
-what_to_do = "Not raised today: failing a tenant over to another data centre is planned for N3 (the earlier MariaDB-based manual failover was removed)."
+what_to_do = "Not raised today: failing a tenant over to another data centre is planned for N3."
 
 [ER_SPRIG_FAILOVER_BLOCKED]
 meaning = "A cluster failover stopped before promoting: the expected loss is over `failover.rpo_seconds`, two replicas diverge, the writer isn't confirmed down, or `failover.mode` is `manual`. An operator must decide."
@@ -597,7 +597,7 @@ what_to_do = "Retry the statement; the previous commit is finishing."
 
 [ER_SPRIG_TENANT_MOVE_REFUSED]
 meaning = "A move of the tenant to another data centre can't start: the tenant is pinned, not active, already homed in the target, already moving, the target has no cluster for it, or the request was made outside its home data centre."
-what_to_do = "Not raised today: moving a tenant's home to another data centre is planned for N3 (the earlier MariaDB-based moves were removed)."
+what_to_do = "Not raised today: moving a tenant's home to another data centre is planned for N3."
 
 [ER_SPRIG_BACKUP_UNITS_NOT_COVERED]
 meaning = "A restore (to a moment or to the newest state), a restore into another tenant or a restore check was refused because the backup it would use was made before backups covered every unit of a tenant, and it lacks a unit the tenant had at that moment: the shard units of a table split by then (`sprigctl shard split`), or a stream partition group that held records by then. A restore from it would lose that data. Backups made now hold every unit, so taking a backup isn't refused with this; if it is, the node's `sprig_backup_units_not_covered` gauge counts the tenant and the `BackupUnitsNotCovered` alert fires."

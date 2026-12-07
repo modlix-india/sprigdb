@@ -51,6 +51,7 @@ use std::time::{Duration, Instant};
 
 use sprig_common::{Result, SprigCode, SprigError};
 
+use crate::keys::typed::{KeyColumn, decode_column};
 use crate::keys::{self, KeyRange};
 use crate::log::UnitId;
 use crate::store::{BatchOp, Cf, IterOpts, SortedStore, StoreBatch};
@@ -206,9 +207,79 @@ pub struct SplitSpec {
     pub objects: Vec<u32>,
     /// The targets, by `lo` ascending.
     pub targets: Vec<Target>,
+    /// Distribution keys (N2P-12) of objects that leave shard 0 in this
+    /// job: their rows are placed by the hash of these leading primary-key
+    /// columns instead of the whole key. Empty: the whole key (SE582).
+    /// Objects split together with equal keys form a table group: one key
+    /// value's rows share a shard.
+    pub dist: Vec<(u32, DistKey)>,
+}
+
+/// A table's distribution key (N2P-12): the leading columns of its primary
+/// key, as the key encodes them. A row (a `PRIMARY` entry) is placed by the
+/// routing hash of those columns' bytes; index entries keep their own key's
+/// hash (SE582).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DistKey {
+    /// The leading primary-key columns, in key order.
+    pub cols: Vec<KeyColumn>,
+}
+
+impl DistKey {
+    /// The bytes of `user_key` (a primary key's encoding) its columns
+    /// cover; `None` when they don't read (then the whole key places it).
+    #[must_use]
+    pub fn prefix<'a>(&self, user_key: &'a [u8]) -> Option<&'a [u8]> {
+        if self.cols.is_empty() {
+            return None;
+        }
+        let mut rest = user_key;
+        for c in &self.cols {
+            rest = decode_column(rest, c).ok()?.1;
+        }
+        Some(&user_key[..user_key.len() - rest.len()])
+    }
+
+    /// Whether two keys share a domain (a table group): the same column
+    /// types in the same order.
+    #[must_use]
+    pub fn same_domain(&self, other: &DistKey) -> bool {
+        self.cols.len() == other.cols.len()
+            && self.cols.iter().zip(&other.cols).all(|(a, b)| {
+                a.ty == b.ty && a.desc == b.desc && a.nullable == b.nullable && a.prefix == b.prefix
+            })
+    }
+}
+
+/// The routing hash of a stored key of `(tenant, object)` placed by `dist`
+/// when it is a row (`PRIMARY`) entry; else of its whole key after the
+/// prefix ([`entry_hash`]).
+#[must_use]
+pub fn entry_hash_by(stored: &[u8], dist: Option<&DistKey>) -> Option<u64> {
+    logical_hash_by(logical_of(stored), dist)
+}
+
+/// [`entry_hash_by`] of a logical key (no version suffix): what a write
+/// is placed by. A logical key must not go through [`logical_of`], which
+/// would take its last 8 bytes for a version.
+#[must_use]
+pub fn logical_hash_by(l: &[u8], dist: Option<&DistKey>) -> Option<u64> {
+    let user = l.get(keys::PREFIX_LEN..)?;
+    if l.get(16) == Some(&keys::kind::PRIMARY)
+        && let Some(p) = dist.and_then(|d| d.prefix(user))
+    {
+        return Some(route_hash(p));
+    }
+    Some(route_hash(user))
 }
 
 impl SplitSpec {
+    /// The distribution key this job gives `object`, if any.
+    #[must_use]
+    pub fn dist_of(&self, object: u32) -> Option<&DistKey> {
+        self.dist.iter().find(|(o, _)| *o == object).map(|(_, d)| d)
+    }
+
     /// The target an entry with routing hash `h` goes to.
     #[must_use]
     pub fn route(&self, h: u64) -> u32 {
@@ -423,6 +494,108 @@ impl Enc {
             self.u32(t.shard);
         }
     }
+    /// Distribution keys: written after a spec only where the record had
+    /// room for more (a `Build` command's end, a version-2 source state),
+    /// so records without them read as before.
+    fn dist(&mut self, d: &[(u32, DistKey)]) {
+        self.u32(len32(d.len()));
+        for (object, k) in d {
+            self.u32(*object);
+            self.u32(len32(k.cols.len()));
+            for c in &k.cols {
+                self.key_column(c);
+            }
+        }
+    }
+    fn key_column(&mut self, c: &KeyColumn) {
+        use crate::row::ColumnType as T;
+        self.u8(u8::from(c.nullable)
+            | (u8::from(c.desc) << 1)
+            | (u8::from(c.prefix.is_some()) << 2));
+        self.u32(c.prefix.unwrap_or(0));
+        let lob = |s: crate::row::LobSize| match s {
+            crate::row::LobSize::Tiny => 0,
+            crate::row::LobSize::Normal => 1,
+            crate::row::LobSize::Medium => 2,
+            crate::row::LobSize::Long => 3,
+        };
+        match c.ty {
+            T::Int { bytes, unsigned } => {
+                self.u8(1);
+                self.u8(bytes);
+                self.u8(u8::from(unsigned));
+            }
+            T::Bit { bits } => {
+                self.u8(2);
+                self.u8(bits);
+            }
+            T::Decimal { precision, scale } => {
+                self.u8(3);
+                self.u8(precision);
+                self.u8(scale);
+            }
+            T::Float => self.u8(4),
+            T::Double => self.u8(5),
+            T::Date => self.u8(6),
+            T::Time { fsp } => {
+                self.u8(7);
+                self.u8(fsp);
+            }
+            T::DateTime { fsp } => {
+                self.u8(8);
+                self.u8(fsp);
+            }
+            T::Timestamp { fsp } => {
+                self.u8(9);
+                self.u8(fsp);
+            }
+            T::Year => self.u8(10),
+            T::Char { chars, collation } => {
+                self.u8(11);
+                self.u32(u32::from(chars));
+                self.bytes(collation.name().as_bytes());
+            }
+            T::VarChar { chars, collation } => {
+                self.u8(12);
+                self.u32(chars);
+                self.bytes(collation.name().as_bytes());
+            }
+            T::Text { size, collation } => {
+                self.u8(13);
+                self.u8(lob(size));
+                self.bytes(collation.name().as_bytes());
+            }
+            T::Binary { bytes } => {
+                self.u8(14);
+                self.u32(u32::from(bytes));
+            }
+            T::VarBinary { bytes } => {
+                self.u8(15);
+                self.u32(bytes);
+            }
+            T::Blob { size } => {
+                self.u8(16);
+                self.u8(lob(size));
+            }
+            T::Enum { members } => {
+                self.u8(17);
+                self.u32(u32::from(members));
+            }
+            T::Set { members } => {
+                self.u8(18);
+                self.u8(members);
+            }
+            T::Json => self.u8(19),
+            T::Fbt(f) => {
+                self.u8(20);
+                self.u8(match f {
+                    crate::row::Fbt::Uuid => 0,
+                    crate::row::Fbt::Inet4 => 1,
+                    crate::row::Fbt::Inet6 => 2,
+                });
+            }
+        }
+    }
 }
 
 fn len32(n: usize) -> u32 {
@@ -490,6 +663,106 @@ impl<'a> Dec<'a> {
             sources,
             objects,
             targets,
+            dist: Vec::new(),
+        })
+    }
+    fn dist(&mut self) -> Result<Vec<(u32, DistKey)>> {
+        let n = self.count()?;
+        (0..n)
+            .map(|_| {
+                let object = self.u32()?;
+                let m = self.count()?;
+                let cols = (0..m).map(|_| self.key_column()).collect::<Result<_>>()?;
+                Ok((object, DistKey { cols }))
+            })
+            .collect()
+    }
+    fn key_column(&mut self) -> Result<KeyColumn> {
+        use crate::row::ColumnType as T;
+        let flags = self.u8()?;
+        let prefix = self.u32()?;
+        let lob = |b: u8| -> Result<crate::row::LobSize> {
+            Ok(match b {
+                0 => crate::row::LobSize::Tiny,
+                1 => crate::row::LobSize::Normal,
+                2 => crate::row::LobSize::Medium,
+                3 => crate::row::LobSize::Long,
+                _ => return Err(corrupt()),
+            })
+        };
+        let collation = |b: Vec<u8>| -> Result<crate::keys::collation::Collation> {
+            let name = String::from_utf8(b).map_err(|_| corrupt())?;
+            crate::keys::collation::Collation::all()
+                .iter()
+                .copied()
+                .find(|c| c.name() == name)
+                .ok_or_else(corrupt)
+        };
+        let ty = match self.u8()? {
+            1 => T::Int {
+                bytes: self.u8()?,
+                unsigned: self.u8()? != 0,
+            },
+            2 => T::Bit { bits: self.u8()? },
+            3 => T::Decimal {
+                precision: self.u8()?,
+                scale: self.u8()?,
+            },
+            4 => T::Float,
+            5 => T::Double,
+            6 => T::Date,
+            7 => T::Time { fsp: self.u8()? },
+            8 => T::DateTime { fsp: self.u8()? },
+            9 => T::Timestamp { fsp: self.u8()? },
+            10 => T::Year,
+            11 => {
+                let chars = u16::try_from(self.u32()?).map_err(|_| corrupt())?;
+                T::Char {
+                    chars,
+                    collation: collation(self.bytes()?)?,
+                }
+            }
+            12 => {
+                let chars = self.u32()?;
+                T::VarChar {
+                    chars,
+                    collation: collation(self.bytes()?)?,
+                }
+            }
+            13 => {
+                let size = lob(self.u8()?)?;
+                T::Text {
+                    size,
+                    collation: collation(self.bytes()?)?,
+                }
+            }
+            14 => T::Binary {
+                bytes: u16::try_from(self.u32()?).map_err(|_| corrupt())?,
+            },
+            15 => T::VarBinary { bytes: self.u32()? },
+            16 => T::Blob {
+                size: lob(self.u8()?)?,
+            },
+            17 => T::Enum {
+                members: u16::try_from(self.u32()?).map_err(|_| corrupt())?,
+            },
+            18 => T::Set {
+                members: self.u8()?,
+            },
+            19 => T::Json,
+            20 => T::Fbt(match self.u8()? {
+                0 => crate::row::Fbt::Uuid,
+                1 => crate::row::Fbt::Inet4,
+                2 => crate::row::Fbt::Inet6,
+                _ => return Err(corrupt()),
+            }),
+            _ => return Err(corrupt()),
+        };
+        Ok(KeyColumn {
+            ty,
+            nullable: flags & 1 != 0,
+            desc: flags & 2 != 0,
+            prefix: (flags & 4 != 0).then_some(prefix),
         })
     }
 }
@@ -503,6 +776,9 @@ impl SplitCmd {
             SplitCmd::Build(s) => {
                 e.u8(1);
                 e.spec(s);
+                if !s.dist.is_empty() {
+                    e.dist(&s.dist);
+                }
             }
             SplitCmd::Chunk { job, from, to } => {
                 e.u8(2);
@@ -556,7 +832,13 @@ impl SplitCmd {
     pub fn decode(b: &[u8]) -> Result<SplitCmd> {
         let mut d = Dec(b);
         let c = match d.u8()? {
-            1 => SplitCmd::Build(d.spec()?),
+            1 => {
+                let mut s = d.spec()?;
+                if !d.0.is_empty() {
+                    s.dist = d.dist()?;
+                }
+                SplitCmd::Build(s)
+            }
             2 => SplitCmd::Chunk {
                 job: d.u64()?,
                 from: d.bytes()?,
@@ -625,7 +907,9 @@ impl SplitCmd {
 impl SourceState {
     fn encode(&self) -> Vec<u8> {
         let mut e = Enc(Vec::with_capacity(64));
-        e.u8(1);
+        // Version 2 only with distribution keys, so states written without
+        // them stay readable by builds that don't know them.
+        e.u8(if self.spec.dist.is_empty() { 1 } else { 2 });
         e.spec(&self.spec);
         e.u32(self.shard);
         e.u8(match self.phase {
@@ -633,15 +917,19 @@ impl SourceState {
             Phase::Retired => 2,
         });
         e.u64(self.cut_ts);
+        if !self.spec.dist.is_empty() {
+            e.dist(&self.spec.dist);
+        }
         e.0
     }
 
     fn decode(b: &[u8]) -> Result<SourceState> {
         let mut d = Dec(b);
-        if d.u8()? != 1 {
+        let version = d.u8()?;
+        if !matches!(version, 1 | 2) {
             return Err(corrupt());
         }
-        let spec = d.spec()?;
+        let mut spec = d.spec()?;
         let shard = d.u32()?;
         let phase = match d.u8()? {
             1 => Phase::Building,
@@ -649,6 +937,9 @@ impl SourceState {
             _ => return Err(corrupt()),
         };
         let cut_ts = d.u64()?;
+        if version == 2 {
+            spec.dist = d.dist()?;
+        }
         Ok(SourceState {
             spec,
             shard,
@@ -787,6 +1078,9 @@ pub struct ObjectMap {
     pub ranges: Vec<(u64, u32)>,
     /// One per job that shaped it.
     pub epoch: u64,
+    /// Its distribution key (N2P-12), set by the job that took it out of
+    /// shard 0; `None`: rows are placed by their whole key.
+    pub dist: Option<DistKey>,
 }
 
 impl ObjectMap {
@@ -805,6 +1099,18 @@ impl ObjectMap {
     pub fn shards(&self) -> Vec<u32> {
         self.ranges.iter().map(|r| r.1).collect()
     }
+}
+
+/// One unit's share of a batch of index entries
+/// ([`crate::Engine::ingest_groups`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IngestGroup {
+    /// The unit the entries land in.
+    pub unit: UnitId,
+    /// The unit's split epoch when they were grouped.
+    pub split_epoch: u64,
+    /// Physical keys and values.
+    pub entries: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 fn read_u64(store: &dyn SortedStore, key: &[u8]) -> Result<u64> {
@@ -1071,6 +1377,7 @@ impl Shards {
         let mut map = ObjectMap {
             ranges: first.spec.targets.iter().map(|t| (t.lo, t.shard)).collect(),
             epoch: 1,
+            dist: first.spec.dist_of(object).cloned(),
         };
         // Follow later jobs on its shards, each once all its sources cut
         // over.
@@ -1111,6 +1418,23 @@ impl Shards {
         }
     }
 
+    /// The routing hash a job `spec` gives a stored key in its span: by the
+    /// key's object's distribution key (the job's own, for an object that
+    /// leaves shard 0 now; else the object's map's) for a row entry, else
+    /// by the whole key.
+    fn hash_in(&self, spec: &SplitSpec, key: &[u8]) -> Option<u64> {
+        let object = u32::from_be_bytes(key.get(12..16)?.try_into().ok()?);
+        let own = spec.dist_of(object).cloned();
+        let dist = match own {
+            Some(d) => Some(d),
+            None if key.get(16) == Some(&keys::kind::PRIMARY) => self
+                .object_map(spec.tenant, object)
+                .and_then(|m| m.dist.clone()),
+            None => None,
+        };
+        entry_hash_by(key, dist.as_ref())
+    }
+
     /// The physical key of `key` (a logical key of a sharded object, under
     /// shard 0): the same key under the shard its map routes it to. `None`
     /// for any other key (it is its own physical key).
@@ -1121,10 +1445,8 @@ impl Shards {
         let tenant = u64::from_be_bytes(key[..8].try_into().ok()?);
         let object = u32::from_be_bytes(key[12..16].try_into().ok()?);
         let map = self.object_map(tenant, object)?;
-        Some(with_shard(
-            key,
-            map.route(route_hash(&key[keys::PREFIX_LEN..])),
-        ))
+        let h = logical_hash_by(key, map.dist.as_ref())?;
+        Some(with_shard(key, map.route(h)))
     }
 
     /// The physical ranges of `range` (a logical range inside one sharded
@@ -1199,7 +1521,7 @@ impl Shards {
                     key,
                     value,
                 } if s.spec.in_span(s.shard, key) => {
-                    if let Some(h) = entry_hash(key) {
+                    if let Some(h) = self.hash_in(&s.spec, key) {
                         extra.push(BatchOp::Put {
                             cf: Cf::Data,
                             key: with_shard(key, s.spec.route(h)),
@@ -1208,7 +1530,7 @@ impl Shards {
                     }
                 }
                 BatchOp::Delete { cf: Cf::Data, key } if s.spec.in_span(s.shard, key) => {
-                    if let Some(h) = entry_hash(key) {
+                    if let Some(h) = self.hash_in(&s.spec, key) {
                         extra.push(BatchOp::Delete {
                             cf: Cf::Data,
                             key: with_shard(key, s.spec.route(h)),
@@ -1276,7 +1598,7 @@ impl Shards {
                     }
                     match o {
                         BatchOp::Put { cf, key, value } => {
-                            if let Some(h) = entry_hash(key) {
+                            if let Some(h) = self.hash_in(&st.spec, key) {
                                 next.push(BatchOp::Put {
                                     cf: *cf,
                                     key: with_shard(key, st.spec.route(h)),
@@ -1285,7 +1607,7 @@ impl Shards {
                             }
                         }
                         BatchOp::Delete { cf, key } => {
-                            if let Some(h) = entry_hash(key) {
+                            if let Some(h) = self.hash_in(&st.spec, key) {
                                 next.push(BatchOp::Delete {
                                     cf: *cf,
                                     key: with_shard(key, st.spec.route(h)),
@@ -1407,7 +1729,7 @@ impl Shards {
                     while it.valid() {
                         let k = it.key();
                         if s.spec.in_span(s.shard, k)
-                            && let Some(h) = entry_hash(k)
+                            && let Some(h) = self.hash_in(&s.spec, k)
                         {
                             copied.push(BatchOp::Put {
                                 cf: Cf::Data,
@@ -1899,6 +2221,13 @@ impl crate::Engine {
                 "the unit's shards changed since the schema change started",
             ));
         }
+        // The entries' versions sit at `at_ts`, a snapshot taken on the
+        // source shard's leader, whose clock may be ahead of this node's:
+        // this node's clock and views move past it first, so its later
+        // commits come after the entries and a read view opened once they
+        // apply sees them (found by `sim_ddl`: a roll back's delete read
+        // below the entries and left them behind).
+        self.txn_shared().observe(keys::Ts(at_ts));
         let cmd = SplitCmd::Ingest {
             job,
             at_ts,
@@ -1909,17 +2238,44 @@ impl crate::Engine {
             .propose(unit, cmd.payload(unit), durability)
     }
 
+    /// Index entries `entries` (logical keys of `tenant`, with their
+    /// values) by the unit each lands in (N2 M16 step 4): each key placed
+    /// on the shard its object's map routes it to, then grouped by that
+    /// shard's unit, with the unit's split epoch now. Units in id order.
+    #[must_use]
+    pub fn ingest_groups(&self, tenant: u64, entries: Vec<(Vec<u8>, Vec<u8>)>) -> Vec<IngestGroup> {
+        type Entries = Vec<(Vec<u8>, Vec<u8>)>;
+        let mut per: std::collections::BTreeMap<u64, Entries> = std::collections::BTreeMap::new();
+        let sh = self.shards();
+        for (k, v) in entries {
+            let p = sh.place(&k).unwrap_or(k);
+            per.entry(unit_of_tenant_key(tenant, &p).0)
+                .or_default()
+                .push((p, v));
+        }
+        per.into_iter()
+            .map(|(unit, entries)| {
+                let unit = UnitId(unit);
+                IngestGroup {
+                    unit,
+                    split_epoch: sh.epoch_of(unit),
+                    entries,
+                }
+            })
+            .collect()
+    }
+
     /// Writes index entries `entries` (logical keys of `tenant`, with their
     /// values) as versions at `at_ts` for schema change `job` (SE1663,
-    /// N2 M16 step 3): each key placed on the shard its object's map routes
-    /// it to, one [`SplitCmd::Ingest`] per unit at the unit's split epoch,
-    /// each waited for until it applies. Gives the number of entries.
-    /// Blocks while the log applies (call it off the async workers).
+    /// N2 M16 step 3): one [`SplitCmd::Ingest`] per unit of
+    /// [`Self::ingest_groups`], at the unit's split epoch, each waited for
+    /// until it applies. Gives the number of entries. Blocks while the log
+    /// applies (call it off the async workers).
     ///
     /// # Errors
-    /// 39110 when this node doesn't lead a unit the entries fall in (step 4
-    /// sends those to their leaders), 39470 when a unit's shards changed,
-    /// or the log's.
+    /// 39110 when this node doesn't lead a unit the entries fall in (the
+    /// gateway sends those to their leaders), 39470 when a unit's shards
+    /// changed, or the log's.
     pub fn ingest_logical(
         &self,
         tenant: u64,
@@ -1927,28 +2283,15 @@ impl crate::Engine {
         at_ts: u64,
         entries: Vec<(Vec<u8>, Vec<u8>)>,
     ) -> Result<usize> {
-        type Entries = Vec<(Vec<u8>, Vec<u8>)>;
         let n = entries.len();
-        let mut per: std::collections::BTreeMap<u64, Entries> = std::collections::BTreeMap::new();
-        {
-            let sh = self.shards();
-            for (k, v) in entries {
-                let p = sh.place(&k).unwrap_or(k);
-                per.entry(unit_of_tenant_key(tenant, &p).0)
-                    .or_default()
-                    .push((p, v));
-            }
-        }
-        let mut tickets = Vec::with_capacity(per.len());
-        for (unit, es) in per {
-            let unit = UnitId(unit);
-            let epoch = self.shards().epoch_of(unit);
+        let mut tickets = Vec::new();
+        for g in self.ingest_groups(tenant, entries) {
             tickets.push(self.propose_ingest(
-                unit,
+                g.unit,
                 job,
                 at_ts,
-                epoch,
-                es,
+                g.split_epoch,
+                g.entries,
                 crate::Durability::Strict,
             )?);
         }

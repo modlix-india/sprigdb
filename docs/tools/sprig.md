@@ -500,7 +500,7 @@ The Dashboard screen (also `sprig top`) polls six views every `refresh_seconds` 
 |---|---|---|
 | `sessions` | `SHOW FULL PROCESSLIST` | Your login |
 | `fingerprints` | The last hour's statement fingerprints: runs, errors, total, p50, p95 and max time | Your login |
-| `nodes` | The DC's storage-engine nodes, as `sprigctl node list` shows them: state, readiness, version, failure domain, units and homes. MariaDB clusters of the earlier layout follow, only where the controller lists some | A profile with `admin_url` |
+| `nodes` | The DC's storage-engine nodes, as `sprigctl node list` shows them: state, readiness, version, failure domain, units and homes. | A profile with `admin_url` |
 | `units` | Units and homes per node, replica moves pending and what the unit balancer's next pass would do, as `sprigctl unit balance` shows them | `admin_url` |
 | `dcs` | Data centres, their leases and leaders, and failovers | `admin_url` |
 | `messaging` | `SHOW STREAMS` and `SHOW SINK STATUS` for the current database | A database (`USE shop`) |

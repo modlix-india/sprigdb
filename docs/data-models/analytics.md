@@ -247,28 +247,9 @@ To stream a large answer, send `Accept: application/x-ndjson`. The reply is a `{
 
 Drilling down moves the dimension one level finer (`country` to `region`) and adds a filter on the member (`country = 'in'`). Drilling up moves one level coarser and removes the filters below it. Drilling past the finest or coarsest level fails with `ER_SPRIG_DIM_UNKNOWN_MEMBER` (39751).
 
-## Sharding (MariaDB layout)
+## Shards
 
-This section and the next describe the earlier MariaDB-based layout, where tables were spread over shards on MariaDB clusters.
-
-A query's SQL runs through the router like your own SQL, so the model works whether its fact table is on one shard or many, and keeps working through splits and moves. On several shards, each shard computes partial aggregates for its rows and the gateway combines them: sums and counts add, minimums and maximums compare, and an average is a sum over a count. Distinct counts with totals run one statement per rollup level, so they stay exact. See [Shards and table groups](../concepts/shards-and-table-groups.md).
-
-The dimension joins follow the router's usual rules for joins across shards. See [Sharding](../sql/sharding.md).
-
-## Analytic SQL across shards (MariaDB layout)
-
-Ordinary SQL aggregates also work across shards without a model. When a `SELECT` would have to copy many rows from the shards to the gateway, the router can answer it with an analytic read instead: it streams each shard's rows into an engine inside the gateway (DataFusion) that joins, groups and aggregates them with exact integer and decimal arithmetic.
-
-None of the settings below is registered in this release: the router and its analytic reads aren't built on the storage engine.
-
-| Setting | Type | Default | Meaning |
-|---|---|---|---|
-| `router.analytics.mode` | text | `fallback` | `off`; `fallback` uses an analytic read only when a gathered read would pass `router.gather.max_rows`; `prefer` tries one first |
-| `router.analytics.max_rows` | int | `50000000` | Rows an analytic read may read from the shards |
-| `router.analytics.spill_mb` | int | `4096` | Disk an analytic read may spill to (0: none) |
-| `analytics.datafusion_memory_mb` | int | `1024` | Memory per analytic read |
-
-The hints `/*+ SPRIG_ANALYTICS */` and `/*+ SPRIG_GATHER */` choose per statement. Analytic reads accept a single `SELECT` over tables with inner or left joins on keys, `WHERE`, `GROUP BY` columns, `COUNT`, `COUNT(DISTINCT)`, `SUM`, `AVG`, `MIN`, `MAX`, `ROW_NUMBER`, `RANK` and `DENSE_RANK` windows, `ORDER BY` and `LIMIT`. Other statements, including `GROUP BY ... WITH ROLLUP`, are gathered as before. Past a limit, the statement fails with `ER_SPRIG_PLAN_LIMIT_EXCEEDED` (39421). A `WITH ROLLUP` that would need rows from several shards fails with `ER_SPRIG_STATEMENT_NOT_DISTRIBUTABLE` (39420); use a model with `totals` instead. See [Query plans](../performance/query-plans.md).
+A model's query is SQL run in your session, so it reads whatever the tables hold, a table split into shards included. Plain SQL aggregates work too, without a model. The router's analytic reads (DataFusion, `/*+ SPRIG_ANALYTICS */`) aren't on the storage engine.
 
 ## Limits
 

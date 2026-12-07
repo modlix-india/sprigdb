@@ -4657,6 +4657,84 @@ pub struct UnitIngestReply {
     #[prost(uint64, tag = "1")]
     pub applied_index: u64,
 }
+/// Backfill (n2-m16 step 4). Not leader: FAILED_PRECONDITION with
+/// `UnitNotLed`, as for reads. The table's definition no longer at
+/// `table_version`: 1412. The serving node keeps the shard's snapshot open
+/// between calls (for about a minute after the last); when it can no longer
+/// read at `at_ts` (a new leader, or a pause past that), the reply says
+/// `restart` and the caller starts the shard again from nothing.
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct UnitBackfillRequest {
+    #[prost(uint64, tag = "1")]
+    pub tenant: u64,
+    /// The source shard's unit; its leader serves the call.
+    #[prost(uint64, tag = "2")]
+    pub unit: u64,
+    /// The source shard (0: the tenant's own unit).
+    #[prost(uint32, tag = "3")]
+    pub shard: u32,
+    /// The DDL job id.
+    #[prost(uint64, tag = "4")]
+    pub job: u64,
+    /// The table (its object id), the index by name, and the table's
+    /// definition version.
+    #[prost(uint32, tag = "5")]
+    pub object: u32,
+    #[prost(string, tag = "6")]
+    pub index: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "7")]
+    pub table_version: u64,
+    /// The oldest snapshot the shard may read at: the index was write-only
+    /// for every write committed after it.
+    #[prost(uint64, tag = "8")]
+    pub min_at: u64,
+    /// The shard's snapshot so far; 0: the serving node takes one.
+    #[prost(uint64, tag = "9")]
+    pub at_ts: u64,
+    /// The last row key read so far; empty: from the shard's first row.
+    #[prost(bytes = "vec", tag = "10")]
+    pub resume_after: ::prost::alloc::vec::Vec<u8>,
+    /// The pace: bytes of entries per second now, the setting's ceiling, and
+    /// the entries' write latency as the shard's backfill began (0: not
+    /// measured yet), in microseconds.
+    #[prost(uint64, tag = "11")]
+    pub bytes_per_second: u64,
+    #[prost(uint64, tag = "12")]
+    pub max_bytes_per_second: u64,
+    #[prost(uint64, tag = "13")]
+    pub base_latency_us: u64,
+    /// How long this call may work, and rows per read.
+    #[prost(uint64, tag = "14")]
+    pub budget_ms: u64,
+    #[prost(uint32, tag = "15")]
+    pub batch_rows: u32,
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct UnitBackfillReply {
+    /// The shard's snapshot.
+    #[prost(uint64, tag = "1")]
+    pub at_ts: u64,
+    /// Rows read and bytes of entries written by this call.
+    #[prost(uint64, tag = "2")]
+    pub rows: u64,
+    #[prost(uint64, tag = "3")]
+    pub bytes: u64,
+    /// The last row key read; `done`: the shard has no more rows.
+    #[prost(bytes = "vec", tag = "4")]
+    pub resume_after: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bool, tag = "5")]
+    pub done: bool,
+    /// The snapshot can't be read here: start the shard again.
+    #[prost(bool, tag = "6")]
+    pub restart: bool,
+    /// The pace after this call.
+    #[prost(uint64, tag = "7")]
+    pub bytes_per_second: u64,
+    #[prost(uint64, tag = "8")]
+    pub base_latency_us: u64,
+}
 /// Generated client implementations.
 pub mod unit_peer_client {
     #![allow(
@@ -4814,6 +4892,35 @@ pub mod unit_peer_client {
                 .insert(GrpcMethod::new("sprig.internal.v1.UnitPeer", "Ingest"));
             self.inner.unary(req, path, codec).await
         }
+        /// One bounded piece of an online index build's backfill of one source
+        /// shard (n2-m16 step 4): the shard's leader reads its rows at the shard's
+        /// snapshot, computes the index entries and sends them to their units'
+        /// leaders (Ingest), paced; the caller (the job's owner) calls again with
+        /// the reply's resume point until `done`.
+        pub async fn backfill(
+            &mut self,
+            request: impl tonic::IntoRequest<super::UnitBackfillRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::UnitBackfillReply>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/sprig.internal.v1.UnitPeer/Backfill",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("sprig.internal.v1.UnitPeer", "Backfill"));
+            self.inner.unary(req, path, codec).await
+        }
     }
 }
 /// Generated server implementations.
@@ -4852,6 +4959,18 @@ pub mod unit_peer_server {
             &self,
             request: tonic::Request<super::UnitIngestRequest>,
         ) -> std::result::Result<tonic::Response<super::UnitIngestReply>, tonic::Status>;
+        /// One bounded piece of an online index build's backfill of one source
+        /// shard (n2-m16 step 4): the shard's leader reads its rows at the shard's
+        /// snapshot, computes the index entries and sends them to their units'
+        /// leaders (Ingest), paced; the caller (the job's owner) calls again with
+        /// the reply's resume point until `done`.
+        async fn backfill(
+            &self,
+            request: tonic::Request<super::UnitBackfillRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::UnitBackfillReply>,
+            tonic::Status,
+        >;
     }
     #[derive(Debug)]
     pub struct UnitPeerServer<T> {
@@ -5045,6 +5164,51 @@ pub mod unit_peer_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = IngestSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/sprig.internal.v1.UnitPeer/Backfill" => {
+                    #[allow(non_camel_case_types)]
+                    struct BackfillSvc<T: UnitPeer>(pub Arc<T>);
+                    impl<
+                        T: UnitPeer,
+                    > tonic::server::UnaryService<super::UnitBackfillRequest>
+                    for BackfillSvc<T> {
+                        type Response = super::UnitBackfillReply;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::UnitBackfillRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as UnitPeer>::backfill(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = BackfillSvc(inner);
                         let codec = tonic_prost::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(

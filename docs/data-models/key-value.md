@@ -18,7 +18,7 @@ On SprigDB's storage engine, each Redis database (`SELECT n`) is stored by the e
 - **Linearizable per key.** Writes of a key run one after another; reads take no lock and see the latest version queued for commit.
 - **Expiry** is lazy, as in Redis: a key whose time has passed reads as absent at once, and the next write of it removes it. A sweeper deletes the keys nobody touches, to give their space back.
 - **Transactions and scripts.** `MULTI`/`EXEC` and Lua scripts commit once, whatever keys they touch: a tenant's Redis databases are all in its own unit.
-- **From SQL**, Redis database `n` reads as read-only tables of the database named by `redis.logical_database` (`redis`): `db<n>` (`k`, `type`, `v`, `expires_at`) and `db<n>__hash`, `__list`, `__set` and `__zset` for the elements, at the statement's snapshot, with expired keys hidden. SQL writes them with the `CALL sprig.kv_*` procedures (see [Write it from SQL](#write-it-from-sql)); `INSERT`, `UPDATE` or `DELETE` on one fails with 39729. They need `SELECT` on the table's name or on the database.
+- **From SQL**, Redis database `n` reads as read-only tables of the database named by `redis.logical_database` (`redis`): `db<n>` (`k`, `type`, `v`, `expires_at`) and `db<n>__hash`, `__list`, `__set` and `__zset` for the elements, at the statement's snapshot, with expired keys hidden. SQL writes them with the `CALL sprig.kv_*` procedures (see [Write it from SQL](#write-it-from-sql)); `INSERT`, `UPDATE` or `DELETE` on one fails with 39729. They need `SELECT` on the table's name or on the database. A tenant's `redis` database is made, empty, the first time it uses Redis: at its first Redis login, or its first `CALL sprig.kv_*` on `redis.db<n>`, whoever logs in (no `CREATE` needed). Until then `SELECT ... FROM redis.db0` answers 1049 (unknown database). If you drop it, the next Redis login or call makes it again; the keys are never in it, so dropping it deletes none.
 - **Search** (`FT.CREATE`, `FT.SEARCH` with full-text terms, `KNN`, tags and numbers) works on database 0; see [Search](search.md#query-from-redis). `FT.AGGREGATE` isn't on the storage engine yet.
 - **Row-level security per key.** Policies on `redis.db<n>` bind the Redis commands on database `n` as they bind SQL reads of it: for a user they bind, hidden keys read as absent, writes outside the policies answer 39363, and scripts, `SORT` with `BY` or `GET`, `RANDOMKEY`, `FLUSHDB`, `FT.*` and commands that reach another database with policies answer 39366. The first `GRANT` or policy statement naming `redis.db<n>` makes its catalog objects. A bound user's commands cost one to three SQL statements each; others run as before. See [Row-level security](../security/row-level-security.md#redis-databases).
 - **Not on the storage engine yet:** sharding.
@@ -48,21 +48,11 @@ On a database stored on the engine, each namespace you use through the REST and 
   While a policy binds the caller, every API call asks the caller's own SQL session about the keys it touches, so the rules are exactly SQL's. A key the policies hide reads as absent: `Get` answers not found, `Scan`, `KEYS` and `SCAN` leave it out, `DBSIZE` counts only visible keys, and a command run through `Exec` sees it as missing. A delete removes a key only when it is visible and the `DELETE` policies allow it, and otherwise reads as absent. Any other write (a `Put`, or a write command through `Exec`, for every key it names) answers 39363 when the key exists but is hidden, or the new row fails the `UPDATE` or `INSERT` policy's `WITH CHECK`; the new row is `(k, type, v, expires_at)` with the value and type being written. Under a binding policy, scripts (`EVAL`, `FCALL`, `SCRIPT`, `FUNCTION`), `SORT` with `BY` or `GET`, `RANDOMKEY`, `FLUSHDB`, `FLUSHALL`, `SWAPDB`, `MOVE`, `MIGRATE`, pub/sub, `MEMORY` and any command whose keys can't be told from its arguments answer 39366. The element tables (`carts__hash` and the rest) follow the key table's policies; a policy on an element table itself answers 39364. As for tables, the namespace's owner (a user who can `ALTER` it) is exempt unless the security is `FORCE`d, and `BYPASS RLS` users are too. The check and the command are separate steps, and a call costs one to three extra SQL statements while a policy binds (none otherwise).
 - **Not on the storage engine yet:** key locations and `GeoSearch` (39960), and search indexes on a namespace (39823).
 
-The rest of this page describes namespaces as MariaDB tables, the layout of SprigDB's earlier MariaDB-based design. Where a section says MariaDB, it applies to that layout.
-
 ## Namespaces and Redis databases
 
-A **namespace** is a set of keys inside one of your databases. Each namespace is three MariaDB tables:
+A **namespace** is a set of keys inside one of your databases, kept as one object of the storage engine and made the first time you write it. SQL reads it as five read-only tables (see [Read it from SQL](#read-it-from-sql)).
 
-| Table | Holds | One row per |
-|---|---|---|
-| `<name>` (the key table) | each key's type, its string value, its element count, its version and its expiry | key |
-| `__sprig_ke_<name>` | hash fields, list items and set members | element |
-| `__sprig_kz_<name>` | sorted-set members with their scores | member |
-
-The tables are created the first time you use the namespace. Every row also carries two hidden columns, the key's distribution key and its routing hash, which SprigDB uses to place and route it (see [Sharding](#sharding)).
-
-**Redis databases are namespaces.** The Redis database that `SELECT n` chooses is the namespace `db<n>` in your tenant's database `redis`. So `SELECT 0` writes to the table `redis.db0`, and `SELECT 3` to `redis.db3`.
+**Redis databases are namespaces.** The Redis database that `SELECT n` chooses is the namespace `db<n>` in your tenant's database `redis`. So `SELECT 0` writes the keys SQL reads as `redis.db0`, and `SELECT 3` those of `redis.db3`.
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -137,7 +127,7 @@ These commands are built. Each takes Redis 7.2's options.
 
 A few behave differently from a single Redis server:
 
-- `WAIT` answers `0` and `WAITAOF` answers `0 0`. Durability comes from MariaDB's commit.
+- `WAIT` answers `0` and `WAITAOF` answers `0 0`. Durability comes from the commit: a reply goes out only once its write is durable.
 - `CLIENT LIST` shows only your own connection.
 - A `CLIENT SETNAME` name ending in `~<dc>`, such as `orders~fra1`, names the client's data centre, which counts its traffic for tenant placement; see [Redis](../connect/redis.md#naming-the-clients-data-centre).
 - `FLUSHDB` and `FLUSHALL` empty the tables statement by statement. They aren't atomic across Redis databases or shards, as on a Redis Cluster.
@@ -145,28 +135,11 @@ A few behave differently from a single Redis server:
 
 ### How a command runs
 
-A write command is one MariaDB transaction: it locks the key row, reads what it needs, writes the rows, and commits. Single commands run at `READ COMMITTED`.
-
-The busiest writes run as one compound statement, in one round trip to MariaDB: `SET`, `INCR`, `DECR`, `INCRBY`, `DECRBY`, `HSET`, `HMSET`, `LPUSH`, `RPUSH`, `LPUSHX`, `RPUSHX`, `LPOP`, `RPOP` and `ZADD`. `redis.guarded_batches` (default `true`) turns this off. Commands that need an error reply, `ZADD INCR`, repeated `ZADD` members, and more than 200 items take the ordinary path.
-
-`MSET` and `MSETNX` lock all their keys with one statement, then write them with a few multi-row statements, so a large `MSET` costs about four round trips instead of two per key.
-
-### Pipelines
-
-When a client sends several commands before it reads a reply (a pipeline), the gateway runs them in groups. A run of two or more of the commands above, or of `GET`s, among the commands already received becomes one compound statement and one transaction. The commands run in order, commit once together, and get their replies after that commit, so every acknowledged write is durable. A batch of 16 commands costs far less than 16 commands sent one at a time.
+The commands a client pipelines run as one engine transaction with one commit, and each reply goes out only once that commit is durable, so every acknowledged write is durable. A single command is a batch of one.
 
 - **A pipeline is still not atomic, as in Redis.** A command that fails its own check, such as `WRONGTYPE`, a value that isn't an integer, or an `NX` that doesn't apply, gets its error in place and changes nothing. The commands before and after it still apply.
-- **If the group's statement fails** (a deadlock, for example), the whole group rolls back and its commands run again one by one, each as it would alone. If the outcome is unknown (a lost connection to MariaDB), every command of the group gets the error and nothing is run again, as for a single command.
-- **What ends a group.** `MULTI`/`EXEC`, scripts, blocking commands and every other command run alone. So do commands inside `MULTI`, commands of a RESP2 subscriber, and everything while `redis.guarded_batches` is off.
-- **Caps.** A group holds at most 64 commands and 1 MiB of arguments.
-- **Sharded Redis databases.** Runs of `GET`s still group. Runs of writes on a sharded database run one by one.
-- Keyspace notifications and wake-ups of blocked clients go out per command, after the commit.
-
-When two writers conflict (a deadlock or a lock wait timeout), SprigDB reruns the command up to `redis.write_retries` times (default 10) after a short random wait. If it still conflicts, the client gets:
-
-```text
-TRYAGAIN SPRIG REDIS_SHARD_BUSY 39846 conflicting writes; retry
-```
+- **Hot keys.** Batches that all write one key queue on it and run in turn as one transaction.
+- Keyspace notifications and wake-ups of blocked clients go out after the commit.
 
 ## Expiry
 
@@ -181,7 +154,7 @@ Keys are never evicted to free memory: they stay until they are deleted or expir
 
 ## Transactions
 
-`MULTI` queues commands and `EXEC` runs them in one MariaDB transaction at `REPEATABLE READ`. `WATCH` records each watched key's version; `EXEC` locks the watched keys and returns a null reply, running nothing, if any of them changed.
+`MULTI` queues commands and `EXEC` runs them in one engine transaction. `WATCH` records each watched key's version; `EXEC` locks the watched keys and returns a null reply, running nothing, if any of them changed.
 
 ```text
 WATCH balance:7
@@ -198,7 +171,7 @@ As in Redis:
 
 If the transaction meets a conflict, SprigDB reruns the whole queue up to `redis.write_retries` times, then answers `TRYAGAIN` (39846). At most `redis.max_multi_commands` commands (default 10,000) may be queued; one more fails with `SPRIG REDIS_MULTI_TOO_LARGE 39844`.
 
-Keys that share a hash tag, such as `{customer:7}:cart` and `{customer:7}:orders`, always live on the same shard, so a transaction over them commits inside one MariaDB server. See [Sharding](#sharding).
+A tenant's Redis databases are all in its own unit, so `EXEC` commits once, whatever keys it touches.
 
 ## Lua scripts and functions
 
@@ -208,7 +181,7 @@ Keys that share a hash tag, such as `{customer:7}:cart` and `{customer:7}:orders
 EVAL "return redis.call('INCR', KEYS[1])" 1 counter:visits
 ```
 
-A script runs in one MariaDB transaction at `REPEATABLE READ`. Before it starts, SprigDB locks the keys in `KEYS`, in order. If the script fails or runs out of budget, everything it wrote is rolled back.
+A script runs in one engine transaction. Before it starts, SprigDB locks the keys in `KEYS`, in order. If the script fails or runs out of budget, everything it wrote is rolled back.
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -304,7 +277,7 @@ The same operations are on gRPC as `sprig.v1.KeyValue`. See [REST and gRPC](../c
 
 ## Read it from SQL
 
-A namespace's key table is an ordinary table in its database. From the MySQL or MariaDB port you can read Redis keys directly:
+A namespace's key table reads like a table of its database. From any SQL port you can read Redis keys directly:
 
 ```sql
 SELECT v FROM redis.db0 WHERE k = 'session:42';
@@ -314,15 +287,13 @@ SELECT COUNT(*) FROM shop.cache WHERE k LIKE '/users/%';
 | Column | Type | Meaning |
 |---|---|---|
 | `k` | `VARBINARY(1024)` | The key |
-| `type` | `ENUM` | `string`, `hash`, `list`, `set` or `zset` |
+| `type` | `VARCHAR(6)` | `string`, `hash`, `list`, `set` or `zset` |
 | `v` | `LONGBLOB` | A string key's value |
-| `n` | `BIGINT UNSIGNED` | Element count of a collection |
-| `_v` | `BIGINT UNSIGNED` | The version |
 | `expires_at` | `DATETIME(3)` | Expiry in UTC, or `NULL` |
 
-The key table shows expired keys until the sweeper removes them. Add `AND (expires_at IS NULL OR expires_at > UTC_TIMESTAMP(3))` to see only live keys.
+Keys whose expiry has passed are hidden, as Redis hides them.
 
-For collections, each namespace has four read-only views that show live keys only:
+Each namespace also has four read-only tables for its elements:
 
 | View | Columns |
 |---|---|
@@ -343,21 +314,9 @@ Because values are rows, you can join them with your tables: for example, a cust
 
 ### Indexes
 
-Keys and key prefixes are primary-key lookups, and sorted sets have a score index, so most key-value access needs no extra index. [Automatic indexing](../concepts/automatic-indexing.md) adds the two that SQL sometimes needs:
+Keys are found by the key table's primary key, `k`, so a lookup by key or key prefix needs no index. [Automatic indexing](../concepts/automatic-indexing.md) doesn't index Redis databases or namespaces yet.
 
-- SQL that finds a hash field's value or a set member across keys, such as `SELECT k FROM cache__hash WHERE field = 'email' AND value = 'asha@example.com'`, gets an index on the element table.
-- SQL that filters string values by a JSON field, such as `WHERE JSON_VALUE(v, '$.email') = ...` with `=`, `IN`, `BETWEEN`, `<`, `>` or `IS NULL`, gets an invisible virtual column for that field with a prefix index. Your statement isn't rewritten: MariaDB uses the column on its own.
-
-Each such index costs every write of the namespace.
-
-To find keys by the words in their values, or hashes by their fields, create a [search index](search.md#collections-and-key-value-namespaces) on the namespace: `VALUE` fields index string values, and `VALUE FIELD 'name'` fields index hash fields, optionally only under some key `prefixes`. From Redis, `FT.CREATE` makes the same kind of index; see [Search (`FT.*`)](../connect/redis.md#search-ft).
-
-```sql
-CREATE SEARCH INDEX customer_hash ON redis.db0 (
-  VALUE FIELD 'name' TEXT,
-  VALUE FIELD 'city' KEYWORD WITH (separator = ',', filter = true)
-) WITH (prefixes = ('customer:'));
-```
+To find keys by the words in their values, or hashes by their fields, use `FT.CREATE` and `FT.SEARCH` on Redis database 0 (see [Search (`FT.*`)](../connect/redis.md#search-ft)). `CREATE SEARCH INDEX` on a namespace is accepted, but its searches fail with 39823.
 
 ## Write it from SQL
 
@@ -390,7 +349,7 @@ CALL sprig.kv_lpush('shop.jobs', 'queue', CONCAT('order:', 991));        -- an A
 | `kv_zrem(target, key, member [, member ...])` | `ZREM` | members removed |
 | `kv_zincr(target, key, by, member)` | `ZINCRBY` | the new score |
 
-- **The target** is the name SQL reads the data under, as a string: `'redis.db3'` for Redis database 3 (or `'db3'` while the current database is `redis`), `'shop.carts'` for a namespace (or `'carts'` in database `shop`). A namespace nobody has written yet is made, as the API's `Put` makes it; that needs `CREATE`.
+- **The target** is the name SQL reads the data under, as a string: `'redis.db3'` for Redis database 3 (or `'db3'` while the current database is `redis`), `'shop.carts'` for a namespace (or `'carts'` in database `shop`). On a new tenant the first call on `redis.db<n>` makes the `redis` database, so the next `SELECT ... FROM redis.db<n>` reads. A namespace nobody has written yet is made, as the API's `Put` makes it; that needs `CREATE`.
 - **Arguments** are expressions: literals, `?` in a prepared statement, functions, columns of a subquery. Values are bytes. A key, value, field or member can't be `NULL` (1318); an optional argument that is `NULL` is left out.
 - **The answer** is a result set with one column, `reply`: the Redis reply as rows.
 - **Errors** are SQL errors: a key of the wrong type is 39730, a value that isn't a number (and Redis's other argument errors) 39724 with Redis's message, wrong arguments 1318.
@@ -415,20 +374,7 @@ SprigDB's own Redis errors have the form `-SPRIG <NAME> <number> <message>`; Red
 
 ## Sharding
 
-Every key has a **distribution key** that decides its shard:
-
-- **Redis databases** use Redis Cluster's hash tag: the bytes between the first `{` and the next `}`, when that isn't empty; otherwise the whole key. `{customer:7}:cart` and `{customer:7}:orders` share the distribution key `customer:7`.
-- **API namespaces** use the first segment of a key that starts with `/`: `/users/42/profile` and `/users/9` share `users`. A key without a leading `/` is its own distribution key.
-
-A key's elements always live on its key row's shard.
-
-A namespace starts unsharded, in its database's default table group, like any table. The [sharding advisor](../performance/sharding-advisor.md) shards it, with its element tables, on the distribution key only when one of the usual rules holds:
-
-- its database asks for shards (`sharding.min_shards` above 1);
-- its tables hold at least half of `sharding.split_size_gb`;
-- its shard is write-hot and the namespace takes that share of the writes.
-
-The distribution key must also pass the advisor's key-quality checks (enough distinct values, no single value dominating). Once sharded, every statement a command runs names the key's distribution key, so a single-key command goes to one shard. Keep keys that you update together under one hash tag, so they stay on one shard and commit inside one MariaDB server. See [Shards and table groups](../concepts/shards-and-table-groups.md).
+Redis databases and namespaces aren't split into shards yet: they live in the tenant's unit, so every command, `MULTI`/`EXEC` and script commits inside it.
 
 SprigDB presents itself as one standalone server (`HELLO` reports `mode` `standalone`), so connect without cluster mode: sharding happens behind the gateway. `CLUSTER KEYSLOT` answers Redis Cluster's slot for a key, for information only.
 

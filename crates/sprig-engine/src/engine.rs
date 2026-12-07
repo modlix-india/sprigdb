@@ -292,6 +292,14 @@ impl StateMachine for StoreMachine {
             for e in *entries {
                 if let Some(cmd) = crate::shards::command_of(*unit, &e.data) {
                     born.extend(self.apply_split(*unit, &cmd, &mut batch, part_max)?);
+                    // An index backfill's entries are versions at its
+                    // snapshot: they count in the unit's highest timestamp
+                    // as a commit's do, so a node that takes the lead, reads
+                    // here or restarts moves its clock past them.
+                    if let crate::shards::SplitCmd::Ingest { at_ts, .. } = &cmd {
+                        let at = keys::Ts(*at_ts);
+                        part_max = Some(part_max.map_or(at, |m| m.max(at)));
+                    }
                     continue;
                 }
                 // A large entry the log has synced (a statement that changed

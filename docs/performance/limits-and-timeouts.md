@@ -80,18 +80,6 @@ A tenant session's `@@max_connections` reports the tenant's limit, so drivers th
 
 With several gateways, each limit applies on each gateway. A tenant behind four gateways may hold up to four times `limits.tenant_connections` sessions.
 
-### Backend connections (MariaDB layout)
-
-In SprigDB's earlier MariaDB-based layout, gateways pool connections to MariaDB, so thousands of client sessions share far fewer backend connections. A statement that can't get a backend connection within `backend.acquire_timeout_ms` (2000) fails with `ER_SPRIG_BACKEND_POOL_TIMEOUT` (39031), retry: yes.
-
-| Setting | Default | Meaning |
-|---|---|---|
-| `backend.max_conns_per_node` | 256 | Backend connections per gateway to one MariaDB node, across its pools |
-| `backend.max_conns_per_account_node` | 32 | Backend connections per gateway for one backend account on one node |
-| `backend.acquire_timeout_ms` | 2000 | Wait for a backend connection |
-| `backend.pool_mode` | `transaction` | `transaction` (connections return to the pool between transactions) or `session` (each session keeps one) |
-
-`backend.pool_mode = session` gives each client session its own backend connection for its whole life, which uses many more backend connections; use it only for applications that depend on connection state the gateway can't replay. The `backend.*` settings are set by operators per cluster, per data centre or globally, so `session` mode applies to every tenant on the cluster.
 
 ## Admission control
 
@@ -117,9 +105,7 @@ What a gateway buffers (results it merges across shards, HTTP results it holds) 
 | A tenant on one gateway | `limits.tenant_memory_mb` | 1024 |
 | A user on one gateway | A quarter of the tenant's | 256 |
 
-In the earlier MariaDB layout, one statement's merging across shards is also limited by `router.max_statement_memory_mb` (256), which fails with `ER_SPRIG_ROUTER_MEMORY_LIMIT` (39422). A gathered read that copies more than `router.gather.max_rows` (100,000) rows fails with `ER_SPRIG_PLAN_LIMIT_EXCEEDED` (39421) when no analytic read can take it over. See [Query plans](query-plans.md#limits-on-one-statement).
 
-In the earlier layout, the MySQL wire relay is bounded by `gateway.relay_buffer_kb` (256 KB) per session: when a client reads slowly, the gateway stops reading from MariaDB rather than buffering the result.
 
 ### Packet and request sizes
 

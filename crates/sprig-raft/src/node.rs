@@ -55,7 +55,9 @@ pub trait Observer: Send + Sync {
         let _ = (group, term, start, now);
     }
     /// The replica stopped using its lease of `term` at `at` (node clock):
-    /// it started a leader transfer or stopped leading.
+    /// it started a leader transfer or stopped leading. After a transfer
+    /// that didn't move the leadership, a lease of the same term may come
+    /// back, started after `at` (SE1990).
     fn on_lease_end(&self, group: GroupId, term: u64, at: Instant) {
         let _ = (group, term, at);
     }
@@ -541,6 +543,44 @@ impl Group {
     fn unpublish_lease(&self) {
         self.lease_until.store(0, Ordering::Release);
     }
+
+    /// After a leader transfer of this term that didn't move the
+    /// leadership (it ran out after an election timeout, or was replaced):
+    /// the lease comes back once each target has accepted an entry
+    /// appended after its transfer, in this term ([`Lease::settle_transfers`],
+    /// SE1990). An empty entry is appended for it when none came since.
+    /// Before, the lease stayed off for the rest of the term: every read
+    /// of a unit whose transfer target was cut off when it was asked
+    /// confirmed leadership with a quorum until the next election, and the
+    /// simulator's leaders refused them (`sim_ddl` seed 47,994,375).
+    fn settle_transfers(&mut self) {
+        if !self.lease.transfers_pending() || self.raw.raft.lead_transferee.is_some() {
+            return;
+        }
+        let Group {
+            raw,
+            lease,
+            draining,
+            id,
+            ..
+        } = self;
+        let prs = raw.raft.prs();
+        let left = lease.settle_transfers(|n| prs.get(n).map(|p| p.matched));
+        let last = raw.raft.raft_log.last_index();
+        match left {
+            None => tracing::debug!(
+                group = *id,
+                term = raw.raft.term,
+                "raft: a leader transfer that didn't move the leadership can no longer elect its target: the lease starts again"
+            ),
+            Some(fence) if fence >= last && !*draining => {
+                if let Err(e) = raw.propose(Vec::new(), Vec::new()) {
+                    tracing::debug!(group = *id, error = %e, "raft: no empty entry after a leader transfer");
+                }
+            }
+            Some(_) => {}
+        }
+    }
 }
 
 /// A group's state machine behind a lock of its own (SE1090). The group's
@@ -626,6 +666,9 @@ struct Peer {
     alive: bool,
     next_seq: u64,
     epoch_seen: u64,
+    /// Per epoch of the peer (its last few starts, newest first): the
+    /// newest seq of its frames stepped here (SE1991).
+    newest_seq: Vec<(u64, u64)>,
     /// Seqs of the peer's frames processed this turn.
     acks: Vec<u64>,
     last_sent: Option<Instant>,
@@ -939,6 +982,21 @@ fn conf_ids(cs: &ConfState) -> impl Iterator<Item = NodeId> + '_ {
 
 fn known(id: u64) -> Option<NodeId> {
     (id != raft::INVALID_ID).then_some(id)
+}
+
+/// Notes that a frame of `epoch` (the sender's start) with `seq` was
+/// stepped, in `newest` (per epoch, newest first, the last 4 kept):
+/// whether a later frame of that epoch was stepped before it.
+fn note_seq(newest: &mut Vec<(u64, u64)>, epoch: u64, seq: u64) -> bool {
+    if let Some(i) = newest.iter().position(|(e, _)| *e == epoch) {
+        let (_, n) = newest.remove(i);
+        newest.insert(0, (epoch, n.max(seq)));
+        seq < n
+    } else {
+        newest.insert(0, (epoch, seq));
+        newest.truncate(4);
+        false
+    }
 }
 
 fn leader_msg(t: MessageType) -> bool {
@@ -1948,14 +2006,17 @@ impl Node {
     /// it ends. It holds on a leader that isn't quiesced, has committed an
     /// entry of its own term, and whose frames a quorum accepted recently
     /// enough ([`Lease::valid_until`]); with lease reads on, no message of
-    /// a newer term waiting to be stepped (SE1823), and started after the
-    /// clock was last found to have stood still (SE1821).
+    /// a newer term waiting to be stepped (SE1823), started after the
+    /// clock was last found to have stood still (SE1821), and no leader
+    /// transfer of this term that could still elect its target (SE1990).
     fn lease_at(&self, cell: &Cell, g: &Group, now: Instant) -> Option<(Instant, Instant)> {
         if !self.lease_reads()
             || g.quiesced
             || g.raw.raft.state != StateRole::Leader
             || !g.raw.raft.commit_to_current_term()
             || g.lease.term() != g.raw.raft.term
+            || g.raw.raft.lead_transferee.is_some()
+            || g.lease.transfers_pending()
             || cell.inbound_term.load(Ordering::SeqCst) > g.raw.raft.term
         {
             return None;
@@ -2182,15 +2243,17 @@ impl Node {
         Ok(slot)
     }
 
-    /// Asks the leader to hand leadership to `to`. The lease stops for the
-    /// rest of this term.
+    /// Asks the leader to hand leadership to `to`. The lease stops, for the
+    /// rest of this term if the transfer moves the leadership; if it
+    /// doesn't, until `to` can no longer act on it (SE1990).
     ///
     /// # Errors
     /// [`RaftError::NotLeader`], [`RaftError::NoGroup`], [`RaftError::Closed`].
     pub fn transfer_leader(&self, group: GroupId, to: NodeId) -> Result<(), RaftError> {
         let cell = self.cell(group).ok_or(RaftError::NoGroup(group))?;
         let mut g = self.leading(&cell)?;
-        g.lease.disable();
+        let last = g.raw.raft.raft_log.last_index();
+        g.lease.transfer_started(to, last);
         g.unpublish_lease();
         let term = g.raw.raft.term;
         self.inner
@@ -3878,6 +3941,9 @@ impl Node {
         dirty: &mut BTreeSet<GroupId>,
         out: &mut BTreeMap<NodeId, Vec<Item>>,
     ) {
+        // A later frame of the sender's was stepped before this one: it
+        // arrived out of order (or again).
+        let mut overtaken = false;
         {
             let mut peers = lock(&self.inner.peers);
             let peer = peers.entry(frame.from).or_default();
@@ -3892,6 +3958,7 @@ impl Node {
             // waits for.
             if frame.seq != 0 {
                 peer.acks.push(frame.seq);
+                overtaken = note_seq(&mut peer.newest_seq, frame.epoch, frame.seq);
             }
         }
         // A restarted node votes for no one until a leader's lease it may
@@ -4018,6 +4085,20 @@ impl Node {
                     {
                         continue;
                     }
+                    // A leader transfer's `MsgTimeoutNow` overtaken by a later
+                    // frame of its leader is dropped: the transfer may have
+                    // ended since, and the leader's lease come back once this
+                    // replica accepted an entry it appended after (SE1990).
+                    // Acted on, it would campaign past that lease (SE1991).
+                    if overtaken && t == MessageType::MsgTimeoutNow {
+                        tracing::debug!(
+                            group = gid,
+                            from = m.from,
+                            seq = frame.seq,
+                            "raft: a leader transfer's MsgTimeoutNow came after a later frame of its leader: dropped"
+                        );
+                        continue;
+                    }
                     let Some(cell) = self.cell_or_create(gid, &m, sender_applied) else {
                         unstepped |= leader_msg(t);
                         continue;
@@ -4073,7 +4154,8 @@ impl Node {
                         // A follower asks for the leadership: as in
                         // `transfer_leader`, the lease ends first, so no
                         // lease read here overlaps the next leader's writes.
-                        g.lease.disable();
+                        let last = g.raw.raft.raft_log.last_index();
+                        g.lease.transfer_started(m.from, last);
                         g.unpublish_lease();
                         let term = g.raw.raft.term;
                         self.inner.observer.on_lease_end(gid, term, now);
@@ -4414,6 +4496,7 @@ impl Node {
             }
             self.check_role(&mut g);
             if g.raw.raft.state == StateRole::Leader {
+                g.settle_transfers();
                 self.retry_snapshots(&mut g, ticks);
                 if self.can_quiesce(&g, &alive) {
                     g.idle += ticks;

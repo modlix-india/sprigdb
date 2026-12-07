@@ -8,11 +8,26 @@
 //!   last column) puts its indexes back as they were, and leaves no job
 //!   behind (the table takes the next change).
 //!
-//! Runs on the stack of `tools/live/stack.sh` (one gateway is enough; three
-//! exercise the barrier across nodes):
+//! - An index on a split table is built shard by shard (SE1666): each
+//!   source shard read on its own leader at a snapshot of its own, the
+//!   entries sent to the leaders of the shards their keys route to, while
+//!   clients write through another gateway (no client statement fails).
+//!   The index then answers as a table scan does; a unique index over
+//!   duplicate values fails with 1062 and leaves nothing behind. Needs
+//!   three gateways with placement on, else it skips; with the default
+//!   shard leaders (`home`, SE1614) and with them spread
+//!   (`SPRIGDB_ENGINE_SHARD_LEADERS=spread`). Spread, a schema change's
+//!   first try may be refused with 39110 (the table's META keys sit in a
+//!   shard led elsewhere, SE1672) and is retried, as clients do (SE1600).
+//!
+//! Runs on the stack of `tools/live/stack.sh` (one gateway is enough for
+//! the drops; three exercise the barrier across nodes, and the split
+//! table's build):
 //!
 //! ```sh
-//! tools/live/stack.sh up 1 && tools/live/stack.sh tenant live
+//! SPRIG_LIVE_PLACEMENT=on SPRIGDB_ENGINE_INSECURE_CLUSTER=true \
+//!   [SPRIGDB_ENGINE_SHARD_LEADERS=spread] tools/live/stack.sh up 3
+//! tools/live/stack.sh tenant live
 //! eval "$(tools/live/stack.sh env live | grep -v -- --endpoint | sed 's/^/export /')"
 //! cargo test -p sprig-gateway --test online_ddl_live -- --ignored --nocapture --test-threads 1
 //! ```
@@ -22,11 +37,21 @@
     clippy::expect_used,
     clippy::too_many_lines,
     clippy::print_stdout,
+    clippy::cast_possible_truncation,
+    clippy::many_single_char_names,
+    clippy::format_push_string,
     missing_docs
 )]
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
 use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, OptsBuilder, Row, SslOpts};
+use serde_json::{Value, json};
+use sprig_meta::{EtcdConfig, EtcdStore, MetaStore, Tier};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn var(name: &str) -> String {
     std::env::var(name)
@@ -52,6 +77,30 @@ async fn connect(addr_var: &str) -> Conn {
 
 async fn must(c: &mut Conn, q: &str) {
     c.query_drop(q).await.unwrap_or_else(|e| panic!("{q}: {e}"));
+}
+
+/// Whether `e` is a refusal a client retries: 39110 (the data's unit is led
+/// elsewhere: with shard leaders spread a write pulls them home and is
+/// retried, SE1600), 1213, 1205, 39470 (a split of the table is still
+/// finishing) or 39071 (an earlier attempt's schema change is still being
+/// finished or rolled back).
+fn retryable(e: &mysql_async::Error) -> bool {
+    matches!(e, mysql_async::Error::Server(s) if matches!(s.code, 39110 | 1213 | 1205 | 39470 | 39071))
+}
+
+/// [`must`], retrying retryable refusals for up to two minutes; the
+/// statement's answer.
+async fn must_retrying(c: &mut Conn, q: &str) -> std::result::Result<(), mysql_async::Error> {
+    let t0 = Instant::now();
+    loop {
+        match c.query_drop(q).await {
+            Err(e) if retryable(&e) && t0.elapsed() < Duration::from_secs(120) => {
+                println!("{q}: refused as retryable, again: {e}");
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            r => return r,
+        }
+    }
 }
 
 /// `SHOW INDEX` of `t`: (key name, column, ignored) per row (MariaDB's
@@ -171,4 +220,242 @@ async fn drops_move_their_indexes_out_through_the_states() {
     assert!(!ix.iter().any(|(k, _, _)| k == "kab"), "{ix:?}");
 
     must(&mut c, &format!("DROP DATABASE {DB}")).await;
+}
+
+fn opt(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|s| !s.is_empty())
+}
+
+/// The live tenant's id, from the global directory.
+async fn tenant_id(global: &dyn MetaStore, name: &str) -> u64 {
+    let prefix = global.tier().key("tenants/").unwrap();
+    let page = global
+        .list(
+            &prefix,
+            sprig_meta::ListOpts {
+                limit: 10_000,
+                ..sprig_meta::ListOpts::default()
+            },
+        )
+        .await
+        .unwrap();
+    for kv in page.kvs {
+        if let Ok(r) = sprig_meta::Record::<sprig_gateway::inherited::DirEntry>::decode(&kv.value)
+            && r.body.name == name
+        {
+            return r.body.tenant_id;
+        }
+    }
+    panic!("no tenant {name} in the directory");
+}
+
+async fn http_post(addr: &str, path: &str, body: &Value) -> (u16, Value) {
+    let b = body.to_string();
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "POST {path} HTTP/1.0\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\n\r\n{b}",
+        b.len()
+    );
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut out = Vec::new();
+    s.read_to_end(&mut out).await.unwrap();
+    let text = String::from_utf8_lossy(&out);
+    let status = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    let body = text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+    (status, serde_json::from_str(body).unwrap_or(Value::Null))
+}
+
+async fn count(c: &mut Conn, q: &str) -> u64 {
+    c.query_first::<u64, _>(q)
+        .await
+        .unwrap_or_else(|e| panic!("{q}: {e}"))
+        .unwrap()
+}
+
+const SPLIT_DB: &str = "online_ddl_split";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "live: three gateways with placement on (shard leaders at home or spread), and a tenant; tools/live/README.md"]
+async fn an_index_on_a_split_table_is_built_on_each_shards_leader() {
+    let (Some(etcd), Some(gw3), Some(tenant_name)) = (
+        opt("SPRIG_LIVE_ETCD"),
+        opt("SPRIG_LIVE_GW3_MARIADB"),
+        opt("SPRIG_LIVE_TENANT"),
+    ) else {
+        println!("skipped: needs SPRIG_LIVE_ETCD, SPRIG_LIVE_TENANT and three gateways");
+        return;
+    };
+    let _ = gw3;
+    let cfg = EtcdConfig::new(vec![etcd]);
+    let dc_id = sprig_common::ids::DcId::new(opt("SPRIG_LIVE_DC").unwrap_or_else(|| "dc-a".into()))
+        .unwrap();
+    let global: Arc<dyn MetaStore> =
+        Arc::new(EtcdStore::connect(Tier::Global, &cfg).await.unwrap());
+    let dc: Arc<dyn MetaStore> = Arc::new(EtcdStore::connect(Tier::Dc(dc_id), &cfg).await.unwrap());
+    let tenant = tenant_id(global.as_ref(), &tenant_name).await;
+    let home = sprig_catalog::units::read(dc.as_ref(), tenant)
+        .await
+        .unwrap()
+        .expect("the tenant's unit descriptor")
+        .home;
+    let http = var(&format!("SPRIG_LIVE_GW{home}_HTTP"));
+    let rows: u64 = opt("SPRIG_ONLINE_SPLIT_ROWS")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8_000);
+    println!("tenant {tenant}, home node {home}, {rows} rows");
+
+    let mut c = connect("SPRIG_LIVE_GW1_MARIADB").await;
+    must(&mut c, &format!("DROP DATABASE IF EXISTS {SPLIT_DB}")).await;
+    must(&mut c, &format!("CREATE DATABASE {SPLIT_DB}")).await;
+    must(&mut c, &format!("USE {SPLIT_DB}")).await;
+    must(
+        &mut c,
+        "CREATE TABLE big (id INT PRIMARY KEY, a INT, b INT, pad VARCHAR(400))",
+    )
+    .await;
+    let pad = "p".repeat(300);
+    let mut id = 0u64;
+    while id < rows {
+        let mut q = String::from("INSERT INTO big VALUES ");
+        for i in id..(id + 200).min(rows) {
+            if i > id {
+                q.push(',');
+            }
+            q.push_str(&format!("({i}, {}, {}, '{pad}')", i % 97, i * 7));
+        }
+        must(&mut c, &q).await;
+        id += 200;
+    }
+    // Split four ways out of the tenant's unit; the leaders spread.
+    let (st, v) = http_post(
+        &http,
+        "/admin/v1/engine/shards:split",
+        &json!({"tenant": tenant, "object": "largest", "ways": 4}),
+    )
+    .await;
+    assert_eq!(st, 200, "split: {v}");
+    let job = v["job"].as_u64().unwrap();
+    let t0 = Instant::now();
+    loop {
+        let (_, l) = http_post(
+            &http,
+            "/admin/v1/engine/shards:list",
+            &json!({"tenant": tenant}),
+        )
+        .await;
+        let jobs = l["jobs"].as_array().cloned().unwrap_or_default();
+        if jobs
+            .iter()
+            .filter(|j| j["job"].as_u64() == Some(job))
+            .all(|j| j["phase"] == "retired")
+            && !jobs.is_empty()
+        {
+            println!("split {job} cut over in {:?}", t0.elapsed());
+            break;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(600), "split: {l}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(5)).await;
+
+    // Clients write through gateway 2 throughout.
+    let stop = Arc::new(AtomicBool::new(false));
+    let (done, failed) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    let writer = {
+        let (stop, done, failed) = (Arc::clone(&stop), Arc::clone(&done), Arc::clone(&failed));
+        tokio::spawn(async move {
+            let mut w = connect("SPRIG_LIVE_GW2_MARIADB").await;
+            w.query_drop(format!("USE {SPLIT_DB}")).await.unwrap();
+            let mut n = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                let id = 1_000_000 + n;
+                let q = if n.is_multiple_of(2) {
+                    format!("INSERT INTO big VALUES ({id}, {}, {}, 'w')", n % 97, id * 7)
+                } else {
+                    format!("UPDATE big SET a = {} WHERE id = {}", n % 89, n * 13 % 8000)
+                };
+                match w.query_drop(&q).await {
+                    Ok(()) => done.fetch_add(1, Ordering::Relaxed),
+                    // Retried as clients do (SE1600): not a failure.
+                    Err(e) if retryable(&e) => {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        continue;
+                    }
+                    Err(e) => {
+                        println!("client write failed: {q}: {e}");
+                        failed.fetch_add(1, Ordering::Relaxed)
+                    }
+                };
+                n += 1;
+            }
+        })
+    };
+    let t1 = Instant::now();
+    must_retrying(
+        &mut c,
+        "ALTER TABLE big ADD INDEX ka (a), ADD UNIQUE INDEX ub (b)",
+    )
+    .await
+    .unwrap_or_else(|e| panic!("ADD INDEX ka, UNIQUE ub: {e}"));
+    println!("ADD INDEX ka, UNIQUE ub: {:?}", t1.elapsed());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    stop.store(true, Ordering::Relaxed);
+    writer.await.unwrap();
+    println!(
+        "client writes during the build: {} done, {} failed",
+        done.load(Ordering::Relaxed),
+        failed.load(Ordering::Relaxed)
+    );
+    assert_eq!(failed.load(Ordering::Relaxed), 0, "client writes failed");
+
+    // The indexes answer as the table does.
+    let total = count(&mut c, "SELECT COUNT(*) FROM big IGNORE INDEX (ka, ub)").await;
+    assert_eq!(
+        count(
+            &mut c,
+            "SELECT COUNT(*) FROM big FORCE INDEX (ub) WHERE b >= 0"
+        )
+        .await,
+        total
+    );
+    for a in [0, 1, 13, 50, 88, 96] {
+        let by_index = count(
+            &mut c,
+            &format!("SELECT COUNT(*) FROM big FORCE INDEX (ka) WHERE a = {a}"),
+        )
+        .await;
+        let by_scan = count(
+            &mut c,
+            &format!("SELECT COUNT(*) FROM big IGNORE INDEX (ka) WHERE a = {a}"),
+        )
+        .await;
+        assert_eq!(by_index, by_scan, "a = {a}");
+    }
+    let ix = indexes(&mut c, "big").await;
+    assert!(
+        ix.iter().any(|(k, _, ig)| k == "ka" && ig == "NO"),
+        "{ix:?}"
+    );
+    // A unique index over duplicates fails and leaves nothing behind.
+    let err = must_retrying(&mut c, "ALTER TABLE big ADD UNIQUE INDEX ua (a)")
+        .await
+        .expect_err("a has duplicates");
+    let code = match &err {
+        mysql_async::Error::Server(s) => s.code,
+        _ => 0,
+    };
+    assert_eq!(code, 1062, "{err}");
+    let ix = indexes(&mut c, "big").await;
+    assert!(!ix.iter().any(|(k, _, _)| k == "ua"), "{ix:?}");
+    must_retrying(&mut c, "ALTER TABLE big ADD INDEX kb2 (b)")
+        .await
+        .unwrap_or_else(|e| panic!("ADD INDEX kb2: {e}"));
+    must_retrying(&mut c, &format!("DROP DATABASE {SPLIT_DB}"))
+        .await
+        .unwrap_or_else(|e| panic!("DROP DATABASE: {e}"));
 }

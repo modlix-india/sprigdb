@@ -64,7 +64,7 @@ As of 5 December 2026. "Built" means the code is in this repository and its test
 | Logic | Built | Functions, triggers and schedules in SQL, JavaScript, KIRun and Lua |
 | Backups | Built | Daily backups and point-in-time restore, on one node and on three |
 | Studio and `sprig` | Built | The browser workspace and the terminal shell |
-| The single-node finish | In progress | Removing the last code paths that date from SprigDB's earlier design on top of MariaDB; most are gone, and a CI guard keeps them out once the rest are |
+| The single-node finish | Done | The code paths that date from SprigDB's earlier design on top of MariaDB are removed, and a CI guard keeps them out |
 | Copies and failover across nodes | In progress | Replication over Raft, failover by election, routing from any node, reads from copies, placement, moving copies and adding nodes are built. Passed on cloud VMs (3–4 December): recovery from a killed node in about 2 s with no acknowledged write lost, a 24-hour soak with 850 injected faults and no acknowledged write lost, a sixth node joining, reads from copies, routing, tenant creation rate, Raft write throughput. Still open: one SQL benchmark line, large moves with a short pause, a lease fix for a frozen machine |
 | One tenant across many nodes | In progress | Splitting tables into shards that are units of their own is built and passed its simulation gate. Deadlocks across nodes, schema changes across shards and backups across shards are being built; queries and every model across shards are planned |
 | Several data centres | Planned | Standby data centres with automatic failover, zero-loss placement across three, rows stored in their own region |

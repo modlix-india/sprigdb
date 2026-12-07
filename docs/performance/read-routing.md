@@ -70,7 +70,7 @@ This sets the tenant's `placement.read_copies` (0 to 16). The unit's leader adds
 | `reads.follower_wait_ms` | int | 100 | How long a bounded read on a copy waits for the copy to catch up before it asks the leader |
 | `placement.read_copies` | int | 0 | Extra read-only copies of each of the tenant's units |
 
-The other `reads.*` settings in the [settings reference](../reference/settings.md) (`reads.routing`, `reads.causal_scope`, `reads.max_replica_lag_ms`, `reads.gtid_wait_timeout_ms` and the Galera ones) belong to the earlier MariaDB layout and don't affect tenants on the storage engine.
+The other `reads.*` settings in the [settings reference](../reference/settings.md) (`reads.routing`, `reads.causal_scope`, `reads.max_replica_lag_ms`, `reads.gtid_wait_timeout_ms` and the Galera ones) were for MariaDB replicas, which SprigDB no longer has: they change nothing.
 
 ## Reads during failover
 

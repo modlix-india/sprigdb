@@ -86,7 +86,7 @@ CLIENT SETNAME orders~fra1
 | RESP3 (`HELLO 3`) | yes, with maps, sets, doubles, pushes and verbatim strings |
 | `HELLO` answer | `server: redis`, `version: 7.2.0` (`redis.server_version`), `mode: standalone`, `role: master`, no modules |
 | Inline commands (a plain line, as `telnet` sends) | yes |
-| Pipelining | yes; runs of the commonest writes and `GET`s in a pipeline commit together (see [Key-value](../data-models/key-value.md#pipelines)) |
+| Pipelining | yes; the commands of a pipeline commit together, and each reply goes out once its commit is durable (see [Key-value](../data-models/key-value.md#how-a-command-runs)) |
 | Largest bulk string | `redis.max_bulk_bytes`, 16 MiB |
 | Largest command | `redis.max_command_bytes`, 64 MiB |
 | Cluster mode | no. Connect as a standalone client; `INFO` reports `cluster_enabled:0` |

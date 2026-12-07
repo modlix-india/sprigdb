@@ -44,7 +44,7 @@ Within each data centre, one process at a time, each only after the previous one
 2. **Workers**.
 3. **Gateways**, each drained first.
 
-Then the next data centre. The Ansible role (`deploy/ansible`) upgrades one host at a time and restarts its roles one by one, but it was written for the earlier MariaDB layout and sets no engine variable, so it doesn't deploy storage-engine nodes yet; the Helm chart's pod disruption budgets allow one pod of each component down at a time. See [Deploying on VMs](deploy-vms.md) and [Deploying on Kubernetes](deploy-kubernetes.md).
+Then the next data centre. The Ansible role (`deploy/ansible`) upgrades one host at a time and restarts its roles one by one, but it sets no storage-engine variable yet, so it doesn't deploy storage-engine nodes; the Helm chart's pod disruption budgets allow one pod of each component down at a time. See [Deploying on VMs](deploy-vms.md) and [Deploying on Kubernetes](deploy-kubernetes.md).
 
 ## Draining a gateway
 
@@ -115,12 +115,12 @@ Throughout, the gateway's `/readyz?verbose` must keep the same process id and st
 
 ## Catalog format migrations
 
-This section is about catalogs kept in MariaDB schemas, in SprigDB's earlier layout. Each such tenant has a catalog schema, `t<id>_sprig`, whose tables belong to modules (the core, authentication, approvals, the advisor, and so on). Each module's migrations are numbered, and the number is the module's **format**. Migrations come in two phases:
+A tenant's catalog is made of modules (the core, authentication, approvals, and so on). Each module's migrations are numbered, and the number is the module's **format**. Migrations come in two phases:
 
 - **Expand** is additive and idempotent: `CREATE TABLE IF NOT EXISTS`, `ADD COLUMN IF NOT EXISTS`, copies. A binary that reads the previous format still works afterwards.
 - **Contract** removes what older binaries need: drops and renames. After a contract to format F, only binaries that read F can use the catalog.
 
-A new binary applies the expand migrations it knows to tenant catalogs: every module's at tenant creation, and a module's own when the component that owns it next needs its tables. Runs are serialized per catalog with a MariaDB named lock, recorded per migration, and safe to repeat after a crash. A catalog that a mover cutover has fenced is skipped and retried later (39070, retryable).
+A new binary applies the expand migrations it knows to tenant catalogs: every module's at tenant creation, and a module's own when the component that owns it next needs its tables. Runs are recorded per migration, and safe to repeat after a crash. A catalog that a mover cutover has fenced is skipped and retried later (39070, retryable).
 
 Each catalog records the oldest format a reader must know. A binary older than that gets 39073 `ER_SPRIG_CATALOG_FORMAT_TOO_NEW`: upgrade it rather than run old binaries against upgraded tenants.
 

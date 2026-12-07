@@ -265,6 +265,7 @@ fn jobs() -> Vec<SplitSpec> {
                     shard: 3,
                 },
             ],
+            dist: Vec::new(),
         },
         SplitSpec {
             job: 2,
@@ -278,6 +279,7 @@ fn jobs() -> Vec<SplitSpec> {
                     shard: 5,
                 },
             ],
+            dist: Vec::new(),
         },
         SplitSpec {
             job: 3,
@@ -285,6 +287,7 @@ fn jobs() -> Vec<SplitSpec> {
             sources: vec![4, 5],
             objects: vec![],
             targets: vec![Target { lo: 0, shard: 6 }],
+            dist: Vec::new(),
         },
     ]
 }

@@ -1,8 +1,7 @@
 //! The catalog reconciler over the in-memory catalog, the in-memory
 //! executor and a `MemStore` directory: stuck jobs (young, busy, stuck),
-//! missing schemas and objects, outside objects, orphans, schemas of
-//! dropped databases, purging by age, clamped values, and the loop's
-//! keys and timing.
+//! purging by age, clamped values, a deleting tenant's databases, and the
+//! loop's keys and timing.
 
 #![allow(clippy::unwrap_used, clippy::too_many_lines)]
 
@@ -12,9 +11,9 @@ use sprig_catalog::DirectoryAllocator;
 use sprig_catalog::cache::mem::MemSource;
 use sprig_catalog::ddl::mem::MemExecutor;
 use sprig_catalog::ddl::{
-    DdlEngine, DdlFailpoint, DdlOpts, DdlRequest, DdlStatement, DdlStep, ObjectName, PhysicalObject,
+    DdlEngine, DdlFailpoint, DdlOpts, DdlRequest, DdlStatement, DdlStep, ObjectName,
 };
-use sprig_catalog::store::{SettingRow, SettingScope};
+use sprig_catalog::store::{ObjectState, SettingRow, SettingScope};
 use sprig_catalog::{VersionKind, Versioner};
 use sprig_common::SprigError;
 use sprig_common::ids::{GroupId, ShardId};
@@ -177,7 +176,6 @@ fn now_cfg() -> ReconcileConfig {
     ReconcileConfig {
         interval: Duration::from_secs(300),
         stuck: Duration::ZERO,
-        orphan_retention: Duration::ZERO,
         tombstone_retention: Duration::from_secs(24 * 3600),
     }
 }
@@ -219,8 +217,6 @@ async fn stuck_jobs_are_finished_or_rolled_back_once_old_enough() {
     env.exec.set_busy(env.schema(1), true);
     let r = env.reconciler(now_cfg()).pass(env.tenant).await.unwrap();
     assert_eq!(r.jobs_waiting, 2);
-    // Neither held database was compared, so nothing was adopted.
-    assert_eq!(r.adopted, 0);
     env.exec.set_busy(env.schema(1), false);
 
     let r = env.reconciler(now_cfg()).pass(env.tenant).await.unwrap();
@@ -229,7 +225,6 @@ async fn stuck_jobs_are_finished_or_rolled_back_once_old_enough() {
     assert_eq!(labels, ["finished", "rolled_back"]);
     assert_eq!(env.live("items").unwrap().state, ObjectState::Active);
     assert_eq!(env.live("orders").unwrap().pending_job_id, None);
-    assert_eq!(r.adopted, 0, "items finished, not adopted");
     assert!(r.errors.is_empty(), "{:?}", r.errors);
     assert!(
         env.snapshot()
@@ -237,105 +232,6 @@ async fn stuck_jobs_are_finished_or_rolled_back_once_old_enough() {
             .iter()
             .all(|s| !s.key.starts_with("sprig.ddl."))
     );
-}
-
-#[tokio::test]
-async fn missing_and_outside_objects() {
-    let env = billing().await;
-    let s = env.schema(1);
-    // A table missing from the schema: no alert (tables live in the
-    // storage engine, not in the schema), and the row stays.
-    env.exec.drop_object(&s, ObjectKind::Table, "orders");
-    // Created outside SprigDB: adopted, internal objects ignored.
-    for name in ["legacy", "__sprig_dtx"] {
-        env.exec.create_object(
-            &s,
-            PhysicalObject {
-                kind: ObjectKind::Table,
-                name: name.to_owned(),
-                parent: None,
-            },
-        );
-    }
-    let r = env.reconciler(now_cfg()).pass(env.tenant).await.unwrap();
-    assert!(r.objects_missing.is_empty(), "{:?}", r.objects_missing);
-    assert_eq!(r.adopted, 1);
-    assert!(env.live("orders").is_some());
-    assert_eq!(env.live("legacy").unwrap().state, ObjectState::Active);
-    assert!(env.live("__sprig_dtx").is_none());
-
-    // A database whose schema is gone: an alert.
-    env.run(create_db("crm"), "CREATE DATABASE crm").await;
-    let crm = env.schema(2);
-    env.exec
-        .execute(&sprig_catalog::ddl::drop_schema(crm))
-        .await
-        .unwrap();
-    let r = env.reconciler(now_cfg()).pass(env.tenant).await.unwrap();
-    assert_eq!(r.schemas_missing, [crm]);
-    assert_eq!(r.adopted, 0, "adopted once only");
-}
-
-#[tokio::test]
-async fn orphans_are_quarantined_then_dropped_when_empty() {
-    let env = billing().await;
-    let empty = SchemaName::shard(env.tenant, DbId(77), GroupId(7), ShardId(7));
-    let full = SchemaName::shard(env.tenant, DbId(78), GroupId(8), ShardId(8));
-    env.exec.create_schema(empty);
-    env.exec.create_schema(full);
-    env.exec.create_object(
-        &full,
-        PhysicalObject {
-            kind: ObjectKind::Table,
-            name: "data".to_owned(),
-            parent: None,
-        },
-    );
-    // Another tenant's schema is never ours.
-    let other = SchemaName::shard(TenantId(env.tenant.0 + 1), DbId(1), GroupId(1), ShardId(1));
-    env.exec.create_schema(other);
-
-    let week = ReconcileConfig {
-        orphan_retention: Duration::from_secs(7 * 86_400),
-        ..now_cfg()
-    };
-    // Groups 7 and 8 have no shard maps.
-    let no_maps: Arc<dyn GroupMaps> = Arc::new(FixedGroups(Ok(BTreeSet::new())));
-    let rec = env.reconciler(week).with_group_maps(Arc::clone(&no_maps));
-    let r = rec.pass(env.tenant).await.unwrap();
-    assert_eq!(r.orphans, [empty, full]);
-    assert!(r.orphans_dropped.is_empty(), "quarantined first");
-    // Past the quarantine (retention zero): the empty one goes.
-    let rec = env.reconciler(now_cfg()).with_group_maps(no_maps);
-    rec.pass(env.tenant).await.unwrap();
-    let r = rec.pass(env.tenant).await.unwrap();
-    assert_eq!(r.orphans_dropped, [empty]);
-    assert!(!env.exec.has_schema(&empty));
-    assert!(env.exec.has_schema(&full));
-    assert!(env.exec.has_schema(&other));
-}
-
-#[tokio::test]
-async fn a_dropped_databases_schema_is_dropped() {
-    let env = billing().await;
-    env.run(
-        DdlStatement::DropDatabase {
-            name: "billing".to_owned(),
-            if_exists: false,
-        },
-        "DROP DATABASE billing",
-    )
-    .await;
-    // Recreated behind SprigDB's back (or a drop that never finished).
-    let s = env.schema(1);
-    env.exec.create_schema(s);
-    let r = env.reconciler(now_cfg()).pass(env.tenant).await.unwrap();
-    assert_eq!(r.dropped_schemas, [s]);
-    assert!(
-        r.orphans.is_empty(),
-        "a tombstone's schema is not an orphan"
-    );
-    assert!(!env.exec.has_schema(&s));
 }
 
 #[tokio::test]
@@ -516,99 +412,6 @@ async fn an_orphan_creating_object_doesnt_hold_a_deleted_tenants_database() {
             .iter()
             .all(|d| d.state == DbState::Dropped)
     );
-}
-
-/// Group maps from a fixed answer.
-struct FixedGroups(std::result::Result<BTreeSet<GroupId>, ()>);
-
-#[async_trait::async_trait]
-impl GroupMaps for FixedGroups {
-    async fn groups(&self, _tenant: TenantId) -> Result<BTreeSet<GroupId>> {
-        self.0
-            .clone()
-            .map_err(|()| SprigError::internal("etcd unreachable"))
-    }
-}
-
-/// Group maps that also name the grouped tables.
-struct GroupedTables(BTreeSet<sprig_common::ids::ObjectId>);
-
-#[async_trait::async_trait]
-impl GroupMaps for GroupedTables {
-    async fn groups(&self, _tenant: TenantId) -> Result<BTreeSet<GroupId>> {
-        Ok([GroupId(9)].into())
-    }
-    async fn grouped(
-        &self,
-        _tenant: TenantId,
-    ) -> Result<Option<BTreeSet<sprig_common::ids::ObjectId>>> {
-        Ok(Some(self.0.clone()))
-    }
-}
-
-/// A table moved into a table group lives in the group's shard schemas
-/// (perhaps on another cluster), not the database's default shard: no
-/// `object_missing` for it. Tables are never compared with the schema any
-/// more (they live in the storage engine), so neither is any other table.
-#[tokio::test]
-async fn grouped_tables_are_not_missing_from_the_default_shard() {
-    let env = billing().await;
-    let s = env.schema(1);
-    env.exec.drop_object(&s, ObjectKind::Table, "orders");
-    let orders = env.live("orders").unwrap().object_id;
-    let rec = env
-        .reconciler(now_cfg())
-        .with_group_maps(Arc::new(GroupedTables([orders].into())));
-    let r = rec.pass(env.tenant).await.unwrap();
-    assert!(r.objects_missing.is_empty(), "{:?}", r.objects_missing);
-    // Without the membership: still no alert, it is a table.
-    let rec = env
-        .reconciler(now_cfg())
-        .with_group_maps(Arc::new(GroupedTables(BTreeSet::new())));
-    let r = rec.pass(env.tenant).await.unwrap();
-    assert!(r.objects_missing.is_empty(), "{:?}", r.objects_missing);
-}
-
-/// A split's new shard schemas start empty, and a retired
-/// source waits for the mover to drop it. Shard schemas of a group with a
-/// shard map are never orphans, and when the maps can't be read (or no
-/// source is set) no group's shard schema is.
-#[tokio::test]
-async fn shard_schemas_of_mapped_groups_are_never_orphans() {
-    let env = billing().await;
-    let child = SchemaName::shard(env.tenant, DbId(1), GroupId(9), ShardId(5));
-    let retired = SchemaName::shard(env.tenant, DbId(1), GroupId(9), ShardId(2));
-    let stray = SchemaName::shard(env.tenant, DbId(1), GroupId(11), ShardId(1));
-    for s in [child, retired, stray] {
-        env.exec.create_schema(s);
-    }
-    let mapped: Arc<dyn GroupMaps> = Arc::new(FixedGroups(Ok([GroupId(9)].into())));
-    let rec = env.reconciler(now_cfg()).with_group_maps(mapped);
-    // Quarantined on the first pass, dropped (empty) on the second.
-    for _ in 0..2 {
-        let r = rec.pass(env.tenant).await.unwrap();
-        assert_eq!(r.orphans, [stray]);
-    }
-    assert!(rec.pass(env.tenant).await.unwrap().orphans.is_empty());
-    assert!(env.exec.has_schema(&child) && env.exec.has_schema(&retired));
-    assert!(
-        !env.exec.has_schema(&stray),
-        "an unmapped group's empty schema still goes"
-    );
-    // Maps unreadable: nothing of a group is an orphan.
-    env.exec.create_schema(stray);
-    let down: Arc<dyn GroupMaps> = Arc::new(FixedGroups(Err(())));
-    let rec = env.reconciler(now_cfg()).with_group_maps(down);
-    for _ in 0..3 {
-        let r = rec.pass(env.tenant).await.unwrap();
-        assert!(r.orphans.is_empty(), "{:?}", r.orphans);
-    }
-    // No source at all: the same.
-    let rec = env.reconciler(now_cfg());
-    for _ in 0..3 {
-        assert!(rec.pass(env.tenant).await.unwrap().orphans.is_empty());
-    }
-    assert!(env.exec.has_schema(&child) && env.exec.has_schema(&stray));
 }
 
 /// Whether a gateway process has ended, as the test says.

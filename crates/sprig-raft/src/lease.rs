@@ -22,9 +22,14 @@ const KEEP: usize = 8;
 #[derive(Debug, Default)]
 pub(crate) struct Lease {
     term: u64,
-    /// Off for the rest of the term (a leader transfer started: its target
-    /// may win votes despite their leases).
-    disabled: bool,
+    /// Leader transfers started in this term, by target: the leader's last
+    /// index when each started. A target that got the transfer's
+    /// `MsgTimeoutNow` campaigns at once and wins votes despite their
+    /// leases, so the lease is off while a transfer runs, and after one
+    /// that didn't move the leadership until its target has accepted, in
+    /// this term, an entry appended after it ([`Lease::settle_transfers`],
+    /// SE1990).
+    transfers: Vec<(NodeId, u64)>,
     /// Per follower: (frame seq, send time) of recent frames carrying this
     /// group's messages.
     sent: Vec<(NodeId, VecDeque<(u64, Instant)>)>,
@@ -45,8 +50,43 @@ impl Lease {
         self.term
     }
 
-    pub(crate) fn disable(&mut self) {
-        self.disabled = true;
+    /// A leader transfer to `to` started, with the leader's log ending at
+    /// `last` (no entry is appended while it runs).
+    pub(crate) fn transfer_started(&mut self, to: NodeId, last: u64) {
+        match self.transfers.iter_mut().find(|(n, _)| *n == to) {
+            Some((_, l)) => *l = (*l).max(last),
+            None => self.transfers.push((to, last)),
+        }
+    }
+
+    /// Whether a transfer of this term may still hold the lease back.
+    pub(crate) fn transfers_pending(&self) -> bool {
+        !self.transfers.is_empty()
+    }
+
+    /// Once no transfer runs: forgets the transfers that can no longer
+    /// elect their target, and returns the newest last index of those
+    /// left. A target can't be elected once it accepted, in this term, an
+    /// entry appended after its transfer (`matched`: its match index in
+    /// this term; `None`: no longer a member). It didn't act on the
+    /// transfer's `MsgTimeoutNow` before (it would have campaigned in a
+    /// newer term), and drops it should it come later (older than the
+    /// frame it came after, SE1991). When the last one goes, the lease
+    /// starts over from frames sent after now.
+    pub(crate) fn settle_transfers(
+        &mut self,
+        matched: impl Fn(NodeId) -> Option<u64>,
+    ) -> Option<u64> {
+        if self.transfers.is_empty() {
+            return None;
+        }
+        self.transfers
+            .retain(|(n, last)| matched(*n).is_some_and(|m| m <= *last));
+        if self.transfers.is_empty() {
+            self.sent.clear();
+            self.support.clear();
+        }
+        self.transfers.iter().map(|(_, l)| *l).max()
     }
 
     /// A frame with seq `seq` carrying this group's message went to `to`.
@@ -117,7 +157,8 @@ impl Lease {
     }
 
     /// When the lease ends, if it holds now: both halves of a joint
-    /// configuration must support it.
+    /// configuration must support it. Transfers are checked apart
+    /// ([`Lease::transfers_pending`]).
     pub(crate) fn valid_until(
         &self,
         cs: &ConfState,
@@ -125,9 +166,6 @@ impl Lease {
         now: Instant,
         usable: Duration,
     ) -> Option<(Instant, Instant)> {
-        if self.disabled {
-            return None;
-        }
         let a = self.quorum_start(&cs.voters, me, now)?;
         let b = self.quorum_start(&cs.voters_outgoing, me, now)?;
         let start = a.min(b);
@@ -185,7 +223,57 @@ mod tests {
         let mut j = cs(&[1, 2, 3]);
         j.voters_outgoing = vec![1, 4, 5];
         assert!(l.valid_until(&j, 1, t0, usable).is_none());
-        l.disable();
-        assert!(l.valid_until(&cs(&[1, 2, 3]), 1, t0, usable).is_none());
+    }
+
+    #[test]
+    fn a_transfer_holds_the_lease_back_until_its_target_accepts_a_later_entry() {
+        let t0 = Instant::now();
+        let usable = Duration::from_millis(800);
+        let voters = cs(&[1, 2, 3]);
+        let mut l = Lease::default();
+        l.reset(3);
+        l.on_send(2, 1, t0);
+        l.on_ack(2, &[1]);
+        assert!(l.valid_until(&voters, 1, t0, usable).is_some());
+        assert!(!l.transfers_pending());
+        assert_eq!(l.settle_transfers(|_| Some(0)), None);
+        // Started with the log at 10; ended without moving the leadership:
+        // held back until n2 holds an entry past 10 in this term.
+        l.transfer_started(2, 10);
+        let only2 = |m2: u64| move |n: NodeId| if n == 2 { Some(m2) } else { Some(99) };
+        assert_eq!(l.settle_transfers(only2(10)), Some(10));
+        assert!(l.transfers_pending());
+        assert_eq!(l.settle_transfers(only2(11)), None);
+        assert!(!l.transfers_pending());
+        // It starts over: the support from before is gone, a frame sent
+        // after brings it back.
+        assert!(l.valid_until(&voters, 1, t0, usable).is_none());
+        l.on_send(3, 2, t0 + Duration::from_millis(5));
+        l.on_ack(3, &[2]);
+        let (start, _) = l
+            .valid_until(&voters, 1, t0 + Duration::from_millis(6), usable)
+            .expect("lease");
+        assert_eq!(start, t0 + Duration::from_millis(5));
+        // Two transfers: each target must pass its own index.
+        l.transfer_started(2, 20);
+        l.transfer_started(3, 25);
+        l.transfer_started(2, 18);
+        let both = |a: u64, b: u64| {
+            move |n: NodeId| match n {
+                2 => Some(a),
+                3 => Some(b),
+                _ => None,
+            }
+        };
+        assert_eq!(l.settle_transfers(both(20, 25)), Some(25));
+        assert_eq!(l.settle_transfers(both(21, 25)), Some(25));
+        assert_eq!(l.settle_transfers(both(21, 26)), None);
+        // A target no longer in the group can't be elected.
+        l.transfer_started(3, 40);
+        assert_eq!(l.settle_transfers(|_| None), None);
+        // A new term starts clean.
+        l.transfer_started(2, 30);
+        l.reset(4);
+        assert!(!l.transfers_pending());
     }
 }

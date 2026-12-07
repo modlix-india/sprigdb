@@ -970,6 +970,125 @@ fn leadership_moves_by_transfer() {
     assert_eq!(c.get(1, 1), Some(2));
 }
 
+/// A leader transfer whose target the leader can't reach runs out after an
+/// election timeout, and the leader goes on leading. Its lease stayed off
+/// for the rest of the term: every read confirmed leadership with a quorum,
+/// and the simulator's leaders refused reads for good (`sim_ddl` seed
+/// 47,994,375: a one-way cut [n1, n3] -> [n2] while n1 handed a unit to
+/// n2). Now it comes back once the target accepted an entry appended after
+/// the transfer, and not before (SE1990).
+#[test]
+fn a_transfer_that_ran_out_gives_the_lease_back_once_its_target_catches_up() {
+    let c = Cluster::new(&[1, 2, 3], fast());
+    c.create(1, &[1, 2, 3]);
+    c.put(1, 1, 1);
+    let l = c.leader(1);
+    let to = c.members.keys().copied().find(|id| *id != l).expect("to");
+    let other = 6 - l - to;
+    until("the lease", || {
+        matches!(c.node(l).leader_barrier(1), Ok(None)).then_some(())
+    });
+    let term = c.node(l).status(1).expect("status").term;
+    // The leader's frames and the third replica's don't reach `to`; its
+    // own reach both.
+    c.net.set_cut(l, to, true);
+    c.net.set_cut(other, to, true);
+    c.node(l).transfer_leader(1, to).expect("transfer");
+    assert!(!c.node(l).lease_holds(1));
+    let transferring = || {
+        lock(&c.node(l).cell(1).expect("cell").g)
+            .raw
+            .raft
+            .lead_transferee
+            .is_some()
+    };
+    until("the transfer to run out", || {
+        (!transferring()).then_some(())
+    });
+    // Still cut off: `to` can't have accepted anything newer, so no lease.
+    std::thread::sleep(Duration::from_millis(200));
+    let st = c.node(l).status(1).expect("status");
+    assert!(st.is_leader && st.term == term, "{st:?}");
+    assert!(matches!(c.node(l).leader_barrier(1), Ok(Some(_))));
+    assert!(!c.node(l).lease_holds(1));
+    // Healed: the leader's empty entry reaches `to`, and the lease is back
+    // in the same term.
+    c.net.set_cut(l, to, false);
+    c.net.set_cut(other, to, false);
+    until("the lease after the transfer", || {
+        matches!(c.node(l).leader_barrier(1), Ok(None)).then_some(())
+    });
+    assert!(c.node(l).lease_holds(1));
+    let st = c.node(l).status(1).expect("status");
+    assert!(st.is_leader && st.term == term, "{st:?}");
+    c.put(1, 1, 2);
+    assert_eq!(c.get(1, 1), Some(2));
+}
+
+/// A leader transfer's `MsgTimeoutNow` that arrives after a later frame of
+/// its leader is dropped (SE1991): the transfer may have run out since,
+/// and the leader's lease come back on this replica's acceptance of a
+/// later entry (SE1990). In order, it starts the election.
+#[test]
+fn a_timeout_now_overtaken_by_a_later_frame_of_its_leader_is_dropped() {
+    let c = Cluster::new(&[1, 2, 3], fast());
+    c.create(1, &[1, 2, 3]);
+    c.put(1, 1, 1);
+    let l = c.leader(1);
+    let f = c.members.keys().copied().find(|id| *id != l).expect("f");
+    let term = c.node(l).status(1).expect("status").term;
+    let frame = |seq: u64, items: Vec<Item>| {
+        Frame {
+            from: l,
+            to: f,
+            epoch: c.node(l).inner.epoch,
+            seq,
+            items,
+            ..Frame::default()
+        }
+        .encode_parts()
+        .into_vec()
+    };
+    let timeout_now = || {
+        vec![Item::Raft(
+            1,
+            0,
+            raft_msg(MessageType::MsgTimeoutNow, l, f, term),
+        )]
+    };
+    let late = 1 << 40;
+    c.node(f).deliver(frame(late, Vec::new()));
+    c.node(f).deliver(frame(late - 1, timeout_now()));
+    std::thread::sleep(Duration::from_millis(300));
+    let st = c.node(f).status(1).expect("status");
+    assert_eq!((st.term, st.leader), (term, Some(l)), "{st:?}");
+    c.node(f).deliver(frame(late + 1, timeout_now()));
+    until("the election it starts", || {
+        c.node(f).status(1).filter(|s| s.is_leader).map(|_| ())
+    });
+}
+
+#[test]
+fn newest_seqs_are_kept_per_epoch_of_the_sender() {
+    let mut n = Vec::new();
+    assert!(!note_seq(&mut n, 7, 1));
+    assert!(!note_seq(&mut n, 7, 3));
+    assert!(note_seq(&mut n, 7, 2));
+    // The newest again (an echo) came after nothing later.
+    assert!(!note_seq(&mut n, 7, 3));
+    // A restart's frames start over; a late frame of the old epoch is
+    // still judged against that epoch.
+    assert!(!note_seq(&mut n, 9, 1));
+    assert!(note_seq(&mut n, 7, 2));
+    assert!(!note_seq(&mut n, 7, 4));
+    assert!(!note_seq(&mut n, 9, 2));
+    for e in 10..14 {
+        assert!(!note_seq(&mut n, e, 1));
+    }
+    assert_eq!(n.len(), 4);
+    assert!(!note_seq(&mut n, 7, 1), "a fifth epoch back is forgotten");
+}
+
 /// A drained transfer answers the write in flight on the old leader first
 /// and refuses new writes while it waits; then the leadership moves.
 #[test]

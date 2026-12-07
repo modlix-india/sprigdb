@@ -227,16 +227,22 @@ Clients that don't support MySQL 4.1 authentication get 1251.
 The gateway keeps these session variables itself, so they behave as on a single server:
 
 ```text
-autocommit, sql_mode, time_zone, character_set_client, character_set_connection,
-character_set_results, collation_connection, transaction_isolation, tx_isolation,
-transaction_read_only, tx_read_only, foreign_key_checks, unique_checks,
-max_statement_time, optimizer_switch, sql_select_limit, group_concat_max_len,
-div_precision_increment, lc_time_names, sql_auto_is_null, sql_safe_updates,
-sql_big_selects, sql_quote_show_create, sql_notes, sql_warnings,
-auto_increment_increment, auto_increment_offset, big_tables,
-default_storage_engine, default_tmp_storage_engine, character_set_collations,
-innodb_snapshot_isolation
+both ports   autocommit, sql_mode, time_zone, character_set_client,
+             character_set_connection, character_set_results, collation_connection,
+             transaction_isolation, transaction_read_only, foreign_key_checks,
+             unique_checks, sql_select_limit, group_concat_max_len,
+             div_precision_increment, default_week_format, sql_auto_is_null,
+             sql_safe_updates, sql_big_selects, sql_quote_show_create, sql_notes,
+             sql_warnings, auto_increment_increment, auto_increment_offset,
+             big_tables, default_storage_engine, innodb_lock_wait_timeout,
+             block_encryption_mode, innodb_snapshot_isolation
+3306 only    max_execution_time, cte_max_recursion_depth
+3307 only    max_statement_time, max_recursive_iterations, tx_isolation, tx_read_only
 ```
+
+Each port keeps its own server's names. On 3306, as on MySQL 8.4, there is no `max_statement_time`: `SET max_statement_time = ...` fails with 1193; use `max_execution_time` (milliseconds). On 3307, `SET max_execution_time = ...` fails with 1193. On 3306, `tx_isolation` and `tx_read_only` (removed in MySQL 8.0) fail with 39960; use `transaction_isolation` and `transaction_read_only`.
+
+`optimizer_switch` and `lc_time_names` aren't kept: reading or setting them fails with 39960. `default_tmp_storage_engine` and `character_set_collations` read as the server's default, but setting them fails with 39960.
 
 User variables (`SET @v = ...`) and `LAST_INSERT_ID()` follow the session too.
 
@@ -244,7 +250,7 @@ The gateway owns `wait_timeout`, `interactive_timeout`, `net_read_timeout`, `net
 
 `SET GLOBAL` never changes the server for other tenants. With `SYSTEM_VARIABLES_ADMIN`, `SET GLOBAL` of `sql_mode`, `time_zone`, `transaction_isolation`, `max_execution_time` (3306) or `wait_timeout` sets the tenant's default for new sessions; any other variable fails with 1227. See [SET GLOBAL sets the tenant's defaults](../sql/overview.md#set-global-sets-the-tenants-defaults).
 
-On 3306, `innodb_snapshot_isolation` starts `OFF`, so a `REPEATABLE READ` update never fails with 1020, as in MySQL.
+On 3306, `innodb_snapshot_isolation` starts `OFF`, so a `REPEATABLE READ` update never fails with 1020, as in MySQL (which has no such variable); on 3307 it starts `ON`, as in MariaDB 11.8.
 
 ### sql_mode
 

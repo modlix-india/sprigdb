@@ -154,6 +154,7 @@ fn commands_round_trip() {
                 shard: 3,
             },
         ],
+        dist: Vec::new(),
     };
     for c in [
         SplitCmd::Build(spec.clone()),
@@ -216,6 +217,7 @@ fn a_table_splits_out_of_its_tenant_and_merges_back() {
                 shard: 3,
             },
         ],
+        dist: Vec::new(),
     };
     step(&e, tu, &SplitCmd::Build(spec.clone()));
     assert_eq!(e.split_state(tu).unwrap().phase, Phase::Building);
@@ -303,6 +305,7 @@ fn a_table_splits_out_of_its_tenant_and_merges_back() {
                 shard: 5,
             },
         ],
+        dist: Vec::new(),
     };
     step(&e, s2, &SplitCmd::Build(spec2.clone()));
     copy_all(&e, s2, 2, 1 << 20);
@@ -329,6 +332,7 @@ fn a_table_splits_out_of_its_tenant_and_merges_back() {
         sources: vec![4, 5],
         objects: vec![],
         targets: vec![Target { lo: 0, shard: 6 }],
+        dist: Vec::new(),
     };
     for u in [s4, s5] {
         step(&e, u, &SplitCmd::Build(spec3.clone()));
@@ -371,6 +375,7 @@ fn an_aborted_split_leaves_nothing_and_a_reopen_keeps_building() {
                 shard: 3,
             },
         ],
+        dist: Vec::new(),
     };
     {
         let e = Engine::open(cfg(dir.path())).unwrap();
@@ -415,6 +420,7 @@ fn a_write_during_the_cutover_waits_then_is_refused() {
         sources: vec![0],
         objects: vec![1],
         targets: vec![Target { lo: 0, shard: 2 }],
+        dist: Vec::new(),
     };
     step(&e, tu, &SplitCmd::Build(spec));
     copy_all(&e, tu, 4, 1 << 20);
@@ -446,6 +452,46 @@ fn a_write_during_the_cutover_waits_then_is_refused() {
 /// SE1663: an index backfill's entries land as versions at the backfill's
 /// timestamp: visible when nothing newer is there, under a newer version
 /// or delete of the same key, idempotent, refused when the unit's split
+/// An ingest at a snapshot taken on a node whose clock is ahead of this
+/// one's (step 4: the source shard's leader): once it applies, a read view
+/// opened here sees its entries, a later commit here is above them, and the
+/// unit's highest applied timestamp counts them (found by `sim_ddl`: a roll
+/// back's delete read below the entries and left them behind).
+#[test]
+fn an_ingest_ahead_of_this_nodes_clock_moves_the_clock_past_it() {
+    let d = TempDir::new("ingest-ahead");
+    let e = Engine::open(cfg(d.path())).unwrap();
+    let unit = Engine::unit_of_tenant(T);
+    let now = e.txn_shared().visible_ts();
+    // Ten seconds ahead of this node.
+    let at = crate::keys::Ts::from_parts(now.physical_ms() + 10_000, 0).0;
+    let t = e
+        .propose_ingest(
+            unit,
+            78,
+            at,
+            0,
+            vec![(key(0, 6, 9), b"ahead".to_vec())],
+            Durability::Local,
+        )
+        .unwrap();
+    settle(&e, &t);
+    assert!(e.txn_shared().visible_ts().0 >= at, "views see the entries");
+    assert_eq!(get(&e, &key(0, 6, 9)).as_deref(), Some("ahead"));
+    assert!(e.applied_max_ts().0 >= at, "the unit's highest timestamp");
+    let mut w = e
+        .begin(TxnOptions {
+            durability: Some(Durability::Local),
+            ..TxnOptions::default()
+        })
+        .unwrap();
+    w.delete(key(0, 6, 9)).unwrap();
+    let c = w.commit().unwrap();
+    c.wait().unwrap();
+    assert!(c.cts().0 > at, "a later commit is above the entries");
+    assert_eq!(get(&e, &key(0, 6, 9)), None, "and its delete hides them");
+}
+
 /// epoch moved.
 #[test]
 fn an_ingest_writes_versions_at_its_timestamp_under_newer_ones() {
@@ -505,6 +551,21 @@ fn an_ingest_writes_versions_at_its_timestamp_under_newer_ones() {
     };
     assert_eq!(SplitCmd::decode(&c.encode()).unwrap(), c);
     assert_eq!(c.job(), 77);
+    // Step 4: entries grouped by the unit each lands in, units in id order,
+    // keys of an unsharded object staying in the tenant's unit.
+    let groups = e.ingest_groups(
+        T,
+        vec![
+            (key(3, 6, 1), b"a".to_vec()),
+            (key(0, 6, 2), b"b".to_vec()),
+            (key(3, 6, 4), b"c".to_vec()),
+            (key(1, 6, 5), b"d".to_vec()),
+        ],
+    );
+    let units: Vec<(UnitId, usize)> = groups.iter().map(|g| (g.unit, g.entries.len())).collect();
+    assert_eq!(units, vec![(unit, 2), (shard_unit(T, 3).unwrap(), 2)]);
+    assert!(groups.iter().all(|g| g.split_epoch == 0));
+    assert_eq!(groups[1].entries[1], (key(3, 6, 4), b"c".to_vec()));
 }
 
 #[test]
@@ -521,6 +582,7 @@ fn a_restore_into_another_tenant_moves_split_values() {
                 shard: 3,
             },
         ],
+        dist: Vec::new(),
     };
     let st = SourceState {
         spec: spec.clone(),
@@ -600,6 +662,7 @@ fn a_split_state_written_through_the_log_routes_the_table() {
                 shard: 3,
             },
         ],
+        dist: Vec::new(),
     };
     step(&e, tu, &SplitCmd::Build(spec.clone()));
     let building = e.split_state(tu).unwrap().encode();
@@ -647,4 +710,205 @@ fn a_split_state_written_through_the_log_routes_the_table() {
     settle(&e, &t);
     assert!(e.split_state(nu).is_none());
     assert!(e.shards().place(&logical(7)).is_none());
+}
+
+// ----- distribution keys and table groups (N2P-12, SE1617) -----------------
+
+fn key2(shard: u32, object: u32, w: i32, id: i32) -> Vec<u8> {
+    let mut k = KeyPrefix {
+        tenant: T,
+        shard,
+        object,
+        kind: kind::PRIMARY,
+        index: 0,
+    }
+    .to_vec();
+    memcmp::put_i32(&mut k, w);
+    memcmp::put_i32(&mut k, id);
+    k
+}
+
+fn by_w() -> DistKey {
+    DistKey {
+        cols: vec![crate::keys::typed::KeyColumn::new(
+            crate::row::ColumnType::Int {
+                bytes: 4,
+                unsigned: false,
+            },
+        )],
+    }
+}
+
+#[test]
+fn distribution_keys_round_trip_and_old_records_still_read() {
+    use crate::keys::collation::Collation;
+    use crate::keys::typed::KeyColumn;
+    use crate::row::ColumnType;
+    let mut text = KeyColumn::new(ColumnType::VarChar {
+        chars: 40,
+        collation: Collation::all()[Collation::all().len() - 1],
+    });
+    text.nullable = true;
+    text.desc = true;
+    text.prefix = Some(10);
+    let spec = SplitSpec {
+        job: 11,
+        tenant: T,
+        sources: vec![0],
+        objects: vec![1, 3],
+        targets: vec![
+            Target { lo: 0, shard: 2 },
+            Target {
+                lo: 1 << 63,
+                shard: 3,
+            },
+        ],
+        dist: vec![
+            (1, by_w()),
+            (
+                3,
+                DistKey {
+                    cols: vec![by_w().cols[0], text],
+                },
+            ),
+        ],
+    };
+    let c = SplitCmd::Build(spec.clone());
+    assert_eq!(SplitCmd::decode(&c.encode()).unwrap(), c);
+    // A command without distribution keys is the same bytes as before.
+    let mut plain = spec.clone();
+    plain.dist.clear();
+    let old = SplitCmd::Build(plain.clone()).encode();
+    let mut e = Enc(Vec::new());
+    e.u8(1);
+    e.spec(&plain);
+    assert_eq!(old, e.0);
+    // Source states: version 1 without keys (as before), 2 with them.
+    for sp in [plain, spec] {
+        let st = SourceState {
+            spec: sp.clone(),
+            shard: 0,
+            phase: Phase::Retired,
+            cut_ts: 9,
+        };
+        let b = st.encode();
+        assert_eq!(b[0], if sp.dist.is_empty() { 1 } else { 2 });
+        assert_eq!(SourceState::decode(&b).unwrap(), st);
+    }
+    // Every collation round-trips by name: names are unique.
+    let names: std::collections::HashSet<&str> =
+        Collation::all().iter().map(|c| c.name()).collect();
+    assert_eq!(names.len(), Collation::all().len());
+}
+
+#[test]
+fn a_distribution_key_hashes_its_leading_columns_only() {
+    let d = by_w();
+    // Stored keys carry a version suffix; writes are placed by their
+    // logical keys, which hash the same.
+    let stored = |k: Vec<u8>| keys::versioned(&k, keys::Ts(77));
+    let a = stored(key2(0, 1, 7, 1));
+    let b = stored(key2(0, 1, 7, 99));
+    let c = stored(key2(0, 1, 8, 1));
+    assert_eq!(entry_hash_by(&a, Some(&d)), entry_hash_by(&b, Some(&d)));
+    assert_ne!(entry_hash_by(&a, Some(&d)), entry_hash_by(&c, Some(&d)));
+    for (l, s) in [(key2(0, 1, 7, 1), &a), (key2(0, 1, 8, 1), &c)] {
+        assert_eq!(logical_hash_by(&l, Some(&d)), entry_hash_by(s, Some(&d)));
+        assert_eq!(logical_hash_by(&l, None), entry_hash(s));
+    }
+    // Without one (or for an index entry) the whole key places it.
+    assert_eq!(entry_hash_by(&a, None), entry_hash(&a));
+    let mut ix = a.clone();
+    ix[16] = kind::SECONDARY;
+    assert_eq!(entry_hash_by(&ix, Some(&d)), entry_hash(&ix));
+    // A key too short for its columns falls back to the whole key.
+    let short = key(0, 1, 7);
+    assert_eq!(
+        entry_hash_by(
+            &short,
+            Some(&DistKey {
+                cols: vec![d.cols[0], d.cols[0], d.cols[0]]
+            })
+        ),
+        entry_hash(&short)
+    );
+    assert!(d.same_domain(&by_w()));
+    assert!(!d.same_domain(&DistKey { cols: Vec::new() }));
+}
+
+/// Two tables split together by the same distribution key (a table group):
+/// every row of one key value, in both tables, lands in one shard; writes
+/// after the cutover go there too.
+#[test]
+fn a_table_group_splits_by_its_distribution_key() {
+    let dir = TempDir::new("shards-dist");
+    let e = Engine::open(cfg(dir.path())).unwrap();
+    let tu = UnitId(T);
+    for w in 0..16 {
+        for id in 0..12 {
+            put(&e, key2(0, 1, w, id), &format!("o{w}.{id}")).unwrap();
+            put(&e, key2(0, 3, w, id), &format!("l{w}.{id}")).unwrap();
+        }
+    }
+    let spec = SplitSpec {
+        job: 21,
+        tenant: T,
+        sources: vec![0],
+        objects: vec![1, 3],
+        targets: vec![
+            Target { lo: 0, shard: 2 },
+            Target {
+                lo: 1 << 62,
+                shard: 3,
+            },
+            Target {
+                lo: 1 << 63,
+                shard: 4,
+            },
+        ],
+        dist: vec![(1, by_w()), (3, by_w())],
+    };
+    step(&e, tu, &SplitCmd::Build(spec.clone()));
+    // A write during the build is mirrored by the same rule.
+    put(&e, key2(0, 3, 5, 500), "during").unwrap();
+    copy_all(&e, tu, 21, 2_000);
+    cutover(&e, tu, 21);
+    let map1 = e.object_map(T, 1).unwrap();
+    assert_eq!(map1.dist, Some(by_w()));
+    assert_eq!(e.object_map(T, 3).unwrap().dist, Some(by_w()));
+    let shard_of = |object: u32, w: i32, id: i32| -> u32 {
+        let hits: Vec<u32> = [2, 3, 4]
+            .into_iter()
+            .filter(|s| get(&e, &key2(*s, object, w, id)).is_some())
+            .collect();
+        assert_eq!(hits.len(), 1, "object {object} row ({w},{id}) in {hits:?}");
+        hits[0]
+    };
+    let mut used = std::collections::BTreeSet::new();
+    for w in 0..16 {
+        let s = shard_of(1, w, 0);
+        used.insert(s);
+        for id in 0..12 {
+            assert_eq!(shard_of(1, w, id), s, "orders of w={w}");
+            assert_eq!(shard_of(3, w, id), s, "lines of w={w} with their orders");
+        }
+    }
+    assert_eq!(shard_of(3, 5, 500), shard_of(1, 5, 0));
+    assert!(used.len() > 1, "the group spread over shards: {used:?}");
+    // After the cutover, a transaction's logical writes go by the same key.
+    put(&e, key2(0, 1, 9, 77), "new").unwrap();
+    put(&e, key2(0, 3, 9, 78), "new").unwrap();
+    assert_eq!(shard_of(1, 9, 77), shard_of(1, 9, 0));
+    assert_eq!(shard_of(3, 9, 78), shard_of(1, 9, 0));
+    assert_eq!(get(&e, &key2(0, 1, 9, 77)).as_deref(), Some("new"));
+    // Every warehouse's new rows, not only one: a write is placed by its
+    // logical key, which has no version suffix to strip.
+    for w in 0..16 {
+        put(&e, key2(0, 1, w, 900), "late").unwrap();
+        assert_eq!(
+            shard_of(1, w, 900),
+            shard_of(1, w, 0),
+            "a late order of w={w}"
+        );
+    }
 }

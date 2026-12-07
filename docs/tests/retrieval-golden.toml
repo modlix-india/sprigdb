@@ -159,8 +159,9 @@ also = ["operate/data-centres.md"]
 [[question]]
 kind = "how-to"
 q = "cancel a shard move that is stuck"
-page = "troubleshooting/sharding-and-moves.md"
-also = ["reference/sprigctl.md", "operate/backups-and-moves.md"]
+page = "operate/clusters.md"
+heading = "Units"
+also = ["reference/sprigctl.md", "concepts/clusters-and-data-centres.md"]
 
 [[question]]
 kind = "how-to"
@@ -326,7 +327,7 @@ also = ["get-started/connect-from-code.md", "connect/mysql-and-mariadb.md"]
 kind = "troubleshooting"
 q = "writes fail for a moment while a table is split"
 page = "troubleshooting/sharding-and-moves.md"
-heading = "Splits and merges on the storage engine"
+heading = "Splits and merges"
 
 [[question]]
 kind = "troubleshooting"

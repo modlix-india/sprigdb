@@ -1,0 +1,44 @@
+suite = "ddl"
+seed = 646194793
+failure = "index 1 isn't a fresh build of the rows: 123 entries vs 122; extra [[0, 0, 0, 1, 85, 0, 2, 0, 0, 0, 0, 0, 0, 2, 81]], missing []"
+
+[[plan.faults]]
+at_ms = 2863
+kind = "pause"
+node = "n2"
+for_ms = 812
+
+[[plan.faults]]
+at_ms = 6549
+kind = "one_way"
+from = ["n2"]
+to = ["n1", "n3"]
+for_ms = 821
+
+[[plan.faults]]
+at_ms = 8020
+kind = "skew"
+node = "n3"
+offset_ms = 0
+rate_ppm = -18442
+for_ms = 4695
+
+[[plan.faults]]
+at_ms = 9923
+kind = "skew"
+node = "n2"
+offset_ms = 0
+rate_ppm = -11604
+for_ms = 1580
+
+[[plan.faults]]
+at_ms = 10000
+kind = "kill"
+node = "n2"
+
+[[plan.faults]]
+at_ms = 23221
+kind = "partition"
+a = ["n2"]
+b = ["n1", "n3"]
+for_ms = 4568

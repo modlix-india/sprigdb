@@ -672,6 +672,10 @@ fn hand_off(unit: u64, to: u64) {
     };
     let node = raft.node();
     let started = Instant::now();
+    // Until the new leader is known here, a write refused here goes back to
+    // its client at once (TRYAGAIN) instead of being retried in place,
+    // where it can't commit before the hand-off ends (SE1878).
+    let _handing = node_engine::HandingOff::start(unit);
     // The writes already proposed here are answered here first (new ones
     // are refused as retryable meanwhile): left in flight, they would learn
     // their outcome only from the new leader (SE830).

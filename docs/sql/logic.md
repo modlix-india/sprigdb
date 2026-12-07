@@ -13,7 +13,7 @@ SprigDB runs your code next to your data: functions and procedures written in KI
 
 When you declare a function or procedure, SprigDB checks it, records a new **version** in the database's logic catalog, and makes it active. Callers always reach it under its name, whichever protocol they use.
 
-Every version runs in the **engine tier**: the gateway's runtime (the native KIRun runtime, QuickJS for JavaScript, Lua 5.1), and each `db` call it makes runs through the caller's session, with the caller's names, privileges, row-level security and transaction. `EXPLAIN FUNCTION` shows `engine` in its `Tier` column. An earlier MariaDB tier, which compiled code into MariaDB routines, was removed: `SPRIG_TIER = 'mariadb'` fails with 39868.
+Every version runs in the **engine tier**: the gateway's runtime (the native KIRun runtime, QuickJS for JavaScript, Lua 5.1), and each `db` call it makes runs through the caller's session, with the caller's names, privileges, row-level security and transaction. `EXPLAIN FUNCTION` shows `engine` in its `Tier` column. There is no other tier: `SPRIG_TIER = 'mariadb'`, which named one that compiled code into MariaDB routines, fails with 39868.
 
 SprigDB still compiles each version, for its signature, the tables it reads and writes, its cost, and the parts of the code that have no compiled form. A [computed column](#computed-columns) is made from the compiled form, and a validation with one can also be the table's own `CHECK` constraint. After a declaration, `SHOW WARNINGS` lists one note per line of the placement: the module, the version, the tier and each reason, with its place in the source. JavaScript compiles with `try`/`catch`/`finally`, helper functions declared in the same source and `do ... while` loops. These parts of JavaScript give a reason:
 
@@ -360,7 +360,7 @@ INSERT INTO orders VALUES (102, 7, 1, 'a note that is far too long to keep here'
 
 ### Changing columns under validations and triggers
 
-A validation or after-commit trigger reads each row as it is written, so `ALTER TABLE ... MODIFY`, `CHANGE`, `RENAME COLUMN`, `DROP COLUMN` or `ALTER COLUMN ... TYPE` of its table runs as any other statement: no code was compiled against the old columns. (The earlier MariaDB tier recompiled such code for a new type, or refused the change with 39481.)
+A validation or after-commit trigger reads each row as it is written, so `ALTER TABLE ... MODIFY`, `CHANGE`, `RENAME COLUMN`, `DROP COLUMN` or `ALTER COLUMN ... TYPE` of its table runs as any other statement: no code was compiled against the old columns.
 
 ## CREATE TRIGGER … AFTER COMMIT
 
