@@ -302,6 +302,14 @@ impl LoginService {
             }
         };
         ev.tenant = Some(tenant.id);
+        // Before the catalog: an unfinished restore removed or replaced
+        // the tenant's accounts (SE1960).
+        if let Some(e) = tenant.restore_refusal() {
+            return Err(TokenDenied {
+                reason: "restore_unfinished",
+                error: ErrPacket::from_error(Persona::MySql84, &e),
+            });
+        }
         let mut catalog = cl.catalogs().catalog(tenant.id).await.map_err(|e| {
             tracing::warn!(tenant = %tenant.name, error = %e, "token login: catalog unreadable");
             gone()

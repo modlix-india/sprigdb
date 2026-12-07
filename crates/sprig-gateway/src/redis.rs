@@ -825,7 +825,17 @@ impl Auth for GatewayAuth {
             (AuthVerdict::Accept, Some(p)) if p.tenant.is_some() => p.clone(),
             _ => {
                 metrics::counter!("sprig_redis_auth_total", "result" => "failed").increment(1);
-                return Err(wrongpass());
+                // WRONGPASS for every reason, but an unfinished restore
+                // (39561, SE1960) says so: the client must learn to retry
+                // or cancel it.
+                return Err(match &verdict {
+                    AuthVerdict::Refuse(e)
+                        if e.code == sprig_common::SprigCode::RestoreUnfinished.number() =>
+                    {
+                        Frame::err(&e.message)
+                    }
+                    _ => wrongpass(),
+                });
             }
         };
         metrics::counter!("sprig_redis_auth_total", "result" => "ok").increment(1);
@@ -899,9 +909,12 @@ impl GatewayAuth {
         wire: &sprig_auth::handoff::PrincipalWire,
     ) -> std::result::Result<Login, Frame> {
         let principal = wire.principal().map_err(|e| Frame::err(&e.to_string()))?;
-        if principal.tenant.is_none() {
+        let Some(tenant) = principal.tenant else {
             return Err(wrongpass());
-        }
+        };
+        // No fresh login here: an unfinished restore is checked as a login
+        // checks it (SE1960).
+        crate::restore_guard::check(tenant).map_err(|e| Frame::err(&e.to_string()))?;
         let claims = wire
             .verified_token()
             .ok()

@@ -378,6 +378,19 @@ impl SessionTable {
         })
     }
 
+    /// Marks `close_at_safe_point` with [`CloseReason::RestoreUnfinished`]
+    /// on every session of `tenant` not asked to close for it yet: an
+    /// unfinished restore holds the tenant (SE1960). Reader sessions too.
+    /// Returns how many.
+    pub fn close_restore_unfinished(&self, tenant: TenantId) -> usize {
+        self.mark(CloseReason::RestoreUnfinished, |h| {
+            matches!(
+                h.flags().close_reason(),
+                None | Some(CloseReason::ClockOffset)
+            ) && h.activity().tenant == Some(tenant)
+        })
+    }
+
     /// Marks `close_at_safe_point` on every session of `tenant` not marked
     /// yet, because another node leads its unit now. Returns how many.
     pub fn close_moved(&self, tenant: TenantId) -> usize {

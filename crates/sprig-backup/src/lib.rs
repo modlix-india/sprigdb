@@ -12,6 +12,9 @@
 //! - [`retention`]: the point-in-time window and the daily backups kept.
 //! - [`target`]: where it all goes (a directory, or S3-compatible storage
 //!   via [`s3`]); [`crypt`]: everything is sealed with the tenant's key.
+//! - [`unfinished`]: a restore that started writing its target and
+//!   didn't finish marks it, and the tenant refuses clients until a
+//!   restore finishes or an operator cancels (SE1960).
 //! - [`service`]: the node's backup service: the archive passes, the
 //!   daily schedule and retention, and the operations behind `sprigctl`.
 //!
@@ -39,6 +42,7 @@ pub mod s3;
 pub mod service;
 pub mod settings;
 pub mod target;
+pub mod unfinished;
 pub mod units;
 
 pub use backup::{BackupManifest, BackupReport};

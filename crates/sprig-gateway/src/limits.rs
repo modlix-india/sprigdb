@@ -12,6 +12,9 @@
 //!   `ROLLBACK` and statement housekeeping (close, reset, long data), and
 //!   the session is asked to close at its next command. One relaxed load
 //!   per statement otherwise.
+//! - **An unfinished restore (SE1960):** a session the restore guard marked
+//!   (its tenant holds an unfinished restore) has every statement refused
+//!   with 39561 here; one more relaxed load per statement.
 //! - **Statements:** `limits.tenant_active_statements` and
 //!   `limits.user_active_statements` running at once ([`Limited`], a wrapper
 //!   around the executor, so the MySQL wire and HTTP share it):
@@ -1181,6 +1184,17 @@ fn clock_gate(session: &Session, req: Option<&Request>) -> Result<()> {
     crate::ops::clock::check_serving("statement")
 }
 
+/// An unfinished restore holds the session's tenant (SE1960): once the
+/// restore guard marked the session ([`crate::restore_guard`]), every
+/// statement on every protocol sharing this executor is refused with 39561
+/// until the session closes. One relaxed load per statement otherwise.
+fn restore_gate(session: &Session) -> Result<()> {
+    if session.flags().close_reason() == Some(CloseReason::RestoreUnfinished) {
+        return Err(CloseReason::RestoreUnfinished.error());
+    }
+    Ok(())
+}
+
 /// The executor behind admission control.
 pub struct Limited {
     inner: SharedExecutor,
@@ -1228,6 +1242,7 @@ impl SessionExec for LimitedSession {
         params: &sprig_proto_mysql::command::ExecuteParams,
     ) -> Result<crate::pipeline::PointRead> {
         clock_gate(cx.session, None)?;
+        restore_gate(cx.session)?;
         let high = cx.session.state() == SessionState::InTransaction;
         let _permit = self.gate.admit(high).await?;
         self.inner.point_read(cx, stmt, params).await
@@ -1255,6 +1270,7 @@ impl SessionExec for LimitedSession {
         // chain: a statement deeper than a worker's stack would abort the
         // gateway, so it is refused here, before anything parses it.
         clock_gate(cx.session, Some(&req))?;
+        restore_gate(cx.session)?;
         if let Request::Query { sql, .. } | Request::Prepare { sql } = &req {
             too_deep(sql)?;
         }

@@ -55,7 +55,11 @@
 //!   late). The finishing entry deletes the prepare record with the same
 //!   write, and is proposed only while the prepare record is still there
 //!   and in the term in which that was read: a participant is applied
-//!   exactly once.
+//!   exactly once. An abort's finishing entry (the deletion alone) is
+//!   proposed even when the record isn't there yet: the coordinator may
+//!   have given up while the unit's prepare entry was on its way, and the
+//!   deletion, behind it in the unit's log, removes it if it lands
+//!   (SE1826).
 //! - A participant counts as finished once its finishing entry is applied,
 //!   not once it is proposed: a lost entry is proposed again.
 //! - The record goes once the anchor's leader knows every participant
@@ -1491,12 +1495,23 @@ impl TxnShared {
                 }
                 match has_prepare(path, u, key) {
                     Err(_) => continue,
-                    Ok(false) => {
+                    // No prepare record here: finished. Not so after an
+                    // abort: this node's coordinator may have given the
+                    // transaction up while the unit's prepare entry was
+                    // still on its way to the store (another unit's entry
+                    // lost, or a leader changed), and a record that lands
+                    // after the transaction is forgotten here stays for
+                    // good, blocking the unit's readers elsewhere and its
+                    // splits (SE1826). The deletion is proposed anyway:
+                    // behind the prepare entry in the unit's log, it
+                    // removes the record if it lands and does nothing if
+                    // it never does (an abort applies nothing else).
+                    Ok(false) if c.outcome != Outcome::Aborted => {
                         c.unresolved.remove(&u);
                         c.done.insert(u);
                         continue;
                     }
-                    Ok(true) => {}
+                    Ok(_) => {}
                 }
                 let Some(share) = c.unresolved.get(&u).cloned() else {
                     continue;
@@ -1922,6 +1937,133 @@ mod tests {
         n.insert(5, w(0));
         n.insert(2, w(0));
         assert_eq!(anchor_of(&n), 2);
+    }
+
+    /// A commit path over replicated units this node leads, whose entries
+    /// reach the store only when the test applies them (a unit's log in
+    /// order), and whose units' entries can be lost (a leader changed).
+    struct LedPath {
+        store: crate::store::MemStore,
+        shared: TxnShared,
+        /// Per unit: its proposal progress, last index, entries not applied.
+        units: Mutex<BTreeMap<u64, LedUnit>>,
+    }
+
+    /// A unit of [`LedPath`]: its proposal progress, its last index, and
+    /// its entries not applied yet.
+    type LedUnit = (crate::log::ProposalProgress, u64, Vec<(u64, Vec<u8>)>);
+
+    impl LedPath {
+        fn new(units: &[u64]) -> Self {
+            Self {
+                store: crate::store::MemStore::default(),
+                shared: TxnShared::with_config(
+                    crate::txn::UnitConfig::default(),
+                    Arc::new(crate::txn::hlc::SystemClock),
+                ),
+                units: Mutex::new(units.iter().map(|u| (*u, Default::default())).collect()),
+            }
+        }
+
+        /// Every entry of `unit` from here on is lost.
+        fn lose(&self, unit: u64) {
+            let m = lock_or_recover(&self.units);
+            let (p, last, _) = &m[&unit];
+            p.fail_from(last + 1, false);
+        }
+
+        /// Applies `unit`'s queued entries, in log order.
+        fn apply(&self, unit: u64) {
+            let mut m = lock_or_recover(&self.units);
+            let (p, _, queued) = m.get_mut(&unit).unwrap();
+            for (index, payload) in std::mem::take(queued) {
+                let mut b = crate::store::StoreBatch::new();
+                crate::log::payload::decode_into(&payload, &mut b).unwrap();
+                crate::store::SortedStore::write(&self.store, &b, crate::store::WalMode::Off)
+                    .unwrap();
+                p.set_done(index);
+            }
+        }
+    }
+
+    impl CommitPath for LedPath {
+        fn store(&self) -> &dyn crate::store::SortedStore {
+            &self.store
+        }
+        fn shared(&self) -> &TxnShared {
+            &self.shared
+        }
+        fn propose(&self, _payload: Vec<u8>, _d: Option<Durability>) -> Result<DurableTicket> {
+            Err(SprigError::internal("a proposal names its unit"))
+        }
+        fn applied_index(&self) -> u64 {
+            0
+        }
+        fn propose_many(
+            &self,
+            parts: Vec<(u64, Vec<u8>)>,
+            _d: Option<Durability>,
+        ) -> Result<Vec<DurableTicket>> {
+            let mut m = lock_or_recover(&self.units);
+            Ok(parts
+                .into_iter()
+                .map(|(u, payload)| {
+                    let (p, last, queued) = m.get_mut(&u).unwrap();
+                    *last += 1;
+                    queued.push((*last, payload));
+                    DurableTicket::Log(p.ticket(crate::log::UnitId(u), *last, Durability::Local))
+                })
+                .collect())
+        }
+        fn unit_has_leader(&self, _unit: u64) -> bool {
+            true
+        }
+    }
+
+    /// SE1826 (finding SE1829): the coordinator gives a commit across units
+    /// up (the anchor's entries are lost: its leadership moved) while the
+    /// participant's prepare entry, which this node still leads, hasn't
+    /// reached the store. When it lands, it must not stay: before, the
+    /// resolver took the missing record for a finished one and forgot the
+    /// transaction, and the record then blocked the unit's follower reads
+    /// (39110) and its splits' cutovers (39470) for as long as this node
+    /// led it.
+    #[test]
+    fn an_abort_removes_a_prepare_record_that_lands_late() {
+        let (anchor, unit) = (100u64, 200u64);
+        let path = LedPath::new(&[anchor, unit]);
+        path.lose(anchor);
+        let mut shares = BTreeMap::new();
+        shares.insert(
+            anchor,
+            Share {
+                writes: vec![(b("a1"), Some(b("1"))), (b("a2"), Some(b("2")))],
+                ..Share::default()
+            },
+        );
+        shares.insert(
+            unit,
+            Share {
+                writes: vec![(b("u1"), Some(b("3")))],
+                ..Share::default()
+            },
+        );
+        let txn = path.shared.fresh_txn_id();
+        let r = path
+            .shared
+            .commit_across(&path, txn, shares, None, None, &DurableTicket::Ready);
+        assert!(r.is_err(), "the anchor's entries were lost: aborted");
+        // The participant's log goes on: its prepare entry lands, then
+        // whatever the resolver proposed behind it.
+        for _ in 0..4 {
+            path.apply(unit);
+            path.shared.drive_cross(&path);
+        }
+        assert!(
+            !has_prepare_records(&path.store, unit).unwrap(),
+            "the aborted transaction's prepare record stayed on the unit"
+        );
+        assert_eq!(path.shared.cross_unit_open(), 0, "nothing left open");
     }
 
     #[test]

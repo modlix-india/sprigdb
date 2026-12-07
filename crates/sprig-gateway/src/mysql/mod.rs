@@ -528,6 +528,11 @@ async fn login_phase(
         .and_then(|r| r.shadow.clone());
     let (principal, claims, nonce, mut seq) = if let Some(w) = shadow {
         let p = w.principal()?;
+        // No fresh login here: an unfinished restore is checked as a login
+        // checks it (SE1960).
+        if let Some(t) = p.tenant {
+            crate::restore_guard::check(t)?;
+        }
         let claims = w
             .verified_token()
             .ok()

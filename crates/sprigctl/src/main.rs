@@ -705,7 +705,7 @@ async fn run_tenant(
             suspend::run(c, cmd, sub, m.get_flag("dry-run"), out).await?;
             Ok(ExitCode::SUCCESS)
         }
-        "backup" | "backups" | "restore" | "backup-check" => {
+        "backup" | "backups" | "restore" | "backup-check" | "restore-status" | "restore-cancel" => {
             backup::run(c, cmd, sub, out).await?;
             Ok(ExitCode::SUCCESS)
         }

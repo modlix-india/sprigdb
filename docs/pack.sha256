@@ -6,6 +6,6 @@
 # Checked by sprig-docs-gen's tests and `docs-pack verify`.
 version = "0.0.1"
 pack = ""
-content = "82af42cd23e5f7b3be10e2dcf6e4ac36a100ba4b3f643fb1593671598ed83a2c"
+content = "b214abac1e8aa2cfa25e631674de0cc6ed157613970a63d821992d9e337c3aa8"
 model = "BAAI/bge-small-en-v1.5"
 model_sha256 = "25fdfb468efcbcba212745dbdb3c9850334b8c89f4d48eb4dd9cb34e41406ef4"

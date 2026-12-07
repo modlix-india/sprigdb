@@ -507,6 +507,11 @@ impl HttpAuth {
         };
         ev.tenant = Some(tenant.id);
         ev.tenant_name = Some(tenant.name.clone());
+        // Before the catalog: an unfinished restore removed or replaced
+        // the tenant's accounts (SE1960).
+        if let Some(e) = tenant.restore_refusal() {
+            return Err(("restore_unfinished", HttpAuthError::from_error(&e)));
+        }
         let catalog = match cl.catalogs().catalog(tenant.id).await {
             Ok(c) => c,
             Err(e) => {

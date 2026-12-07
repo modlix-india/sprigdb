@@ -1707,7 +1707,9 @@ fn stack(args: &[&str]) -> Result<String, String> {
     }
 }
 
-/// Logs in to gw1 again, for up to `secs` (after a restart).
+/// Logs in to gw1 again, for up to `secs` (after a restart). Each try is
+/// bounded too: a gateway that accepts a connection and never answers
+/// fails the test instead of holding it.
 async fn reconnect(secs: u64) -> Conn {
     let t = std::time::Instant::now();
     loop {
@@ -1722,7 +1724,14 @@ async fn reconnect(secs: u64) -> Conn {
                 SslOpts::default().with_danger_accept_invalid_certs(true),
             ))
             .prefer_socket(false);
-        match Conn::new(o).await {
+        let tried = tokio::time::timeout(std::time::Duration::from_secs(10), Conn::new(o))
+            .await
+            .unwrap_or_else(|_| {
+                Err(mysql_async::Error::Other(
+                    "the login got no answer in 10 s".into(),
+                ))
+            });
+        match tried {
             Ok(c) => return c,
             Err(_) if t.elapsed().as_secs() < secs => {
                 tokio::time::sleep(std::time::Duration::from_millis(250)).await;
@@ -1730,6 +1739,35 @@ async fn reconnect(secs: u64) -> Conn {
             Err(e) => panic!("no login after {secs} s: {e}"),
         }
     }
+}
+
+/// Runs a test's body for at most `secs`, so a step that waits without end
+/// fails the test with `what` and the last step it reached, instead of
+/// holding the whole run until its outer timeout.
+async fn bounded<F: std::future::Future<Output = ()>>(
+    secs: u64,
+    what: &str,
+    step: &std::sync::Arc<std::sync::Mutex<&'static str>>,
+    body: F,
+) {
+    if tokio::time::timeout(std::time::Duration::from_secs(secs), body)
+        .await
+        .is_err()
+    {
+        let at = *step
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        panic!("{what}: not done after {secs} s; last step: {at}");
+    }
+}
+
+/// Whether `c`'s connection still answers (a planned move of the tenant's
+/// leadership closes forwarded sessions, SE1840).
+async fn alive(c: &mut Conn) -> bool {
+    matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), c.ping()).await,
+        Ok(Ok(()))
+    )
 }
 
 /// After a `kill -9` under writes and a restart, a table's full-text and
@@ -1740,11 +1778,38 @@ async fn reconnect(secs: u64) -> Conn {
 /// the change log logged "change log not started ... no longer holds entry
 /// 1" (the trim at open landed between its check of the log's first index
 /// and its read).
+///
+/// With units placed per tenant (the default, SE1619) the tenant's unit is
+/// led by its home, and a home that restarts asks for the leadership back
+/// about 10 s later, closing sessions forwarded to the interim leader
+/// (SE1840). The test starts and ends with settled leaderships
+/// ([`settle_leaders`]), reconnects a session such a move closed, and is
+/// bounded: before SE1620 its writer retried a closed session in a loop
+/// that never yielded, which starved the test's runtime and held the run
+/// until its 30-minute timeout.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "live: needs SPRIG_LIVE_GW1_MYSQL, SPRIG_LIVE_STATE, SPRIG_LIVE_USER, SPRIG_LIVE_PASSWORD and a stack this test may kill -9 (tools/live/stack.sh); tools/live/README.md"]
 async fn kill9_restart_keeps_indexes_and_change_log() {
+    settle_leaders("before kill9_restart_keeps_indexes_and_change_log").await;
+    let step = std::sync::Arc::new(std::sync::Mutex::new("start"));
+    bounded(
+        300,
+        "kill9_restart_keeps_indexes_and_change_log",
+        &step,
+        kill9_restart_body(std::sync::Arc::clone(&step)),
+    )
+    .await;
+}
+
+async fn kill9_restart_body(progress: std::sync::Arc<std::sync::Mutex<&'static str>>) {
     const DB: &str = "nonly_restart";
     const ROWS: u64 = 2000;
+    let at = |s: &'static str| {
+        *progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = s;
+    };
+    at("setup");
     let mut c = connect("SPRIG_LIVE_GW1_MYSQL").await;
     let _ = c.query_drop(format!("DROP DATABASE IF EXISTS {DB}")).await;
     must(&mut c, &format!("CREATE DATABASE {DB}")).await;
@@ -1774,6 +1839,7 @@ async fn kill9_restart_keeps_indexes_and_change_log() {
     let ft = "SELECT COUNT(*) FROM docs WHERE MATCH(body) AGAINST ('common')";
     let vq = "EXPLAIN SELECT id FROM docs ORDER BY VEC_DISTANCE_COSINE(v, VEC_FromText('[0.5, 0.5, 1, 0.5]')) LIMIT 10";
     // Both indexes serve before the kill.
+    at("full text before the kill");
     let t = std::time::Instant::now();
     loop {
         let n: mysql_async::Result<Option<u64>> = c.query_first(ft).await;
@@ -1786,7 +1852,10 @@ async fn kill9_restart_keeps_indexes_and_change_log() {
         );
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
-    // Writes go on while gw1 is killed.
+    // Writes go on while gw1 is killed. A failed write waits a little: a
+    // session closed under it fails every later statement at once, without
+    // any I/O, and a loop of those never yields its thread.
+    at("writes before the kill");
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let writer = {
         let stop = std::sync::Arc::clone(&stop);
@@ -1795,30 +1864,42 @@ async fn kill9_restart_keeps_indexes_and_change_log() {
             let _ = w.query_drop(format!("USE {DB}")).await;
             let mut i = 100_000u64;
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                let _ = w
+                let wrote = w
                     .query_drop(format!(
                         "INSERT INTO docs VALUES ({i}, 'w{} common words', VEC_FromText('[0.3, 0.6, 1, 0.5]'))",
                         i % 50
                     ))
                     .await;
                 i += 1;
+                if wrote.is_err() {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
             }
         })
     };
     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
     let log = std::path::PathBuf::from(var("SPRIG_LIVE_STATE")).join("gw1.log");
     let mark = std::fs::metadata(&log).map_or(0, |m| m.len());
+    at("kill");
     stack(&["kill", "gw1"]).unwrap();
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    let _ = writer.await;
+    tokio::time::timeout(std::time::Duration::from_secs(30), writer)
+        .await
+        .expect("the writer didn't stop within 30 s of the kill")
+        .unwrap();
     drop(c);
     let t0 = std::time::Instant::now();
+    at("restart");
     stack(&["start", "gw1"]).unwrap();
     let started = t0.elapsed();
     let mut c = reconnect(60).await;
     must(&mut c, &format!("USE {DB}")).await;
     let ready = t0.elapsed();
+    // A session the tenant's leadership moving closed (the restarted home
+    // takes it back, SE1619) logs in again, as a client would.
+    let again = |e: &mysql_async::Error| !matches!(e, mysql_async::Error::Server(_));
     // Full text: the first answer that isn't an error.
+    at("full text after the restart");
     let mut errors = 0;
     let ft_at = loop {
         match c.query_first::<u64, _>(ft).await {
@@ -1833,12 +1914,27 @@ async fn kill9_restart_keeps_indexes_and_change_log() {
                     t0.elapsed().as_secs() < 120,
                     "full text still failing after 120 s: {e}"
                 );
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                if again(&e) && !alive(&mut c).await {
+                    c = reconnect(30).await;
+                    must(&mut c, &format!("USE {DB}")).await;
+                }
             }
         }
     };
     // Vector: the first EXPLAIN that doesn't read every row.
+    at("vector index after the restart");
     let vec_at = loop {
-        let rows: Vec<mysql_async::Row> = c.query(vq).await.unwrap();
+        let rows: Vec<mysql_async::Row> = match c.query(vq).await {
+            Ok(r) => r,
+            Err(err) if again(&err) && t0.elapsed().as_secs() < 120 => {
+                println!("vector path after the restart: {err}; logging in again");
+                c = reconnect(30).await;
+                must(&mut c, &format!("USE {DB}")).await;
+                continue;
+            }
+            Err(err) => panic!("{vq}: {err}"),
+        };
         let all = rows.iter().any(|r| {
             (0..r.len()).any(|i| {
                 r.get_opt::<String, _>(i)
@@ -1871,6 +1967,8 @@ async fn kill9_restart_keeps_indexes_and_change_log() {
         println!("  gw1.log: {}", l.chars().take(300).collect::<String>());
     }
     let _ = c.query_drop(format!("DROP DATABASE {DB}")).await;
+    at("settling after the restart");
+    settle_leaders("after kill9_restart_keeps_indexes_and_change_log").await;
     assert!(
         !not_started && opened,
         "the change log didn't start after the restart"
@@ -1908,6 +2006,78 @@ async fn units_of(n: u32) -> (Option<u64>, std::collections::HashMap<u64, Option
         })
         .unwrap_or_default();
     (v["node"].as_u64(), units)
+}
+
+/// Waits until every tenant unit and shard unit with a home is led where
+/// its gateways say it should be (`preferred` in each gateway's units
+/// report), for up to 60 s, else fails naming the units that aren't.
+///
+/// With units placed per tenant (the default since SE1619) a unit is led by
+/// its descriptor's home, and a home that restarts asks for the leadership
+/// back about 10 s after its start, closing the sessions forwarded to the
+/// interim leader (SE1840). A test that kills and restarts a gateway calls
+/// this before and after, so neither it nor the next test meets a move of
+/// the leadership it didn't cause. With placement off no unit has a home:
+/// nothing to wait for (partition groups, bit 62 of the unit id, spread
+/// their leaders either way and are left out).
+async fn settle_leaders(when: &str) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let t = std::time::Instant::now();
+    let limit = std::time::Duration::from_secs(60);
+    loop {
+        let mut unsettled = Vec::new();
+        for n in 1..=3u32 {
+            let Some(addr) = std::env::var(format!("SPRIG_LIVE_GW{n}_HTTP"))
+                .ok()
+                .filter(|a| !a.is_empty())
+            else {
+                continue;
+            };
+            let report = async {
+                let mut s = tokio::net::TcpStream::connect(&addr).await.ok()?;
+                s.write_all(
+                    format!("GET /admin/v1/engine/units HTTP/1.0\r\nHost: {addr}\r\n\r\n")
+                        .as_bytes(),
+                )
+                .await
+                .ok()?;
+                let mut b = Vec::new();
+                s.read_to_end(&mut b).await.ok()?;
+                let text = String::from_utf8_lossy(&b).into_owned();
+                serde_json::from_str::<serde_json::Value>(text.split("\r\n\r\n").nth(1)?).ok()
+            };
+            let Ok(Some(v)) = tokio::time::timeout(std::time::Duration::from_secs(5), report).await
+            else {
+                unsettled.push(format!("gw{n}: no units report"));
+                continue;
+            };
+            for u in v["units"].as_array().into_iter().flatten() {
+                let (Some(unit), Some(home)) = (u["unit"].as_u64(), u["home"].as_u64()) else {
+                    continue;
+                };
+                if unit & (1 << 62) != 0 {
+                    continue;
+                }
+                let (leader, preferred) = (u["leader"].as_u64(), u["preferred"].as_u64());
+                if leader.is_none() || preferred.is_some_and(|p| Some(p) != leader) {
+                    unsettled.push(format!(
+                        "gw{n}: unit {unit} home {home} preferred {preferred:?} leader {leader:?}"
+                    ));
+                }
+            }
+        }
+        if unsettled.is_empty() {
+            if t.elapsed() >= std::time::Duration::from_secs(1) {
+                println!("{when}: leaderships settled after {:?}", t.elapsed());
+            }
+            return;
+        }
+        assert!(
+            t.elapsed() < limit,
+            "{when}: leaderships not settled after {limit:?}: {unsettled:#?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
 }
 
 /// Runs `qs` in order, retrying all of them on 39110 for up to 15 s:
@@ -2173,6 +2343,7 @@ async fn cross_tenant_writes_reach_members_led_elsewhere() {
 async fn routed_stream_publishes_keep_order_and_land_once_through_a_kill() {
     const DB: &str = "nonly_ord";
     const N: u32 = 300;
+    settle_leaders("before routed_stream_publishes_keep_order_and_land_once_through_a_kill").await;
     let mut conn = connect("SPRIG_LIVE_GW1_MYSQL").await;
     let _ = conn
         .query_drop(format!("DROP STREAM {DB}.ord IMMEDIATE"))
@@ -2271,6 +2442,7 @@ async fn routed_stream_publishes_keep_order_and_land_once_through_a_kill() {
         .query_drop(format!("DROP STREAM {DB}.ord IMMEDIATE"))
         .await;
     let _ = conn.query_drop(format!("DROP DATABASE {DB}")).await;
+    settle_leaders("after routed_stream_publishes_keep_order_and_land_once_through_a_kill").await;
     assert!(problems.is_empty(), "{problems:#?}");
     assert!(
         failed.len() < (N / 10) as usize,
@@ -2349,6 +2521,7 @@ async fn fan_in_counts(c: &mut Conn, db: &str) -> Result<Vec<(String, String, u6
 async fn broadcast_fan_out_survives_a_kill_of_its_gateway() {
     const DB: &str = "nonly_bk";
     const N: u32 = 45;
+    settle_leaders("before broadcast_fan_out_survives_a_kill_of_its_gateway").await;
     let parent = var("SPRIG_LIVE_TENANT");
     let members: Vec<String> = (0..6).map(|i| format!("{parent}x{i}")).collect();
     for m in &members {
@@ -2473,6 +2646,7 @@ async fn broadcast_fan_out_survives_a_kill_of_its_gateway() {
         .query_drop(format!("DROP STREAM {DB}.ev IMMEDIATE CASCADE"))
         .await;
     let _ = conn.query_drop(format!("DROP DATABASE {DB}")).await;
+    settle_leaders("after broadcast_fan_out_survives_a_kill_of_its_gateway").await;
     assert!(problems.is_empty(), "{problems:#?}");
     assert!(
         failed.len() < (N / 5) as usize,
@@ -2902,6 +3076,7 @@ async fn kafka_metadata_finds_sql_streams_on_every_gateway() {
     const DB: &str = "nonly_kmd";
     const LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
     const FAST: std::time::Duration = std::time::Duration::from_millis(1500);
+    settle_leaders("before kafka_metadata_finds_sql_streams_on_every_gateway").await;
     let mut conn = connect_gw(1, 30).await;
     let _ = conn
         .query_drop(format!("DROP STREAM {DB}.ev IMMEDIATE CASCADE"))
@@ -3276,6 +3451,7 @@ async fn kafka_metadata_finds_sql_streams_on_every_gateway() {
         .query_drop(format!("DROP STREAM {DB}.ev IMMEDIATE CASCADE"))
         .await;
     let _ = conn.query_drop(format!("DROP DATABASE {DB}")).await;
+    settle_leaders("after kafka_metadata_finds_sql_streams_on_every_gateway").await;
     assert!(problems.is_empty(), "{problems:#?}");
 }
 

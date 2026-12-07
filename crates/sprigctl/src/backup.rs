@@ -10,6 +10,15 @@
 //!   (default `<tenant>-restored`) and restores into it the tenant as it
 //!   stood at `<time>`: the newest backup at or before it plus the
 //!   archived changes up to it.
+//!   With `--retry`, `<name>` is a tenant an unfinished restore holds
+//!   (SE1960): the restore runs again into it, replacing it.
+//! - `restore-status <tenant>`: whether an unfinished restore holds the
+//!   tenant (clients then get 39561 on every protocol) and whether a
+//!   restore into it runs now.
+//! - `restore-cancel <tenant> --reason <why> --empty`: cancels its
+//!   unfinished restore. The tenant is left empty of data, with its own
+//!   catalog records from before the restore (accounts, settings), and
+//!   takes clients again. Audited.
 //! - `backup-check <tenant> [--to <time>]`: rebuilds the tenant as of
 //!   `<time>` in a scratch engine on the gateway and prints its checksum.
 //!
@@ -57,6 +66,37 @@ pub(crate) fn add_cmds(g: Command) -> Command {
                 Arg::new("as")
                     .long("as")
                     .help("The new tenant's name (default <tenant>-restored)"),
+            )
+            .arg(
+                Arg::new("retry")
+                    .long("retry")
+                    .action(clap::ArgAction::SetTrue)
+                    .help("Run the restore again into --as, a tenant an unfinished restore holds"),
+            ),
+    )
+    .subcommand(
+        Command::new("restore-status")
+            .about("Whether an unfinished restore holds the tenant (it then refuses clients)")
+            .arg(name()),
+    )
+    .subcommand(
+        Command::new("restore-cancel")
+            .about(
+                "Cancel the tenant's unfinished restore: it is left empty of data, with its own \
+                 catalog records from before the restore, and takes clients again",
+            )
+            .arg(name())
+            .arg(
+                Arg::new("reason")
+                    .long("reason")
+                    .required(true)
+                    .help("Why (written to the audit log)"),
+            )
+            .arg(
+                Arg::new("empty")
+                    .long("empty")
+                    .action(clap::ArgAction::SetTrue)
+                    .help("Acknowledge that the tenant is left empty of data (required)"),
             ),
     )
     .subcommand(
@@ -287,6 +327,135 @@ fn restore_text(v: &Value) -> String {
     s
 }
 
+fn status_text(name: &str, v: &Value) -> String {
+    let m = &v["unfinished"];
+    if m.is_null() {
+        return format!("tenant {name}: no unfinished restore\n");
+    }
+    let mut s = format!(
+        "tenant {name}: an unfinished restore holds it; clients get 39561 \
+         (ER_SPRIG_RESTORE_UNFINISHED) on every protocol\n"
+    );
+    let _ = writeln!(
+        s,
+        "restore of tenant {} ({}) started {}{}",
+        m["tenant"],
+        m["mode"].as_str().unwrap_or(""),
+        utc(m["started_ms"].as_u64().unwrap_or(0)),
+        m["to_ms"]
+            .as_u64()
+            .map_or_else(String::new, |t| format!(", to {}", utc(t)))
+    );
+    if let Some(at) = m["stopped_ms"].as_u64() {
+        let _ = writeln!(
+            s,
+            "the node stopped during it; emptied at restart {}",
+            utc(at)
+        );
+    }
+    if v["running"].as_bool() == Some(true) {
+        let _ = writeln!(s, "a restore into it is running now");
+    } else {
+        let _ = writeln!(
+            s,
+            "retry: sprigctl tenant restore <source> --to <time> --as {name} --retry (the source \
+             is tenant id {})\n\
+             cancel (leaves it empty of data, its own catalog records back): sprigctl tenant \
+             restore-cancel {name} --reason <why> --empty",
+            m["tenant"]
+        );
+    }
+    s
+}
+
+/// `sprigctl tenant restore`: into a new tenant, or with `--retry` into
+/// one an unfinished restore holds (SE1963).
+async fn restore(
+    c: &AdminClient,
+    name: &str,
+    id: u64,
+    to: Option<u64>,
+    sub: &ArgMatches,
+    out: Output,
+) -> Result<(), Failed> {
+    let as_name = sub
+        .get_one::<String>("as")
+        .cloned()
+        .unwrap_or_else(|| format!("{name}-restored"));
+    let exists = c
+        .get::<Value>(&format!("/admin/v1/tenants/{as_name}"))
+        .await
+        .is_ok();
+    let into = if sub.get_flag("retry") {
+        if !exists {
+            return Err(Failed(format!("--retry: there is no tenant {as_name}")));
+        }
+        let into = tenant_id(c, &as_name).await?;
+        let st: Value = c
+            .post(&format!("{ROUTE}:status"), &json!({"tenant": into}))
+            .await?;
+        if st["unfinished"].is_null() {
+            return Err(Failed(format!(
+                "--retry: no unfinished restore holds tenant {as_name}; restore into a new \
+                 tenant with --as"
+            )));
+        }
+        into
+    } else {
+        if exists {
+            return Err(Failed(format!(
+                "tenant {as_name} exists already; choose another name with --as (or \
+                 --retry, when an unfinished restore holds it)"
+            )));
+        }
+        let created: CreateTenantResponse = c
+            .post(
+                "/admin/v1/tenants",
+                &CreateTenantRequest {
+                    name: as_name.clone(),
+                    parent: None,
+                    cluster: None,
+                },
+            )
+            .await?;
+        created.tenant.tenant_id.0
+    };
+    let r = c
+        .post::<_, Value>(
+            &format!("{ROUTE}:restore"),
+            &json!({"tenant": id, "into": into, "to_ms": to, "replace": true}),
+        )
+        .await;
+    let v = match r {
+        Ok(v) => v,
+        Err(e) => {
+            // Marked: it refuses clients until a retry or a cancel.
+            let st: Option<Value> = c
+                .post(&format!("{ROUTE}:status"), &json!({"tenant": into}))
+                .await
+                .ok();
+            let hint = if st.is_some_and(|s| !s["unfinished"].is_null()) {
+                format!(
+                    "tenant {as_name} refuses clients (39561) until a restore into it \
+                     finishes: retry with `sprigctl tenant restore {name} --to <time> --as \
+                     {as_name} --retry`, or leave it empty with `sprigctl tenant \
+                     restore-cancel {as_name} --reason <why> --empty`"
+                )
+            } else {
+                format!(
+                    "tenant {as_name} was created for the restore and holds nothing \
+                     usable; delete it or rerun with --as {as_name}-2"
+                )
+            };
+            return Err(Failed(format!("{e}\n({hint})")));
+        }
+    };
+    print(out, &v, |v| {
+        format!("tenant {as_name} (id {into}):\n{}", restore_text(v))
+    });
+    Ok(())
+}
+
 /// Runs `sprigctl tenant <cmd>` for the backup commands.
 pub(crate) async fn run(
     c: &AdminClient,
@@ -295,7 +464,9 @@ pub(crate) async fn run(
     out: Output,
 ) -> Result<(), Failed> {
     let name = sub.get_one::<String>("name").cloned().unwrap_or_default();
-    let to = match sub.get_one::<String>("to") {
+    // `restore-status` and `restore-cancel` take no --to (clap panics on
+    // an id a command doesn't define).
+    let to = match sub.try_get_one::<String>("to").ok().flatten() {
         Some(t) => parse_time(t, now_ms()).map_err(Failed)?,
         None => None,
     };
@@ -333,45 +504,36 @@ pub(crate) async fn run(
                 .await?;
             print(out, &v, restore_text);
         }
-        "restore" => {
-            let as_name = sub
-                .get_one::<String>("as")
-                .cloned()
-                .unwrap_or_else(|| format!("{name}-restored"));
-            if c.get::<Value>(&format!("/admin/v1/tenants/{as_name}"))
-                .await
-                .is_ok()
-            {
+        "restore-status" => {
+            let v: Value = c
+                .post(&format!("{ROUTE}:status"), &json!({"tenant": id}))
+                .await?;
+            print(out, &v, |v| status_text(&name, v));
+        }
+        "restore-cancel" => {
+            if !sub.get_flag("empty") {
                 return Err(Failed(format!(
-                    "tenant {as_name} exists already; choose another name with --as"
+                    "cancelling leaves tenant {name} empty of data (its own catalog records from \
+                     before the restore come back); add --empty to confirm"
                 )));
             }
-            let created: CreateTenantResponse = c
-                .post(
-                    "/admin/v1/tenants",
-                    &CreateTenantRequest {
-                        name: as_name.clone(),
-                        parent: None,
-                        cluster: None,
-                    },
-                )
-                .await?;
-            let into = created.tenant.tenant_id.0;
+            let reason = sub.get_one::<String>("reason").cloned().unwrap_or_default();
             let v: Value = c
                 .post(
-                    &format!("{ROUTE}:restore"),
-                    &json!({"tenant": id, "into": into, "to_ms": to, "replace": true}),
+                    &format!("{ROUTE}:cancel"),
+                    &json!({"tenant": id, "reason": reason, "acknowledge_empty": true}),
                 )
-                .await
-                .map_err(|e| {
-                    Failed(format!(
-                        "{e}\n(tenant {as_name} was created for the restore and holds nothing usable; delete it or rerun with --as {as_name}-2)"
-                    ))
-                })?;
+                .await?;
             print(out, &v, |v| {
-                format!("tenant {as_name} (id {into}):\n{}", restore_text(v))
+                format!(
+                    "cancelled the unfinished restore of tenant {name}: {} unit(s) emptied, {} of \
+                     its own catalog record(s) back; it takes clients again\n",
+                    v["units"].as_array().map_or(0, Vec::len),
+                    v["prior_records"]
+                )
             });
         }
+        "restore" => restore(c, &name, id, to, sub, out).await?,
         _ => return Err(Failed(format!("unknown command {cmd}"))),
     }
     Ok(())
@@ -380,6 +542,42 @@ pub(crate) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SE1960: `restore-status` says what holds the tenant and how to get
+    /// out; `restore-cancel` needs a reason.
+    #[test]
+    fn unfinished_restore_status_and_cancel_args() {
+        let none = status_text(
+            "t2",
+            &json!({"tenant": 9, "unfinished": null, "running": false}),
+        );
+        assert!(none.contains("no unfinished restore"), "{none}");
+        let held = status_text(
+            "t2",
+            &json!({"tenant": 9, "running": false, "unfinished": {
+                "tenant": 7, "into": 9, "started_ms": 1_000, "mode": "log",
+                "units": [9], "prior_records": 3, "stopped_ms": 2_000}}),
+        );
+        assert!(held.contains("39561") && held.contains("--retry"), "{held}");
+        assert!(
+            held.contains("restore-cancel t2 --reason <why> --empty"),
+            "{held}"
+        );
+        assert!(held.contains("emptied at restart"), "{held}");
+        let cmd = add_cmds(Command::new("tenant"));
+        assert!(
+            cmd.clone()
+                .try_get_matches_from(["tenant", "restore-cancel", "t2", "--empty"])
+                .is_err()
+        );
+        let m = cmd
+            .try_get_matches_from(["tenant", "restore-cancel", "t2", "--reason", "x", "--empty"])
+            .unwrap();
+        let (_, sub) = m.subcommand().unwrap();
+        assert!(sub.get_flag("empty"));
+        // `run` reads --to with try_get_one: absent here, not a panic.
+        assert!(sub.try_get_one::<String>("to").ok().flatten().is_none());
+    }
 
     #[test]
     fn times() {

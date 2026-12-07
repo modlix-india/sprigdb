@@ -101,7 +101,8 @@ pub struct NodeRecord {
     /// Its failure domain (rack, zone); empty: a domain of its own.
     #[serde(default)]
     pub failure_domain: String,
-    /// It places units per tenant (`SPRIGDB_ENGINE_PLACEMENT=on`).
+    /// It places units per tenant (`SPRIGDB_ENGINE_PLACEMENT`, on by default
+    /// on a replicated node since SE1619).
     #[serde(default)]
     pub placement: bool,
     /// `active` (takes units); `draining` (keeps its replicas, leads

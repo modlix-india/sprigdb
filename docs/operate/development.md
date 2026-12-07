@@ -112,7 +112,7 @@ So gateway 1's MySQL port is 45106. Tenant ids start at `B` × 1,000,000.
 | `SPRIG_LIVE_STATE` | `target/live-stack` | Logs, engine directories and configs |
 | `SPRIG_LIVE_PORT` | `45000` | The port base |
 | `LIVE_PREFIX` | `sprig-live-$USER` | Prefix of the etcd container's name |
-| `SPRIG_LIVE_PLACEMENT` | unset | `on`: each tenant's unit only on the three nodes its descriptor names (`SPRIGDB_ENGINE_PLACEMENT`); unset, every node holds every unit |
+| `SPRIG_LIVE_PLACEMENT` | unset | Passed as `SPRIGDB_ENGINE_PLACEMENT`. Unset: the product's default, each tenant's unit only on the three nodes its descriptor names; `off`: every node holds every unit |
 | `SPRIG_LIVE_WORKER` | unset | `1`: `up` also starts a worker, for sinks and scheduled jobs |
 
 The stack turns on the Redis, HTTP, MongoDB, Kafka, AMQP and Bolt listeners (HTTPS and AMQPS stay off), and turns self-fencing off. Use it only for development and tests: its passwords are fixed and public, etcd is one plaintext member, and the processes run from your build directory with no supervisor.

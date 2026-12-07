@@ -111,6 +111,8 @@ pub mod read_copies;
 pub(crate) mod adopt;
 pub mod redis;
 pub mod registry;
+// Tenants an unfinished restore holds: refused on every protocol (SE1960).
+pub mod restore_guard;
 // Full-text search.
 pub mod search;
 pub mod session;
@@ -780,6 +782,8 @@ pub async fn run(ctx: RoleContext) -> Result<()> {
         tls: peer_tls_fwd,
     });
     forward::watch::start(Arc::clone(&sessions), stop.clone());
+    // Sessions of a tenant an unfinished restore holds close (SE1960).
+    restore_guard::watch(Arc::clone(&sessions), stop.clone());
     // Subscribe before the first apply, so no change falls in between.
     let changes = live.subscribe(listener::live::LISTENER_KEYS);
     let report = listener::live::apply_current(&live, &dc, &certs, &listeners).await;
@@ -1045,11 +1049,13 @@ fn logins(
             if let Some(p) = &cfg.backends_file {
                 tracing::warn!(path = %p.display(), "[gateway] backends_file is no longer read (no MariaDB accounts)");
             }
+            // Each tenant's unfinished restore, from this node's replica
+            // (SE1960): every login refuses it.
             let catalogs = Arc::new(CatalogLogins::new(
-                Arc::new(MetaTenants::new(
+                Arc::new(restore_guard::GuardedTenants(Arc::new(MetaTenants::new(
                     Arc::clone(&tenants.global),
                     sprig_auth::account::META_TENANTS_TTL,
-                )),
+                )))),
                 Arc::new(tenants.cache.clone()),
                 Arc::new(sprig_auth::SettingsPolicy::new(
                     tenants.settings.clone(),

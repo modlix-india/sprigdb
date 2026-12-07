@@ -90,8 +90,12 @@ pub(crate) fn resume(conn: &ClientConn, st: &mut Conn) {
     st.dc = r.dc;
     st.restore = r.restore;
     st.hello_done = r.hello_done;
+    // A tenant an unfinished restore holds gets no principal without a
+    // login, which then refuses it (SE1960).
     if r.reader
         && let Some(p) = r.shadow.and_then(|w| w.principal().ok())
+        && p.tenant
+            .is_none_or(|t| crate::restore_guard::check(t).is_ok())
     {
         st.follow.reader = Some(super::follow::shadow_reader(p.tenant.map_or(0, |t| t.0)));
         st.principal = Some(p);

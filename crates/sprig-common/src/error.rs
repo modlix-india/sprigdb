@@ -551,6 +551,12 @@ sprig_codes! {
     /// its own (a table split into shard units, stream partition groups):
     /// backups cover only the tenant's own unit until N2 M17 (SE1690).
     BackupUnitsNotCovered = 39560, "ER_SPRIG_BACKUP_UNITS_NOT_COVERED", "SprigBackupUnitsNotCovered", SQLSTATE_GENERAL, false;
+    /// A restore into the tenant started writing it and didn't finish (the
+    /// node stopped, or the restore failed after its first write), so the
+    /// tenant holds none of its old data and not all of the restored data.
+    /// Logins and sessions on every protocol are refused until a restore
+    /// into it finishes or an operator cancels it (SE1960).
+    RestoreUnfinished = 39561, "ER_SPRIG_RESTORE_UNFINISHED", "SprigRestoreUnfinished", SQLSTATE_GENERAL, false;
     /// A type with two parents.
     TypeMultipleInheritance = 39701, "ER_SPRIG_TYPE_MULTIPLE_INHERITANCE", "SprigTypeMultipleInheritance", SQLSTATE_GENERAL, false;
     /// A field clashes with an inherited one, or with a subtype's.
@@ -1564,6 +1570,7 @@ fn sprig_protocol(code: SprigCode) -> ProtocolError {
         | SprigCode::MoveUnsupported
         | SprigCode::TenantMoveRefused
         | SprigCode::BackupUnitsNotCovered
+        | SprigCode::RestoreUnfinished
         | SprigCode::FailoverRefused
         | SprigCode::ResidencyUnsatisfiable
         | SprigCode::FailoverBlocked

@@ -843,6 +843,7 @@ async fn world_in(
         name: "acme".into(),
         can_log_in: true,
         suspended: false,
+        restore_unfinished: None,
     }]));
     let mut policy = FixedPolicy::default();
     policy.0.insert(

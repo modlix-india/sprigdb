@@ -61,14 +61,15 @@
 //!   uncompressed goes into the log LZ4-compressed when that makes it an
 //!   eighth smaller (default `true`; `false` stores it as it arrives).
 //!   Batches a client compressed are always stored as they arrive.
-//! - `SPRIGDB_ENGINE_PLACEMENT=on`: on a replicated node, each tenant's
-//!   unit lives on the three nodes its unit descriptor names (the
-//!   controller places it when it creates the tenant), not on every node:
-//!   this node starts a unit's group only where the descriptor lists it,
-//!   prefers the descriptor's home node as the unit's leader, and refuses
-//!   reads and writes of units placed elsewhere as retryable (39110).
-//!   `off` (the default): every node holds every tenant unit, as before.
-//!   Every replica must use the same value.
+//! - `SPRIGDB_ENGINE_PLACEMENT` (default on, SE1619): on a replicated
+//!   node, each tenant's unit lives on the three nodes its unit descriptor
+//!   names (the controller places it when it creates the tenant), not on
+//!   every node: this node starts a unit's group only where the descriptor
+//!   lists it, prefers the descriptor's home node as the unit's leader, and
+//!   refuses reads and writes of units placed elsewhere as retryable
+//!   (39110). Tenants made while it was off are adopted where they are
+//!   (SE1618). `off` (or `false`, `0`, `no`): every node holds every tenant
+//!   unit, as before SE1619. Every replica must use the same value.
 //! - `SPRIGDB_ENGINE_SHARD_PLACEMENT=own` (S1b, with placement on): a split
 //!   or merge writes each new shard unit a descriptor of its own (a copy of
 //!   the one its source follows) once it cuts over, so re-replication,
@@ -180,7 +181,8 @@ pub const BLOB_POOL_MB_S_VAR: &str = "SPRIGDB_ENGINE_BLOB_POOL_MB_S";
 /// (`false`).
 pub const STREAM_COMPRESS_VAR: &str = "SPRIGDB_ENGINE_STREAM_COMPRESS";
 /// The variable that places each tenant's unit on the nodes its
-/// descriptor names (`on`) instead of every node (`off`, the default).
+/// descriptor names (`on`, the default since SE1619) instead of every node
+/// (`off`).
 pub const PLACEMENT_VAR: &str = "SPRIGDB_ENGINE_PLACEMENT";
 /// The variable naming this node's failure domain.
 pub const FAILURE_DOMAIN_VAR: &str = "SPRIGDB_ENGINE_FAILURE_DOMAIN";
@@ -451,7 +453,8 @@ fn shard_placement_from(lookup: impl Fn(&str) -> Option<String>) -> bool {
 }
 
 /// Whether units are placed per tenant on a replicated node
-/// ([`PLACEMENT_VAR`]).
+/// ([`PLACEMENT_VAR`]: on unless it says `off`, `false`, `0` or `no`,
+/// SE1619).
 #[must_use]
 pub fn placement_from_env() -> bool {
     placement_from(|k| std::env::var(k).ok())
@@ -459,10 +462,10 @@ pub fn placement_from_env() -> bool {
 
 fn placement_from(lookup: impl Fn(&str) -> Option<String>) -> bool {
     matches!(raft_from(&lookup), Ok(Some(_)))
-        && lookup(PLACEMENT_VAR).is_some_and(|v| {
+        && !lookup(PLACEMENT_VAR).is_some_and(|v| {
             matches!(
                 v.trim().to_ascii_lowercase().as_str(),
-                "on" | "true" | "1" | "yes"
+                "off" | "false" | "0" | "no"
             )
         })
 }
@@ -2333,6 +2336,31 @@ mod tests {
         assert_eq!(c.budget.engine_mb, 256);
         assert!(cfg(&[(STORE_VAR, "disk")]).is_err());
         assert!(cfg(&[(MB_VAR, "lots")]).is_err());
+    }
+
+    /// SE1619: a replicated node places units per tenant unless told
+    /// `off`; a one-node engine never does.
+    #[test]
+    fn placement_is_on_by_default_on_a_replicated_node() {
+        let peers = "1=127.0.0.1:26171,2=127.0.0.1:26172,3=127.0.0.1:26173";
+        let placed = |v: Option<&str>| {
+            placement_from(|k| match k {
+                RAFT_ID_VAR => Some("2".to_owned()),
+                RAFT_PEERS_VAR => Some(peers.to_owned()),
+                PLACEMENT_VAR => v.map(str::to_owned),
+                _ => None,
+            })
+        };
+        assert!(placed(None));
+        for v in ["on", "true", "1", "yes", "", " ON "] {
+            assert!(placed(Some(v)), "{v:?}");
+        }
+        for v in ["off", "false", "0", "no", " Off "] {
+            assert!(!placed(Some(v)), "{v:?}");
+        }
+        assert!(!placement_from(
+            |k| (k == PLACEMENT_VAR).then(|| "on".to_owned())
+        ));
     }
 
     fn raft(vars: &[(&str, &str)]) -> Result<Option<RaftSetup>> {

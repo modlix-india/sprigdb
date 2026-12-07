@@ -286,17 +286,26 @@ async fn backups(
     let forwarded = header(&req, "x-sprig-forwarded").is_some();
     let body = read_body(req, 64 << 10).await?;
     // A restore into a replicated tenant writes through the target unit's
-    // log: it runs on the node leading that unit (SE762).
+    // log: it runs on the node leading that unit (SE762); so does a cancel
+    // of an unfinished one (SE1960).
+    let target = if path.ends_with(":restore") {
+        "into"
+    } else if path.ends_with(":cancel") {
+        "tenant"
+    } else {
+        ""
+    };
     if !forwarded
-        && path.ends_with(":restore")
+        && !target.is_empty()
         && let Some(into) = serde_json::from_slice::<Value>(&body)
             .ok()
-            .and_then(|v| v.get("into").and_then(Value::as_u64))
+            .and_then(|v| v.get(target).and_then(Value::as_u64))
         && let Some(node) = crate::backup::leader_elsewhere(into)
     {
         return restore_on_leader(core, node, &path, auth.as_deref(), body).await;
     }
-    let v = tokio::task::spawn_blocking(move || crate::backup::handle(&path, &body))
+    let caller = info.peer.to_string();
+    let v = tokio::task::spawn_blocking(move || crate::backup::handle(&path, &body, &caller))
         .await
         .map_err(|e| SprigError::internal(format!("backups: {e}")))??;
     Ok(json_response(200, &v))

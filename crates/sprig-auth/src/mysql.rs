@@ -410,6 +410,11 @@ impl CatalogLogins {
             Ok(_) => return Target::Decoy,
             Err(e) => return Target::Unavailable(e),
         };
+        // An unfinished restore removed or replaced the tenant's accounts:
+        // refused before the catalog is read (SE1960).
+        if let Some(e) = tenant.restore_refusal() {
+            return Target::Restore(e);
+        }
         let catalog = match self.catalogs.catalog(tenant.id).await {
             Ok(c) => c,
             Err(e) => return Target::Unavailable(e),
@@ -962,6 +967,9 @@ enum Target {
     DecoyIn(Arc<TenantCatalog>),
     /// The tenant's credentials can't be read: 39301 after the exchange.
     Unavailable(SprigError),
+    /// An unfinished restore holds the tenant: 39561 after the exchange
+    /// (SE1960).
+    Restore(SprigError),
     /// An account of the TOML accounts file.
     File(Arc<Account>),
     /// A catalog account.
@@ -973,6 +981,7 @@ impl Target {
         match self {
             Target::Decoy | Target::DecoyIn(_) => "decoy",
             Target::Unavailable(_) => "unavailable",
+            Target::Restore(_) => "restore_unfinished",
             Target::File(_) => "file",
             Target::Catalog(_) => "catalog",
         }
@@ -1651,7 +1660,7 @@ impl MysqlLogin {
                 e.user_id = Some(c.user.row.user_id);
             }
             Target::File(a) => e.user = Some(a.user.clone()),
-            Target::Decoy | Target::DecoyIn(_) | Target::Unavailable(_) => {
+            Target::Decoy | Target::DecoyIn(_) | Target::Unavailable(_) | Target::Restore(_) => {
                 e.user = Some(self.shown.clone());
             }
         }
@@ -1745,6 +1754,10 @@ impl MysqlLogin {
                     ),
                 );
                 self.refuse("unavailable", path, e)
+            }
+            Target::Restore(err) => {
+                let e = ErrPacket::from_error(persona, err);
+                self.refuse("restore_unfinished", path, e)
             }
             Target::File(a) => {
                 if outcome == Outcome::Verified {

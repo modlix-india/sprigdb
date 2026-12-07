@@ -420,6 +420,21 @@ impl CoreRecords {
         })
     }
 
+    /// Raises the purged version to `version` (never lowers it): every
+    /// cache holding a snapshot older than it reloads in full. A restore
+    /// that replaced the tenant's catalog records (whose change index and
+    /// purged version came from the source) runs it in its announcing
+    /// change (SE1942).
+    ///
+    /// # Errors
+    /// The records failed.
+    pub async fn raise_purged(tx: &mut dyn RecordTx, version: u64) -> Result<()> {
+        if Self::purged(tx).await? < version {
+            tx.put(PURGED, &version.to_be_bytes()).await?;
+        }
+        Ok(())
+    }
+
     async fn purged(tx: &mut dyn RecordTx) -> Result<u64> {
         match tx.get(PURGED).await? {
             Some(raw) => be_u64(&raw).ok_or_else(|| bad("purged version", "short")),

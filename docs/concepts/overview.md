@@ -115,7 +115,7 @@ A client can ask to read from a copy instead of the leader. See [Read routing](.
 |---|---|---|
 | [Automatic indexing](automatic-indexing.md) | Repeated slow queries | Designs indexes, proves them by planning with and without them, builds them online, and drops them if they stop helping |
 | Failover | Raft heartbeats, node registrations | Elects a new leader for each tenant's data when its leader stops; a node gone for `replication.dead_node_minutes` is declared dead and its copies are made again on other nodes |
-| Placement and balancing | Nodes and their units | With placement on (`SPRIGDB_ENGINE_PLACEMENT=on`), places each new tenant's data on three nodes in distinct failure domains, and evens out copies and leaders as nodes come and go. With it off, the default, every node holds a copy of every tenant |
+| Placement and balancing | Nodes and their units | With placement on (`SPRIGDB_ENGINE_PLACEMENT`, the default), places each new tenant's data on three nodes in distinct failure domains, and evens out copies and leaders as nodes come and go. With it `off`, every node holds a copy of every tenant |
 | Compaction and version cleanup | The engine's files | Merges the sorted store's files and removes old row versions |
 | Logic | Schedules, the change log | Runs after-commit triggers and scheduled code |
 

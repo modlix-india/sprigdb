@@ -30,7 +30,7 @@ Environment=SPRIGDB_ENGINE_RAFT_TLS_DIR=/etc/sprigdb/raft-tls
 | `SPRIGDB_ENGINE_RAFT_ID`, `SPRIGDB_ENGINE_RAFT_PEERS` | unset | Both set: this node is one replica of several. `PEERS` lists every member, this one included. Unset: one node |
 | `SPRIGDB_ENGINE_RAFT_LISTEN` | this node's entry in the peers | The Raft listener's address |
 | `SPRIGDB_ENGINE_FAILURE_DOMAIN` | a domain of its own | The node's rack or zone |
-| `SPRIGDB_ENGINE_PLACEMENT` | `off` | `on`: each tenant's unit on three nodes; every node must use the same value |
+| `SPRIGDB_ENGINE_PLACEMENT` | `on` | Each tenant's unit on three nodes. `off`: every node holds every unit. Every node must use the same value; tenants made while it was `off` are placed where they are when it is turned on |
 | `SPRIGDB_ENGINE_RAFT_TLS_DIR` | unset | `ca.pem`, `node.pem` and `node-key.pem` for mutual TLS between nodes; the certificate names the node `node-<raft id>`. `sprigctl ca dev-certs` makes development ones |
 | `SPRIGDB_ENGINE_RAFT_TLS_ISSUED` | unset | `on`: the node makes its own key and gets a 30-day certificate from the controller's internal CA (`sprigctl ca init`), renewed without a restart |
 | `SPRIGDB_ENGINE_INSECURE_CLUSTER` | unset | `true` lets a replicated node start without Raft TLS: development and tests only |

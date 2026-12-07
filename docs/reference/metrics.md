@@ -9,7 +9,7 @@ source: the metric macros in the source tree, and docs/metrics-help.toml
 
 Every metric SprigDB records, as exported on each process's telemetry port (`/metrics`, Prometheus text) and through OTLP. Counters end in `_total`; durations are histograms in seconds.
 
-446 metrics in 55 groups.
+448 metrics in 55 groups.
 
 ## `sprig_advisor_*`
 
@@ -134,6 +134,8 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_backup_archive_floors_let_go_total` | counter | `role` | sprig-gateway | Archive floors a gateway's node moved to the applied index past their bound, leaving the unit's archive with a gap until a new backup. `role` is `leader` (this node leads the unit and its archive couldn't upload for more than 1 GiB of log or an hour: the `BackupArchiveGap` alert; a new backup is taken as soon as the location answers) or `follower` (no archive head moved the floor: no shared backup location, or the leader's archive stalled). Unit: count. |
 | `sprig_backup_archive_stalled_units` | gauge | - | sprig-gateway | Units the node leads whose backup archive failed its last pass (the backup location unreachable, failing or refusing the key): each keeps its Raft log from its archive floor until the archive uploads, up to the bound above; `sprigctl unit list` marks them `backup (archive stalled N s)`. The `BackupArchiveStalled` alert fires after 15 minutes. Unit: count. |
 | `sprig_backup_last_success_timestamp_seconds` | gauge | `cluster`, `kind` | sprig-controller, sprig-gateway | When the newest successful backup of each cluster finished, as the backup tool recorded it; the controllers read the records once a minute and the `BackupMissed` alert watches this gauge. `cluster` is the cluster, `kind` the backup kind, such as `full`. Each gateway with a storage engine exports one series too, `cluster="engine-n<raft id>"` (`engine-<engine directory>` on one node): the oldest of the newest backups of the tenants its node leads (a tenant without one counts from when the node started leading it), every 30 seconds. Unit: Unix time in seconds. |
+| `sprig_backup_restore_sessions_closed_total` | counter | - | sprig-gateway | Sessions on this gateway closed because an unfinished restore holds their tenant (39561, `ER_SPRIG_RESTORE_UNFINISHED`): table sessions (MySQL, MariaDB, Bolt, native, and the SQL sessions under MongoDB, Redis and HTTP) are refused from their next statement and close at their next command, inside a transaction too; MongoDB and Redis connections on a node that replicates close at once. Unit: count. |
+| `sprig_backup_restores_unfinished` | gauge | - | sprig-gateway | Tenants an unfinished restore holds whose unit this node leads (every such tenant on a node that doesn't replicate): a restore into them started writing and didn't finish, so they refuse clients on every protocol with 39561 until a restore into them finishes or an operator cancels it (`sprigctl tenant restore-status`, `restore-cancel`). Refreshed every 15 seconds. Unit: count. |
 | `sprig_backup_units_not_covered` | gauge | - | sprig-gateway | Tenants this node leads whose last backup was refused with 39560 (`ER_SPRIG_BACKUP_UNITS_NOT_COVERED`). A backup covers every unit of a tenant (its own, a split table's shard units, its stream partition groups), so this stays 0; it is kept as a guard, and the `BackupUnitsNotCovered` alert fires while it is above 0. Refreshed every 30 seconds. |
 
 ## `sprig_balancer_*`

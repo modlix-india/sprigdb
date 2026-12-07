@@ -707,8 +707,9 @@ fn unit_is_empty(engine: &Engine, unit: UnitId) -> Result<bool> {
 ///
 /// # Errors
 /// `into` holds data and `replace` isn't set, or as [`rebuild`]. On an
-/// error the target is left empty.
-#[allow(clippy::too_many_arguments)]
+/// error after its mark the target is left empty and stays marked
+/// ([`crate::unfinished`], SE1960).
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub fn restore_into(
     engine: &Engine,
     target: &dyn BackupTarget,
@@ -782,6 +783,14 @@ pub fn restore_into(
     if let Some(f) = BEFORE_WRITE.get() {
         f();
     }
+    // The target refuses clients from before the first write until a
+    // restore finishes or an operator cancels (SE1960).
+    let unfinished = crate::unfinished::Mark::new(tenant, into, to_ms, stamp, mode, &units);
+    if let Err(e) = crate::unfinished::begin(engine, &unfinished, empty) {
+        drop(built);
+        let _ = std::fs::remove_dir_all(&scratch);
+        return Err(e);
+    }
     write_synced(
         &mark,
         &serde_json::json!({"tenant": tenant, "into": into, "to_ms": to_ms, "started_ms": stamp,
@@ -806,6 +815,7 @@ pub fn restore_into(
         }
         let _ = std::fs::remove_dir_all(&scratch);
         check_written(engine, &want, empty, into)?;
+        crate::unfinished::finish(engine, into)?;
         report.took_ms += u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         Ok(report)
     })();
@@ -1272,9 +1282,12 @@ pub fn recover(engine: &Engine, work: &Path) -> Result<Vec<u64>> {
             .and_then(|s| s.strip_suffix(".json"))
             && let Ok(into) = t.parse::<u64>()
         {
+            // A marker the kill cut short reads from the target's mark,
+            // written before it (SE1960): its form and units.
             let v = std::fs::read(ent.path())
                 .ok()
-                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                .or_else(|| crate::unfinished::as_marker(engine, into));
             let mode = v
                 .as_ref()
                 .and_then(|v| v.get("mode").and_then(|m| m.as_str()).map(str::to_owned))
@@ -1303,6 +1316,8 @@ pub fn recover(engine: &Engine, work: &Path) -> Result<Vec<u64>> {
                             .iter()
                             .try_for_each(|u| empty_target(engine, *u, &mode))
                     });
+                let emptied = emptied
+                    .and_then(|()| crate::unfinished::after_recovery(engine, into, v.as_ref()));
                 if let Err(e) = emptied {
                     tracing::warn!(
                         tenant = into,
@@ -1316,11 +1331,13 @@ pub fn recover(engine: &Engine, work: &Path) -> Result<Vec<u64>> {
                 for u in &units {
                     empty_target(engine, *u, &mode)?;
                 }
+                crate::unfinished::after_recovery(engine, into, v.as_ref())?;
             }
             let _ = std::fs::remove_file(ent.path());
             tracing::warn!(
                 tenant = into,
-                "a restore stopped half-way; its tenant was emptied"
+                "a restore stopped half-way; its tenant was emptied and refuses clients until a \
+                 restore into it finishes or an operator cancels it (SE1960)"
             );
             out.push(into);
         } else if ["scratch-", "export-", "verify-", "stage-"]

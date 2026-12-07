@@ -103,6 +103,36 @@ impl Drop for Watched {
     }
 }
 
+/// The tenants of [`Watched`] connections open here.
+#[must_use]
+pub fn watched_tenants() -> BTreeSet<u64> {
+    registry()
+        .open
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .values()
+        .filter(|(_, c)| !c.is_cancelled())
+        .map(|(t, _)| *t)
+        .collect()
+}
+
+/// Closes every [`Watched`] connection of `tenant` here (an unfinished
+/// restore holds it, SE1960). Returns how many.
+pub fn close_watched(tenant: u64) -> usize {
+    let open: Vec<CancellationToken> = registry()
+        .open
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .values()
+        .filter(|(t, c)| *t == tenant && !c.is_cancelled())
+        .map(|(_, c)| c.clone())
+        .collect();
+    for c in &open {
+        c.cancel();
+    }
+    open.len()
+}
+
 /// Whether this node has lost `tenant`'s unit to another node (an election
 /// in progress, or the node not knowing yet, doesn't count).
 fn led_elsewhere(tenant: u64, me: u64) -> bool {

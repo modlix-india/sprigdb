@@ -703,6 +703,9 @@ pub async fn account_principal(
             ));
         }
     };
+    if let Some(e) = t.restore_refusal() {
+        return Err(e);
+    }
     let catalog = cl.catalogs().catalog(t.id).await.map_err(|e| {
         tracing::warn!(error = %e, "mfa: catalog unreadable");
         SprigError::new(

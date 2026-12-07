@@ -488,6 +488,7 @@ impl BackupService {
             tracing::warn!(error = %e, "archive pass before a restore failed");
         }
         let _g = lock(&self.inner.ops);
+        let _running = crate::unfinished::start_running(&self.inner.engine, into)?;
         let i = &self.inner;
         let target = self.target(tenant)?;
         let key = i.keys.key_for(tenant)?;
@@ -507,6 +508,34 @@ impl BackupService {
             tracing::warn!(tenant = into, error = %e, "the restored tenant's first backup failed; the daily run retries");
         }
         Ok(r)
+    }
+
+    /// Tenant `into`'s unfinished restore, if it has one (SE1960).
+    ///
+    /// # Errors
+    /// The store failed.
+    pub fn unfinished(&self, into: u64) -> Result<Option<crate::unfinished::Mark>> {
+        crate::unfinished::get(&self.inner.engine, into)
+    }
+
+    /// Every unfinished restore this node's replicas hold.
+    ///
+    /// # Errors
+    /// The store failed.
+    pub fn unfinished_all(&self) -> Result<Vec<crate::unfinished::Mark>> {
+        crate::unfinished::list(&self.inner.engine)
+    }
+
+    /// Cancels tenant `into`'s unfinished restore: it is left empty, with
+    /// its own catalog records from before the restore, and usable
+    /// ([`crate::unfinished::cancel`]). The caller has the operator's
+    /// explicit acknowledgement.
+    ///
+    /// # Errors
+    /// See [`crate::unfinished::cancel`].
+    pub fn cancel_restore(&self, into: u64) -> Result<crate::unfinished::Cancelled> {
+        let _g = lock(&self.inner.ops);
+        crate::unfinished::cancel(&self.inner.engine, into)
     }
 
     /// Whether a moment is recent enough that the archive may not hold it

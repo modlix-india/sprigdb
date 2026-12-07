@@ -12,7 +12,8 @@
 #   tools/live/stack.sh env [tenant] [pw]      print the stack's addresses as VAR=value lines
 #   tools/live/stack.sh start|stop|kill gwN    one gateway (or worker): start, stop (SIGTERM), kill -9
 #   tools/live/stack.sh pause|cont gwN       SIGSTOP / SIGCONT one gateway (a stopped, not dead, node)
-#   tools/live/stack.sh status | down | purge  down stops the processes and etcd; purge also
+#   tools/live/stack.sh status | down | purge  down stops the processes and removes etcd (the next
+#                                              up starts the engines empty, logs kept); purge also
 #                                              deletes the state directory
 #   tools/live/stack.sh ctl <sprigctl args>    sprigctl against this stack's controller
 #   tools/live/stack.sh setdc <key> <json>|-   a dc-scope setting written as the stack writes its own
@@ -39,8 +40,9 @@
 #   SPRIG_LIVE_RAFT_SYNC_PIPELINE  passed to the gateways as SPRIGDB_ENGINE_RAFT_SYNC_PIPELINE
 #   SPRIG_LIVE_BLOB_POOL_FILES     passed as SPRIGDB_ENGINE_BLOB_POOL_FILES (default 2 here, 128 MiB
 #                                  per gateway, not the product's 32: dev stacks are many and idle)
-#   SPRIG_LIVE_PLACEMENT  `on`: each tenant's unit only on the nodes its descriptor
-#                     names (SPRIGDB_ENGINE_PLACEMENT); default: every node holds every unit
+#   SPRIG_LIVE_PLACEMENT  passed as SPRIGDB_ENGINE_PLACEMENT: unset, the product's default
+#                     (each tenant's unit only on the nodes its descriptor names); `off`:
+#                     every node holds every unit
 #   SPRIG_LIVE_BACKUP_DIR  one backup location (<dir>/store) and key file (<dir>/backup.key)
 #                     for every gateway; default: each engine's own directory and key
 #   SPRIG_LIVE_LOG    log filter for the controller and gateways (default info), e.g.
@@ -248,6 +250,19 @@ up() {
     echo "$n" >"$S/gateways"
     write_configs "$n"
     if ! docker inspect "$NAME" >/dev/null 2>&1; then
+        # A new etcd is a new meta store: the engines' data from before (`down`
+        # removed the old etcd) belongs to tenants it doesn't know. Their ids
+        # come again from its counter while each gateway drops the old units
+        # with Raft tombstones, and a new shard unit created under a reused id
+        # never elects over them (SE1824). The engines start empty instead;
+        # logs stay.
+        local old
+        for old in "$S"/engine-*; do
+            [[ -d $old ]] || continue
+            rm -rf "$old"
+            say "cleared $(basename "$old"): its meta store went with the old etcd"
+        done
+        rm -f "$S/tenants"
         docker run -d --name "$NAME" --memory 256m -p "127.0.0.1:$ETCD_PORT:2379" \
             quay.io/coreos/etcd:v3.6.5 etcd --name=etcd-0 --data-dir=/etcd-data \
             --listen-client-urls=http://0.0.0.0:2379 --advertise-client-urls="$ETCD" \

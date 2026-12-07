@@ -247,18 +247,21 @@ pub(crate) fn world_at(
             name: "acme".into(),
             can_log_in: true,
             suspended: false,
+            restore_unfinished: None,
         },
         TenantInfo {
             id: SUSP,
             name: "susp".into(),
             can_log_in: true,
             suspended: true,
+            restore_unfinished: None,
         },
         TenantInfo {
             id: TenantId(44),
             name: "newco".into(),
             can_log_in: false,
             suspended: false,
+            restore_unfinished: None,
         },
     ]));
     let logins = CatalogLogins::new(

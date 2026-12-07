@@ -39,8 +39,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
-use sprig_common::Result;
 use sprig_common::ids::{DcId, TenantId};
+use sprig_common::{Result, SprigCode, SprigError};
 use sprig_meta::{Consistency, MetaStore, Record, Versioned};
 
 use crate::store::LoginForm;
@@ -130,6 +130,22 @@ pub struct TenantInfo {
     pub can_log_in: bool,
     /// The tenant or a tenant on its directory path is suspended (39303).
     pub suspended: bool,
+    /// An unfinished restore holds the tenant (SE1960): the message of the
+    /// 39561 every login gets, before its credentials are checked (the
+    /// stopped restore removed or replaced the tenant's accounts). The
+    /// gateway fills it from its own replica of the tenant's unit; the
+    /// directory never sets it.
+    pub restore_unfinished: Option<String>,
+}
+
+impl TenantInfo {
+    /// 39561 while an unfinished restore holds the tenant (SE1960).
+    #[must_use]
+    pub fn restore_refusal(&self) -> Option<SprigError> {
+        self.restore_unfinished
+            .as_ref()
+            .map(|m| SprigError::new(SprigCode::RestoreUnfinished, m.clone()))
+    }
 }
 
 /// A tenant's residency as logins see it (credential residency): the
@@ -228,6 +244,7 @@ impl StaticTenants {
             name: name.to_owned(),
             can_log_in: true,
             suspended: false,
+            restore_unfinished: None,
         }])
     }
 }
@@ -369,6 +386,7 @@ impl MetaTenants {
                 },
                 can_log_in: matches!(e.state.as_str(), "active" | "migrating" | "failing_over"),
                 suspended,
+                restore_unfinished: None,
             },
             residency,
         )))

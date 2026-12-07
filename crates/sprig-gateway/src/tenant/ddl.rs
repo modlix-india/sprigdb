@@ -151,9 +151,14 @@ pub(crate) fn replace_definers(sql: &[u8], lex: LexOptions, with: &[u8]) -> (Vec
 /// the engine's and no tenant has a MariaDB cluster (SE445): a `CREATE` or
 /// `ALTER DATABASE` keeps the character set and collation it resolves
 /// here, for the catalog to read back ([`DdlExecutor::schema`]), and the
-/// MariaDB transactions' decision table is never made. Anything else would
-/// need a MariaDB server: it answers what the `engine-only` placeholder
-/// pool's failed connection answered (39030, "cluster unreachable").
+/// MariaDB transactions' decision table is never made. No MariaDB schema
+/// exists and no statement runs on a server, so the requests the repair of
+/// an abandoned DDL job makes (SE1825) are answered as the controller's
+/// engine-only executor answers them: `DROP DATABASE` of a schema does
+/// nothing, a database this statement didn't create or alter has no
+/// schema, and nothing is busy. Anything else would need a MariaDB server:
+/// it answers what the `engine-only` placeholder pool's failed connection
+/// answered (39030, "cluster unreachable").
 #[derive(Debug, Default)]
 pub struct EngineOnlyDdl {
     databases: std::sync::Mutex<HashMap<SchemaName, SchemaInfo>>,
@@ -183,16 +188,24 @@ impl DdlExecutor for EngineOnlyDdl {
                 .insert(stmt.schema, info);
             return Ok(());
         }
+        // The repair of an abandoned `DROP DATABASE` (rolled forward) or
+        // `CREATE DATABASE` (rolled back) drops the database's schemas: an
+        // engine-only tenant has none (its plans make no such statement).
+        if matches!(stmt.effect, Effect::DropSchema) {
+            return Ok(());
+        }
         Err(no_cluster())
     }
 
     async fn schema(&self, schema: &SchemaName) -> Result<Option<SchemaInfo>> {
-        self.databases
+        // A database this statement didn't create or alter has no schema
+        // here (the repair of an abandoned `CREATE DATABASE` asks).
+        Ok(self
+            .databases
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(schema)
-            .cloned()
-            .map_or_else(|| Err(no_cluster()), |info| Ok(Some(info)))
+            .cloned())
     }
 
     async fn show_create(
@@ -213,7 +226,10 @@ impl DdlExecutor for EngineOnlyDdl {
     }
 
     async fn busy(&self, _schema: &SchemaName) -> Result<bool> {
-        Err(no_cluster())
+        // No server runs an engine-only tenant's statements (the engine's
+        // hook answers for engine databases, `engine::ddlexec`): a database
+        // being created, which the engine doesn't know yet, is idle.
+        Ok(false)
     }
 }
 
@@ -303,5 +319,131 @@ mod tests {
             code("CREATE DATABASE `t1_d1_g1_s1` CHARACTER SET latin1 COLLATE utf8mb4_bin"),
             1253
         );
+    }
+
+    /// A tenant row in a global directory, as the controller writes it.
+    async fn seed(store: &dyn sprig_meta::MetaStore, tenant: sprig_common::ids::TenantId) {
+        use sprig_meta::{Op, Tier, Txn};
+        let key = Tier::Global.key(&format!("tenants/{tenant}")).unwrap();
+        let body = serde_json::json!({"v": 1, "tenant_id": tenant.0, "name": "acme",
+            "state": "active", "home_dc": "mum1", "catalog_version": 0, "auth_version": 0});
+        let r = store
+            .txn(Txn {
+                then: vec![Op::Put {
+                    key,
+                    value: serde_json::to_vec(&body).unwrap(),
+                    lease: None,
+                }],
+                ..Txn::default()
+            })
+            .await
+            .unwrap();
+        assert!(r.succeeded);
+    }
+
+    /// SE1825 (finding SE1828): a `CREATE` or `DROP DATABASE` job abandoned
+    /// after its first phase (a leader paused or a client gone mid-statement)
+    /// is resolved by the next DDL of an engine-only tenant at once. Before,
+    /// the repair asked the executor for the database's schema or dropped
+    /// it, both 39030, and every later DDL of the database waited until the
+    /// controller's reconciler, 15 minutes or more.
+    #[tokio::test]
+    async fn an_engine_only_tenants_abandoned_database_jobs_resolve_at_once() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        use sprig_catalog::cache::mem::MemSource;
+        use sprig_catalog::ddl::{
+            DdlEngine, DdlFailpoint, DdlOpts, DdlRequest, DdlStatement, DdlStep,
+        };
+        use sprig_catalog::version::{DirectoryAllocator, Versioner};
+        use sprig_common::ids::{TenantId, UserId};
+        use sprig_common::time::SystemClock;
+        use sprig_meta::{MemStore, Tier};
+
+        use super::EngineOnlyDdl;
+
+        const T: TenantId = TenantId(42);
+        let g = Arc::new(MemStore::new(Tier::Global));
+        seed(&*g, T).await;
+        let mem = MemSource::new();
+        mem.bootstrap(T);
+        let v = Versioner::new(mem, Arc::new(DirectoryAllocator::new(g)));
+        // The statement's process "dies" once phase 1 has committed.
+        let crash = Arc::new(AtomicBool::new(false));
+        let armed = Arc::clone(&crash);
+        let f: DdlFailpoint = Arc::new(move |_, s| {
+            if s == DdlStep::Prepared && armed.swap(false, Ordering::SeqCst) {
+                Err(sprig_common::SprigError::internal(
+                    "injected: the leader paused",
+                ))
+            } else {
+                Ok(())
+            }
+        });
+        let engine = DdlEngine::new(v, Arc::new(SystemClock))
+            .with_opts(DdlOpts {
+                ddl_wait: Duration::from_secs(3),
+                poll: Duration::from_millis(10),
+                ..DdlOpts::default()
+            })
+            .with_failpoint(f);
+        let run = |statement: DdlStatement, sql: &'static str| {
+            let engine = &engine;
+            async move {
+                let req = DdlRequest {
+                    tenant: T,
+                    statement,
+                    sql,
+                    logical_sql: sql,
+                    current_db: None,
+                    user: Some(UserId(7)),
+                    lower_case_table_names: false,
+                    wait: None,
+                };
+                engine.execute(&req, &EngineOnlyDdl::new()).await
+            }
+        };
+        let create = || DdlStatement::CreateDatabase {
+            name: "elle".to_owned(),
+            if_not_exists: false,
+            charset: None,
+            collation: None,
+        };
+        let drop = |if_exists| DdlStatement::DropDatabase {
+            name: "elle".to_owned(),
+            if_exists,
+        };
+
+        // 1. An abandoned DROP DATABASE: the next DROP rolls it forward.
+        run(create(), "CREATE DATABASE elle").await.unwrap();
+        crash.store(true, Ordering::SeqCst);
+        assert!(run(drop(false), "DROP DATABASE elle").await.is_err());
+        let started = Instant::now();
+        let out = run(drop(true), "DROP DATABASE IF EXISTS elle")
+            .await
+            .expect("the abandoned DROP DATABASE was resolved");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "resolved at once: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            out.notes.iter().any(|n| n.code == 1008),
+            "the first DROP was rolled forward: {:?}",
+            out.notes
+        );
+
+        // 2. An abandoned CREATE DATABASE: the next CREATE rolls it back,
+        //    then goes ahead.
+        crash.store(true, Ordering::SeqCst);
+        assert!(run(create(), "CREATE DATABASE elle").await.is_err());
+        let started = Instant::now();
+        let out = run(create(), "CREATE DATABASE elle")
+            .await
+            .expect("the abandoned CREATE DATABASE was resolved");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(out.version.is_some(), "the second CREATE published");
     }
 }

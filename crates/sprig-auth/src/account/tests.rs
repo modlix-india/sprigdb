@@ -158,7 +158,8 @@ async fn meta_directory_reads_names_states_and_ancestors() {
             id: TenantId(42),
             name: "acme".into(),
             can_log_in: true,
-            suspended: false
+            suspended: false,
+            restore_unfinished: None,
         }
     );
     let pune = dir.lookup("pune").await.unwrap().unwrap();

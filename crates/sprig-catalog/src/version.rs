@@ -1038,6 +1038,17 @@ impl MariaTx {
         CoreRecords::set_object_state(self.rec.records(), object, state, version).await
     }
 
+    /// Makes every cache of the tenant reload its catalog in full from
+    /// `version` on ([`CoreRecords::raise_purged`]): for a change that
+    /// follows a restore, whose records came from another tenant with their
+    /// own versions, so an incremental load would miss rows (SE1942).
+    ///
+    /// # Errors
+    /// The records failed.
+    pub async fn reload_caches_in_full(&mut self, version: u64) -> Result<()> {
+        CoreRecords::raise_purged(self.rec.records(), version).await
+    }
+
     /// This change's core rows, for the core calls.
     pub(crate) fn core(&mut self) -> &mut dyn RecordTx {
         self.rec.records()

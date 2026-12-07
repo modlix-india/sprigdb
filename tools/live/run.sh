@@ -422,9 +422,7 @@ suite() {
         # Three nodes replicate over plain TCP and take the test clock offset: a test stack only.
         export SPRIGDB_ENGINE_INSECURE_CLUSTER=true SPRIG_LIVE_PLACEMENT=on
         export SPRIGDB_ENGINE_SHARD_LEADERS=spread SPRIGDB_ENGINE_GLOBAL_SNAPSHOT=on
-        # A fresh state: shard ids of tables dropped by an earlier run come back after a restart, and a
-        # Raft group created again over a removed one's tombstone never elects (SE1827).
-        "$STACK" purge >/dev/null 2>&1 || true
+        # A stack kept from an earlier run is fine: its engines start empty with the new etcd (SE1824).
         "$STACK" up 3
         "$STACK" setdc replication.max_offset_ms "${ELLE_MAX_OFFSET_MS:-600}"
         local skew=${ELLE_SKEW_MS:-200} n st http="" metrics="" tid lead entry port nem=""
@@ -488,7 +486,8 @@ suite() {
         done
         if [[ -n $nem ]]; then
             kill "$nem" 2>/dev/null
-            wait "$nem" 2>/dev/null
+            # The killed loop's 143 isn't the suite's result (set -e would end it here).
+            wait "$nem" 2>/dev/null || true
             for n in 1 2 3; do "$STACK" cont "gw$n" >/dev/null 2>&1; done
         fi
         ((rc == 0)) || die "elle-sharded failed"

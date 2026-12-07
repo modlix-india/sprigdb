@@ -30,7 +30,12 @@
 //! Routes (POST, JSON bodies, the Admin API's authorization):
 //! `:take {tenant}`, `:list {tenant}`, `:restore {tenant, into, to_ms?,
 //! replace?}`, `:verify {tenant, to_ms?}`, `:archive {}`,
-//! `:retention {tenant}`.
+//! `:retention {tenant}`, and for unfinished restores (SE1960):
+//! `:status {tenant}` (the tenant's mark, and whether a restore into it
+//! runs here), `:unfinished {}` (every mark this node's replicas hold) and
+//! `:cancel {tenant, reason, acknowledge_empty: true}` (an operator's
+//! cancel, audited: the tenant is left empty of data with its own catalog
+//! records from before the restore, and usable; on the node leading it).
 
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -212,6 +217,8 @@ fn daily_hour() -> u64 {
 /// Opens the backup service on the node's engine, once (the engine's
 /// initialisation calls it).
 pub(crate) fn open_on(e: &Engine) {
+    // Marks of unfinished restores are enforced with backups off too.
+    crate::restore_guard::set_engine(e);
     SERVICE.get_or_init(|| {
         if std::env::var(OFF_VAR).is_ok_and(|v| v.eq_ignore_ascii_case("off")) {
             // An archive an earlier run kept must not hold the log now.
@@ -349,11 +356,17 @@ fn announce_restore(tenant: u64) {
     t.rt.spawn(async move {
         let id = TenantId(tenant);
         let r: Result<()> = async {
-            svc.catalog
+            // The restored records carry the source's versions and change
+            // index: caches reload in full rather than apply rows changed
+            // after their own (older) version, which would miss rows the
+            // source wrote at lower versions (SE1942).
+            let mut c = svc
+                .catalog
                 .change(id, sprig_catalog::VersionKind::Catalog)
-                .await?
-                .commit()
                 .await?;
+            let v = c.version();
+            c.tx().reload_caches_in_full(v).await?;
+            c.commit().await?;
             svc.auth
                 .change(id, sprig_catalog::VersionKind::Auth)
                 .await?
@@ -430,7 +443,7 @@ fn to_json<T: serde::Serialize>(v: &T) -> Value {
 ///
 /// # Errors
 /// An unknown route, a malformed body, or the operation's own error.
-pub fn handle(path: &str, body: &[u8]) -> Result<Value> {
+pub fn handle(path: &str, body: &[u8], caller: &str) -> Result<Value> {
     let action = path
         .strip_prefix(ROUTE)
         .ok_or_else(|| bad(format!("no route {path}")))?;
@@ -466,8 +479,89 @@ pub fn handle(path: &str, body: &[u8]) -> Result<Value> {
             json!({"segments": p.segments, "entries": p.entries, "bytes": p.bytes, "failed": p.failed})
         }
         ":retention" => to_json(&svc.retention_now(tenant()?, sprig_backup::now_ms())?),
+        ":status" => {
+            let t = tenant()?;
+            json!({
+                "tenant": t,
+                "unfinished": to_json(&svc.unfinished(t)?),
+                "running": sprig_backup::unfinished::running(svc.engine(), t),
+            })
+        }
+        ":unfinished" => {
+            let all: Vec<Value> = svc
+                .unfinished_all()?
+                .iter()
+                .map(|m| {
+                    let mut v = to_json(m);
+                    v["running"] = json!(sprig_backup::unfinished::running(svc.engine(), m.into));
+                    v
+                })
+                .collect();
+            json!({ "unfinished": all })
+        }
+        ":cancel" => cancel(&svc, tenant()?, &body, caller)?,
         _ => return Err(bad(format!("no route {path}"))),
     })
+}
+
+/// `:cancel`: an operator's cancel of tenant `t`'s unfinished restore
+/// (SE1960). Needs a reason and the explicit acknowledgement that the
+/// tenant is left empty of data; audited before and after.
+fn cancel(svc: &BackupService, t: u64, body: &Value, caller: &str) -> Result<Value> {
+    let reason = body
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .ok_or_else(|| {
+            bad(
+                "'reason' (why the restore is cancelled; it goes to the audit log) is required"
+                    .into(),
+            )
+        })?;
+    if body.get("acknowledge_empty").and_then(Value::as_bool) != Some(true) {
+        return Err(bad(format!(
+            "cancelling tenant {t}'s unfinished restore leaves it empty of data (its own catalog \
+             records from before the restore come back); repeat with \"acknowledge_empty\": true \
+             (sprigctl tenant restore-cancel --empty)"
+        )));
+    }
+    let Some(m) = svc.unfinished(t)? else {
+        return Err(bad(format!(
+            "tenant {t} has no unfinished restore on this node"
+        )));
+    };
+    // Fails closed while the audit pipeline can't take the event.
+    sprig_common::audit::check_available()?;
+    let c = svc.cancel_restore(t)?;
+    if let Some(s) = crate::kafka::engine::streams() {
+        s.forget_tenant(t);
+    }
+    // Every gateway reloads the tenant's catalog (its own records again).
+    announce_restore(t);
+    let event = json!({
+        "tenant": t,
+        "source_tenant": m.tenant,
+        "restore_started_ms": m.started_ms,
+        "units": c.units,
+        "prior_records": c.prior_records,
+        "reason": reason,
+        "caller": caller,
+    });
+    sprig_common::audit::record(
+        sprig_common::audit::AuditStream::Tenant(TenantId(t)),
+        "admin.restore_cancelled",
+        event.clone(),
+    );
+    sprig_common::audit::record(
+        sprig_common::audit::AuditStream::Platform,
+        "admin.restore_cancelled",
+        event,
+    );
+    tracing::warn!(target: "sprig_audit", event = "admin.restore_cancelled", tenant = t,
+        source_tenant = m.tenant, reason, caller,
+        "an unfinished restore was cancelled: the tenant is empty of data and takes clients again");
+    Ok(to_json(&c))
 }
 
 #[cfg(test)]

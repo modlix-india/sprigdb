@@ -153,6 +153,10 @@ pub enum CloseReason {
     /// it gives way to any other reason asked for later, and it is
     /// withdrawn when the node serves again before the session closed.
     ClockOffset,
+    /// An unfinished restore holds the session's tenant (SE1960): 39561.
+    /// Like [`CloseReason::ClockOffset`] it closes a session inside a
+    /// transaction too: the tenant's data is gone or part-written.
+    RestoreUnfinished,
 }
 
 impl CloseReason {
@@ -184,6 +188,11 @@ impl CloseReason {
                 "this tenant is served by another node now; reconnect",
             ),
             CloseReason::ClockOffset => crate::ops::clock::refusal(),
+            CloseReason::RestoreUnfinished => SprigError::new(
+                SprigCode::RestoreUnfinished,
+                "this session was closed: an unfinished restore holds its tenant; retry the \
+                 restore or cancel it (sprigctl tenant restore-status)",
+            ),
         }
     }
 
@@ -196,6 +205,7 @@ impl CloseReason {
             CloseReason::Suspended => 5,
             CloseReason::Moved => 6,
             CloseReason::ClockOffset => 7,
+            CloseReason::RestoreUnfinished => 8,
         }
     }
 
@@ -208,6 +218,7 @@ impl CloseReason {
             5 => Some(CloseReason::Suspended),
             6 => Some(CloseReason::Moved),
             7 => Some(CloseReason::ClockOffset),
+            8 => Some(CloseReason::RestoreUnfinished),
             _ => None,
         }
     }
@@ -611,7 +622,8 @@ impl Session {
                 None => false,
                 // A node that stops serving closes sessions inside a
                 // transaction too: nothing it would run there is served.
-                Some(CloseReason::ClockOffset) => true,
+                // Nor is a tenant an unfinished restore holds (SE1960).
+                Some(CloseReason::ClockOffset | CloseReason::RestoreUnfinished) => true,
                 Some(_) => self.state != SessionState::InTransaction,
             }
     }

@@ -812,6 +812,11 @@ impl SessionStore for CatalogSessions {
             Ok(_) => return Err(denied("the tenant no longer exists")),
             Err(e) => return Err(unavailable("tenant directory unreadable", &e)),
         };
+        // Every use of a session's access token, before the catalog: an
+        // unfinished restore holds the tenant (SE1960).
+        if let Some(e) = tenant.restore_refusal() {
+            return Err(e);
+        }
         let catalog = cl
             .catalogs()
             .catalog(tenant.id)

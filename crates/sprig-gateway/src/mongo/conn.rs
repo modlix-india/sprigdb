@@ -595,6 +595,17 @@ impl Conn {
         MongoError::new(code::AUTHENTICATION_FAILED, "Authentication failed.")
     }
 
+    /// A refused login's answer: "Authentication failed." for every reason
+    /// (MongoDB's own), but an unfinished restore (39561, SE1960) says so,
+    /// with code 18 still: the client must learn to retry or cancel it.
+    fn refused(e: &sprig_proto_mysql::ErrPacket) -> MongoError {
+        if e.code == SprigCode::RestoreUnfinished.number() {
+            MongoError::new(code::AUTHENTICATION_FAILED, e.message.clone())
+        } else {
+            Self::auth_failed()
+        }
+    }
+
     /// `saslStart`: steps 1-4 of the exchange.
     pub(crate) async fn sasl_start(
         &mut self,
@@ -759,8 +770,12 @@ impl Conn {
                 client_dn: self.tls.as_ref().and_then(|t| t.client_dn.as_ref()),
             })
             .await;
-        let Ok((principal, verified)) = r else {
-            return Err(failed());
+        let (principal, verified) = match r {
+            Ok(v) => v,
+            Err(d) => {
+                let _ = failed();
+                return Err(Self::refused(&d.error));
+            }
         };
         metrics::counter!("sprig_mongo_auth_total", "mechanism" => "MONGODB-OIDC", "result" => "ok").increment(1);
         self.principal = Some(principal);
@@ -808,7 +823,10 @@ impl Conn {
             (AuthVerdict::Accept, Some(pr)) if pr.tenant.is_some() => pr.clone(),
             _ => {
                 metrics::counter!("sprig_mongo_auth_total", "mechanism" => "SCRAM-SHA-256", "result" => "failed").increment(1);
-                return Err(Self::auth_failed());
+                return Err(match &verdict {
+                    AuthVerdict::Refuse(e) => Self::refused(e),
+                    AuthVerdict::Accept => Self::auth_failed(),
+                });
             }
         };
         let v = verified.map_err(|_| Self::auth_failed())?;

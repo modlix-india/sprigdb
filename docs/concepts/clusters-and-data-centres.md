@@ -28,8 +28,10 @@ Each tenant's data is one **placement unit**, and each unit is one Raft group. A
 
 Where each unit lives depends on `SPRIGDB_ENGINE_PLACEMENT`, which every node must set alike:
 
-- `off` (the default): every node holds a copy of every tenant's unit.
-- `on`: the controller places each tenant's unit on three ready nodes in distinct failure domains, with the fewest units, when it creates the tenant. A node then holds only the units placed on it, and refuses reads and writes of other units with the retryable error 39110.
+- `on` (the default): the controller places each tenant's unit on three ready nodes in distinct failure domains, with the fewest units, when it creates the tenant. A node then holds only the units placed on it, and refuses reads and writes of other units with the retryable error 39110.
+- `off`: every node holds a copy of every tenant's unit.
+
+A cluster that ran with `off` can turn it on: each node restarts with the new value, and the node leading each existing tenant's unit records where its copies already are. Nothing moves; `sprig_node_units_unplaced` shows the tenants not recorded yet and goes to 0.
 
 Links between nodes use mutual TLS with node identity when `SPRIGDB_ENGINE_RAFT_TLS_DIR` names a directory with the internal CA and the node's certificate; `sprigctl ca` manages that CA. A cluster without Raft TLS must be started with `SPRIGDB_ENGINE_INSECURE_CLUSTER=true`, for development and tests only.
 

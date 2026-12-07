@@ -2,8 +2,9 @@
 //! as a child that takes backups (or restores) in a loop, kills it with
 //! SIGKILL at a random moment, then opens the engine again and checks
 //! that every backup listed restores to the right state, and that a
-//! restore's target holds either all of it or nothing, and that a retried
-//! restore finishes.
+//! restore's target holds either all of it or nothing, that a target a
+//! killed restore had started writing refuses clients with 39561 until the
+//! retry (SE1960), and that a retried restore finishes.
 
 #![allow(
     clippy::unwrap_used,
@@ -177,7 +178,7 @@ fn kill9_during_restores_leaves_all_or_nothing() {
         let s = e.unit_checksum(UnitId(11)).unwrap();
         std::collections::HashMap::from([(11, (s.entries, s.bytes, s.crc))])
     };
-    let (mut whole, mut empty, mut untouched) = (0, 0, 0);
+    let (mut whole, mut empty, mut untouched, mut refused) = (0, 0, 0, 0);
     for round in 0..30u64 {
         // Even rounds: into a tenant that held nothing (one-step ingest);
         // odd rounds: replacing tenant 11 through its log.
@@ -212,13 +213,33 @@ fn kill9_during_restores_leaves_all_or_nothing() {
                     .all(|i| get(&e, &key(into, i)) == get(&e, &key(7, i)))
         };
         let prior = before.get(&into).copied().unwrap_or((0, 0, 0));
-        if complete {
+        // Between the kill and the retry a client sees 39561, never a
+        // target emptied or part-written by the stopped restore (SE1960).
+        let mark = svc.unfinished(into).unwrap();
+        let now = (s.entries, s.bytes, s.crc);
+        if let Some(m) = &mark {
+            let e2 = sprig_backup::unfinished::check(&e, into).unwrap_err();
+            assert_eq!(
+                e2.code(),
+                Some(sprig_common::SprigCode::RestoreUnfinished),
+                "round {round}: {e2}"
+            );
+            assert_eq!((m.into, m.tenant), (into, 7), "round {round}: {m:?}");
+            refused += 1;
+        } else {
+            assert!(
+                complete || now == prior,
+                "round {round}: tenant {into} reads as {} entries with no unfinished-restore mark \
+                 (before the round {prior:?}): a client would see it as a valid tenant",
+                s.entries
+            );
+        }
+        if complete && mark.is_none() {
             whole += 1;
         } else {
             // Not complete: exactly as before the round (killed before the
             // restore touched it), or emptied by the recovery (a restore
             // that had started: SE1684).
-            let now = (s.entries, s.bytes, s.crc);
             assert!(
                 now == prior || s.entries == 0,
                 "round {round}: tenant {into} is half-restored ({} entries; before the round {prior:?})",
@@ -239,6 +260,9 @@ fn kill9_during_restores_leaves_all_or_nothing() {
                 );
             }
             assert_eq!(get(&e, &key(into, 12_345)), get(&e, &key(7, 12_345)));
+            // The finished retry takes the mark away.
+            assert!(svc.unfinished(into).unwrap().is_none(), "round {round}");
+            sprig_backup::unfinished::check(&e, into).unwrap();
         }
         let s = e.unit_checksum(UnitId(into)).unwrap();
         before.insert(into, (s.entries, s.bytes, s.crc));
@@ -246,7 +270,9 @@ fn kill9_during_restores_leaves_all_or_nothing() {
     }
     println!(
         "kill9 restores: {whole} finished before the kill, {empty} undone and retried \
-         ({untouched} killed before the restore touched its target)"
+         ({untouched} killed before the restore touched its target, {refused} refused 39561 \
+         until the retry)"
     );
     assert!(empty > 0, "no kill landed inside a restore");
+    assert!(refused > 0, "no killed restore left its mark");
 }
