@@ -245,8 +245,15 @@ pub(crate) fn syntax_error(sql: &str, toks: &[Tok], at: usize, mysql: bool) -> S
         Some(t) => (&sql[t.at..], sql[..t.at].matches('\n').count() + 1),
         None => ("", sql.matches('\n').count() + 1),
     };
-    // The servers quote at most 80 characters.
-    let near: String = near.chars().take(80).collect();
+    // The servers quote at most 80 characters; MariaDB marks a longer
+    // text with `...` after its first 77 (observed).
+    let near: String = if !mysql && near.chars().count() > 80 {
+        let mut n: String = near.chars().take(77).collect();
+        n.push_str("...");
+        n
+    } else {
+        near.chars().take(80).collect()
+    };
     let server = if mysql { "MySQL" } else { "MariaDB" };
     SprigError::standard(
         1064,
@@ -767,7 +774,7 @@ pub(crate) fn key_body(p: &mut P<'_>, kind: KeyKind, named: bool) -> Result<Key,
         // `PRIMARY KEY name (...)`: the name is ignored.
         p.ident()?;
     }
-    if vector && (p.is("USING") || p.is("TYPE")) {
+    if (vector || kind == KeyKind::Spatial) && (p.is("USING") || p.is("TYPE")) {
         return Err(Fail::Syntax(p.i));
     }
     if p.eat("USING") || p.eat("TYPE") {
@@ -810,7 +817,9 @@ pub(crate) fn key_body(p: &mut P<'_>, kind: KeyKind, named: bool) -> Result<Key,
         break;
     }
     loop {
-        if vector && (p.is("USING") || p.is("TYPE")) {
+        // Neither a vector nor a spatial key takes an index type (1064 on
+        // both servers).
+        if (vector || kind == KeyKind::Spatial) && (p.is("USING") || p.is("TYPE")) {
             return Err(Fail::Syntax(p.i));
         }
         if p.eat("USING") || p.eat("TYPE") {
@@ -993,6 +1002,19 @@ pub(crate) fn column(p: &mut P<'_>, table_cs: &str) -> Result<RawCol, Fail> {
     if p.mysql && matches!(ty.base.as_str(), "uuid" | "inet4" | "inet6") {
         return Err(Fail::Syntax(at));
     }
+    let mut ty = ty;
+    // `GEOMCOLLECTION` is MySQL's name; both mean `GEOMETRYCOLLECTION`,
+    // which the stored text keeps (SE1851).
+    if ty.base == "geomcollection" {
+        if !p.mysql {
+            return Err(err(
+                4161,
+                "HY000",
+                "Unknown data type: 'GEOMCOLLECTION'".to_owned(),
+            ));
+        }
+        ty.base = "geometrycollection".into();
+    }
     let mut c = RawCol {
         col: Col {
             name,
@@ -1111,7 +1133,22 @@ pub(crate) fn column(p: &mut P<'_>, table_cs: &str) -> Result<RawCol, Fail> {
         } else if p.is("WITH") || p.is("WITHOUT") {
             return Err(refuse("system-versioned columns"));
         } else if p.eat("SRID") {
-            p.number()?;
+            // MySQL's spatial reference constraint (SE1851); MariaDB's
+            // grammar has none.
+            if !p.mysql && !STORED.get() {
+                return Err(Fail::Syntax(p.i));
+            }
+            let n = p.number()?;
+            if !sprig_exec::geo::known_srid(n) {
+                return Err(err(
+                    3548,
+                    "SR001",
+                    format!("There's no spatial reference system with SRID {n}."),
+                ));
+            }
+            if c.col.ty.geometry().is_some() {
+                c.col.ty.srid = u32::try_from(n).ok();
+            }
         } else if let Some(e) = unknown_option(p) {
             return Err(e);
         } else {
@@ -1135,6 +1172,10 @@ fn unknown_option(p: &P<'_>) -> Option<Fail> {
     let value =
         p.t.get(p.i + 2)
             .is_some_and(|t| matches!(t.t, T::Word(_) | T::Quoted(_) | T::Str(_) | T::Num(_)));
+    // MariaDB's grammar reads `REF_SYSTEM_ID` nowhere (1064).
+    if w.eq_ignore_ascii_case("REF_SYSTEM_ID") {
+        return Some(Fail::Syntax(p.i));
+    }
     (p.t.get(p.i + 1).is_some_and(|t| t.op("=")) && value)
         .then(|| err(1911, "HY000", format!("Unknown option '{w}'")))
 }
@@ -1830,6 +1871,87 @@ pub(crate) fn no_vector_partitions(def: &Def) -> Result<(), Fail> {
     Ok(())
 }
 
+/// A `SPATIAL` key, or a key on a geometry column: the servers' checks,
+/// then 39960, as the engine keeps no spatial index yet (SE1854). MySQL
+/// makes a plain key on a geometry column a spatial one; MariaDB keeps it
+/// as a key on the bytes, which the engine doesn't either.
+fn spatial_key(k: &Key, cols: &[Col], cx: &Ctx) -> Result<(), Fail> {
+    let col = |p: &Part| cols.iter().find(|c| c.name.eq_ignore_ascii_case(&p.col));
+    let geo = k
+        .parts
+        .iter()
+        .any(|p| col(p).is_some_and(|c| c.ty.geometry().is_some()));
+    if k.kind != KeyKind::Spatial && !geo {
+        return Ok(());
+    }
+    if k.parts.iter().any(|p| col(p).is_none()) {
+        // 1072, from the caller's loop.
+        return Ok(());
+    }
+    let not_null = || {
+        err(
+            1252,
+            "42000",
+            "All parts of a SPATIAL index must be NOT NULL",
+        )
+    };
+    if k.kind == KeyKind::Spatial {
+        if cx.mysql && k.parts.len() > 1 {
+            return Err(err(
+                1070,
+                "42000",
+                "Too many key parts specified; max 1 parts allowed",
+            ));
+        }
+        for p in &k.parts {
+            let Some(c) = col(p) else { continue };
+            if c.ty.geometry().is_none() {
+                return Err(if cx.mysql {
+                    err(
+                        1687,
+                        "42000",
+                        "A SPATIAL index may only contain a geometrical type column",
+                    )
+                } else {
+                    err(1210, "HY000", "Incorrect arguments to SPATIAL INDEX")
+                });
+            }
+            if !c.not_null {
+                return Err(not_null());
+            }
+        }
+        return Err(refuse("SPATIAL keys"));
+    }
+    if !cx.mysql {
+        return Err(refuse("a key on a geometry column"));
+    }
+    // A prefix of a geometry is 1089, before anything else.
+    if k.parts
+        .iter()
+        .any(|p| p.len.is_some() && col(p).is_some_and(|c| c.ty.geometry().is_some()))
+    {
+        return Err(err(
+            1089,
+            "HY000",
+            "Incorrect prefix key; the used key part isn't a string, the used length is longer than the key part, or the storage engine doesn't support unique prefix keys",
+        ));
+    }
+    if matches!(k.kind, KeyKind::Primary | KeyKind::Unique) {
+        return Err(err(
+            3728,
+            "HY000",
+            "Spatial indexes can't be primary or unique indexes.",
+        ));
+    }
+    for p in &k.parts {
+        let Some(c) = col(p) else { continue };
+        if !c.not_null {
+            return Err(not_null());
+        }
+    }
+    Err(refuse("SPATIAL keys"))
+}
+
 /// A `VECTOR` key's column, as MariaDB 11.8 takes it: a `VECTOR(n)`
 /// column (1210), `NOT NULL` (1252). An embedded column (its hidden
 /// source column beside it, which only the gateway's own statements can
@@ -1949,6 +2071,7 @@ pub(crate) fn settle(def: &mut Def, cx: &Ctx) -> Result<(), Fail> {
             vector_key(k, &def.cols)?;
             continue;
         }
+        spatial_key(k, &def.cols, cx)?;
         for part in &mut k.parts {
             let Some(ci) = def
                 .cols
@@ -2000,9 +2123,6 @@ pub(crate) fn settle(def: &mut Def, cx: &Ctx) -> Result<(), Fail> {
                     ));
                 }
             }
-        }
-        if k.kind == KeyKind::Spatial {
-            return Err(refuse("SPATIAL keys"));
         }
     }
     // MariaDB 11.8 keeps one vector index per table.
@@ -2176,12 +2296,24 @@ fn normalize_default(def: &mut Def, i: usize, cx: &Ctx) -> Result<(), Fail> {
         // MySQL keeps `DEFAULT ('x')` of a BLOB or TEXT (or JSON) column
         // as an expression (SE1481); anything else keeps a parenthesised
         // constant as a constant, as before.
-        Some(Default::Expr(e)) if expr::is_literal(e) && !(c.ty.is_lob() && cx.mysql) => {
+        Some(Default::Expr(e))
+            if expr::is_literal(e)
+                && !((c.ty.is_lob() || c.ty.geometry().is_some()) && cx.mysql) =>
+        {
             let lit = literal_default(def, i, e, cx.mysql).ok_or_else(invalid)?;
             def.cols[i].default = Some(Default::Lit(lit));
         }
         Some(Default::Raw(e)) => {
-            if c.ty.is_lob() && cx.mysql {
+            // A geometry takes no constant but NULL (MySQL: 1101, as a
+            // BLOB; MariaDB reads the constant as a geometry: 1416).
+            if c.ty.geometry().is_some() && !cx.mysql && !matches!(e, E::Null) {
+                return Err(err(
+                    1416,
+                    "22003",
+                    "Cannot get geometry object from data you send to the GEOMETRY field",
+                ));
+            }
+            if (c.ty.is_lob() || c.ty.geometry().is_some()) && cx.mysql {
                 return Err(err(
                     1101,
                     "42000",
@@ -2452,6 +2584,11 @@ fn column_text(def: &Def, c: &Col) -> String {
         } else if c.ty.base == "timestamp" {
             s.push_str(" NULL");
         }
+        // Where MySQL prints a column's SRID (in a versioned comment on
+        // 3306: `sprig_sql::compat::schema::mysql_create_table`).
+        if let Some(n) = c.ty.srid {
+            _ = write!(s, " SRID {n}");
+        }
         match &c.default {
             Some(Default::Null) | None if !c.not_null && !c.auto_inc => s.push_str(" DEFAULT NULL"),
             Some(Default::Lit(l)) => _ = write!(s, " DEFAULT {l}"),
@@ -2593,5 +2730,6 @@ fn types_int() -> Ty {
         serial: false,
         members: Vec::new(),
         len: 11,
+        srid: None,
     }
 }

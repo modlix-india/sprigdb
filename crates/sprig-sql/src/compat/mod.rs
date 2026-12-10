@@ -453,7 +453,9 @@ pub fn mysql_text_rewrites(sql: &[u8], opts: &LexOptions, backend_version: u32) 
     }
     let mut out: Option<Vec<u8>> =
         lex::versioned::expand_text_for_mariadb(sql, opts, backend_version);
-    let steps: [TextStep; 15] = [
+    // (MySQL's `SRID n` column attribute reaches the engine's own
+    // definitions as written since SE1851: no `REF_SYSTEM_ID` step.)
+    let steps: [TextStep; 14] = [
         // `DEFAULT (now())` kept apart from `CURRENT_TIMESTAMP`.
         mysqlddl::now_defaults,
         // `->` and `->>`, and JSON string constants in
@@ -462,7 +464,6 @@ pub fn mysql_text_rewrites(sql: &[u8], opts: &LexOptions, backend_version: u32) 
         jsonops::rewrite_string_constants,
         rewrite_json_casts,
         name_checks,
-        rewrite_srid_attribute,
         // INVISIBLE indexes, and MAX_EXECUTION_TIME and SET_VAR hints
         // as SET STATEMENT.
         rewrite_index_visibility,
@@ -527,19 +528,17 @@ mod tests {
         );
         assert_eq!(r("SELECT ST_SRID(loc) FROM s"), None);
         // The executable-comment form after NOT NULL (PyMySQL's issue 363
-        // test, mysqldump 8.4): MariaDB refuses REF_SYSTEM_ID there.
+        // test, mysqldump 8.4) reaches the engine as the plain attribute,
+        // which it reads itself since SE1851: no REF_SYSTEM_ID.
         let all = mysql_text_rewrites(
             b"CREATE TABLE i (geom LINESTRING NOT NULL /*!80003 SRID 0 */, SPATIAL KEY geom (geom))",
             &o,
             110_809,
         )
-        .map(|v| String::from_utf8(v).unwrap());
-        assert_eq!(
-            all.as_deref(),
-            Some(
-                "CREATE TABLE i (geom LINESTRING REF_SYSTEM_ID=0 NOT NULL , SPATIAL KEY geom (geom))"
-            )
-        );
+        .map(|v| String::from_utf8(v).unwrap())
+        .unwrap_or_default();
+        assert!(all.contains("SRID 0"), "{all}");
+        assert!(!all.contains("REF_SYSTEM_ID"), "{all}");
     }
 
     #[test]

@@ -315,7 +315,8 @@ fn direct(from: ColType, to: ColType) -> bool {
     let numeric = |f: Family| matches!(f, Family::Integer | Family::Decimal | Family::Float);
     let (a, b) = (Family::of(from), Family::of(to));
     (numeric(a) && numeric(b))
-        || (a == Family::Binary && b == Family::Binary)
+        || (matches!(a, Family::Binary | Family::Geometry)
+            && matches!(b, Family::Binary | Family::Geometry))
         || (a == Family::Temporal && b == Family::Temporal)
 }
 

@@ -32,6 +32,7 @@ use sprig_engine::keys::collation::{Charset, Collation, Flavor};
 use sprig_engine::keys::typed::KeyColumn;
 use sprig_engine::row::record::{Column as RecordColumn, RowSchema};
 use sprig_engine::row::{Date, DateTime, Decimal, Fbt, LobSize, Time, Timestamp};
+use sprig_exec::geo::GeoType;
 use sprig_proto_mysql::resultset::ColumnFlags;
 
 use super::expr::{self, CExpr, Compiler};
@@ -63,6 +64,8 @@ pub(crate) enum Family {
     Json,
     /// MariaDB's `UUID`, `INET4`, `INET6`.
     Fixed,
+    /// `GEOMETRY`, `POINT`, ... (SE1850).
+    Geometry,
 }
 
 impl Family {
@@ -85,6 +88,7 @@ impl Family {
             ColType::Enum { .. } | ColType::Set { .. } => Family::Members,
             ColType::Json => Family::Json,
             ColType::Fbt(_) => Family::Fixed,
+            ColType::Geometry => Family::Geometry,
         }
     }
 
@@ -107,6 +111,7 @@ impl Family {
             Family::Bit => "BIT columns",
             Family::Json => "JSON columns",
             Family::Fixed => "UUID, INET4 and INET6 columns",
+            Family::Geometry => "spatial columns",
         }
     }
 }
@@ -123,6 +128,7 @@ const SERVED: &[Family] = &[
     Family::Bit,
     Family::Json,
     Family::Fixed,
+    Family::Geometry,
 ];
 
 /// A column's `DEFAULT`.
@@ -227,6 +233,10 @@ pub(crate) struct Column {
     /// (n little-endian `f32` values), and every value it stores passes
     /// MariaDB's check (`sprig_exec::vector::valid_vector`).
     pub vector: Option<u32>,
+    /// A spatial column (SE1850): its type and MySQL's `SRID` constraint.
+    /// Its type is [`ColType::Geometry`]; every value it stores is a
+    /// geometry of that type (and SRID).
+    pub geometry: Option<(GeoType, Option<u32>)>,
 }
 
 impl Column {
@@ -272,7 +282,11 @@ fn implicit_default(ty: ColType) -> Datum {
             Datum::Str(Bytes::new())
         }
         ColType::Binary { bytes } => Datum::Bytes(Bytes::from(vec![0u8; usize::from(bytes)])),
-        ColType::VarBinary { .. } | ColType::Blob { .. } => Datum::Bytes(Bytes::new()),
+        // No geometry is empty bytes: storing it fails (1416), as an
+        // omitted NOT NULL geometry does on both servers.
+        ColType::VarBinary { .. } | ColType::Blob { .. } | ColType::Geometry => {
+            Datum::Bytes(Bytes::new())
+        }
         ColType::Enum { .. } => Datum::Enum(1),
         ColType::Set { .. } => Datum::Set(0),
         ColType::Json => Datum::Json(Bytes::from_static(b"null")),
@@ -1283,6 +1297,8 @@ enum Base {
     Fbt(Fbt),
     /// `VECTOR(n)`: stored as `VARBINARY(4n)`.
     Vector(u32),
+    /// A spatial type: the value's stored form (SE1850).
+    Geometry(GeoType),
 }
 
 /// A `DEFAULT` as the text states it.
@@ -1317,6 +1333,8 @@ struct RawCol {
     /// `GENERATED ALWAYS AS (text)`, and whether it is `STORED`.
     generated: Option<(String, bool)>,
     invisible: bool,
+    /// A geometry column's `SRID n`.
+    srid: Option<u32>,
 }
 
 fn small(t: Option<&Tok>) -> Option<u8> {
@@ -1406,7 +1424,10 @@ fn base_type(word: &str, args: Option<&[Tok]>) -> std::result::Result<(Base, u32
         "INET4" => (Base::Fbt(Fbt::Inet4), 0),
         "INET6" => (Base::Fbt(Fbt::Inet6), 0),
         "VECTOR" => (Base::Vector(n(0).ok_or("VECTOR dimensions")?), 0),
-        other => return Err(format!("column type {other}")),
+        other => match GeoType::of_name(other) {
+            Some(t) => (Base::Geometry(t), 0),
+            None => return Err(format!("column type {other}")),
+        },
     })
 }
 
@@ -1585,6 +1606,7 @@ pub(crate) fn parse(object: ObjectId, version: u64, db: DbId, create_sql: &str) 
                     json: false,
                     generated: None,
                     invisible: false,
+                    srid: None,
                 };
                 loop {
                     if p.word("NOT") {
@@ -1694,6 +1716,11 @@ pub(crate) fn parse(object: ObjectId, version: u64, db: DbId, create_sql: &str) 
                         return bad("a generated column");
                     } else if p.word("INVISIBLE") {
                         rc.invisible = true;
+                    } else if p.word("SRID") {
+                        rc.srid = match p.next() {
+                            Some(Tok::Num(n)) => n.parse().ok(),
+                            _ => return bad("an SRID"),
+                        };
                     } else if p.word("VISIBLE") {
                     } else if p.word("COMPRESSED") {
                         return bad("a compressed column");
@@ -2011,6 +2038,7 @@ pub(crate) fn parse(object: ObjectId, version: u64, db: DbId, create_sql: &str) 
             Base::Vector(n) => ColType::VarBinary {
                 bytes: n.saturating_mul(4),
             },
+            Base::Geometry(_) => ColType::Geometry,
         };
         if ty.validate().is_err() {
             return bad(&format!("the type of column {}", rc.name));
@@ -2060,6 +2088,10 @@ pub(crate) fn parse(object: ObjectId, version: u64, db: DbId, create_sql: &str) 
             invisible: rc.invisible,
             vector: match rc.base {
                 Base::Vector(n) => Some(n),
+                _ => None,
+            },
+            geometry: match rc.base {
+                Base::Geometry(t) => Some((t, rc.srid)),
                 _ => None,
             },
         });
@@ -2213,13 +2245,14 @@ pub(crate) fn parse(object: ObjectId, version: u64, db: DbId, create_sql: &str) 
                     | ColType::Blob { .. }
                     | ColType::Json
                     | ColType::Fbt(_)
+                    | ColType::Geometry
             )
         {
             f |= ColumnFlags::BINARY;
         }
         if matches!(
             c.ty,
-            ColType::Text { .. } | ColType::Blob { .. } | ColType::Json
+            ColType::Text { .. } | ColType::Blob { .. } | ColType::Json | ColType::Geometry
         ) {
             f |= ColumnFlags::BLOB;
         }
@@ -2548,8 +2581,11 @@ pub(crate) fn check_create(text: &str) -> std::result::Result<(), String> {
             Some(Tok::Word(w)) => Some(w.as_str()),
             _ => None,
         };
+        // `SPATIAL` keys: the definition's checks, then 39960 (SE1854).
+        if word(0) == Some("SPATIAL") {
+            continue;
+        }
         match word(0) {
-            Some("SPATIAL") => return Err("a spatial index".into()),
             Some("VECTOR") if matches!(word(1), Some("INDEX" | "KEY")) => continue,
             // Foreign keys are enforced by the engine.
             Some("FOREIGN" | "CONSTRAINT" | "CHECK") => continue,
@@ -2565,32 +2601,31 @@ pub(crate) fn check_create(text: &str) -> std::result::Result<(), String> {
         let Some(ty) = word(1) else {
             continue;
         };
-        let family =
-            match ty {
-                "TINYINT" | "SMALLINT" | "MEDIUMINT" | "INT" | "INTEGER" | "BIGINT" | "INT1"
-                | "INT2" | "INT3" | "INT4" | "INT8" | "MIDDLEINT" | "BOOL" | "BOOLEAN"
-                | "SERIAL" => Some(Family::Integer),
-                "BIT" => Some(Family::Bit),
-                "DECIMAL" | "DEC" | "NUMERIC" | "FIXED" => Some(Family::Decimal),
-                "FLOAT" | "FLOAT4" | "FLOAT8" | "DOUBLE" | "REAL" => Some(Family::Float),
-                "DATE" | "TIME" | "DATETIME" | "TIMESTAMP" | "YEAR" => Some(Family::Temporal),
-                "VARCHAR" | "TINYTEXT" | "TEXT" | "MEDIUMTEXT" | "LONGTEXT" | "NCHAR"
-                | "NVARCHAR" => Some(Family::Text),
-                "VARBINARY" | "TINYBLOB" | "BLOB" | "MEDIUMBLOB" | "LONGBLOB" | "BINARY" => {
-                    Some(Family::Binary)
-                }
-                "ENUM" | "SET" => Some(Family::Members),
-                "JSON" => Some(Family::Json),
-                "UUID" | "INET4" | "INET6" => Some(Family::Fixed),
-                "VECTOR" => Some(Family::Binary),
-                "GEOMETRY" | "POINT" | "LINESTRING" | "POLYGON" | "MULTIPOINT"
-                | "MULTILINESTRING" | "MULTIPOLYGON" | "GEOMETRYCOLLECTION" => {
-                    return Err(format!("column type {ty}"));
-                }
-                // `CHAR`, `CHARACTER [VARYING]`, `CHAR BYTE`, `LONG [VARBINARY]`,
-                // `NATIONAL ...` and what isn't known: read once it exists.
-                _ => None,
-            };
+        let family = match ty {
+            "TINYINT" | "SMALLINT" | "MEDIUMINT" | "INT" | "INTEGER" | "BIGINT" | "INT1"
+            | "INT2" | "INT3" | "INT4" | "INT8" | "MIDDLEINT" | "BOOL" | "BOOLEAN" | "SERIAL" => {
+                Some(Family::Integer)
+            }
+            "BIT" => Some(Family::Bit),
+            "DECIMAL" | "DEC" | "NUMERIC" | "FIXED" => Some(Family::Decimal),
+            "FLOAT" | "FLOAT4" | "FLOAT8" | "DOUBLE" | "REAL" => Some(Family::Float),
+            "DATE" | "TIME" | "DATETIME" | "TIMESTAMP" | "YEAR" => Some(Family::Temporal),
+            "VARCHAR" | "TINYTEXT" | "TEXT" | "MEDIUMTEXT" | "LONGTEXT" | "NCHAR" | "NVARCHAR" => {
+                Some(Family::Text)
+            }
+            "VARBINARY" | "TINYBLOB" | "BLOB" | "MEDIUMBLOB" | "LONGBLOB" | "BINARY" => {
+                Some(Family::Binary)
+            }
+            "ENUM" | "SET" => Some(Family::Members),
+            "JSON" => Some(Family::Json),
+            "UUID" | "INET4" | "INET6" => Some(Family::Fixed),
+            "VECTOR" => Some(Family::Binary),
+            "GEOMETRY" | "POINT" | "LINESTRING" | "POLYGON" | "MULTIPOINT" | "MULTILINESTRING"
+            | "MULTIPOLYGON" | "GEOMETRYCOLLECTION" | "GEOMCOLLECTION" => Some(Family::Geometry),
+            // `CHAR`, `CHARACTER [VARYING]`, `CHAR BYTE`, `LONG [VARBINARY]`,
+            // `NATIONAL ...` and what isn't known: read once it exists.
+            _ => None,
+        };
         if let Some(f) = family
             && !f.served()
         {
@@ -2967,8 +3002,9 @@ mod tests {
     fn create_text_is_checked_before_the_table_exists() {
         assert!(check_create("CREATE TABLE t (id INT PRIMARY KEY, name VARCHAR(20))").is_ok());
         assert!(check_create("create table `t` (id bigint unsigned not null auto_increment, primary key (id)) engine=innodb").is_ok());
-        let e = check_create("CREATE TABLE t (id INT PRIMARY KEY, g GEOMETRY)").unwrap_err();
-        assert!(e.contains("GEOMETRY"), "{e}");
+        // Spatial columns are the engine's since SE1850; a SPATIAL key is
+        // the definition's to check and refuse (SE1854).
+        assert!(check_create("CREATE TABLE t (id INT PRIMARY KEY, g GEOMETRY)").is_ok());
         assert!(check_create("CREATE TABLE t (id INT PRIMARY KEY, u UUID)").is_ok());
         // A column named `period` (SE1340); `PERIOD FOR` stays refused.
         assert!(
@@ -3000,7 +3036,7 @@ mod tests {
         );
         assert!(
             check_create("CREATE TABLE t (id INT PRIMARY KEY, g GEOMETRY, SPATIAL KEY (g))")
-                .is_err()
+                .is_ok()
         );
         assert!(
             check_create(

@@ -144,3 +144,77 @@ fn a_partition_groups_marker_refuses_later_moments() {
     // A fresh engine's unit holds no split.
     assert!(!units::holds_split(&e, UnitId(T)).unwrap());
 }
+
+/// A commit across the tenant's unit and its shard unit, its participant's
+/// resolution lost (as a coordinator that died after the commit point), is
+/// restored whole at a moment after it, though the participant's log holds
+/// later entries but not its finishing one (SE1940); restored into another
+/// tenant, the prepare record's anchor and keys move with it.
+#[test]
+fn a_commit_across_units_comes_back_whole_at_a_moment() {
+    use sprig_engine::txn::{CrossFault, CrossStage, TxnOptions};
+    let d = Dir::new("units-cross");
+    let e = open_engine(&d.0.join("engine"), StoreKind::Rocks);
+    for i in 0..20u32 {
+        commit(&e, &[(key(T, i), Some(format!("v{i}")))]);
+        commit(&e, &[(shard_key(T, 3, i), Some(format!("s{i}")))]);
+    }
+    settle(&e, T);
+    let svc = BackupService::open(e.clone(), backup_cfg(&d), Arc::new(TestKeys)).unwrap();
+    svc.backup_now(T).unwrap();
+    // The participant's resolution is lost while the fault stays set: its
+    // prepare record stays, and the commit point says committed.
+    e.txn_shared()
+        .set_cross_unit_faults(Some(Arc::new(|s| match s {
+            CrossStage::Resolve(_) => CrossFault::Drop,
+            _ => CrossFault::Go,
+        })));
+    let mut t = e.begin(TxnOptions::default()).unwrap();
+    t.put(key(T, 100), b"across".to_vec()).unwrap();
+    t.put(key(T, 101), b"across".to_vec()).unwrap();
+    t.put(shard_key(T, 3, 100), b"across".to_vec()).unwrap();
+    let c = t.commit().unwrap();
+    let _ = c.wait();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let moment = sprig_backup::now_ms();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    // Later entries in the shard unit's log, after its prepare record.
+    for i in 200..210u32 {
+        commit(&e, &[(shard_key(T, 3, i), Some(format!("late{i}")))]);
+    }
+    settle(&e, T);
+    svc.archive_pass(true).unwrap();
+    // Restored into tenant 9 at the moment: the commit is whole there.
+    svc.restore(T, Some(moment), 9, false).unwrap();
+    e.txn_shared().set_cross_unit_faults(None);
+    assert_eq!(
+        common::get(&e, &key(9, 100)).as_deref(),
+        Some(&b"across"[..])
+    );
+    assert_eq!(
+        common::get(&e, &shard_key(9, 3, 100)).as_deref(),
+        Some(&b"across"[..]),
+        "the participant's write of the commit across units is missing"
+    );
+    assert_eq!(
+        common::get(&e, &shard_key(9, 3, 205)),
+        None,
+        "a write after the moment"
+    );
+    // No prepare record is left behind in the restored shard unit.
+    let shard9 = sprig_engine::shards::shard_unit(9, 3).unwrap();
+    assert!(
+        !sprig_engine::txn::has_prepare_records(e.store().as_ref(), shard9.0).unwrap(),
+        "a prepare record was restored"
+    );
+    // The newest state stops at one cut every unit's archive holds.
+    svc.restore(T, None, 10, false).unwrap();
+    assert_eq!(
+        common::get(&e, &shard_key(10, 3, 209)).as_deref(),
+        Some(&b"late209"[..])
+    );
+    assert_eq!(
+        common::get(&e, &shard_key(10, 3, 100)).as_deref(),
+        Some(&b"across"[..])
+    );
+}

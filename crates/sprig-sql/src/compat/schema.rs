@@ -345,7 +345,12 @@ pub fn mysql_view(table: &str, lit: Lit<'_>) -> Option<Vec<(&'static str, Src)>>
             ("IS_NULLABLE", Sql(is_nullable(lit))),
             (
                 "DATA_TYPE",
-                Sql(format!("IF({json}, {}, `DATA_TYPE`)", lit("json"))),
+                Sql(format!(
+                    "IF({json}, {}, IF(`DATA_TYPE` = {}, {}, `DATA_TYPE`))",
+                    lit("json"),
+                    lit("geometrycollection"),
+                    lit("geomcollection")
+                )),
             ),
             (
                 "CHARACTER_MAXIMUM_LENGTH",
@@ -382,7 +387,7 @@ pub fn mysql_view(table: &str, lit: Lit<'_>) -> Option<Vec<(&'static str, Src)>>
                 "GENERATION_EXPRESSION",
                 Sql(format!("IFNULL(`GENERATION_EXPRESSION`, {})", lit(""))),
             ),
-            ("SRS_ID", Sql("CAST(NULL AS UNSIGNED)".to_owned())),
+            ("SRS_ID", Sql("`_sprig_my_srs_id`".to_owned())),
         ],
         "TABLES" => {
             let mut v: Vec<(&'static str, Src)> = [
@@ -1249,6 +1254,19 @@ fn mysql_column_line(line: &str) -> String {
         && let Some(stripped) = strip_width(r)
     {
         rest = format!(" {stripped}");
+    }
+    // A spatial column: MySQL's name for a collection and its SRID in a
+    // versioned comment (SE1851).
+    if let Some(r) = rest.strip_prefix(" geometrycollection") {
+        rest = format!(" geomcollection{r}");
+    }
+    if let Some(at) = rest.find(" SRID ") {
+        let tail = &rest[at + " SRID ".len()..];
+        let n: String = tail.chars().take_while(char::is_ascii_digit).collect();
+        if !n.is_empty() {
+            let after = tail[n.len()..].to_owned();
+            rest = format!("{} /*!80003 SRID {n} */{after}", &rest[..at]);
+        }
     }
     // An invisible column, as MySQL 8.4 writes it.
     let (body, comma) = match rest.strip_suffix(',') {

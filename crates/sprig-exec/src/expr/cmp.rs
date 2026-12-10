@@ -524,6 +524,9 @@ pub(crate) fn type_word(t: &ExprType) -> &'static str {
     if let Some(f) = t.fbt {
         return f.name();
     }
+    if let Some(g) = t.geom {
+        return g.column_name(true);
+    }
     match t.kind {
         Kind::Int if t.width == 8 => "bigint",
         Kind::Int => "int",

@@ -3072,6 +3072,20 @@ impl Cx<'_> {
             Some(a) => Some(compile(a, &self.session)?),
             None => None,
         };
+        // MySQL takes no geometry in MIN or MAX (1210, SE1853); a column
+        // read as any value of its group (an aggregate of the same kind
+        // inside) still may be one.
+        if matches!(kind, AggKind::Min | AggKind::Max)
+            && !self.session.persona.is_maria()
+            && compiled.as_ref().is_some_and(|c| c.ty().geom.is_some())
+        {
+            let which = if kind == AggKind::Min { "min" } else { "max" };
+            return Err(sprig_exec::SqlError::new(
+                1210,
+                "HY000",
+                format!("Incorrect arguments to {which}"),
+            ));
+        }
         let ty = *Aggregate::new(kind, compiled, distinct, &self.session)?.ty();
         let spec = AggSpec {
             kind,

@@ -306,6 +306,140 @@ pub fn has_prepare_records(store: &dyn crate::store::SortedStore, unit: u64) -> 
     Ok(found)
 }
 
+/// What finishes each prepare record of `unit` left in `store` by a
+/// restore's replay (N2 M17 step 6, SE1940): a replay to a moment `T` stops
+/// at the first entry above it, so a participant's finishing entry, which
+/// can come after later entries, may be missing. The anchor's restored
+/// record decides, as at a restart: `COMMITTED(cts)` (its commit point is
+/// at or below `T`, or it wasn't restored) gives the share's writes at
+/// `cts` and the prepare record's delete; a pending or missing record gives
+/// the delete alone. One payload per prepare record, in key order, with the
+/// commit timestamp it applied at (`None`: dropped).
+///
+/// # Errors
+/// The store failed, or a record doesn't decode.
+pub fn finish_prepared(
+    store: &dyn crate::store::SortedStore,
+    unit: u64,
+) -> Result<Vec<(Vec<u8>, Option<u64>)>> {
+    let prefix = keys::unit_meta_key(unit, PREPARE);
+    let r = keys::KeyRange::prefix(&prefix);
+    let mut found: Vec<(u64, u64, Vec<u8>)> = Vec::new();
+    {
+        let mut it = store.iter(Cf::Data, crate::store::IterOpts::range(&r));
+        it.seek(&r.start);
+        while it.valid() {
+            let id = &it.key()[prefix.len()..];
+            if id.len() == 16 {
+                let be = |b: &[u8]| u64::from_be_bytes(b.try_into().unwrap_or([0; 8]));
+                found.push((be(&id[..8]), be(&id[8..]), it.value().to_vec()));
+            }
+            it.next();
+        }
+        it.status()?.expect_ready()?;
+    }
+    let mut out = Vec::with_capacity(found.len());
+    for (anchor, txid, raw) in found {
+        let share = decode_prepare(&raw)?;
+        let rec = store
+            .get(Cf::Data, &record_key(anchor, txid), ReadTier::All)?
+            .expect_ready()?;
+        let outcome = match rec {
+            Some(b) => decode_record(&b)?.0,
+            None => Outcome::Pending,
+        };
+        let (mut p, at) = match outcome {
+            Outcome::Committed(cts) => (share.payload(cts), Some(cts.0)),
+            Outcome::Pending | Outcome::Aborted => (Payload::with_capacity(64), None),
+        };
+        p.delete(Cf::Data, &prepare_key(unit, anchor, txid));
+        out.push((p.into_bytes(), at));
+    }
+    Ok(out)
+}
+
+/// Whether `payload`, an entry of `unit`'s log, is a late part of a commit
+/// across units (SE1940): the anchor's outcome record, or a participant's
+/// finishing entry (its writes and its prepare record's delete). Such an
+/// entry can come after entries with later timestamps in its unit's log
+/// (its commit timestamp was taken before they were proposed), so a
+/// restore to a moment between the two applies it past them.
+#[must_use]
+pub fn is_cross_part(unit: u64, payload: &[u8]) -> bool {
+    let mut b = crate::store::StoreBatch::new();
+    if crate::log::payload::decode_into(payload, &mut b).is_err() {
+        return false;
+    }
+    let tr = keys::unit_meta_key(unit, RECORD);
+    let tp = keys::unit_meta_key(unit, PREPARE);
+    b.ops().iter().any(|o| match o {
+        crate::store::BatchOp::Put {
+            cf: Cf::Data, key, ..
+        } => key.starts_with(&tr),
+        crate::store::BatchOp::Delete { cf: Cf::Data, key } => key.starts_with(&tp),
+        _ => false,
+    })
+}
+
+/// Renumbers a commit-across-units bookkeeping entry for a restore under
+/// other ids (SE1940): `field` is the key after the unit's bookkeeping
+/// prefix. A prepare record (`tp:anchor txid`) gets its anchor through
+/// `unit`, and its value's keys through `key` and its notes' units through
+/// `unit`; a transaction record (`tr:txid`) gets its units through `unit`.
+/// `None`: not such an entry (or it doesn't decode: left as it is).
+#[must_use]
+pub fn renumber_cross(
+    field: &[u8],
+    value: Option<&[u8]>,
+    key: &dyn Fn(&[u8]) -> Vec<u8>,
+    unit: &dyn Fn(u64) -> u64,
+) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+    if let Some(id) = field.strip_prefix(PREPARE) {
+        if id.len() != 16 {
+            return None;
+        }
+        let anchor = u64::from_be_bytes(id[..8].try_into().ok()?);
+        let mut f = PREPARE.to_vec();
+        f.extend_from_slice(&unit(anchor).to_be_bytes());
+        f.extend_from_slice(&id[8..]);
+        let v = match value {
+            None => None,
+            Some(raw) => {
+                let mut s = decode_prepare(raw).ok()?;
+                for (k, _) in &mut s.writes {
+                    *k = Bytes::from(key(k));
+                }
+                for e in &mut s.extras {
+                    match e {
+                        Extra::Note(t, _) => *t = t.map(unit),
+                        Extra::Put(_, k, _) | Extra::Delete(_, k) => *k = key(k),
+                    }
+                }
+                if let Some(d) = &mut s.delete {
+                    *d = key(d);
+                }
+                for k in &mut s.locks {
+                    *k = Bytes::from(key(k));
+                }
+                Some(encode_prepare(&s))
+            }
+        };
+        return Some((f, v));
+    }
+    if field.starts_with(RECORD) {
+        let v = match value {
+            None => None,
+            Some(raw) => {
+                let (outcome, units) = decode_record(raw).ok()?;
+                let units: Vec<u64> = units.into_iter().map(unit).collect();
+                Some(encode_record(outcome, &units))
+            }
+        };
+        return Some((field.to_vec(), v));
+    }
+    None
+}
+
 fn record_key(anchor: u64, txid: u64) -> Vec<u8> {
     let mut f = Vec::with_capacity(RECORD.len() + 8);
     f.extend_from_slice(RECORD);

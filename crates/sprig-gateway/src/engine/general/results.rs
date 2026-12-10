@@ -79,6 +79,7 @@ fn wire_type(f: FieldType) -> u8 {
         FieldType::DateTime => column_type::DATETIME,
         FieldType::Timestamp => column_type::TIMESTAMP,
         FieldType::Json => column_type::JSON,
+        FieldType::Geometry => column_type::GEOMETRY,
     }
 }
 
@@ -120,6 +121,14 @@ pub(crate) fn value_def(name: &str, ty: &ExprType, results: Results) -> ColumnDe
     if m.binary || ty.coll.name().ends_with("_bin") || ty.json {
         flags |= ColumnFlags::BINARY;
     }
+    // MariaDB names a geometry's subtype in its extended metadata block
+    // (`type=point`), for columns and computed values alike.
+    let ext_type = match ty.geom {
+        Some(t) if !results.mysql && t != sprig_exec::geo::GeoType::Geometry => {
+            ColumnDef::ext_metadata(Some(t.column_name(true).as_bytes()), None)
+        }
+        _ => None,
+    };
     // Neither server marks a computed long text or blob with BLOB_FLAG;
     // MySQL's temporary tables do (see `set_result_def`).
     ColumnDef {
@@ -129,6 +138,7 @@ pub(crate) fn value_def(name: &str, ty: &ExprType, results: Results) -> ColumnDe
         col_type: wire_type(m.field),
         flags: flags.bits(),
         decimals: m.dec,
+        ext_type,
         ..ColumnDef::default()
     }
 }

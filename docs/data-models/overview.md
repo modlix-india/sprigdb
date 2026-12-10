@@ -21,7 +21,7 @@ Every model is stored in SprigDB's own storage engine, in the tenant's range of 
 | [Vectors](vectors.md) | Vectors as binary strings of 32-bit floats, and embedded columns; distances are exact scans (no vector index yet) |
 | [Full-text search](search.md) | `FULLTEXT` keys of tables |
 | [Graphs](graphs.md) | Nodes and relationships, or a mapping over your existing tables |
-| [Geospatial](geospatial.md) | Redis GEO data as sorted sets; geometry columns (no spatial functions or index yet) |
+| [Geospatial](geospatial.md) | Redis GEO data as sorted sets; SQL spatial columns and `ST_` functions (no spatial index yet) |
 | [Analytics](analytics.md) | Nothing extra: a model describes your existing tables, and queries run on them as SQL |
 | [Event streams](streams.md) | A partitioned log per stream, in segment files beside the engine |
 | [Queues](queues.md) | Messages and queue state |
@@ -48,7 +48,7 @@ Each protocol has its own listener. MySQL (3306), MariaDB (3307) and HTTP (8080,
 | Vectors | `VECTOR(n)` columns, `VECTOR INDEX`, `VEC_DISTANCE_*`, embedded columns | `$vectorSearch` | `FT.SEARCH` with `KNN` | Vector indexes | No | No | `Vectors` API |
 | Full-text search | `MATCH ... AGAINST`, `sprig_search()` | `$text`, `$search`, `$searchMeta` | `FT.SEARCH` text queries | No | No | No | `Search.Query` |
 | Graphs | `CREATE GRAPH`, `GRAPH_TABLE` | No | No | Cypher | No | No | `"language": "cypher"` or `"gql"` |
-| Geospatial | Geometry columns (no spatial functions yet) | No (`2dsphere` not on the engine yet) | `GEO*` commands | No | No | No | No |
+| Geospatial | Spatial columns and `ST_` functions (no spatial index yet) | No (`2dsphere` not on the engine yet) | `GEO*` commands | No | No | No | No |
 | Analytics | Analytic queries over your tables | No | No | No | No | No | `Analytics` API |
 | Event streams | `CREATE STREAM`, publish with `INSERT`, read with `SELECT` | No | No | No | Produce and consume | No | Through `sql:execute`; `Streams.ListGroups` |
 | Queues | `sprig.mq_*` calls | No | No | No | No | Publish and consume | Through `sql:execute`; `Mq.GetTopology` |

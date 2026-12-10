@@ -44,6 +44,19 @@ impl fmt::Display for CallError {
     }
 }
 
+impl CallError {
+    /// Whether the refusal says the same call may be retried: an engine
+    /// route's error body carries `"retryable": true` (39110 while a
+    /// unit's leadership moves, SE1944). The Admin API's own bodies don't
+    /// say, so they count as final.
+    pub(crate) fn retryable(&self) -> bool {
+        match self {
+            CallError::Api(_) => false,
+            CallError::Transport(m) => m.contains("\"retryable\":true"),
+        }
+    }
+}
+
 /// A client of one Admin API endpoint.
 #[derive(Debug, Clone)]
 pub(crate) struct AdminClient {

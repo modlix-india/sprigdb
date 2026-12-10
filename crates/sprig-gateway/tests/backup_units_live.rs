@@ -697,3 +697,237 @@ async fn a_split_takes_only_sql_tables() {
         "splits of non-SQL objects were accepted: {accepted:?}"
     );
 }
+
+fn now_ms() -> u64 {
+    u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap()
+}
+
+/// `stack.sh <cmd> <args>` (tenant, kill, start).
+fn stack(args: &[&str]) -> bool {
+    std::process::Command::new(var("SPRIG_LIVE_STACK"))
+        .args(args)
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Whether gateway `n` answers its admin route.
+async fn answers(h: &Http, n: u64) -> bool {
+    let (st, _) = call(
+        h,
+        "GET",
+        &format!("{}/admin/v1/engine/units", http_of(n)),
+        None,
+        &Value::Null,
+    )
+    .await;
+    st == 200
+}
+
+/// Restores `tenant` as of `to_ms` into a new tenant `as_name` (killing
+/// gateway 1 `kill_ms` into it when set, then retrying), and returns the
+/// new tenant's (sum of balances, accounts).
+async fn restore_bank(
+    h: &Http,
+    tenant: u64,
+    as_name: &str,
+    to_ms: u64,
+    kill_ms: Option<u64>,
+) -> (i64, i64) {
+    assert!(stack(&["tenant", as_name]), "stack.sh tenant {as_name}");
+    let into = tenant_id(as_name);
+    let body = json!({"tenant": tenant, "into": into, "to_ms": to_ms, "replace": true});
+    let mut done = false;
+    if let Some(ms) = kill_ms {
+        let (h2, b) = (h.clone(), body.clone());
+        let run =
+            tokio::spawn(
+                async move { admin(&h2, 1, "/admin/v1/engine/backups:restore", &b).await },
+            );
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+        assert!(stack(&["kill", "gw1"]), "kill gw1");
+        let (st, out) = run.await.unwrap_or((0, Value::Null));
+        assert!(stack(&["start", "gw1"]), "start gw1");
+        let deadline = Instant::now() + Duration::from_secs(90);
+        while !answers(h, 1).await {
+            assert!(Instant::now() < deadline, "gw1 didn't come back");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        println!(
+            "restore into {as_name} killed at {ms} ms: {st} {}",
+            out.to_string().chars().take(160).collect::<String>()
+        );
+        done = st == 200;
+    }
+    let deadline = Instant::now() + Duration::from_secs(180);
+    while !done {
+        let (st, v) = admin(h, 1, "/admin/v1/engine/backups:restore", &body).await;
+        if st == 200 {
+            println!(
+                "restore into {as_name} at {to_ms}: {}",
+                v.to_string().chars().take(700).collect::<String>()
+            );
+            done = true;
+            continue;
+        }
+        assert!(
+            Instant::now() < deadline
+                && (st == 0 || v["retryable"] == true || v.to_string().contains("retry")),
+            "restore into {as_name} at {to_ms}: {st} {v}"
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    // Read over MySQL (what the restore holds); the REST route is asked
+    // once too, and a stale answer there only reported (a separate check).
+    let user = format!("{as_name}.app");
+    let addr = format!("127.0.0.1:{}", base() + 106);
+    let (host, port) = addr.rsplit_once(':').unwrap();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let got = loop {
+        let o = mysql_async::OptsBuilder::default()
+            .ip_or_hostname(host)
+            .tcp_port(port.parse().unwrap())
+            .user(Some(user.clone()))
+            .pass(Some(var("SPRIG_LIVE_PASSWORD")))
+            .ssl_opts(Some(
+                mysql_async::SslOpts::default().with_danger_accept_invalid_certs(true),
+            ))
+            .prefer_socket(false);
+        let r = async {
+            let mut c = mysql_async::Conn::new(o).await?;
+            mysql_async::prelude::Queryable::query_first::<(String, i64), _>(
+                &mut c,
+                "SELECT CAST(SUM(bal) AS CHAR), COUNT(*) FROM nbk_db.acct",
+            )
+            .await
+        }
+        .await;
+        match r {
+            Ok(Some((sum, n))) => break (sum.parse::<i64>().unwrap_or(-1), n),
+            Ok(None) => break (-1, -1),
+            Err(e) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "reading {as_name} over MySQL: {e}"
+                );
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+    };
+    let (st, v) = sql_as(h, 1, &user, "nbk_db", "SELECT COUNT(*) FROM acct").await;
+    if st != 200 {
+        println!("REST read of {as_name} right after its restore: {st} {v} (MySQL read it)");
+    }
+    got
+}
+
+/// A bank over a table split four ways, transfers across its shards (each a
+/// commit across units), restored to moments in the middle of it into new
+/// tenants: every restored bank holds the same total (no commit across
+/// units comes back half), and a restore killed part way finishes on retry
+/// (N2 M17 step 6, SE1940).
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "live: needs `stack.sh up 1|3` with SPRIG_LIVE_BACKUP_DIR, and SPRIG_LIVE_PORT, SPRIG_LIVE_TENANT, SPRIG_LIVE_USER, SPRIG_LIVE_PASSWORD, SPRIG_LIVE_ADMIN, SPRIG_LIVE_BIN, SPRIG_LIVE_STACK; tools/live/README.md"]
+async fn a_bank_across_shards_restores_whole_at_moments_mid_commit() {
+    const ACCOUNTS: i64 = 64;
+    let h = http();
+    let name = var("SPRIG_LIVE_TENANT");
+    let tenant = tenant_id(&name);
+    let home = leader_of(&h, tenant).await;
+    sql(&h, home, "-", "DROP DATABASE IF EXISTS nbk_db").await;
+    sql(&h, home, "-", "CREATE DATABASE nbk_db").await;
+    let before = objects(&h, home, tenant).await;
+    sql(&h, home, "nbk_db", "CREATE TABLE acct (id BIGINT NOT NULL PRIMARY KEY, bal BIGINT NOT NULL, pad VARCHAR(200) NOT NULL)").await;
+    let vals: Vec<String> = (0..ACCOUNTS)
+        .map(|i| format!("({i}, 1000, '{}')", "p".repeat(150)))
+        .collect();
+    sql(
+        &h,
+        home,
+        "nbk_db",
+        &format!("INSERT INTO acct (id, bal, pad) VALUES {}", vals.join(",")),
+    )
+    .await;
+    let table = *objects(&h, home, tenant)
+        .await
+        .keys()
+        .find(|o| !before.contains_key(o))
+        .expect("the table's object");
+    let (st, v) = admin(
+        &h,
+        home,
+        "/admin/v1/engine/shards:split",
+        &json!({"tenant": tenant, "object": table, "ways": 4}),
+    )
+    .await;
+    assert_eq!(st, 200, "split: {v}");
+    wait_retired(&h, home, tenant, v["job"].as_u64().unwrap()).await;
+    let (st, v) = admin(
+        &h,
+        home,
+        "/admin/v1/engine/backups:take",
+        &json!({"tenant": tenant}),
+    )
+    .await;
+    assert_eq!(st, 200, "backup: {v}");
+    // Transfers for 20 s from 4 writers; moments taken all along.
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut writers = Vec::new();
+    for w in 0..4u64 {
+        let (h, stop) = (h.clone(), stop.clone());
+        let user = var("SPRIG_LIVE_USER");
+        writers.push(tokio::spawn(async move {
+            let (mut ok, mut failed) = (0u64, 0u64);
+            let mut x = w * 7919 + 1;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                let a = (x >> 33) % 64;
+                let b = (a + 1 + (x >> 40) % 63) % 64;
+                let amt = 1 + (x >> 50) % 50;
+                let q = format!("UPDATE acct SET bal = bal + CASE WHEN id = {a} THEN -{amt} ELSE {amt} END WHERE id IN ({a}, {b})");
+                let (st, _) = sql_as(&h, 1 + w % gateways(), &user, "nbk_db", &q).await;
+                if st == 200 { ok += 1 } else { failed += 1 }
+            }
+            (ok, failed)
+        }));
+    }
+    let mut moments = Vec::new();
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(20) {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        moments.push(now_ms());
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for w in writers {
+        let (ok, failed) = w.await.unwrap();
+        println!("writer: {ok} transfers, {failed} refused");
+    }
+    let v = sql(&h, home, "nbk_db", "SELECT SUM(bal), COUNT(*) FROM acct").await;
+    println!("source after the bank: {:?}", rows(&v));
+    assert!(
+        archive_failures(&h).await.is_empty(),
+        "archive passes failed"
+    );
+    // Ten moments across the bank, the last restore killed part way.
+    let pid = std::process::id() % 10_000;
+    for (i, m) in moments
+        .iter()
+        .step_by((moments.len() / 10).max(1))
+        .take(10)
+        .enumerate()
+    {
+        let kill = (i == 9).then_some(300);
+        let (sum, n) = restore_bank(&h, tenant, &format!("{name}bk{pid}x{i}"), *m, kill).await;
+        println!("moment {i} ({m}): sum {sum}, accounts {n}");
+        assert_eq!(
+            (sum, n),
+            (ACCOUNTS * 1000, ACCOUNTS),
+            "moment {i} ({m}): a commit across shards came back half"
+        );
+    }
+}

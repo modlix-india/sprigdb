@@ -34,7 +34,7 @@ sprigctl --endpoint https://node1.example.com:8443 tenant backup-check acme --to
 
 These commands go to a gateway whose engine holds the tenant (`--endpoint`), which passes tenant lookups and creation on to the controller. A restore runs on the node that leads the target tenant; the gateway forwards it there.
 
-- `restore` creates a new tenant (`--as`, default `<tenant>-restored`) and restores into it the tenant as it stood at `--to`: the newest backup at or before that moment, plus the archived changes up to it. The original tenant isn't touched.
+- `restore` creates a new tenant (`--as`, default `<tenant>-restored`) and restores into it the tenant as it stood at `--to`: the newest backup at or before that moment, plus the archived changes up to it. The original tenant isn't touched. A tenant whose tables are split over several shards comes back as it stood at that moment on every shard: a transaction that wrote to several shards is restored whole or not at all. When the restore is refused for now because a shard's leadership is moving (error 39110), `sprigctl` tries again for up to a minute.
 - `backup-check` rebuilds the tenant as of a moment in a scratch engine on the gateway and prints its checksum, without creating anything.
 - A time is `now`, an RFC 3339 time (`2026-11-23T15:45:00+05:30`), milliseconds since the epoch, or a duration ago (`-30s`, `-15m`, `-2h`, `-1d`).
 

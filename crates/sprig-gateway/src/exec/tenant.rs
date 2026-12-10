@@ -1294,31 +1294,8 @@ impl PassSession {
         {
             return Ok(step);
         }
-        // 3306: nearest neighbours (`ORDER BY ST_Distance(...) LIMIT k`)
-        // with a growing radius.
-        if self.persona == Persona::MySql84
-            && let Some(step) =
-                Box::pin(self.tenant_geo_knn(cx, text, attrs, more, format, &lex, out)).await?
-        {
-            return Ok(step);
-        }
-        // 3306: SRID 4326 as MySQL reads it.
-        let geo_rewritten;
-        let text: &Bytes = if self.persona == Persona::MySql84 {
-            match sprig_sql::compat::geo::rewrite(text, &lex) {
-                None => text,
-                Some(Ok(t)) => {
-                    geo_rewritten = Bytes::from(t);
-                    &geo_rewritten
-                }
-                Some(Err(e)) => {
-                    let e = SprigError::standard(e.code, e.sqlstate, e.message);
-                    return self.fail(out, &e).await;
-                }
-            }
-        } else {
-            text
-        };
+        // (SRID 4326 as MySQL reads it, and its nearest-neighbour form, are
+        // the engine's own since SE1853: no text rewrite.)
         // A `DEFINER` naming another account needs
         // `SET_ANY_DEFINER` (MariaDB's `SET USER`) and a live user of the
         // tenant, as on MySQL 8.4; the DDL step makes that user's backend
@@ -2805,16 +2782,6 @@ impl PassSession {
         let sql = match self.ps_rewrite(cx, &sql) {
             None => sql,
             Some(r) => Bytes::from(r?),
-        };
-        // 3306: SRID 4326 as MySQL reads it.
-        let sql = if self.persona == Persona::MySql84 {
-            match sprig_sql::compat::geo::rewrite(&sql, &lex) {
-                None => sql,
-                Some(Ok(t)) => Bytes::from(t),
-                Some(Err(e)) => return Err(SprigError::standard(e.code, e.sqlstate, e.message)),
-            }
-        } else {
-            sql
         };
         // 3306: `WITH ROLLUP` with `ORDER BY` and `GROUPING()`.
         let sql = match (self.persona == Persona::MySql84)

@@ -527,6 +527,22 @@ pub(crate) fn cast(a: Node, target: CastTarget, env: Env<'_>) -> Result<Node> {
             }
             n
         }
+        // A geometry as text: MariaDB refuses it (4079); MySQL's answer is
+        // `NULL`.
+        CastTarget::Char(_) if a.ty.geom.is_some() => {
+            if maria {
+                return Err(SqlError::new(
+                    4079,
+                    "HY000",
+                    format!(
+                        "Illegal parameter data type {} for operation 'cast_as_char'",
+                        super::cmp::type_word(&a.ty)
+                    ),
+                ));
+            }
+            let ty = ExprType::string(0, env.conn(), Derivation::Implicit).nullable();
+            return Ok(Node::literal(ty, "cast", Value::Null));
+        }
         CastTarget::Char(n) => {
             let a = string_node(a, env);
             let chars = n.unwrap_or(a.ty.len);

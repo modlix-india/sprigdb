@@ -12,6 +12,8 @@
 //!   archived changes up to it.
 //!   With `--retry`, `<name>` is a tenant an unfinished restore holds
 //!   (SE1960): the restore runs again into it, replacing it.
+//!   A refusal that says to retry (39110: a unit's leadership is moving)
+//!   is retried for up to a minute (SE1944).
 //! - `restore-status <tenant>`: whether an unfinished restore holds the
 //!   tenant (clients then get 39561 on every protocol) and whether a
 //!   restore into it runs now.
@@ -37,6 +39,8 @@ use crate::render::table;
 use crate::{Failed, Output, print};
 
 const ROUTE: &str = "/admin/v1/engine/backups";
+/// How long `tenant restore` retries a refusal that says to retry.
+const RESTORE_RETRY_FOR: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Adds the commands to `sprigctl tenant`.
 pub(crate) fn add_cmds(g: Command) -> Command {
@@ -420,12 +424,21 @@ async fn restore(
             .await?;
         created.tenant.tenant_id.0
     };
-    let r = c
-        .post::<_, Value>(
-            &format!("{ROUTE}:restore"),
-            &json!({"tenant": id, "into": into, "to_ms": to, "replace": true}),
-        )
-        .await;
+    // A refusal that says to retry (39110: a target unit's leadership
+    // moved, as placement may do while a new tenant's units start) is
+    // retried with the same call, as `--retry` would make it (SE1944).
+    let body = json!({"tenant": id, "into": into, "to_ms": to, "replace": true});
+    let deadline = std::time::Instant::now() + RESTORE_RETRY_FOR;
+    let r = loop {
+        let r = c.post::<_, Value>(&format!("{ROUTE}:restore"), &body).await;
+        match &r {
+            Err(e) if e.retryable() && std::time::Instant::now() < deadline => {
+                eprintln!("sprigctl: the restore was refused for now, retrying: {e}");
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            _ => break r,
+        }
+    };
     let v = match r {
         Ok(v) => v,
         Err(e) => {
@@ -577,6 +590,27 @@ mod tests {
         assert!(sub.get_flag("empty"));
         // `run` reads --to with try_get_one: absent here, not a panic.
         assert!(sub.try_get_one::<String>("to").ok().flatten().is_none());
+    }
+
+    /// SE1944: an engine route's refusal that says to retry is retried;
+    /// others are final.
+    #[test]
+    fn restore_retries_only_retryable_refusals() {
+        use crate::client::CallError;
+        let moved = CallError::Transport(
+            "http://127.0.0.1:24101/admin/v1/engine/backups:restore: HTTP 409 Conflict: \
+             {\"code\":39110,\"name\":\"ER_SPRIG_SHARD_MOVED\",\"message\":\"this node doesn't \
+             lead the data's unit; retry\",\"sqlstate\":\"40001\",\"retryable\":true}"
+                .into(),
+        );
+        assert!(moved.retryable());
+        let bad = CallError::Transport(
+            "http://x/admin/v1/engine/backups:restore: HTTP 400 Bad Request: \
+             {\"code\":39000,\"retryable\":false}"
+                .into(),
+        );
+        assert!(!bad.retryable());
+        assert!(!CallError::Transport("http://x: connection refused".into()).retryable());
     }
 
     #[test]

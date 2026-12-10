@@ -68,7 +68,10 @@ pub use hlc::Ts;
 pub use remote::{ReadAt, ReadOutcome, RemoteRead, ScanPage, ScanReq, Uncertain, UnitReader};
 pub(crate) use shared::cross::PREPARE as CROSS_PREPARE;
 pub(crate) use shared::cross::prepared_write_keys;
-pub use shared::cross::{CrossFault, CrossFaults, CrossStage, has_prepare_records};
+pub use shared::cross::{
+    CrossFault, CrossFaults, CrossStage, finish_prepared, has_prepare_records, is_cross_part,
+    renumber_cross,
+};
 pub use shared::{COMMIT_BATCHING_DEFAULT, TxnShared, TxnStats, commit_batching_override};
 pub use transaction::{
     AbortReason, CommitTicket, InsertLock, InsertProbe, InterruptHandle, LockRequest, Locked,

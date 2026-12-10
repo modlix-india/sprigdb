@@ -212,6 +212,7 @@ Clients that don't support MySQL 4.1 authentication get 1251.
 | Temporary tables, `GET_LOCK()` | yes | Kept by the session on its gateway |
 | `LOCK TABLES` | no | Fails with 39960 `ER_SPRIG_NOT_ON_ENGINE`; use a transaction (`START TRANSACTION`, or `mysqldump --single-transaction`) |
 | `SET NAMES`, character sets and collations | yes | |
+| Spatial columns and `ST_` functions | yes | Each port as its server: MySQL's errors, axis order and ellipsoid on 3306, MariaDB's planar answers and `NULL`s on 3307. `SPATIAL INDEX` fails with 39960; see [Geospatial](../data-models/geospatial.md) |
 | `USE` | yes | |
 | `KILL [CONNECTION \| QUERY] id` | yes | Ids are the gateway's connection ids. You can kill your own user's sessions, and with `CONNECTION_ADMIN` any session of your tenant; another user's session otherwise fails with 1095. A killed statement returns 1317. |
 | `SHOW [FULL] PROCESSLIST` | yes | Your own user's sessions on this gateway |

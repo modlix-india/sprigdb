@@ -77,7 +77,7 @@ fn columns_take_mysqls_shape_on_3306() {
     assert_eq!(branch_columns(&sql), mysql_column_names("COLUMNS").unwrap());
     assert!(sql.contains("LEFT JOIN (SELECT `TABLE_NAME` AS `_sprig_jt`"));
     assert!(sql.contains("WHERE `CONSTRAINT_SCHEMA` = 't42_d1_g1_s1'"));
-    assert!(sql.contains("IF((`DATA_TYPE` = 'longtext' AND `_sprig_jc` IS NOT NULL), 'json', `DATA_TYPE`) AS `DATA_TYPE`"));
+    assert!(sql.contains("IF((`DATA_TYPE` = 'longtext' AND `_sprig_jc` IS NOT NULL), 'json', IF(`DATA_TYPE` = 'geometrycollection', 'geomcollection', `DATA_TYPE`)) AS `DATA_TYPE`"));
     // MariaDB's own columns are gone.
     assert!(!sql.contains("IS_SYSTEM_TIME_PERIOD_START"));
     // The schema is still the logical name.

@@ -221,6 +221,12 @@ pub(crate) fn column_text(name: &str, ty: &sprig_exec::ExprType, mysql: bool) ->
         F::Timestamp => frac("timestamp"),
         // A JSON value (MySQL): a JSON column, which takes no collation.
         F::Json => "json".to_owned(),
+        // A geometry keeps its type (`point` for `POINT(1,2)`, SE1851).
+        F::Geometry => ty
+            .geom
+            .unwrap_or(sprig_exec::geo::GeoType::Geometry)
+            .column_name(true)
+            .to_owned(),
     };
     let coll = if text && m.field != F::Json {
         format!(" COLLATE {}", ty.coll.name())

@@ -387,6 +387,19 @@ pub(crate) fn column_def(
                 (string().id, u32::MAX, column_type::BLOB, 0)
             }
         }
+        // Both servers' GEOMETRY type, binary, 4 GiB long (SE1850).
+        ColType::Geometry => {
+            // MariaDB names a subtype in its extended metadata block
+            // (`type=point`), which its connectors report as the column's
+            // type name.
+            if !results.mysql
+                && let Some((t, _)) = c.geometry
+                && t != sprig_exec::geo::GeoType::Geometry
+            {
+                ext_type = ColumnDef::ext_metadata(Some(t.column_name(true).as_bytes()), None);
+            }
+            (63, u32::MAX, column_type::GEOMETRY, 0)
+        }
         // MariaDB's UUID, INET4 and INET6: their text, as a fixed string.
         ColType::Fbt(f) => {
             // `type=uuid` (`inet4`, `inet6`) as MariaDB's extended metadata

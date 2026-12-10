@@ -168,7 +168,6 @@ sprig_gateway_stall_kills_total = "Statements stopped because they held an async
 sprig_gateway_statements_total = "Statements the gateway finished; `protocol` is the front end, `result` is `ok`, `client` (the application's error), `sprig` (SprigDB's error) or `backend` (MariaDB unreachable or failed), `tenant` the tenant id for busy tenants. Unit: count."
 sprig_gateway_tls_handshakes_total = "TLS handshakes on client listeners; `listener` is the listener, `version` the negotiated TLS version (`none` on failure), `outcome` the result. Unit: count."
 sprig_gateway_unacknowledged_writes_total = "Writes that finished after the gateway's data-centre permit lapsed, answered with `ER_SPRIG_DC_FENCED` instead of OK. Unit: count."
-sprig_geo_knn_rounds = "Search rounds (widening the radius) a nearest-neighbour geospatial query needed. Unit: count."
 sprig_graph_budget_exceeded_total = "Graph statements stopped by a budget (`ER_SPRIG_GRAPH_BUDGET_EXCEEDED`); `reason` is the budget: hops, frontier, rows, time or memory. Unit: count."
 sprig_graph_expansion_hops = "Hops a graph pattern expansion went through. Unit: count."
 sprig_graph_frontier_nodes = "Nodes in the frontier at each step of a graph traversal. Unit: count."

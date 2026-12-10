@@ -64,7 +64,7 @@ pub(crate) async fn first_rows(
 fn indexable(ty: ColType) -> bool {
     !matches!(
         ty,
-        ColType::Text { .. } | ColType::Blob { .. } | ColType::Json
+        ColType::Text { .. } | ColType::Blob { .. } | ColType::Json | ColType::Geometry
     )
 }
 

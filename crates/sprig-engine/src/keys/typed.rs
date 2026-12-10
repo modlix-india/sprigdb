@@ -350,7 +350,7 @@ fn decode_asc<'a>(input: &'a [u8], col: &KeyColumn) -> Result<(Option<Value>, &'
             let (head, rest) = take(f.bytes())?;
             (Value::Bytes(Bytes::copy_from_slice(head)), rest)
         }
-        ColumnType::Json => return Err(malformed()),
+        ColumnType::Json | ColumnType::Geometry => return Err(malformed()),
     };
     // Bytes of the right shape can still spell a value outside the column
     // (an ENUM index past its members, a NaN): no key the encoder writes.

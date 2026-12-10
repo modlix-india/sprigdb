@@ -5,6 +5,7 @@ pub(crate) mod aes;
 pub(crate) mod aivec;
 mod datetime;
 pub(crate) mod fulltext;
+pub(crate) mod geo;
 mod hash;
 pub(crate) mod hybrid;
 pub(crate) mod json;
@@ -76,6 +77,9 @@ pub(crate) fn build(name: &str, args: &[Expr], env: Env<'_>) -> Result<Node> {
         .collect::<Result<Vec<_>>>()?;
     if aivec::NAMES.contains(&name) {
         return aivec::build(name, nodes, env);
+    }
+    if geo::serves(name, env.maria()) {
+        return geo::build(name, nodes, env).unwrap_or_else(|| Err(SqlError::no_function(name)));
     }
     if name == hybrid::NAME {
         return hybrid::build(&nodes, env);

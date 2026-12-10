@@ -545,6 +545,10 @@ impl Archiver {
         let mut targets: HashMap<UnitId, Arc<dyn BackupTarget>> = HashMap::new();
         let mut off: std::collections::HashSet<UnitId> = std::collections::HashSet::new();
         let mut follow: std::collections::HashSet<UnitId> = std::collections::HashSet::new();
+        // Every commit at or below this is applied here before the applied
+        // indexes below are read: a head written at an index at or past
+        // them is complete through it (SE1940).
+        let complete = engine.txn_shared().visible_ts().0;
         let units = engine.units();
         for &(u, applied) in &units {
             if !is_tenant_unit(u) {
@@ -598,7 +602,9 @@ impl Archiver {
         for (u, applied) in units {
             // Only what the log has synced: an entry applied but not yet
             // durable could vanish in a power loss after it was archived.
-            let applied = applied.min(engine.consensus().durable_index(u));
+            let synced = applied.min(engine.consensus().durable_index(u));
+            let complete = if synced == applied { complete } else { 0 };
+            let applied = synced;
             if follow.contains(&u) {
                 report.followed += 1;
                 lock(&self.waiting).remove(&u);
@@ -682,7 +688,7 @@ impl Archiver {
             // until the floor holds little again (SE1875).
             let behind = archive_behind(&self.cfg, engine.log_bytes_above(u, floor));
             match crate::target::unpaced_if(behind, || {
-                self.archive_unit(engine, target.as_ref(), keys, u, floor, applied)
+                self.archive_unit(engine, target.as_ref(), keys, u, floor, applied, complete)
             }) {
                 Ok((segs, n, bytes, gap)) => {
                     report.segments += segs;
@@ -897,7 +903,7 @@ impl Archiver {
     /// Uploads `floor+1 ..= applied` of `u` in segments, writing the head
     /// and raising the floor after each. Returns (segments, entries, bytes,
     /// whether the log had a gap after the floor).
-    #[allow(clippy::too_many_lines)] // the reads, the cut, the upload
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)] // the reads, the cut, the upload
     fn archive_unit(
         &self,
         engine: &Engine,
@@ -906,6 +912,7 @@ impl Archiver {
         u: UnitId,
         mut floor: u64,
         applied: u64,
+        complete: u64,
     ) -> Result<(u64, u64, u64, bool)> {
         let key = keys.key_for(tenant_of(u))?;
         let replicated = engine.is_replicated_unit(u);
@@ -1015,7 +1022,13 @@ impl Archiver {
             let sealed = key.seal_built(&name, len, |out| encode_segment_into(out, u.0, seg))?;
             target.put(&name, &sealed)?;
             drop(sealed);
-            write_head(target, &key, u, last)?;
+            write_head(
+                target,
+                &key,
+                u,
+                last,
+                if last >= applied { complete } else { 0 },
+            )?;
             engine.set_log_floors(FLOOR, &[(u, last)])?;
             segs += 1;
             n += entries;
@@ -1059,27 +1072,60 @@ pub fn read_head(
     keys: &dyn KeyProvider,
     u: UnitId,
 ) -> Result<Option<u64>> {
+    Ok(read_head_full(target, keys, u)?.map(|(last, _)| last))
+}
+
+/// `u`'s head: the last index archived, and the commit timestamp it is
+/// complete through (0 for a head written before SE1940, or not known).
+///
+/// # Errors
+/// The storage failed, or the head is malformed.
+pub fn read_head_full(
+    target: &dyn BackupTarget,
+    keys: &dyn KeyProvider,
+    u: UnitId,
+) -> Result<Option<(u64, u64)>> {
+    head_with(target, &keys.key_for(tenant_of(u))?, u)
+}
+
+/// [`read_head_full`] with the tenant's key at hand.
+///
+/// # Errors
+/// As [`read_head_full`].
+pub fn head_with(
+    target: &dyn BackupTarget,
+    key: &crate::crypt::DataKey,
+    u: UnitId,
+) -> Result<Option<(u64, u64)>> {
     let name = crate::head_name(tenant_of(u), u.0);
     let Some(sealed) = target.get(&name)? else {
         return Ok(None);
     };
-    let key = keys.key_for(tenant_of(u))?;
     let b = key.open(&name, &sealed)?;
-    let arr: [u8; 8] = b
-        .as_slice()
-        .try_into()
-        .map_err(|_| SprigError::internal(format!("archive: head {name} is malformed")))?;
-    Ok(Some(u64::from_be_bytes(arr)))
+    let be = |s: &[u8]| -> Option<u64> { Some(u64::from_be_bytes(s.try_into().ok()?)) };
+    let parsed = match b.len() {
+        8 => be(&b).map(|l| (l, 0)),
+        16 => be(&b[..8]).zip(be(&b[8..])),
+        _ => None,
+    };
+    parsed
+        .map(Some)
+        .ok_or_else(|| SprigError::internal(format!("archive: head {name} is malformed")))
 }
 
+/// Writes `u`'s head: the last index archived, and the commit timestamp
+/// every commit at or below which is archived (0: not known; SE1940).
 fn write_head(
     target: &dyn BackupTarget,
     key: &crate::crypt::DataKey,
     u: UnitId,
     last: u64,
+    complete: u64,
 ) -> Result<()> {
     let name = crate::head_name(tenant_of(u), u.0);
-    target.put(&name, &key.seal(&name, &last.to_be_bytes())?)
+    let mut b = last.to_be_bytes().to_vec();
+    b.extend_from_slice(&complete.to_be_bytes());
+    target.put(&name, &key.seal(&name, &b)?)
 }
 
 /// Every unit with archived segments under `tenant`'s location

@@ -187,6 +187,10 @@ pub struct ExprType {
     /// servers: `CONCAT(a)`, `CAST(a AS CHAR)`, `LENGTH(a)`), and not
     /// through `MAX`, `IFNULL` or a `UNION` (SE1572). Zero for others.
     pub zerofill: u8,
+    /// A geometry value (SE1850): a binary string in the servers' stored
+    /// form (SRID + WKB) that both servers type `GEOMETRY`; the type a
+    /// column or constructor declares.
+    pub geom: Option<crate::func::geo::model::GeoType>,
 }
 
 impl ExprType {
@@ -210,6 +214,7 @@ impl ExprType {
         mb3: false,
         fbt: None,
         zerofill: 0,
+        geom: None,
     };
 
     /// The type of the `NULL` literal.
@@ -491,6 +496,9 @@ impl ExprType {
                 ..Self::string(u32::MAX / 4, Collation::Utf8mb4Bin, Derivation::Implicit)
             },
             ColumnType::Fbt(f) => Self::fbt_of(f),
+            ColumnType::Geometry => {
+                crate::func::geo::geometry_type(crate::func::geo::model::GeoType::Geometry)
+            }
         };
         Self {
             column: true,
@@ -555,6 +563,8 @@ impl ExprType {
             Kind::Decimal => (FieldType::NewDecimal, self.len, self.dec),
             Kind::Double => (FieldType::Double, self.len, self.dec),
             Kind::Float => (FieldType::Float, self.len, self.dec),
+            // A geometry: both servers' GEOMETRY type, 4 GiB long.
+            Kind::Str if self.geom.is_some() => (FieldType::Geometry, u32::MAX, 0),
             // MySQL's JSON type: its fixed length, in the result character
             // set.
             Kind::Str if self.json && !maria => {
@@ -670,6 +680,8 @@ pub enum FieldType {
     Timestamp,
     /// MySQL's `JSON`.
     Json,
+    /// `GEOMETRY` (both servers' type 255).
+    Geometry,
 }
 
 impl FieldType {
@@ -698,6 +710,7 @@ impl FieldType {
             FieldType::DateTime => "DATETIME",
             FieldType::Timestamp => "TIMESTAMP",
             FieldType::Json => "JSON",
+            FieldType::Geometry => "GEOMETRY",
         }
     }
 }

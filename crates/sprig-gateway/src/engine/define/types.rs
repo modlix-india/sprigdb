@@ -27,6 +27,9 @@ pub(crate) struct Ty {
     /// The length (characters or bytes) of a string type, for key prefix
     /// checks; the precision of a number.
     pub len: u32,
+    /// A geometry column's `SRID n` (MySQL; SE1851): only values of that
+    /// reference system are stored.
+    pub srid: Option<u32>,
 }
 
 impl Ty {
@@ -95,6 +98,11 @@ impl Ty {
             s.push_str(" zerofill");
         }
         s
+    }
+
+    /// The geometry type of a spatial column (`geometry`, `point`, ...).
+    pub(crate) fn geometry(&self) -> Option<sprig_exec::geo::GeoType> {
+        sprig_exec::geo::GeoType::of_name(&self.base)
     }
 
     /// The dimensions of a `VECTOR(n)` type.
@@ -331,6 +339,7 @@ pub(crate) fn read(t: &[Tok], i: &mut usize, col: &str, spec: &mut CsSpec) -> Re
         serial: false,
         members: Vec::new(),
         len: 0,
+        srid: None,
     };
     let int = |ty: &mut Ty, base: &str, signed_w: u64| {
         ty.base = base.into();
@@ -566,7 +575,10 @@ pub(crate) fn read(t: &[Tok], i: &mut usize, col: &str, spec: &mut CsSpec) -> Re
             ty.args = if n == 2 { "(2)".into() } else { "(4)".into() };
         }
         "GEOMETRY" | "POINT" | "LINESTRING" | "POLYGON" | "MULTIPOINT" | "MULTILINESTRING"
-        | "MULTIPOLYGON" | "GEOMETRYCOLLECTION" | "UUID" | "INET4" | "INET6" => {
+        | "MULTIPOLYGON" | "GEOMETRYCOLLECTION" | "GEOMCOLLECTION" | "UUID" | "INET4" | "INET6" => {
+            if !args.is_empty() {
+                return Err(Fail::Syntax(*i));
+            }
             ty.base = w.to_ascii_lowercase();
         }
         "VECTOR" => {

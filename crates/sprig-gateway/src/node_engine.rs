@@ -1618,10 +1618,23 @@ fn start_raft(engine: &Engine, r: &RaftSetup, dir: PathBuf) -> Result<()> {
         // A spread shard lost to a write elsewhere is asked back only after
         // its hold (SE1600's damping against SE142).
         Arc::new(move |u: sprig_engine::UnitId| {
-            shard_leaders::for_mover(preferred(&prefer, u.0), mover.id(), u.0, || {
+            let p = shard_leaders::for_mover(preferred(&prefer, u.0), mover.id(), u.0, || {
                 mover
                     .status(u.0)
                     .map_or((false, 0), |s| (s.is_leader, s.term))
+            });
+            // Not while an unfinished restore holds the unit's tenant: the
+            // restore leads every unit it writes on its own node (SE1683),
+            // and a pull back here refused its writes with 39110 for as long
+            // as it was retried (SE1944). Read only when this node would
+            // ask for a unit another node leads.
+            p.filter(|n| {
+                *n != mover.id()
+                    || mover.status(u.0).is_none_or(|s| s.is_leader)
+                    || crate::restore_guard::unfinished(
+                        sprig_backup::units::owner(u).map_or(u.0, |(t, _)| t),
+                    )
+                    .is_none()
             })
         }),
         std::time::Duration::from_millis(500),

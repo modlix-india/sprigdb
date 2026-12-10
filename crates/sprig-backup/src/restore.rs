@@ -421,6 +421,7 @@ pub fn rebuild(
         report.units.push(nu);
         units.push((UnitId(nu), r.parts));
     }
+    finish_cross(&engine, &units, bound)?;
     let into_unit = Engine::unit_of_tenant(into);
     let sum: SpanChecksum = engine.unit_checksum(into_unit)?;
     report.entries = sum.entries;
@@ -441,6 +442,50 @@ pub fn rebuild(
         moved,
         keep,
     })
+}
+
+/// Finishes the commits across units the replay left half-done (SE1940):
+/// a participant's finishing entry can come after later entries in its
+/// log, past where its replay stopped. Each prepare record left in a
+/// rebuilt unit is applied at its commit timestamp when its anchor's
+/// rebuilt record says committed (at or below `bound`, since the anchor's
+/// replay stopped there too), and dropped otherwise, as the next entries
+/// of its unit: a commit across units comes back whole or not at all.
+///
+/// # Errors
+/// The store failed, a record doesn't decode, or applying failed.
+fn finish_cross(engine: &Engine, units: &[(UnitId, Vec<u8>)], bound: u64) -> Result<()> {
+    for (u, _) in units {
+        let fixes = sprig_engine::txn::finish_prepared(engine.store().as_ref(), u.0)?;
+        if fixes.is_empty() {
+            continue;
+        }
+        let mut index = engine.last_applied_of(*u);
+        let mut entries = Vec::with_capacity(fixes.len());
+        let (mut applied, mut dropped) = (0u64, 0u64);
+        for (payload, at) in fixes {
+            match at {
+                Some(cts) if cts <= bound => applied += 1,
+                Some(cts) => {
+                    return Err(err(format!(
+                        "unit {}'s commit across units at {cts} is past the moment {bound}",
+                        u.0
+                    )));
+                }
+                None => dropped += 1,
+            }
+            index += 1;
+            entries.push(LogEntry::new(1, index, payload));
+        }
+        engine.state_machine().apply(*u, &entries)?;
+        tracing::info!(
+            unit = u.0,
+            applied,
+            dropped,
+            "restore: commits across units finished at the moment"
+        );
+    }
+    Ok(())
 }
 
 /// What rebuilding one unit gave.
@@ -528,6 +573,10 @@ fn ingest_base(
     })
 }
 
+/// How far past the moment a replay looks for late parts of commits across
+/// units (their outcome comes within the resolution time, SE402).
+const LATE_PART_MS: u64 = 60_000;
+
 /// Replays unit `u`'s archived entries up to `bound` onto its base in
 /// `engine` (as unit `nu` of `into`). `born`: the unit came after the
 /// backup.
@@ -561,6 +610,9 @@ fn replay_unit(
     let mut applied_to = start_index;
     let mut last_ts = start_ts;
     let mut reached = false;
+    // Past the first entry above the bound, until this: only late parts of
+    // commits across units at or below it are applied (SE1940).
+    let late_until = bound.saturating_add(ts_of_ms(LATE_PART_MS) - ts_of_ms(0));
     let mut gap: Option<u64> = None;
     let mut replayed = 0u64;
     let mut batch: Vec<LogEntry> = Vec::new();
@@ -600,8 +652,25 @@ fn replay_unit(
             // log's entry without a payload (SE762): nothing to apply.
             need = a.index;
             if a.ts > bound {
+                // Entries without a timestamp held so far may come after
+                // the moment: dropped, as at a stop (only late parts of
+                // commits across units go on).
+                if !reached {
+                    held.clear();
+                }
                 reached = true;
-                break 'segs;
+                if a.ts > late_until {
+                    break 'segs;
+                }
+                need += 1;
+                continue;
+            }
+            // Past the moment: a commit across units whose part (its
+            // outcome record, or a participant's finishing entry) came
+            // after a later commit in this log is still at or before it.
+            if reached && (a.ts == 0 || !sprig_engine::txn::is_cross_part(u, &a.data)) {
+                need += 1;
+                continue;
             }
             let data = match &rekey {
                 None => a.data,
@@ -1085,6 +1154,19 @@ impl LogWriter<'_> {
             return Ok(());
         }
         if self.first {
+            // A target holding split states (an earlier restore into it,
+            // stopped by a kill, carried the source's) refuses writes into
+            // the spans they retired: they go first, alone (a write outside
+            // every span), and are gone once that entry applies (SE1940).
+            if !self.engine.split_states(self.unit).is_empty() {
+                let s = sprig_engine::shards::split_states_range(self.unit);
+                let mut p = Payload::new();
+                p.delete_range(Cf::Data, &s.start, s.end.as_deref().unwrap_or_default());
+                self.engine
+                    .consensus()
+                    .propose(self.unit, p.into_bytes(), sprig_engine::Durability::Local)?
+                    .wait_applied()?;
+            }
             // The first entry removes what the target unit held (its own
             // key range: a tenant's unit doesn't own its shard units' keys),
             // and its split states (the backup's come with its keys, SE1685).

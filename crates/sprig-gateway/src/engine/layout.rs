@@ -642,6 +642,7 @@ fn put_type(b: &mut BytesMut, ty: ColType) {
             Fbt::Inet4 => 21,
             Fbt::Inet6 => 22,
         }),
+        ColType::Geometry => b.put_u8(23),
     }
 }
 
@@ -686,6 +687,7 @@ fn get_type(r: &mut Reader<'_>) -> Option<ColType> {
         20 => ColType::Fbt(Fbt::Uuid),
         21 => ColType::Fbt(Fbt::Inet4),
         22 => ColType::Fbt(Fbt::Inet6),
+        23 => ColType::Geometry,
         _ => return None,
     })
 }

@@ -594,6 +594,8 @@ impl Enc {
                     crate::row::Fbt::Inet6 => 2,
                 });
             }
+            // Never a key column (SE1850); coded for completeness.
+            T::Geometry => self.u8(21),
         }
     }
 }
@@ -756,6 +758,7 @@ impl<'a> Dec<'a> {
                 2 => crate::row::Fbt::Inet6,
                 _ => return Err(corrupt()),
             }),
+            21 => T::Geometry,
             _ => return Err(corrupt()),
         };
         Ok(KeyColumn {

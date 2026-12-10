@@ -294,14 +294,24 @@ pub(crate) fn store(cx: &mut Store<'_>, c: &Column, d: Datum) -> Result<Datum> {
         if c.nullable {
             return Ok(Datum::Null);
         }
+        // MySQL's own number for a spatial column, which `INSERT IGNORE`
+        // doesn't make a warning (SE1852).
+        let code = if c.geometry.is_some() && cx.env.mysql {
+            3673
+        } else {
+            1048
+        };
         return Err(SprigError::standard(
-            1048,
+            code,
             *b"23000",
             format!("Column '{}' cannot be null", c.name),
         ));
     }
     if let Some(n) = c.vector {
         return vector(cx, c, d, n);
+    }
+    if let Some((t, srid)) = c.geometry {
+        return geometry(cx, c, d, t, srid);
     }
     // A byte string, whatever its form (`0x..`, `b'..'`, `X'..'`,
     // `_binary`, `UNHEX()`, a binary column's value), reads as its text
@@ -340,6 +350,8 @@ pub(crate) fn store(cx: &mut Store<'_>, c: &Column, d: Datum) -> Result<Datum> {
         ColType::Json => json(cx, c, d),
         ColType::Char { .. } | ColType::VarChar { .. } | ColType::Text { .. } => string(cx, c, d),
         ColType::Fbt(f) => fixed(cx, c, f, &d),
+        // A spatial column's values are checked above, by its geometry.
+        ColType::Geometry => geometry(cx, c, d, sprig_exec::geo::GeoType::Geometry, None),
     }
 }
 
@@ -439,6 +451,66 @@ fn fixed(cx: &mut Store<'_>, c: &Column, f: sprig_engine::row::Fbt, d: &Datum) -
     } else {
         Datum::Bytes(Bytes::from(vec![0u8; f.bytes()]))
     })
+}
+
+/// A spatial column (SE1852): only a geometry of the column's type (and,
+/// on MySQL, of its SRID) is stored. Anything else fails the statement,
+/// `INSERT IGNORE` and non-strict mode included, as on both servers: 1416
+/// for what is no geometry (and on MySQL for one of another type), 1366
+/// on MariaDB for a geometry of another type, 3643 on MySQL for another
+/// SRID.
+fn geometry(
+    cx: &mut Store<'_>,
+    c: &Column,
+    d: Datum,
+    t: sprig_exec::geo::GeoType,
+    srid: Option<u32>,
+) -> Result<Datum> {
+    let bad = || {
+        SprigError::standard(
+            1416,
+            *b"22003",
+            "Cannot get geometry object from data you send to the GEOMETRY field".to_owned(),
+        )
+    };
+    let (Datum::Str(b) | Datum::Bytes(b)) = d else {
+        return Err(bad());
+    };
+    let Some((got, got_srid)) = sprig_exec::geo::stored_type(&b) else {
+        return Err(bad());
+    };
+    if !t.holds(got) {
+        if cx.env.mysql {
+            return Err(bad());
+        }
+        return Err(SprigError::standard(
+            1366,
+            *b"22007",
+            format!(
+                "Incorrect {} value: '{}' for column `{}`.`{}`.`{}` at row {}",
+                t.wkt_name(),
+                sprig_exec::geo::stored_wkt(&b, true).unwrap_or_default(),
+                String::from_utf8_lossy(cx.db),
+                cx.table,
+                c.name,
+                cx.row
+            ),
+        ));
+    }
+    if cx.env.mysql
+        && let Some(want) = srid
+        && want != got_srid
+    {
+        return Err(SprigError::standard(
+            3643,
+            *b"HY000",
+            format!(
+                "The SRID of the geometry does not match the SRID of the column '{}'. The SRID of the geometry is {got_srid}, but the SRID of the column is {want}. Consider changing the SRID of the geometry or the SRID property of the column.",
+                c.name
+            ),
+        ));
+    }
+    Ok(Datum::Bytes(b))
 }
 
 /// A `VECTOR(n)` column (MariaDB 11.8's rules): a string of n

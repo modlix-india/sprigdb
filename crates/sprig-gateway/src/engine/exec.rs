@@ -228,7 +228,7 @@ pub(crate) fn key_const(d: &Datum, c: &Column, env: &Env) -> KeyConst {
             Datum::Bytes(b) if b.len() == f.bytes() => KeyConst::Exact(d.clone()),
             _ => KeyConst::Scan,
         },
-        ColType::Json => KeyConst::Scan,
+        ColType::Json | ColType::Geometry => KeyConst::Scan,
     }
 }
 

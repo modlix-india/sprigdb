@@ -133,4 +133,16 @@ pub struct Warning {
 /// Built-in functions MySQL 8.4 has and MariaDB 11.8 doesn't: on the
 /// MariaDB persona a call is 1305, `FUNCTION [db.]name does not exist`, as
 /// MariaDB answers (SE1286).
-pub const MYSQL_ONLY_FUNCTIONS: &[&str] = &["ANY_VALUE", "UUID_TO_BIN", "BIN_TO_UUID", "IS_UUID"];
+pub const MYSQL_ONLY_FUNCTIONS: &[&str] = &[
+    "ANY_VALUE",
+    "UUID_TO_BIN",
+    "BIN_TO_UUID",
+    "IS_UUID",
+    // Spatial (SE1853).
+    "ST_LATITUDE",
+    "ST_LONGITUDE",
+    "ST_ISVALID",
+    "MBRCOVERS",
+    "MBRCOVEREDBY",
+    "GEOMCOLLECTION",
+];

@@ -232,6 +232,8 @@ pub(crate) fn slot_type(ty: &ExprType) -> ColumnType {
         Kind::Float => ColumnType::Float,
         // A JSON value stays one through the slot.
         Kind::Str if ty.json => ColumnType::Json,
+        // And a geometry (SE1850).
+        Kind::Str if ty.geom.is_some() => ColumnType::Geometry,
         // So is a UUID or an address.
         Kind::Str if ty.fbt.is_some() => {
             ColumnType::Fbt(ty.fbt.unwrap_or(sprig_engine::row::Fbt::Uuid))

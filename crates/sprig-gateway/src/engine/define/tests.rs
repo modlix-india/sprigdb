@@ -595,6 +595,42 @@ fn a_drop_moves_a_write_only_key_to_delete_only() {
     assert!(k3.ignored && !super::delete_only(k3));
 }
 
+/// SE1851, SE1854: spatial columns print as each server keeps them, and
+/// spatial keys meet the servers' checks before the engine's refusal.
+#[test]
+fn spatial_columns_and_keys() {
+    let my = Ctx {
+        mysql: true,
+        ..cx()
+    };
+    let on = |sql: &str, c: &Ctx| match create(sql, c) {
+        Ok(Created::Def(d)) => render(&d),
+        Ok(Created::Like(..)) => "LIKE".into(),
+        Err(e) => format!("ERROR {}: {}", e.protocol().mysql_errno, e.message),
+    };
+    let s = on(
+        "CREATE TABLE g (p POINT SRID 4326, h GEOMETRY NOT NULL SRID 0, c GEOMCOLLECTION)",
+        &my,
+    );
+    assert!(s.contains("`p` point SRID 4326 DEFAULT NULL"), "{s}");
+    assert!(s.contains("`h` geometry NOT NULL SRID 0"), "{s}");
+    assert!(s.contains("`c` geometrycollection DEFAULT NULL"), "{s}");
+    assert!(shown("CREATE TABLE g (c GEOMCOLLECTION)").starts_with("ERROR 4161"));
+    assert!(shown("CREATE TABLE g (p POINT SRID 4326)").starts_with("ERROR 1064"));
+    assert!(on("CREATE TABLE g (p POINT SRID 99999)", &my).starts_with("ERROR 3548"));
+    assert!(on("CREATE TABLE g (p POINT DEFAULT 'x')", &my).starts_with("ERROR 1101"));
+    assert!(shown("CREATE TABLE g (p POINT DEFAULT 'x')").starts_with("ERROR 1416"));
+    assert!(on("CREATE TABLE g (p POINT, SPATIAL KEY (p))", &my).starts_with("ERROR 1252"));
+    assert!(on("CREATE TABLE g (p POINT, KEY (p))", &my).starts_with("ERROR 1252"));
+    assert!(on("CREATE TABLE g (p POINT PRIMARY KEY)", &my).starts_with("ERROR 3728"));
+    assert!(on("CREATE TABLE g (i INT NOT NULL, SPATIAL KEY (i))", &my).starts_with("ERROR 1687"));
+    assert!(shown("CREATE TABLE g (i INT NOT NULL, SPATIAL KEY (i))").starts_with("ERROR 1210"));
+    let refused = on("CREATE TABLE g (p POINT NOT NULL, SPATIAL KEY (p))", &my);
+    assert!(refused.contains("SPATIAL keys"), "{refused}");
+    let refused = shown("CREATE TABLE g (p POINT, KEY (p))");
+    assert!(refused.contains("a key on a geometry column"), "{refused}");
+}
+
 /// `SHARDS=n` (N2P-12): read at `CREATE TABLE`, never part of the stored
 /// definition, 1 to 4, and refused by `ALTER TABLE`.
 #[test]

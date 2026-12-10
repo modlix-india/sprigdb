@@ -137,6 +137,11 @@ pub enum ColumnType {
     /// MariaDB's `UUID`, `INET4` or `INET6`: the value's stored bytes
     /// ([`Fbt`]), which order as the server orders the values.
     Fbt(Fbt),
+    /// `GEOMETRY` and its subtypes (`POINT`, ..., SE1850): the value's
+    /// stored form (a little-endian SRID, then WKB) as bytes, ordered as
+    /// bytes; never part of a key (`SPATIAL` keys aren't kept). The
+    /// subtype and SRID constraint are catalog facts the SQL layer keeps.
+    Geometry,
 }
 
 fn bad(msg: impl Into<String>) -> SprigError {
@@ -200,7 +205,8 @@ impl ColumnType {
             | Self::Text { .. }
             | Self::Blob { .. }
             | Self::Json
-            | Self::Fbt(_) => true,
+            | Self::Fbt(_)
+            | Self::Geometry => true,
         };
         if ok {
             Ok(())
@@ -243,7 +249,8 @@ impl ColumnType {
             | Self::Text { .. }
             | Self::VarBinary { .. }
             | Self::Blob { .. }
-            | Self::Json => return None,
+            | Self::Json
+            | Self::Geometry => return None,
         })
     }
 
@@ -251,7 +258,7 @@ impl ColumnType {
     /// index over JSON encodes the extracted value in its own type.
     #[must_use]
     pub const fn is_key_type(&self) -> bool {
-        !matches!(self, Self::Json)
+        !matches!(self, Self::Json | Self::Geometry)
     }
 
     /// Checks that `v` is a value this column stores as it is: the right
@@ -320,6 +327,7 @@ impl ColumnType {
             (Self::Enum { members }, Value::Enum(i)) => *i <= members,
             (Self::Set { members }, Value::Set(m)) => members >= 64 || *m < 1u64 << members,
             (Self::Json, Value::Json(_)) => true,
+            (Self::Geometry, Value::Bytes(b)) => b.len() as u64 <= LobSize::Long.max_bytes(),
             (Self::Fbt(f), Value::Bytes(b)) => b.len() == f.bytes(),
             _ => false,
         }

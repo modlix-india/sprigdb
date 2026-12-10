@@ -704,11 +704,21 @@ pub(crate) fn plan(
         // dimensions, a definition the engine doesn't have) goes through
         // the column's checks.
         let vector_ok = c1.vector.is_none() || c0.is_some_and(|c0| c0.vector == c1.vector);
+        // A spatial column takes the old values as they are only when it
+        // holds every one of them: any geometry, or the old column's own
+        // type and SRID (SE1852); else each goes through its checks.
+        let geometry_ok = match c1.geometry {
+            None => true,
+            Some((t1, s1)) => c0.and_then(|c0| c0.geometry).is_some_and(|(t0, s0)| {
+                (t1 == sprig_exec::geo::GeoType::Geometry || t1 == t0) && (s1.is_none() || s1 == s0)
+            }),
+        };
         let readable = (c1.nullable || !o.nullable)
             && members_ok
             && vector_ok
+            && geometry_ok
             && record::reads_as(&o.ty, &c1.ty);
-        if o.ty != c1.ty || o.members != members_print(c1) {
+        if o.ty != c1.ty || o.members != members_print(c1) || !geometry_ok {
             copies_type |= !c0.is_some_and(|c0| extends_in_place(c0, c1));
             changes_column = true;
         }

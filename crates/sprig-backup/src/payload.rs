@@ -97,7 +97,22 @@ impl Rekey {
     #[must_use]
     pub fn value(&self, key: &[u8], value: &[u8]) -> Option<Vec<u8>> {
         let field = key.strip_prefix(self.meta_from.as_slice())?;
+        // A commit across units' prepare record or transaction record: its
+        // keys and units move too (SE1940).
+        if let Some((_, v)) =
+            sprig_engine::txn::renumber_cross(field, Some(value), &|k| self.key(k), &|u| {
+                self.unit(u)
+            })
+        {
+            return v;
+        }
         sprig_engine::shards::retenant_value(field, value, self.from_tenant, self.to_tenant)
+    }
+
+    /// Unit `u` of the old tenant as the new tenant's (unchanged when it
+    /// isn't one of the old tenant's units).
+    fn unit(&self, u: u64) -> u64 {
+        crate::units::renumber(u, self.from_tenant, self.to_tenant).unwrap_or(u)
     }
 
     /// `key` under the new tenant (unchanged when it isn't the old one's).
@@ -105,7 +120,13 @@ impl Rekey {
     pub fn key(&self, key: &[u8]) -> Vec<u8> {
         if key.starts_with(&self.meta_from) {
             let mut k = self.meta_to.clone();
-            k.extend_from_slice(&key[self.meta_from.len()..]);
+            let field = &key[self.meta_from.len()..];
+            // A prepare record's key names its anchor unit (SE1940).
+            match sprig_engine::txn::renumber_cross(field, None, &|k| k.to_vec(), &|u| self.unit(u))
+            {
+                Some((f, _)) => k.extend_from_slice(&f),
+                None => k.extend_from_slice(field),
+            }
             k
         } else if key.starts_with(&self.from) {
             let mut k = self.to.to_vec();

@@ -91,7 +91,6 @@ pub(crate) mod rls_images;
 // ONLY_FULL_GROUP_BY on 3306.
 mod groupby;
 // Nearest neighbours with a growing radius on 3306.
-mod geo_knn;
 // LATERAL's gateway apply on 3306.
 mod lateral;
 // Functional key parts typed from the catalog.

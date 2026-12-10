@@ -105,6 +105,8 @@ const COLS: &[(&str, &str, u16, u32, u8, u16)] = &[
     ("COLUMNS", "_sprig_my_type", 224, 786_420, 0xfc, 0x1011),
     ("COLUMNS", "_sprig_my_default", 224, 786_384, 0xfc, 0x1010),
     ("COLUMNS", "_sprig_my_extra", 224, 320, 0xfd, 0x1001),
+    // A spatial column's `SRID` (MySQL's `SRS_ID`, SE1851).
+    ("COLUMNS", "_sprig_my_srs_id", 63, 10, 0x03, 0x1020),
     ("STATISTICS", "TABLE_CATALOG", 224, 2048, 0xfd, 0x1001),
     ("STATISTICS", "TABLE_SCHEMA", 224, 256, 0xfd, 0x1001),
     ("STATISTICS", "TABLE_NAME", 224, 256, 0xfd, 0x1001),
@@ -1260,6 +1262,10 @@ fn extra_of(c: &define::Col) -> String {
 /// `COLUMN_TYPE` as MySQL 8.4 shows it: integer types without their
 /// display width, except `tinyint(1)` and `ZEROFILL` columns.
 fn mysql_type(ty: &str) -> String {
+    // MySQL's name for a collection column (SE1851).
+    if ty == "geometrycollection" {
+        return "geomcollection".to_owned();
+    }
     if ty.starts_with("tinyint(1)") || ty.ends_with("zerofill") {
         return ty.to_owned();
     }
@@ -2297,6 +2303,10 @@ fn column_values(
     };
     let ty = c.ty.print();
     v.insert("_sprig_my_type", s(mysql_type(&ty)));
+    v.insert(
+        "_sprig_my_srs_id",
+        c.ty.srid.map_or(V::N, |n| V::U(u64::from(n))),
+    );
     v.insert(
         "_sprig_my_default",
         match &default {

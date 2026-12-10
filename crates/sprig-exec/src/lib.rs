@@ -93,6 +93,15 @@ pub use func::vecsearch::{VecHits, VecMetric, VecSpec, VectorIndexes};
 pub use session::{Ctx, Persona, Session, SqlMode};
 pub use types::{ExprType, FieldType, Kind, Meta};
 
+/// Geometry values (SE1850): the column types, the stored form's checks,
+/// and MySQL's spatial reference systems.
+pub mod geo {
+    pub use crate::func::geo::model::GeoType;
+    pub use crate::func::geo::{
+        geometry_type, known_srid, srid_is_geographic, stored_type, stored_wkt,
+    };
+}
+
 /// MariaDB's `VECTOR` values: the check a `VECTOR(n)` column's values pass,
 /// the two distances and the text of a value, as the `VEC_*` functions
 /// compute them.

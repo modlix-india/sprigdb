@@ -422,6 +422,46 @@ impl Expr {
     }
 }
 
+/// What the servers refuse of a geometry operand (SE1853): MySQL takes it
+/// only in `=`, `<>`, `<=>` and logic (1210 for the rest); MariaDB refuses
+/// arithmetic on it (4078) and orders it as bytes.
+fn geometry_operands(op: BinOp, a: &ExprType, b: &ExprType, env: Env<'_>) -> Result<()> {
+    let arith = matches!(
+        op,
+        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::IntDiv | BinOp::Mod
+    );
+    let order = matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge);
+    if env.maria() {
+        if arith {
+            return Err(SqlError::new(
+                4078,
+                "HY000",
+                format!(
+                    "Illegal parameter data types {} and {} for operation '{}'",
+                    cmp::type_word(a),
+                    cmp::type_word(b),
+                    op.sql()
+                ),
+            ));
+        }
+        return Ok(());
+    }
+    if arith
+        || order
+        || matches!(
+            op,
+            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr
+        )
+    {
+        return Err(SqlError::new(
+            1210,
+            "HY000",
+            format!("Incorrect arguments to {}", op.sql()),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn write_list(out: &mut String, list: &[Expr]) {
     for (i, e) in list.iter().enumerate() {
         if i > 0 {
@@ -1226,6 +1266,9 @@ fn build_inner(expr: &Expr, env: Env<'_>) -> Result<Node> {
         ) if row::is_row(a) || row::is_row(b) => row::compare(*op, a, b, env),
         Expr::Binary(op, a, b) => {
             let (a, b) = (build(a, env)?, build(b, env)?);
+            if a.ty.geom.is_some() || b.ty.geom.is_some() {
+                geometry_operands(*op, &a.ty, &b.ty, env)?;
+            }
             match op {
                 // MariaDB's UUID and addresses take no arithmetic (`DIV`
                 // reads them as numbers).
@@ -1296,7 +1339,12 @@ fn build_inner(expr: &Expr, env: Env<'_>) -> Result<Node> {
                 Some(x) => Some(build(x, env)?),
                 None => None,
             };
-            like::like(build(e, env)?, build(p, env)?, esc, *not, env)
+            let (e, p) = (build(e, env)?, build(p, env)?);
+            // MySQL takes no geometry in LIKE (1210).
+            if !env.maria() && (e.ty.geom.is_some() || p.ty.geom.is_some()) {
+                return Err(SqlError::new(1210, "HY000", "Incorrect arguments to like"));
+            }
+            like::like(e, p, esc, *not, env)
         }
         Expr::Case {
             operand,

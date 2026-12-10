@@ -9,7 +9,7 @@ source: the metric macros in the source tree, and docs/metrics-help.toml
 
 Every metric SprigDB records, as exported on each process's telemetry port (`/metrics`, Prometheus text) and through OTLP. Counters end in `_total`; durations are histograms in seconds.
 
-450 metrics in 55 groups.
+449 metrics in 54 groups.
 
 ## `sprig_advisor_*`
 
@@ -284,12 +284,6 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_gateway_tls_handshakes_total` | counter | `listener`, `outcome`, `version` | sprig-gateway | TLS handshakes on client listeners; `listener` is the listener, `version` the negotiated TLS version (`none` on failure), `outcome` the result. Unit: count. |
 | `sprig_gateway_traffic_reports_total` | counter | `result` | sprig-gateway | Traffic reports this gateway sent to tenants' home data centres for data-centre placement, one per home data centre every `routing.traffic_report_seconds`, with each tenant's reads and writes by client data centre; `result` is `ok`, or `failed` when the counts are kept for the next report. Unit: count. |
 | `sprig_gateway_unacknowledged_writes_total` | counter | - | sprig-gateway | Writes that finished after the gateway's data-centre permit lapsed, answered with `ER_SPRIG_DC_FENCED` instead of OK. Unit: count. |
-
-## `sprig_geo_*`
-
-| Metric | Type | Labels | Recorded by | Description |
-|---|---|---|---|---|
-| `sprig_geo_knn_rounds` | histogram | - | sprig-gateway | Search rounds (widening the radius) a nearest-neighbour geospatial query needed. Unit: count. |
 
 ## `sprig_graph_*`
 

@@ -429,7 +429,7 @@ Standalone vector indexes managed through the Vectors API, and MongoDB's `$vecto
 
 ## Geospatial nearest neighbours
 
-On the MySQL persona (port 3306), `SELECT … FROM t [WHERE …] ORDER BY ST_Distance(col, point) LIMIT k` over one table, with an SRID 4326 point, runs with a growing radius: starting at 1 km and multiplying by four, SprigDB counts rows within the radius using the column's `SPATIAL INDEX`, and runs the statement with the first radius that holds `k` rows. The result is the same as the full sort. See [Geospatial](../data-models/geospatial.md).
+`SELECT … FROM t [WHERE …] ORDER BY ST_Distance(col, point) LIMIT k` runs on both SQL ports with each server's distances (on 3306, metres on the ellipsoid for SRID 4326). There is no spatial index on engine tables yet, so the query reads every row and sorts by distance. See [Geospatial](../data-models/geospatial.md).
 
 ## Errors
 

@@ -146,7 +146,7 @@ pub(crate) fn key_len(table: &TableDef, parts: &[IndexPart]) -> usize {
                 ColumnType::Blob { .. } => chars(0) + 2,
                 ColumnType::Enum { .. } => 2,
                 ColumnType::Set { .. } => 8,
-                ColumnType::Json => 0,
+                ColumnType::Json | ColumnType::Geometry => 0,
                 ColumnType::Fbt(f) => f.bytes() as u32,
             };
             len as usize + usize::from(col.nullable)

@@ -375,7 +375,9 @@ fn var_value(ty: ColumnType, b: Bytes) -> Result<Value> {
         ColumnType::Char { .. } | ColumnType::VarChar { .. } | ColumnType::Text { .. } => {
             Value::Str(b)
         }
-        ColumnType::VarBinary { .. } | ColumnType::Blob { .. } => Value::Bytes(b),
+        ColumnType::VarBinary { .. } | ColumnType::Blob { .. } | ColumnType::Geometry => {
+            Value::Bytes(b)
+        }
         ColumnType::Json => Value::Json(b),
         _ => return Err(corrupt()),
     })
