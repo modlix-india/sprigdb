@@ -10,7 +10,7 @@
 //! frames, so a slow reader holds back only its own result.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -30,11 +30,17 @@ use crate::pipeline::{EndOfRows, ResultSink, RowFormat, RowValues, Wire};
 /// Largest row batch, in bytes of row format.
 pub(super) const BATCH_BYTES: usize = 1 << 20;
 
+/// Frames of a response a sink holds before handing them to the writer:
+/// a small answer (header, rows, `Done`) goes out as one write.
+const PENDING_BYTES: usize = 256 << 10;
+
 /// What the connection's writer task takes.
 #[derive(Debug)]
 pub(super) enum Outbound {
     /// A frame to send.
     Frame(Frame),
+    /// Frames to send in one write, in order.
+    Frames(Vec<Frame>),
     /// Body compression for the frames after this one.
     Compression(sprig_proto_native::frame::Compression),
     /// Stop: the writer sends what it holds and hands its half of the
@@ -54,6 +60,17 @@ impl Out {
     pub(super) async fn send(&self, frame: Frame) -> Result<()> {
         self.0
             .send(Outbound::Frame(frame))
+            .await
+            .map_err(|_| gone())
+    }
+
+    /// Queues `frames`, to be written together.
+    ///
+    /// # Errors
+    /// 2013 when the connection is gone.
+    pub(super) async fn send_all(&self, frames: Vec<Frame>) -> Result<()> {
+        self.0
+            .send(Outbound::Frames(frames))
             .await
             .map_err(|_| gone())
     }
@@ -101,6 +118,11 @@ impl Window {
         }
     }
 
+    /// Whether some window is left now.
+    fn has_room(&self) -> bool {
+        self.avail.load(Ordering::Acquire) > 0
+    }
+
     /// Waits until some window is left, then takes `len` bytes of it (a
     /// batch may overdraw what is left). Whether it had to wait.
     async fn take(&self, len: usize) -> bool {
@@ -143,6 +165,18 @@ pub(super) struct NativeSink {
     pub(super) stalls: u64,
     /// The largest frame body the connection sends.
     max_frame: usize,
+    /// Frames not yet handed to the writer, and their body bytes.
+    pending: Vec<Frame>,
+    pending_bytes: usize,
+    /// The session's read-your-writes token (its last commit, or a token
+    /// it was given), and its value at the last `Done`.
+    token: Option<Arc<AtomicU64>>,
+    token_seen: u64,
+    /// The token rises during this request without a commit (`SET
+    /// @sprig_read_token`): no `commit_ts`.
+    token_set: bool,
+    /// The session's tenant, for the leader hint of an error.
+    tenant: Option<u64>,
 }
 
 impl NativeSink {
@@ -171,7 +205,30 @@ impl NativeSink {
             capped: false,
             stalls: 0,
             max_frame: usize::MAX,
+            pending: Vec::new(),
+            pending_bytes: 0,
+            token: None,
+            token_seen: 0,
+            token_set: false,
+            tenant: None,
         }
+    }
+
+    /// With the session's tenant: an error that names the unit's leader
+    /// (39110, 39502) carries where it is.
+    pub(super) fn with_tenant(mut self, tenant: Option<u64>) -> Self {
+        self.tenant = tenant;
+        self
+    }
+
+    /// With the session's token cell: each `Done` carries the token, and
+    /// the commit timestamp when the token rose with a commit. `set`: the
+    /// request sets the token itself.
+    pub(super) fn with_token(mut self, cell: Arc<AtomicU64>, set: bool) -> Self {
+        self.token_seen = cell.load(Ordering::Acquire);
+        self.token = Some(cell);
+        self.token_set = set;
+        self
     }
 
     /// With the connection's largest frame body.
@@ -198,13 +255,44 @@ impl NativeSink {
         self.out.closed()
     }
 
-    async fn frame(&self, frame: Frame) -> Result<()> {
-        self.out.send(frame).await
+    /// Holds `frame` with the response's others; the response's last frame,
+    /// or enough held bytes, sends what is held.
+    async fn frame(&mut self, frame: Frame) -> Result<()> {
+        let last = frame.last;
+        self.pending_bytes += frame.body.len();
+        self.pending.push(frame);
+        if last || self.pending_bytes >= PENDING_BYTES {
+            self.flush_pending().await?;
+        }
+        Ok(())
+    }
+
+    /// Hands the held frames to the writer, as one write.
+    pub(super) async fn flush_pending(&mut self) -> Result<()> {
+        self.pending_bytes = 0;
+        match self.pending.len() {
+            0 => Ok(()),
+            1 => match self.pending.pop() {
+                Some(f) => self.out.send(f).await,
+                None => Ok(()),
+            },
+            _ => self.out.send_all(std::mem::take(&mut self.pending)).await,
+        }
     }
 
     /// Sends a `Done` for this request: the response's last frame unless
     /// `more_results`.
-    pub(super) async fn done(&mut self, done: Done) -> Result<()> {
+    pub(super) async fn done(&mut self, mut done: Done) -> Result<()> {
+        if let Some(cell) = &self.token {
+            let t = cell.load(Ordering::Acquire);
+            if t > 0 {
+                done.ryw_token = sprig_proto_native::messages::ryw_token(t);
+            }
+            if t > self.token_seen && !self.token_set {
+                done.commit_ts = t;
+            }
+            self.token_seen = t;
+        }
         let more = done.more_results;
         let mut f = Frame::message(Kind::Done, self.channel, self.request, &done);
         if !more {
@@ -238,6 +326,10 @@ impl NativeSink {
                     self.max_frame
                 ),
             ));
+        }
+        // Nothing waits for the window while frames are held.
+        if !self.window.has_room() {
+            self.flush_pending().await?;
         }
         if self.window.take(body.len()).await {
             self.stalls += 1;
@@ -403,7 +495,8 @@ impl ResultSink for NativeSink {
         self.rows = None;
         self.cols.clear();
         self.finished = true;
-        let msg = convert::error_message(err);
+        let mut msg = convert::error_message(err);
+        convert::hint_leader(&mut msg, self.tenant).await;
         self.frame(Frame::message(Kind::Error, self.channel, self.request, &msg).last())
             .await
     }
@@ -427,7 +520,7 @@ impl ResultSink for NativeSink {
     }
 
     async fn flush(&mut self) -> Result<()> {
-        Ok(())
+        self.flush_pending().await
     }
 
     fn finished(&self) -> bool {

@@ -1072,6 +1072,48 @@ async fn polled<F: std::future::Future>(f: F) -> (F::Output, usize) {
     (out, n)
 }
 
+/// An automatic statistics collection gives way to a definition change
+/// (SE1673): it held the table's keyspace through every pass, so the
+/// change's wait for the table's users, and every statement queued behind
+/// the change, lasted until the passes ended (25-130 s on a table split
+/// eight ways under load). Now the change goes on at once and the
+/// collection stops; here the change's own wait is 200 ms.
+#[tokio::test]
+async fn an_automatic_statistics_collection_gives_way_to_a_change() {
+    const ROWS: usize = 5_000;
+    let (e, d) = mem();
+    let _d = d;
+    let mut f = with(T0);
+    let mut sql = String::from("INSERT INTO t (id, a, s, n) VALUES ");
+    for i in 1..=ROWS {
+        if i > 1 {
+            sql.push(',');
+        }
+        let _ = write!(sql, "({i}, {}, 's{i}', {})", i % 97, i % 7);
+    }
+    ok(&e, &f, &sql).await;
+    let d0 = def(&f);
+    // The collection holds the table and stands between two batches of
+    // its pass over the rows.
+    let mut stats = Box::pin(crate::engine::stats::collect::analyze_on_giving_way(
+        &e, TENANT.0, &d0,
+    ));
+    assert!(futures::poll!(stats.as_mut()).is_pending());
+    let (got, changed) = tokio::join!(
+        stats,
+        change(
+            &e,
+            &mut f,
+            "ALTER TABLE t DROP COLUMN s",
+            "CREATE TABLE `t` (\n  `id` int(11) NOT NULL,\n  `a` int(11) DEFAULT NULL,\n  `n` int(11) NOT NULL DEFAULT 3,\n  PRIMARY KEY (`id`),\n  KEY `ka` (`a`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci",
+        )
+    );
+    changed.expect("the change goes on");
+    let e2 = got.expect_err("the collection gives way");
+    assert!(e2.message.contains("gave way"), "{}", e2.message);
+    assert_eq!(flat(&e, &f, "SELECT a, n FROM t WHERE id = 7").await, "7,0");
+}
+
 /// Long loops over rows go back to the runtime between batches, whether
 /// or not anything they await has to wait: a loop that ran to its end in
 /// one poll held a runtime worker for minutes on a big table, and the

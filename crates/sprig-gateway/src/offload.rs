@@ -342,6 +342,12 @@ fn slots() -> &'static Mutex<Vec<Weak<Slot>>> {
 }
 
 thread_local! {
+    /// Time this thread's current guarded poll spent in [`block_in_place`]
+    /// (off the worker): not counted as holding it.
+    static OFF: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+}
+
+thread_local! {
     static SLOT: Arc<Slot> = {
         let s = Arc::new(Slot::default());
         let mut all = slots().lock().unwrap_or_else(PoisonError::into_inner);
@@ -395,17 +401,28 @@ impl<F: Future> Future for Guarded<F> {
         // The layers inside read this poll's clock readings instead of
         // the clock (`sprig_common::time::poll`).
         let clock = sprig_common::time::poll::enter(started);
+        let off_before = OFF.with(|o| o.replace(Duration::ZERO));
         let r = me.fut.as_mut().poll(cx);
         let ended = sprig_common::time::poll::leave(clock);
+        // An enclosing guarded poll on this thread doesn't count it either.
+        let off = OFF.with(|o| {
+            let off = o.get();
+            o.set(off_before + off);
+            off
+        });
         SLOT.with(|s| {
             *s.who.lock().unwrap_or_else(PoisonError::into_inner) = prev.1;
             s.since_us.store(prev.0, Ordering::SeqCst);
         });
         // A statement's end reading, when one was taken, is close enough
-        // for the shedding budget and the long-poll warning.
+        // for the shedding budget and the long-poll warning. The time it
+        // spent in `block_in_place` (a remote read, a statement's run off
+        // the worker) held no worker: before SE1673 a poll that waited
+        // there for a minute was reported as holding one.
         let took = ended
             .unwrap_or_else(Instant::now)
-            .saturating_duration_since(started);
+            .saturating_duration_since(started)
+            .saturating_sub(off);
         me.busy += took;
         if took >= LONG_POLL {
             metrics::counter!("sprig_gateway_long_polls_total").increment(1);
@@ -426,9 +443,11 @@ impl<F: Future> Future for Guarded<F> {
 /// again when `f` returns. Call it only on a multi-threaded runtime.
 pub fn block_in_place<R>(f: impl FnOnce() -> R) -> R {
     let saved = SLOT.with(|s| s.since_us.swap(0, Ordering::SeqCst));
+    let started = Instant::now();
     let r = tokio::task::block_in_place(f);
     if saved != 0 {
         SLOT.with(|s| s.since_us.store(now_us(), Ordering::SeqCst));
+        OFF.with(|o| o.set(o.get() + started.elapsed()));
     }
     r
 }

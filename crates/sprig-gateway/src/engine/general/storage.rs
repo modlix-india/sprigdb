@@ -33,6 +33,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::ops::Bound as RangeBound;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -181,6 +182,12 @@ struct Inner {
     deadline: Option<(Instant, fn() -> SprigError)>,
     /// The first error of the store (or the time limit) as it was.
     failed: Mutex<Option<SprigError>>,
+    /// While the statement's first stretch runs on a runtime worker: when
+    /// it must leave the worker ([`TxStorage::inline_for`]; SE1673).
+    inline_until: Mutex<Option<Instant>>,
+    /// The first stretch ran past `inline_until`: every read since is
+    /// refused, and the caller runs the statement again off the worker.
+    shed: AtomicBool,
 }
 
 /// [`Storage`] for one statement.
@@ -207,15 +214,37 @@ impl Inner {
     }
 
     /// Runs `f` on the transaction; `None` when storage holds no rows.
+    /// Refused once the first stretch ran out of its time on the runtime's
+    /// worker ([`TxStorage::inline_for`]).
     fn with<T>(
         &self,
         f: impl FnOnce(&mut Tx) -> sprig_common::Result<T>,
     ) -> Result<Option<T>, SqlError> {
+        if self.past_inline() {
+            return Err(internal("a statement's first stretch moved off the worker"));
+        }
         let mut g = self.tx.lock().unwrap_or_else(PoisonError::into_inner);
         match g.as_mut() {
             None => Ok(None),
             Some(tx) => f(tx).map(Some).map_err(|e| self.fail(e)),
         }
+    }
+
+    /// Whether the first stretch ran past its time on the worker (from
+    /// then on, until [`TxStorage::take_shed`]).
+    fn past_inline(&self) -> bool {
+        if self.shed.load(Ordering::Relaxed) {
+            return true;
+        }
+        let until = *self
+            .inline_until
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if until.is_some_and(|at| Instant::now() >= at) {
+            self.shed.store(true, Ordering::Relaxed);
+            return true;
+        }
+        false
     }
 
     fn check_time(&self) -> Result<(), SqlError> {
@@ -450,8 +479,45 @@ impl TxStorage {
                 tables,
                 deadline,
                 failed: Mutex::new(None),
+                inline_until: Mutex::new(None),
+                shed: AtomicBool::new(false),
             }),
         }
+    }
+
+    /// The statement runs on a runtime worker: its reads may go on for
+    /// `budget` from now. A read after that is refused, and
+    /// [`TxStorage::take_shed`] tells the caller to run the statement again
+    /// off the worker. An aggregate or a sort reads its whole input inside
+    /// one call for its first row, so a count of rows examined between rows
+    /// can't bound it: a `COUNT(*)` over 500,000 rows of a split table held
+    /// a worker for 56 s (SE1673).
+    pub(super) fn inline_for(&self, budget: Duration) {
+        *self
+            .inner
+            .inline_until
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Instant::now() + budget);
+    }
+
+    /// The first stretch is over (what is left of the statement runs off
+    /// the worker, or nothing is): no more limit. `true`: it ran out of its
+    /// time first (a read refused, maybe one whose refusal was ignored), so
+    /// what it read can't be trusted and nothing of it may go out.
+    pub(super) fn end_inline(&self) -> bool {
+        *self
+            .inner
+            .inline_until
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        self.inner.shed.load(Ordering::Relaxed)
+    }
+
+    /// Whether the first stretch ran out of its time ([`Self::inline_for`]);
+    /// clears the limit and the refusal, for the run off the worker.
+    pub(super) fn take_shed(&self) -> bool {
+        self.end_inline();
+        self.inner.shed.swap(false, Ordering::Relaxed)
     }
 
     /// The handle the planner holds.

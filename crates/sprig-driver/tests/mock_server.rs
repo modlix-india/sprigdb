@@ -14,12 +14,13 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use bytes::BytesMut;
-use sprig_driver::{Config, Connection, Error, Login, Tls, Value};
+use sprig_driver::{Config, Connection, Error, Login, Pool, PoolConfig, PoolStatus, Tls, Value};
 use sprig_proto_mongo::scram::{Credential, ScramServer};
 use sprig_proto_native::frame::{Compression, Frame, FrameCodec, Kind};
 use sprig_proto_native::messages::{
     AuthChallenge, AuthOk, AuthResponse, AuthStart, Column, ColumnType, Credit, Done,
-    Error as ErrorMsg, Goaway, Hello, Ping, Request, ResultHeader, Welcome, request, sql_request,
+    Error as ErrorMsg, Goaway, Hello, Ping, Request, ResultHeader, Welcome, request, ryw_token,
+    sql_request,
 };
 use sprig_proto_native::rows::{RowEncoder, WireType, decode_batch};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -109,7 +110,13 @@ impl Server {
 /// Serves one connection. The password for SCRAM is `pencil`; the token
 /// for BEARER is `good`.
 async fn serve(l: TcpListener) {
-    let (s, _) = l.accept().await.unwrap();
+    while let Ok((s, _)) = l.accept().await {
+        tokio::spawn(serve_one(s));
+    }
+}
+
+/// One connection of [`serve`].
+async fn serve_one(s: TcpStream) {
     let mut sv = Server {
         s,
         buf: BytesMut::new(),
@@ -236,6 +243,32 @@ async fn serve(l: TcpListener) {
                         sv.send(Frame::message(Kind::Done, ch, f.request, &d).last())
                             .await;
                     }
+                    // Echoes the token the request read after, else commits at 77.
+                    Some(sql_request::Op::Query(q)) if q == "TOKEN" => {
+                        let given = r.read.map(|o| o.ryw_token).unwrap_or_default();
+                        let d = if given.is_empty() {
+                            Done {
+                                commit_ts: 77,
+                                ryw_token: ryw_token(77),
+                                ..Done::default()
+                            }
+                        } else {
+                            Done {
+                                ryw_token: given,
+                                ..Done::default()
+                            }
+                        };
+                        sv.send(Frame::message(Kind::Done, ch, f.request, &d).last())
+                            .await;
+                    }
+                    Some(sql_request::Op::Query(q)) if q == "BEGIN" => {
+                        let d = Done {
+                            in_transaction: true,
+                            ..Done::default()
+                        };
+                        sv.send(Frame::message(Kind::Done, ch, f.request, &d).last())
+                            .await;
+                    }
                     Some(sql_request::Op::Query(q)) if q == "END" => {
                         sv.error(ch, 0, 1927, false).await;
                     }
@@ -323,6 +356,92 @@ async fn a_token_login_then_rows_parameters_and_errors() {
     assert_eq!(s.query("SELECT 3 rows").await.unwrap().rows.len(), 3);
     s.close().await.unwrap();
     conn.close().await;
+}
+
+#[tokio::test]
+async fn read_your_writes_tokens_travel_between_sessions() {
+    let addr = start().await;
+    let conn = Connection::connect(&cfg(&addr, token("good")))
+        .await
+        .unwrap();
+    let writer = conn.session(None).await.unwrap();
+    assert!(writer.ryw_token().is_empty());
+    let w = writer.query("TOKEN").await.unwrap();
+    assert_eq!((w.commit_ts, w.ryw_token.clone()), (77, ryw_token(77)));
+    assert_eq!(writer.ryw_token(), ryw_token(77));
+    // Another session reads after the writer's token: it goes with the
+    // next request only.
+    let reader = conn.session(None).await.unwrap();
+    reader.read_after(&ryw_token(1_000));
+    let r = reader.query("TOKEN").await.unwrap();
+    assert_eq!((r.commit_ts, r.ryw_token), (0, ryw_token(1_000)));
+    assert_eq!(reader.ryw_token(), ryw_token(1_000));
+    let again = reader.query("TOKEN").await.unwrap();
+    assert_eq!(again.commit_ts, 77, "no token sent the second time");
+    conn.close().await;
+}
+
+#[tokio::test]
+async fn a_pool_lends_sessions_over_few_connections() {
+    let addr = start().await;
+    let pool = Pool::new(
+        cfg(&addr, token("good")),
+        PoolConfig {
+            max_connections: 2,
+            max_sessions: 6,
+            ..PoolConfig::default()
+        },
+    )
+    .unwrap();
+    // The mock gives 4 channels per connection: 6 sessions need 2.
+    let mut held = Vec::new();
+    for _ in 0..6 {
+        held.push(pool.get().await.unwrap());
+    }
+    assert_eq!(
+        pool.status(),
+        PoolStatus {
+            connections: 2,
+            idle: 0,
+            in_use: 6
+        }
+    );
+    // A seventh waits until one comes back, and gets that one.
+    let channel = held[5].channel();
+    let waiter = tokio::spawn({
+        let pool = pool.clone();
+        async move { pool.get().await.unwrap().channel() }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!waiter.is_finished(), "no session free yet");
+    held.pop();
+    assert_eq!(waiter.await.unwrap(), channel);
+    // Returned sessions are reused.
+    for s in &held {
+        assert_eq!(s.query("SELECT 3 rows").await.unwrap().rows.len(), 3);
+    }
+    held.clear();
+    assert_eq!(pool.status().idle, 6);
+    assert_eq!(pool.status().in_use, 0);
+    // One left inside a transaction is closed, not reused.
+    let s = pool.get().await.unwrap();
+    assert!(s.query("BEGIN").await.unwrap().in_transaction);
+    assert!(s.in_transaction());
+    drop(s);
+    assert_eq!(pool.status().idle, 5);
+    // Detached, a session leaves the pool for good.
+    let s = pool.get().await.unwrap().detach();
+    assert_eq!(
+        pool.status(),
+        PoolStatus {
+            connections: 2,
+            idle: 4,
+            in_use: 0
+        }
+    );
+    drop(s);
+    pool.close();
+    assert!(matches!(pool.get().await, Err(Error::Closed(None))));
 }
 
 #[tokio::test]

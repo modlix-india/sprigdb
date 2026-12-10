@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>io.sprigdb</groupId>
+  <artifactId>sprigdb-jdbc</artifactId>
+  <version>0.1.0</version>
+  <name>SprigDB JDBC driver</name>
+  <description>SprigDB's JDBC 4.2 driver on the native protocol (port 54726), in pure Java</description>
+  <licenses>
+    <license><name>Apache-2.0</name></license>
+  </licenses>
+  <properties>
+    <maven.compiler.release>17</maven.compiler.release>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+  </properties>
+  <!-- No dependencies: the protocol, protobuf and SCRAM are written here. -->
+</project>

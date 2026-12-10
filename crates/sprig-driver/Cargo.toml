@@ -28,6 +28,8 @@ tokio-rustls.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "sync", "time", "rt-multi-thread", "macros"] }
 # examples/native_bench.rs: the MySQL wire side of the comparison.
 mysql_async.workspace = true
+# The conformance suite's case files (drivers/conformance).
+serde_json.workspace = true
 
 [lints]
 workspace = true

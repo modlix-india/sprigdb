@@ -36,6 +36,12 @@
 //! - **Results** ([`ResultSet`]) arrive in row batches. The driver widens
 //!   each result's window (`Credit`) as it reads the rows, so a large result
 //!   streams without filling either side's memory.
+//! - **Pools** ([`Pool`]): sessions over a few connections, handed out
+//!   with [`Pool::get`] and back when dropped. A session inside a
+//!   transaction is closed rather than reused.
+//! - **Read your writes**: each result carries the session's token
+//!   ([`ResultSet::ryw_token`]); [`Session::read_after`] on another session,
+//!   on any connection, makes its reads see those writes.
 //! - **Errors** ([`Error`]) carry the server's number, SQLSTATE and whether
 //!   a retry may help. When the server ends the connection (a drain, the
 //!   tenant moved to another node: 39000, 39502), requests fail with
@@ -44,12 +50,14 @@
 mod config;
 mod connection;
 mod error;
+mod pool;
 mod session;
 mod tls;
 
 pub use config::{Config, DEFAULT_PORT, Login, Tls};
 pub use connection::{Connection, LoggedIn, ServerInfo};
 pub use error::{Error, Result, ServerError};
+pub use pool::{Pool, PoolConfig, PoolStatus, PooledSession};
 pub use session::{Column, Limits, ResultSet, Session, Statement};
 pub use sprig_proto_native::frame::Compression;
 pub use sprig_proto_native::rows::{Date, DateTime, Decimal, Time, Value, WireType};

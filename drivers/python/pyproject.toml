@@ -1,0 +1,14 @@
+[build-system]
+requires = ["maturin>=1.5,<2"]
+build-backend = "maturin"
+
+[project]
+name = "sprigdb"
+version = "0.1.0"
+description = "SprigDB's driver for Python: DB-API 2.0 on the native protocol (port 54726), every data model through SDSQL"
+requires-python = ">=3.9"
+license = { text = "Apache-2.0" }
+
+[tool.maturin]
+python-source = "python"
+module-name = "sprigdb._native"

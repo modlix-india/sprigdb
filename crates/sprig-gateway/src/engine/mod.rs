@@ -643,6 +643,18 @@ impl Engine {
             .map(|c| c.space(tenant, object))
     }
 
+    /// Whether `sp` is still the table's cached keyspace: a definition
+    /// change takes it away while it waits for the table's users
+    /// (`ddl::Engine::quiesce`), so a long background pass that sees it
+    /// gone can stop and let the change go on (SE1673).
+    pub(crate) fn still_current(&self, sp: &Space) -> bool {
+        self.spaces
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(sp.tenant, sp.object))
+            .is_some_and(|c| c.holds(&sp.ids))
+    }
+
     /// The keyspace of `def` for `tenant`: its row format and layout, and
     /// its index numbers from the table's index record. An index the record doesn't have yet is given
     /// a number and, when the table has rows, built first (an index created

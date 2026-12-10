@@ -479,14 +479,15 @@ impl TenantFeed {
             });
         }
         if !split {
-            *last = FeedPos::Unit {
-                pos: page.pos,
-                cts: page.cts,
-            };
+            // A node whose log is behind the place the feed was opened at
+            // reads nothing and ends at its own newest timestamp: the place
+            // keeps its timestamp (a merge resumes by it; SE1949).
+            let cts = page.cts.max(last.cts());
+            *last = FeedPos::Unit { pos: page.pos, cts };
             return Ok(FeedPage {
                 changes: out,
                 pos: *last,
-                cts: page.cts,
+                cts,
                 at_end: page.at_end,
                 stalled: None,
                 next_offset: None,

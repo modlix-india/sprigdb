@@ -76,8 +76,6 @@ const TENANT: u64 = 9_300;
 const OBJECT: u32 = 1;
 /// Another object of the tenant, never split (the nudges write it).
 const STAY: u32 = 2;
-/// The object of the wake-up writes (physical keys, one per unit).
-const WAKE: u32 = 3;
 /// The plain index `k (a)`.
 const IX_K: u16 = 1;
 /// The unique index `u (b)`.
@@ -106,11 +104,6 @@ pub struct DdlSimConfig {
     pub batch: usize,
     /// Share of seeds whose initial rows hold a duplicate `b`.
     pub duplicates: f64,
-    /// Whether a unit whose leader keeps refusing reads is woken by a blind
-    /// write and then handed to another node (the simulator's lease after
-    /// a leadership transfer that didn't happen; SE1990 removes the cause). Off:
-    /// `SPRIG_DDL_SIM_NO_WORKAROUND=1`.
-    pub lease_workaround: bool,
     /// Raft timings.
     pub raft: RaftConfig,
 }
@@ -126,7 +119,6 @@ impl Default for DdlSimConfig {
             faults: 6,
             batch: 4,
             duplicates: 0.3,
-            lease_workaround: std::env::var_os("SPRIG_DDL_SIM_NO_WORKAROUND").is_none(),
             raft: RaftConfig {
                 static_voters: vec![1, 2, 3],
                 ..RaftConfig::default()
@@ -582,24 +574,6 @@ impl DdlCluster {
         }
     }
 
-    /// A blind write in `unit` (no read first), on its leader: in the
-    /// simulator a leader of a group gone quiet holds no lease, and refuses
-    /// reads until its group commits again (`leader_barrier` without
-    /// barriers, SE1156); the write gets it going. Not waited for.
-    fn wake(&self, unit: UnitId) {
-        let Some((_, e)) = self.leader(unit) else {
-            return;
-        };
-        let shard = shards::shard_of_unit(unit).map_or(0, |(_, s)| s);
-        let mut k = prefix(shard, WAKE, kind::PRIMARY, 0);
-        k.extend_from_slice(&1u64.to_be_bytes());
-        if let Ok(mut t) = e.begin(TxnOptions::default())
-            && t.put(k, b"wake".to_vec()).is_ok()
-        {
-            let _ = t.commit();
-        }
-    }
-
     /// Each running node's view of `unit`'s group (diagnostics).
     fn unit_state(&self, unit: UnitId) -> String {
         (1..=self.cfg.nodes)
@@ -1033,38 +1007,11 @@ impl DdlCluster {
         if tries.is_multiple_of(50) {
             for u in all_units() {
                 self.kick(u);
-                if self.cfg.lease_workaround {
-                    self.wake(u);
-                }
             }
         }
         if tries.is_multiple_of(200) {
             self.world
                 .record(format!("ddl: {what} ({which}) retried {tries} times"));
-        }
-        // A leader that keeps refusing reads (no lease, though its group
-        // commits: seen after clock faults, reported to the lead) hands its
-        // units on, as a balancer would.
-        if self.cfg.lease_workaround && tries.is_multiple_of(400) {
-            for u in all_units() {
-                self.hand_on(u);
-            }
-        }
-    }
-
-    /// Moves `unit`'s leadership to another running node.
-    fn hand_on(&self, unit: UnitId) {
-        let Some((from, _)) = self.leader(unit) else {
-            return;
-        };
-        let to = (1..=self.cfg.nodes).find(|id| *id != from && self.engine(*id).is_some());
-        if let (Some(to), Some((_, en))) = (to, self.member(from))
-            && en.node().transfer_leader(unit.0, to).is_ok()
-        {
-            self.world.record(format!(
-                "ddl: leadership of u{:#x} n{from} -> n{to} (handed on)",
-                unit.0
-            ));
         }
     }
 

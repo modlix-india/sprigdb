@@ -37,6 +37,43 @@ impl ColumnType {
     }
 }
 
+/// The first byte of a read-your-writes token this version writes.
+const RYW_TOKEN_V1: u8 = 1;
+
+/// The read-your-writes token (`Done.ryw_token`, `ReadOptions.ryw_token`)
+/// for the HLC timestamp `ts`: a version byte, then `ts` big-endian.
+/// Clients keep tokens as opaque bytes.
+#[must_use]
+pub fn ryw_token(ts: u64) -> Vec<u8> {
+    let mut t = Vec::with_capacity(9);
+    t.push(RYW_TOKEN_V1);
+    t.extend_from_slice(&ts.to_be_bytes());
+    t
+}
+
+/// The HLC timestamp a read-your-writes token carries; 0 for an empty
+/// token.
+///
+/// # Errors
+///
+/// [`ProtocolError::BadMessage`] for bytes that aren't a token.
+pub fn ryw_ts(token: &[u8]) -> Result<u64, ProtocolError> {
+    match token {
+        [] => Ok(0),
+        [RYW_TOKEN_V1, ts @ ..] => <[u8; 8]>::try_from(ts)
+            .map(u64::from_be_bytes)
+            .map_err(|_| bad_token("its length")),
+        [v, ..] => Err(bad_token(&format!("version {v}"))),
+    }
+}
+
+fn bad_token(what: &str) -> ProtocolError {
+    ProtocolError::BadMessage {
+        kind: "ryw_token",
+        detail: format!("not a read-your-writes token from this server ({what})"),
+    }
+}
+
 /// The row coder's types for a list of protobuf enum values, as
 /// `SqlRequest.param_types` carries them.
 ///
@@ -68,6 +105,18 @@ mod tests {
         }
         assert!(ColumnType::Unspecified.wire().is_err());
         assert!(WireType::from_u8(24).is_err());
+    }
+
+    #[test]
+    fn ryw_tokens_round_trip() {
+        for ts in [0, 1, 0x0123_4567_89ab_cdef, u64::MAX] {
+            let t = ryw_token(ts);
+            assert_eq!(t.len(), 9);
+            assert_eq!(ryw_ts(&t).unwrap(), ts);
+        }
+        assert_eq!(ryw_ts(&[]).unwrap(), 0);
+        assert!(ryw_ts(&[1, 2, 3]).is_err());
+        assert!(ryw_ts(&[2, 0, 0, 0, 0, 0, 0, 0, 1]).is_err());
     }
 
     #[test]

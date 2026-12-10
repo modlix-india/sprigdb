@@ -20,7 +20,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -31,7 +31,8 @@ use sprig_proto_mysql::state::{ProtoState, TlsInfo as ProtoTls};
 use sprig_proto_mysql::{Framing, Persona, StatusFlags};
 use sprig_proto_native::frame::{Frame, Kind};
 use sprig_proto_native::messages::{
-    Done, OpenChannel, Request as NativeRequest, ResultHeader, SqlRequest, request, sql_request,
+    Done, OpenChannel, ReadOptions, Request as NativeRequest, ResultHeader, SqlRequest, request,
+    sql_request,
 };
 use tokio::sync::mpsc;
 
@@ -182,6 +183,8 @@ pub(super) struct ChannelEnv {
     pub(super) generation: u64,
     pub(super) peer: SocketAddr,
     pub(super) tls: Option<TlsInfo>,
+    /// The connection attributes from the client's `Hello`.
+    pub(super) connect_attrs: Vec<(String, String)>,
 }
 
 impl std::fmt::Debug for ChannelEnv {
@@ -194,6 +197,31 @@ impl std::fmt::Debug for ChannelEnv {
 
 fn protocol_error(m: impl Into<String>) -> SprigError {
     SprigError::new(SprigCode::NativeProtocol, m)
+}
+
+/// Applies a request's read options to the running session: a
+/// read-your-writes token raises the session's token, so its reads (on a
+/// copy too) see at least the writes the token names.
+///
+/// # Errors
+/// 1235 for `as_of`, which this version doesn't serve; 39150 for a token
+/// this server didn't issue.
+fn read_options(read: Option<&ReadOptions>) -> Result<()> {
+    let Some(read) = read else {
+        return Ok(());
+    };
+    if read.as_of != 0 {
+        return Err(SprigError::standard(
+            1235,
+            *b"42000",
+            "This version of SprigDB doesn't yet support 'reads AS OF a timestamp (Request.read.as_of)'",
+        ));
+    }
+    let t = sprig_proto_native::messages::ryw_ts(&read.ryw_token)?;
+    if t > 0 {
+        let _ = crate::reader::raise_session_token(t);
+    }
+    Ok(())
 }
 
 fn interrupted() -> SprigError {
@@ -216,6 +244,9 @@ struct Chan {
     in_txn: bool,
     stmts: HashMap<u32, Stmt>,
     next_stmt: u32,
+    /// The session's read-your-writes token: its last commit, or a token
+    /// a request gave it.
+    token: Arc<AtomicU64>,
 }
 
 /// Which channel ended, and the generation of its entry.
@@ -223,7 +254,8 @@ pub(super) type Ended = (u16, u64);
 
 /// Runs channel `channel` until it ends: opens its session (answering
 /// `open` on channel 0 as request `open_id`), then its requests in order.
-/// Tells `ended` when it is over.
+/// Tells `ended` when it is over. The channel is one session, with its own
+/// read-your-writes token: the commits it makes raise it.
 #[allow(clippy::too_many_arguments)] // the channel's identity, its queue and its reports
 pub(super) async fn run(
     env: Arc<ChannelEnv>,
@@ -232,10 +264,32 @@ pub(super) async fn run(
     open: OpenChannel,
     open_id: u32,
     ctl: Arc<Ctl>,
-    mut jobs: mpsc::Receiver<Job>,
+    jobs: mpsc::Receiver<Job>,
     ended: mpsc::UnboundedSender<Ended>,
 ) {
-    let mut chan = match Chan::open(&env, &open).await {
+    let token = Arc::new(AtomicU64::new(0));
+    sprig_engine::reads::session_scope(
+        Arc::clone(&token),
+        run_in(
+            env, channel, generation, open, open_id, ctl, jobs, ended, token,
+        ),
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)] // as `run`, and the session's token
+async fn run_in(
+    env: Arc<ChannelEnv>,
+    channel: u16,
+    generation: u64,
+    open: OpenChannel,
+    open_id: u32,
+    ctl: Arc<Ctl>,
+    mut jobs: mpsc::Receiver<Job>,
+    ended: mpsc::UnboundedSender<Ended>,
+    token: Arc<AtomicU64>,
+) {
+    let mut chan = match Chan::open(&env, &open, token).await {
         Ok(c) => c,
         Err(e) => {
             let msg = convert::error_message(&e);
@@ -334,7 +388,7 @@ enum End {
 }
 
 impl Chan {
-    async fn open(env: &ChannelEnv, open: &OpenChannel) -> Result<Self> {
+    async fn open(env: &ChannelEnv, open: &OpenChannel, token: Arc<AtomicU64>) -> Result<Self> {
         let engine = &env.engine;
         let mut session = engine.sessions.open_parts(
             Protocol::Native,
@@ -345,6 +399,8 @@ impl Chan {
         )?;
         session.set_principal(env.principal.clone());
         session.set_state(SessionState::Ready);
+        // performance_schema.session_connect_attrs, as on 3306.
+        session.connect_attrs.clone_from(&env.connect_attrs);
         let fs = engine.frontend.current();
         let proto = ProtoState {
             persona: Persona::MySql84,
@@ -372,6 +428,7 @@ impl Chan {
             in_txn: false,
             stmts: HashMap::new(),
             next_stmt: 0,
+            token,
         };
         if !open.database.is_empty() {
             let mut cx = ExecCtx {
@@ -453,6 +510,12 @@ impl Chan {
             },
             _ => "other",
         };
+        let read = read_options(req.read.as_ref());
+        let sets_token = matches!(
+            &req.body,
+            Some(request::Body::Sql(SqlRequest { op: Some(sql_request::Op::Query(q)), .. }))
+                if crate::reader::parse_set_token(q.as_bytes()).is_some()
+        );
         let mut sink = NativeSink::new(
             env.out.clone(),
             channel,
@@ -461,13 +524,17 @@ impl Chan {
             env.limits.batch_rows,
         )
         .with_caps(req.max_rows, req.max_bytes)
-        .with_max_frame(env.limits.max_frame_bytes);
+        .with_max_frame(env.limits.max_frame_bytes)
+        .with_token(Arc::clone(&self.token), sets_token)
+        .with_tenant(env.principal.tenant.map(|t| t.0));
         let r = if cancelled {
             sink.done(Done {
                 cancelled: true,
                 ..Done::default()
             })
             .await
+        } else if let Err(e) = read {
+            Err(e)
         } else {
             ctl.window.start(id, env.limits.initial_window_bytes);
             let deadline =
@@ -492,6 +559,7 @@ impl Chan {
         {
             let _ = sink.error(&e).await;
         }
+        let _ = sink.flush_pending().await;
         if let Some(s) = sink.last_status {
             self.in_txn = s.contains(StatusFlags::IN_TRANS);
         }

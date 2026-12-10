@@ -1,0 +1,25 @@
+[package]
+name = "sprigdb-python"
+description = "SprigDB: Python bindings of the Rust driver for the native protocol (port 54726)"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+# Its own workspace: the server's build never builds it, and its lockfile is
+# its own (seeded from the server's, so shared crates keep their versions).
+[workspace]
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+# PyO3 and maturin: approved for drivers/python (Kiran, 10 Dec 2026).
+pyo3 = { version = "0.30", features = ["extension-module", "abi3-py39"] }
+sprig-driver = { path = "../../crates/sprig-driver" }
+tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
+
+[profile.release]
+lto = true
+strip = "symbols"

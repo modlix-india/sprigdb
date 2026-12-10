@@ -182,18 +182,67 @@ pub(crate) async fn analyze(tenant: u64, def: &TableDef, ask: &Ask) -> Result<Ar
     analyze_on(super::super::engine()?, tenant, def, ask).await
 }
 
+/// [`analyze`] for an automatic collection, which gives way to a
+/// definition change of the table: it stops (an error) as soon as a change
+/// waits for the table's users, instead of holding the change, and every
+/// statement queued behind it, until its passes end. On a table split
+/// eight ways under load those passes took 25-130 s, and each `ALTER`
+/// waited for them with the table's statements held (SE1673).
+///
+/// # Errors
+/// As for [`analyze`]; a definition change came first.
+pub(crate) async fn analyze_giving_way(tenant: u64, def: &TableDef) -> Result<Arc<TableStats>> {
+    analyze_on_giving_way(super::super::engine()?, tenant, def).await
+}
+
+/// [`analyze_giving_way`] on the engine `eng`.
+///
+/// # Errors
+/// As for [`analyze_giving_way`].
+pub(crate) async fn analyze_on_giving_way(
+    eng: &Engine,
+    tenant: u64,
+    def: &TableDef,
+) -> Result<Arc<TableStats>> {
+    collect(eng, tenant, def, &Ask::default(), true).await
+}
+
 /// [`analyze`] on the engine `eng`.
 ///
 /// # Errors
 /// The store's.
-#[allow(clippy::too_many_lines)] // the passes in order: rows, indexes, columns
 pub(crate) async fn analyze_on(
     eng: &Engine,
     tenant: u64,
     def: &TableDef,
     ask: &Ask,
 ) -> Result<Arc<TableStats>> {
+    collect(eng, tenant, def, ask, false).await
+}
+
+/// A definition change of the table waits for its users: an automatic
+/// collection stops.
+fn gave_way(def: &TableDef) -> SprigError {
+    SprigError::internal(format!(
+        "statistics of {}: the collection gave way to a definition change",
+        def.name
+    ))
+}
+
+/// [`analyze_on`]; `gives_way`: see [`analyze_giving_way`].
+///
+/// # Errors
+/// The store's.
+#[allow(clippy::too_many_lines)] // the passes in order: rows, indexes, columns
+async fn collect(
+    eng: &Engine,
+    tenant: u64,
+    def: &TableDef,
+    ask: &Ask,
+    gives_way: bool,
+) -> Result<Arc<TableStats>> {
     let sp = eng.space(tenant, def).await?;
+    let wanted = |sp: &keys::Space| gives_way && !eng.still_current(sp);
     let object = sp.object;
     let base = super::counters(tenant, object);
     let prev = stored(eng, tenant, object)?;
@@ -212,6 +261,10 @@ pub(crate) async fn analyze_on(
     let mut pk_runs = (!def.hidden && def.pk.len() > 1).then(|| Runs::new(def.pk_key(ff)));
     let mut pace = Pace::default();
     loop {
+        if wanted(&sp) {
+            tx.rollback();
+            return Err(gave_way(def));
+        }
         let batch = tx.scan(&lo, &end, false, BATCH)?;
         for (k, v) in &batch {
             rows += 1;
@@ -253,6 +306,10 @@ pub(crate) async fn analyze_on(
         let mut lo = prefix.clone();
         let mut runs = Runs::new(def.index_key(ix, ff));
         loop {
+            if wanted(&sp) {
+                tx.rollback();
+                return Err(gave_way(def));
+            }
             let batch = tx.scan(&lo, &end, false, BATCH)?;
             for (k, _) in &batch {
                 if let Some(tail) = k.get(prefix.len()..) {
@@ -273,6 +330,9 @@ pub(crate) async fn analyze_on(
         });
     }
     tx.rollback();
+    // The rest works on the sample alone: the table's users don't count
+    // this collection from here.
+    drop(sp);
 
     // The columns.
     let now = now_us();

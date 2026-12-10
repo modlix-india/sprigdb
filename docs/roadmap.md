@@ -84,7 +84,7 @@ One tenant across several nodes, with transactions and consistent reads across t
 - **Search:** `ngram`, Redis `FT.AGGREGATE`; vector indexes for Redis keys and graph nodes; vector indexes copied to every replica.
 - **Automatic indexing** for documents, index usage recorded by the executor, timed replay before a build.
 - **Security:** encryption at rest with per-tenant keys, before any customer data; a SQL firewall.
-- **Clients and data:** a native SprigDB driver, external tables, materialized views, immutable tables, refreshable clones, data sharing.
+- **Clients and data:** the native protocol's drivers on package registries (npm, PyPI, Maven Central, a Go module), .NET, external tables, materialized views, immutable tables, refreshable clones, data sharing.
 
 ## Following along
 

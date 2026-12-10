@@ -11,8 +11,8 @@ use sprig_proto_mysql::resultset::{ColumnFlags, column_type as ct};
 use sprig_proto_native::frame::{Frame, FrameCodec, Kind, PREFACE};
 use sprig_proto_native::messages::{
     AuthChallenge, AuthOk, AuthResponse, AuthStart, CloseChannel, ColumnType, Credit, Done, Error,
-    Goaway, Hello, OpenChannel, Ping, Request, ResultHeader, SqlRequest, Welcome, request,
-    sql_request,
+    Goaway, Hello, OpenChannel, Ping, ReadOptions, Request, ResultHeader, SqlRequest, Welcome,
+    request, ryw_token, sql_request,
 };
 use sprig_proto_native::rows::{
     Date, DateTime, Decimal, RowEncoder, Time, Value, WireType, decode_batch,
@@ -228,6 +228,47 @@ fn errors_carry_number_name_and_retry() {
     assert_eq!(e.name, "ER_SPRIG_NATIVE_PROTOCOL");
     assert_eq!(e.sqlstate, "08S01");
     assert!(!e.retryable);
+    assert_eq!(e.retry_after_ms, 0);
+}
+
+#[test]
+fn retryable_errors_say_how_long_to_wait() {
+    let after = |e: SprigError| convert::error_message(&e).retry_after_ms;
+    assert_eq!(
+        after(SprigError::standard(1213, *b"40001", "Deadlock found")),
+        0
+    );
+    assert_eq!(after(SprigError::new(SprigCode::MemoryLimit, "spent")), 250);
+    assert_eq!(
+        after(SprigError::new(SprigCode::AdmissionTimeout, "queue")),
+        100
+    );
+    assert_eq!(
+        after(SprigError::new(
+            SprigCode::AdmissionBackoff,
+            "this data center is returning from an outage and admits connections in steps; retry in 2345 ms"
+        )),
+        2345
+    );
+    assert_eq!(
+        after(SprigError::new(SprigCode::AdmissionBackoff, "steps")),
+        1000
+    );
+    // Not retryable: no wait.
+    assert_eq!(after(SprigError::new(SprigCode::NativeProtocol, "bad")), 0);
+}
+
+#[tokio::test]
+async fn a_leader_hint_needs_a_leader_and_a_code_that_names_one() {
+    let mut e = convert::error_message(&SprigError::new(SprigCode::SessionMoved, "moved"));
+    assert_eq!(e.code, 39_502);
+    assert!(e.retryable);
+    // One node, no registry: nothing known, so nothing said.
+    convert::hint_leader(&mut e, Some(7)).await;
+    assert!(e.leader.is_empty());
+    let mut e = convert::error_message(&SprigError::new(SprigCode::MemoryLimit, "spent"));
+    convert::hint_leader(&mut e, Some(7)).await;
+    assert!(e.leader.is_empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -238,16 +279,33 @@ fn int_def() -> ColumnDef {
     def(ct::LONGLONG, ColumnFlags::empty(), 63, 0)
 }
 
-async fn next_frame(rx: &mut mpsc::Receiver<Outbound>) -> Frame {
-    match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
-        Ok(Some(Outbound::Frame(f))) => f,
-        other => panic!("no frame: {other:?}"),
+/// A sink's frames, one at a time (a response's frames come together).
+struct Frames(mpsc::Receiver<Outbound>, std::collections::VecDeque<Frame>);
+
+impl Frames {
+    fn new(rx: mpsc::Receiver<Outbound>) -> Self {
+        Self(rx, std::collections::VecDeque::new())
+    }
+
+    async fn next(&mut self) -> Frame {
+        if let Some(f) = self.1.pop_front() {
+            return f;
+        }
+        match tokio::time::timeout(Duration::from_secs(5), self.0.recv()).await {
+            Ok(Some(Outbound::Frame(f))) => f,
+            Ok(Some(Outbound::Frames(fs))) => {
+                self.1.extend(fs);
+                self.1.pop_front().expect("frames")
+            }
+            other => panic!("no frame: {other:?}"),
+        }
     }
 }
 
 #[tokio::test]
 async fn batches_wait_for_the_window_and_credit_releases_them() {
-    let (tx, mut rx) = mpsc::channel(16);
+    let (tx, rx) = mpsc::channel(16);
+    let mut rx = Frames::new(rx);
     let window = Arc::new(Window::default());
     window.start(9, 1);
     let mut sink = NativeSink::new(Out(tx), 3, 9, Arc::clone(&window), 1);
@@ -262,9 +320,9 @@ async fn batches_wait_for_the_window_and_credit_releases_them() {
         sink.end_rows(EndOfRows::default()).await.unwrap();
         sink
     });
-    let h = next_frame(&mut rx).await;
+    let h = rx.next().await;
     assert_eq!((h.kind, h.channel, h.request), (Kind::ResultHeader, 3, 9));
-    let b = next_frame(&mut rx).await;
+    let b = rx.next().await;
     assert_eq!(b.kind, Kind::RowBatch);
     assert_eq!(
         decode_batch(&[WireType::Int64], &b.body).unwrap(),
@@ -272,21 +330,21 @@ async fn batches_wait_for_the_window_and_credit_releases_them() {
     );
     // The window is spent: nothing more until a Credit.
     assert!(
-        tokio::time::timeout(Duration::from_millis(200), rx.recv())
+        tokio::time::timeout(Duration::from_millis(200), rx.0.recv())
             .await
             .is_err()
     );
     // Credit for another request is ignored.
     window.credit(8, 1 << 20);
     assert!(
-        tokio::time::timeout(Duration::from_millis(100), rx.recv())
+        tokio::time::timeout(Duration::from_millis(100), rx.0.recv())
             .await
             .is_err()
     );
     window.credit(9, 1 << 20);
-    assert_eq!(next_frame(&mut rx).await.kind, Kind::RowBatch);
-    assert_eq!(next_frame(&mut rx).await.kind, Kind::RowBatch);
-    let d = next_frame(&mut rx).await;
+    assert_eq!(rx.next().await.kind, Kind::RowBatch);
+    assert_eq!(rx.next().await.kind, Kind::RowBatch);
+    let d = rx.next().await;
     assert_eq!(d.kind, Kind::Done);
     assert!(d.last);
     let sink = producer.await.unwrap();
@@ -296,7 +354,8 @@ async fn batches_wait_for_the_window_and_credit_releases_them() {
 
 #[tokio::test]
 async fn a_capped_result_ends_truncated() {
-    let (tx, mut rx) = mpsc::channel(16);
+    let (tx, rx) = mpsc::channel(16);
+    let mut rx = Frames::new(rx);
     let window = Arc::new(Window::default());
     window.start(1, 1 << 20);
     let mut sink = NativeSink::new(Out(tx), 1, 1, window, 500).with_caps(2, 0);
@@ -309,11 +368,70 @@ async fn a_capped_result_ends_truncated() {
     let e = sink.row(RowValues::Text(&[Some(b"1")])).await.unwrap_err();
     assert!(e.to_string().contains("1317"), "{e}");
     assert!(sink.capped() && sink.finished());
-    assert_eq!(next_frame(&mut rx).await.kind, Kind::ResultHeader);
-    let b = next_frame(&mut rx).await;
+    assert_eq!(rx.next().await.kind, Kind::ResultHeader);
+    let b = rx.next().await;
     assert_eq!(decode_batch(&[WireType::Int64], &b.body).unwrap().len(), 2);
-    let d = next_frame(&mut rx).await;
+    let d = rx.next().await;
     assert!(d.decode::<Done>().unwrap().truncated && d.last);
+}
+
+#[tokio::test]
+async fn a_small_answer_reaches_the_writer_as_one_message() {
+    let (tx, mut rx) = mpsc::channel(16);
+    let window = Arc::new(Window::default());
+    window.start(4, 1 << 20);
+    let mut sink = NativeSink::new(Out(tx), 2, 4, window, 500);
+    sink.begin_rows(&[int_def()], RowFormat::Text)
+        .await
+        .unwrap();
+    sink.row(RowValues::Text(&[Some(b"7")])).await.unwrap();
+    // Nothing is handed over before the response's last frame.
+    assert!(rx.try_recv().is_err());
+    sink.end_rows(EndOfRows::default()).await.unwrap();
+    match rx.try_recv() {
+        Ok(Outbound::Frames(fs)) => {
+            let kinds: Vec<Kind> = fs.iter().map(|f| f.kind).collect();
+            assert_eq!(kinds, [Kind::ResultHeader, Kind::RowBatch, Kind::Done]);
+            assert!(fs.iter().all(|f| (f.channel, f.request) == (2, 4)));
+            assert!(fs.last().is_some_and(|f| f.last));
+        }
+        other => panic!("expected one Frames message: {other:?}"),
+    }
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn done_carries_the_sessions_token_and_a_commits_timestamp() {
+    let ok = || sprig_proto_mysql::packets::OkPacket {
+        affected_rows: 1,
+        ..sprig_proto_mysql::packets::OkPacket::default()
+    };
+    let last_done = |rx: &mut mpsc::Receiver<Outbound>| match rx.try_recv() {
+        Ok(Outbound::Frame(f)) => f.decode::<Done>().unwrap(),
+        other => panic!("expected a Done: {other:?}"),
+    };
+    let cell = Arc::new(std::sync::atomic::AtomicU64::new(40));
+    let (tx, mut rx) = mpsc::channel(16);
+    // A commit raises the token while the statement runs.
+    let mut sink = NativeSink::new(Out(tx.clone()), 1, 1, Arc::default(), 10)
+        .with_token(Arc::clone(&cell), false);
+    cell.fetch_max(90, std::sync::atomic::Ordering::AcqRel);
+    sink.ok(ok()).await.unwrap();
+    let d = last_done(&mut rx);
+    assert_eq!((d.commit_ts, d.ryw_token.clone()), (90, ryw_token(90)));
+    // A statement that commits nothing: the token, no commit timestamp.
+    let mut sink = NativeSink::new(Out(tx.clone()), 1, 2, Arc::default(), 10)
+        .with_token(Arc::clone(&cell), false);
+    sink.ok(ok()).await.unwrap();
+    let d = last_done(&mut rx);
+    assert_eq!((d.commit_ts, d.ryw_token), (0, ryw_token(90)));
+    // `SET @sprig_read_token` raises it without a commit.
+    let mut sink =
+        NativeSink::new(Out(tx), 1, 3, Arc::default(), 10).with_token(Arc::clone(&cell), true);
+    cell.fetch_max(120, std::sync::atomic::Ordering::AcqRel);
+    sink.ok(ok()).await.unwrap();
+    let d = last_done(&mut rx);
+    assert_eq!((d.commit_ts, d.ryw_token), (0, ryw_token(120)));
 }
 
 // ---------------------------------------------------------------------------
@@ -651,6 +769,60 @@ async fn scram_login_then_queries_on_a_channel() {
     assert_eq!((d.kind, d.channel, d.request), (Kind::Done, 0, 11));
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(served.sessions.list().is_empty());
+    drop(c);
+    served.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn read_options_raise_the_channels_own_token() {
+    let served = serve(Limits::default()).await;
+    let mut c = Client::new(served.client);
+    assert_eq!(c.login("acme.ann", PASSWORD).await.1.kind, Kind::AuthOk);
+    assert_eq!(c.open(1, 1).await.kind, Kind::Done);
+    assert_eq!(c.open(2, 2).await.kind, Kind::Done);
+    let with_read = |text: &str, read: ReadOptions| Request {
+        read: Some(read),
+        ..query(text)
+    };
+    // A token from elsewhere: later answers on the channel carry at least it.
+    let read = ReadOptions {
+        ryw_token: ryw_token(5_000),
+        ..ReadOptions::default()
+    };
+    c.request(1, 1, &with_read("SELECT 1", read)).await;
+    let d = response(&mut c, 1, 1).await.2.decode::<Done>().unwrap();
+    assert_eq!((d.ryw_token, d.commit_ts), (ryw_token(5_000), 0));
+    c.request(1, 2, &query("SELECT 1")).await;
+    let d = response(&mut c, 1, 2).await.2.decode::<Done>().unwrap();
+    assert_eq!(d.ryw_token, ryw_token(5_000));
+    // Another channel is another session, with its own token.
+    c.request(2, 1, &query("SELECT 1")).await;
+    let d = response(&mut c, 2, 1).await.2.decode::<Done>().unwrap();
+    assert!(d.ryw_token.is_empty());
+    // AS OF isn't served yet; a foreign token is refused. The request
+    // fails, the channel goes on.
+    let as_of = ReadOptions {
+        as_of: 7,
+        ..ReadOptions::default()
+    };
+    c.request(2, 2, &with_read("SELECT 1", as_of)).await;
+    let end = response(&mut c, 2, 2).await.2;
+    assert_eq!(
+        (end.kind, end.decode::<Error>().unwrap().code),
+        (Kind::Error, 1235)
+    );
+    let bad = ReadOptions {
+        ryw_token: vec![9, 9],
+        ..ReadOptions::default()
+    };
+    c.request(2, 3, &with_read("SELECT 1", bad)).await;
+    let end = response(&mut c, 2, 3).await.2;
+    assert_eq!(
+        (end.kind, end.decode::<Error>().unwrap().code),
+        (Kind::Error, 39_150)
+    );
+    c.request(2, 4, &query("SELECT 1")).await;
+    assert_eq!(response(&mut c, 2, 4).await.1, vec![vec![Value::Int(1)]]);
     drop(c);
     served.task.await.unwrap().unwrap();
 }

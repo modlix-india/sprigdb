@@ -1,0 +1,21 @@
+{
+  "name": "@sprigdb/driver",
+  "version": "0.1.0",
+  "description": "SprigDB's driver for Node.js: the native protocol on port 54726, every data model through SDSQL",
+  "license": "Apache-2.0",
+  "main": "driver.js",
+  "types": "driver.d.ts",
+  "files": ["driver.js", "driver.d.ts", "index.js", "index.d.ts", "*.node"],
+  "napi": {
+    "binaryName": "sprig-driver",
+    "targets": ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-apple-darwin", "aarch64-apple-darwin", "x86_64-pc-windows-msvc"]
+  },
+  "engines": { "node": ">= 18" },
+  "scripts": {
+    "build": "napi build --platform --release",
+    "test": "node --test test/"
+  },
+  "devDependencies": {
+    "@napi-rs/cli": "3.12.0"
+  }
+}

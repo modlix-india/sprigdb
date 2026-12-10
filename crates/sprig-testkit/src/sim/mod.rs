@@ -89,6 +89,7 @@ pub mod ddl;
 pub mod deadlock;
 pub mod engine;
 pub mod faults;
+pub mod feed;
 pub mod linearize;
 pub mod mariadb;
 pub mod meta;

@@ -746,6 +746,18 @@ impl Consensus for RaftConsensus {
         self.node.applied(unit.0)
     }
 
+    /// On the unit's leader, its last log index: a proposal's entry is in
+    /// the log before its commit reaches the overlay, where readers see it,
+    /// so the committed index can lag those commits (SE1948). Elsewhere the
+    /// committed index: a follower's readers see only what it applied, and
+    /// its uncommitted tail may still be replaced.
+    fn proposed_index(&self, unit: UnitId) -> u64 {
+        match self.node.status(unit.0) {
+            Some(s) if s.is_leader => s.last_index.max(s.committed),
+            _ => self.node.committed(unit.0),
+        }
+    }
+
     fn wait_applied(&self, unit: UnitId, index: u64) -> Result<()> {
         self.node.wait_applied(unit.0, index).map_err(Into::into)
     }

@@ -75,7 +75,7 @@ use super::{FaultPlan, SimNet, SimResult, SimRng, World};
 use crate::faults::Node;
 
 /// The tenant whose table is split (away from the other suites' ids).
-const TENANT: u64 = 9_100;
+pub const TENANT: u64 = 9_100;
 /// The table's object.
 const OBJECT: u32 = 1;
 /// Another object of the tenant that never moves.
@@ -114,6 +114,24 @@ pub struct ShardSimConfig {
     pub transfers: bool,
     /// Raft timings.
     pub raft: RaftConfig,
+    /// Called with each node's engine as it opens (every incarnation),
+    /// before its Raft node starts: what a suite attaches to every replica
+    /// (`sim::feed`'s change logs).
+    pub on_open: Option<OnOpen>,
+}
+
+/// A hook on each opened engine: node id, incarnation, the engine, and the
+/// incarnation's own directory.
+#[derive(Clone)]
+pub struct OnOpen(pub Arc<OnOpenFn>);
+
+/// [`OnOpen`]'s function.
+pub type OnOpenFn = dyn Fn(NodeId, u64, &Engine, &std::path::Path) + Send + Sync;
+
+impl std::fmt::Debug for OnOpen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OnOpen")
+    }
 }
 
 impl Default for ShardSimConfig {
@@ -135,6 +153,7 @@ impl Default for ShardSimConfig {
                 static_voters: vec![1, 2, 3],
                 ..RaftConfig::default()
             },
+            on_open: None,
         }
     }
 }
@@ -571,9 +590,11 @@ impl ShardCluster {
     fn spawn_member(&self, m: &Arc<Member>) {
         let m = Arc::clone(m);
         let raft = self.cfg.raft.clone();
+        let on_open = self.cfg.on_open.clone();
         self.world.spawn_node(&name(m.id), move |ctx| {
             let m = Arc::clone(&m);
             let raft = raft.clone();
+            let on_open = on_open.clone();
             async move {
                 if ctx.incarnation > 0 {
                     let loss = m
@@ -584,7 +605,8 @@ impl ShardCluster {
                         m.id, loss.unsynced, loss.kept
                     ));
                 }
-                let mut c = EngineConfig::new(m.dir.join(format!("i{}", ctx.incarnation)));
+                let dir = m.dir.join(format!("i{}", ctx.incarnation));
+                let mut c = EngineConfig::new(dir.clone());
                 c.store = StoreKind::Mem;
                 c.checkpoint_interval = Duration::ZERO;
                 c.log.sync = SyncMode::Off;
@@ -607,6 +629,9 @@ impl ShardCluster {
                         return;
                     }
                 };
+                if let Some(h) = &on_open {
+                    (h.0)(m.id, ctx.incarnation, &engine, &dir);
+                }
                 let en = match EngineNode::open(
                     &engine,
                     EngineNodeOptions {
@@ -647,6 +672,37 @@ impl ShardCluster {
                 }
             }
         });
+    }
+
+    /// The world it runs in.
+    #[must_use]
+    pub fn world(&self) -> &World {
+        &self.world
+    }
+
+    /// Node `id`'s engine, while the node runs.
+    #[must_use]
+    pub fn engine_of(&self, id: NodeId) -> Option<Engine> {
+        self.engine(id)
+    }
+
+    /// A running node that leads `unit`, highest epoch first.
+    #[must_use]
+    pub fn leader_of(&self, unit: UnitId) -> Option<(NodeId, Engine)> {
+        self.leader(unit)
+    }
+
+    /// Every unit a run may use: the tenant's, then the jobs' targets.
+    #[must_use]
+    pub fn units() -> Vec<UnitId> {
+        Self::all_units()
+    }
+
+    /// A small write on `unit`'s leader (the tenant's unit only), or a
+    /// start of its group when no node leads it: moves its log, and so its
+    /// resolved timestamp, on.
+    pub async fn nudge_unit(&self, unit: UnitId) {
+        self.nudge(unit).await;
     }
 
     fn member(&self, id: NodeId) -> Option<(Engine, Arc<EngineNode>)> {

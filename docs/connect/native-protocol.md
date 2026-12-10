@@ -66,7 +66,7 @@ AuthResponse{payload}                            ->  (SCRAM only)
                                                      or Error, then the connection closes
 ```
 
-- **`Hello`**: the lowest and highest versions the client speaks, and the codecs it accepts in order of preference. The server picks the first codec that `native.compression` allows, or none. `driver_name`, `driver_version` and `attributes` are accepted and not used yet.
+- **`Hello`**: the lowest and highest versions the client speaks, and the codecs it accepts in order of preference. The server picks the first codec that `native.compression` allows, or none. `driver_name` and `driver_version` become each channel's connection attributes `_client_name` and `_client_version`, followed by `attributes` in name order, within `gateway.max_connect_attrs_bytes` in all. A session lists them in `performance_schema.session_connect_attrs`, as a MySQL client's attributes are on 3306. `SHOW PROCESSLIST` keeps MySQL's eight columns, so the driver doesn't show there.
 - **`Welcome`**: `max_frame_bytes`, `max_channels`, `max_pipelined` and `initial_window_bytes` are the limits for this connection, from the `native.*` settings. `connection_id` names the connection.
 - **Logins** (`mechanisms` lists the ones this connection may use):
   - **`SCRAM-SHA-256`**: `login` is `tenant.user` (or `user` on a tenant endpoint), and `payload` is the client-first-message. The server answers `AuthChallenge`, the client sends `AuthResponse`, and `AuthOk.payload` carries the server-final-message. Check its signature: it proves the server knows the account's verifier.
@@ -103,7 +103,11 @@ A statement is a `Request` on its channel, with an `SqlRequest`:
 - **Limits** on any `Request`:
   - `max_rows` and `max_bytes` (0 for the server's default) end a result early with `Done{truncated}` and stop the statement (1317);
   - `deadline_ms` stops the statement with 3024.
-  - `read` (`as_of`, `route`, `ryw_token`) and `traceparent` are accepted and not used yet.
+- **Read options** (`read`) on any `Request`:
+  - `ryw_token`: a read-your-writes token from a `Done`, on any channel or connection. The channel's session takes it as its own token before the statement runs, so its reads see at least those writes, also when a read runs on a copy (`SET sprig.read_from`, see [Read routing](../performance/read-routing.md)). The session keeps it for later requests. A token this server didn't issue fails the request with 39150.
+  - `as_of` must be 0: reads at a past timestamp aren't served yet, and a request with one fails with 1235.
+  - `route` is accepted and not used: a channel reads as its session does.
+- `traceparent` is accepted and not used yet.
 - **Order**: a channel answers its requests in the order they were sent. Up to `max_pipelined` may be in flight; more are refused one by one. Request ids must be unique among a channel's requests in flight (a reused id is 39150).
 - **`Done`**:
   - `affected_rows`, `last_insert_id` and `warnings`;
@@ -111,10 +115,25 @@ A statement is a `Request` on its channel, with an `SqlRequest`:
   - `more_results`;
   - `truncated`;
   - `cancelled`;
-  - `statement_id`, for a prepare.
+  - `statement_id`, for a prepare;
+  - `ryw_token`: the session's read-your-writes token after the request, empty while it has none. It is the session's last commit, or a later token it was given. Keep it as opaque bytes, and pass it in another request's `read.ryw_token` to read these writes there;
+  - `commit_ts`: when the request committed (an autocommit write, or `COMMIT`), the commit's timestamp, which the token then carries. 0 otherwise, and also when the session's token was already past the commit's time (a token from another node's clock).
 
-  `ryw_token` and `commit_ts` are 0 for now.
-- **`Error`**: `code` (MySQL's number where one exists, otherwise SprigDB's), `name`, `sqlstate`, `message` and `retryable`. `retry_after_ms` and `leader` are not filled yet. See [Error codes](../reference/errors.md).
+  Each channel has its own token. It is the same value as the session's `@sprig_read_token`.
+- **`Error`**: `code` (MySQL's number where one exists, otherwise SprigDB's), `name`, `sqlstate`, `message` and `retryable`. See [Error codes](../reference/errors.md).
+  - `retry_after_ms`: for a retryable error, how long to wait before trying again. 0 means at once.
+
+    | Error | Wait |
+    |---|---|
+    | 39531, admission in steps after an outage | the delay its message names, else 1000 ms |
+    | 39001, the tenant's connection limit | 1000 ms |
+    | 39002, the admission queue timed out | 100 ms |
+    | 39003, a memory budget is spent | 250 ms |
+    | 39530, a fenced copy after a failover; 38702, the node's clock is off | 1000 ms |
+    | 39788, no node took the login | 500 ms |
+    | 1205 and 1213 (lock wait, deadlock), 39110 and the rest | 0 |
+
+  - `leader`: for 39110 and 39502, `host:port` of the native listener on the node that leads the tenant's data now, when the server knows it. Empty otherwise. Connect there, or through any node.
 
 ## Flow control and cancelling
 
@@ -136,7 +155,7 @@ The types come once, in the `ResultHeader` (`Column.type`), so rows carry no typ
 |---|---|
 | `INT8`–`INT64`, `UINT8`–`UINT64` (1–8) | 1, 2, 4 or 8 bytes |
 | `FLOAT32`, `FLOAT64` (9, 10) | IEEE 754 |
-| `DECIMAL` (11) | 1 byte: bit 7 the sign, bits 0–6 the length n (at most 28); then the unscaled magnitude, n bytes. The scale is `Column.scale` |
+| `DECIMAL` (11) | 1 byte: bit 7 the sign, bits 0–6 the length n (at most 28); then the unscaled magnitude, n bytes, little-endian, without high zero bytes. The scale is `Column.scale` |
 | `DATE` (12) | year u16, month u8, day u8 |
 | `TIME` (13) | negative u8, days u32, hour u8, minute u8, second u8, microseconds u32 |
 | `DATETIME`, `TIMESTAMP` (14, 15) | a `DATE`, then hour, minute and second u8, microseconds u32 |
@@ -159,7 +178,7 @@ The types come once, in the `ResultHeader` (`Column.type`), so rows carry no typ
   - the connection then closes.
 - Reasons:
   - 39000: a drain or a stricter listener;
-  - 39502: the tenant is served by another node now;
+  - 39502: the tenant is served by another node now. The reason's `leader` names that node's native listener when it is known;
   - 4031: idle past `native.idle_timeout_seconds`;
   - 1043: the login timed out;
   - 39150: a protocol violation.

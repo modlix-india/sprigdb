@@ -140,6 +140,18 @@ impl Shared {
         matches!(*lock(&self.closed), State::Closed(_))
     }
 
+    /// Whether a request on `channel` still waits for its last frame (also
+    /// one whose caller stopped waiting).
+    pub(crate) fn pending(&self, channel: u16) -> bool {
+        lock(&self.routes).keys().any(|(ch, _)| *ch == channel)
+    }
+
+    /// Whether the session on `channel` ended (killed, or its tenant
+    /// moved).
+    pub(crate) fn channel_ended(&self, channel: u16) -> bool {
+        lock(&self.ended).contains_key(&channel)
+    }
+
     /// Sends `frame`'s body as a new request on `channel`; frames answering
     /// it arrive on the returned receiver, which ends after the last one.
     pub(crate) fn request(

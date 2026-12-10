@@ -1,0 +1,347 @@
+{
+  "name": "01-types",
+  "about": "One row with a column of each common type, then NULL and binary values.",
+  "login": {
+    "user": "acme.app",
+    "password": "sprig-dev-app"
+  },
+  "steps": [
+    {
+      "op": "open",
+      "session": "a"
+    },
+    {
+      "op": "query",
+      "session": "a",
+      "sql": "SELECT 1 AS i, -2 AS neg, CAST(18446744073709551615 AS UNSIGNED) AS u, 1.50 AS d, CAST('2024-02-29' AS DATE) AS dt, CAST('2024-02-29 13:45:01.250' AS DATETIME(3)) AS ts, CAST('-838:59:59' AS TIME) AS tm, 'héllo' AS s, NULL AS n, X'00ff' AS b, CAST(0.5 AS DOUBLE) AS f, JSON_OBJECT('k', 1) AS j"
+    },
+    {
+      "op": "query_params",
+      "session": "a",
+      "sql": "SELECT ? AS p1, ? AS p2, ? AS p3, ? AS p4",
+      "params": [
+        {
+          "type": "int",
+          "value": "-7"
+        },
+        {
+          "type": "text",
+          "value": "tëxt"
+        },
+        {
+          "type": "null"
+        },
+        {
+          "type": "bytes",
+          "value": "0x0102"
+        }
+      ]
+    },
+    {
+      "op": "close",
+      "session": "a"
+    }
+  ],
+  "results": [
+    {
+      "ok": true
+    },
+    {
+      "columns": [
+        {
+          "name": "i",
+          "type": "Int64",
+          "sql_type": "bigint"
+        },
+        {
+          "name": "neg",
+          "type": "Int64",
+          "sql_type": "bigint"
+        },
+        {
+          "name": "u",
+          "type": "UInt64",
+          "sql_type": "bigint"
+        },
+        {
+          "name": "d",
+          "type": "Decimal",
+          "sql_type": "decimal"
+        },
+        {
+          "name": "dt",
+          "type": "Date",
+          "sql_type": "date"
+        },
+        {
+          "name": "ts",
+          "type": "DateTime",
+          "sql_type": "datetime"
+        },
+        {
+          "name": "tm",
+          "type": "Time",
+          "sql_type": "time"
+        },
+        {
+          "name": "s",
+          "type": "String",
+          "sql_type": "varchar"
+        },
+        {
+          "name": "n",
+          "type": "String",
+          "sql_type": "null"
+        },
+        {
+          "name": "b",
+          "type": "Bytes",
+          "sql_type": "varchar"
+        },
+        {
+          "name": "f",
+          "type": "Float64",
+          "sql_type": "double"
+        },
+        {
+          "name": "j",
+          "type": "Json",
+          "sql_type": "json"
+        }
+      ],
+      "rows": [
+        [
+          "1",
+          "-2",
+          "18446744073709551615",
+          "1.50",
+          "2024-02-29",
+          "2024-02-29 13:45:01.250",
+          "-838:59:59",
+          "héllo",
+          null,
+          "0x00ff",
+          "f64:3fe0000000000000",
+          "{\"k\": 1}"
+        ]
+      ],
+      "affected_rows": 0,
+      "last_insert_id": 0,
+      "warnings": 0,
+      "in_transaction": false,
+      "truncated": false,
+      "committed": false
+    },
+    {
+      "columns": [
+        {
+          "name": "p1",
+          "type": "Int64",
+          "sql_type": "bigint"
+        },
+        {
+          "name": "p2",
+          "type": "String",
+          "sql_type": "varchar"
+        },
+        {
+          "name": "p3",
+          "type": "String",
+          "sql_type": "null"
+        },
+        {
+          "name": "p4",
+          "type": "String",
+          "sql_type": "varchar"
+        }
+      ],
+      "rows": [
+        [
+          "-7",
+          "tëxt",
+          null,
+          "\u0001\u0002"
+        ]
+      ],
+      "affected_rows": 0,
+      "last_insert_id": 0,
+      "warnings": 0,
+      "in_transaction": false,
+      "truncated": false,
+      "committed": false
+    },
+    {
+      "ok": true
+    }
+  ],
+  "frames": [
+    {
+      "dir": ">",
+      "kind": "Hello",
+      "channel": 0,
+      "request": 1,
+      "last": false,
+      "body": "08011001221173707269672d6472697665722d727573742a05302e302e31"
+    },
+    {
+      "dir": "<",
+      "kind": "Welcome",
+      "channel": 0,
+      "request": 1,
+      "last": false,
+      "body": "08011a0d5370726967444220302e302e31220d534352414d2d5348412d3235362206424541524552280b3080808008384040800148808040"
+    },
+    {
+      "dir": ">",
+      "kind": "AuthStart",
+      "channel": 0,
+      "request": 2,
+      "last": false,
+      "body": "0a0d534352414d2d5348412d323536120861636d652e6170701a286e2c2c6e3d61636d652e6170702c723d50707733356361586d435a30624b544a35324968496a6d4d"
+    },
+    {
+      "dir": "<",
+      "kind": "AuthChallenge",
+      "channel": 0,
+      "request": 2,
+      "last": false,
+      "body": "0a6d723d50707733356361586d435a30624b544a35324968496a6d4d69456368573346396c754e4e36567037384f68457468337a44396c514549676a2c733d6e4c7542454a415733395730693037525734624e7a523759676d796678745a4b4f644e5739513d3d2c693d3135303030"
+    },
+    {
+      "dir": ">",
+      "kind": "AuthResponse",
+      "channel": 0,
+      "request": 2,
+      "last": false,
+      "body": "0a70633d626977732c723d50707733356361586d435a30624b544a35324968496a6d4d69456368573346396c754e4e36567037384f68457468337a44396c514549676a2c703d757656437672694d55393942437a576d6d2f664a6a31334579323065796f717434746354444338356c56343d"
+    },
+    {
+      "dir": "<",
+      "kind": "AuthOk",
+      "channel": 0,
+      "request": 2,
+      "last": false,
+      "body": "0a2e763d4934574933516c6567507669504e37314467564735643541334d743634424b2f4c374334566d73647135493d120461636d651a0361707022093132372e302e302e31"
+    },
+    {
+      "dir": ">",
+      "kind": "Request",
+      "channel": 0,
+      "request": 1,
+      "last": false,
+      "body": "0a020801"
+    },
+    {
+      "dir": "<",
+      "kind": "Done",
+      "channel": 0,
+      "request": 1,
+      "last": true,
+      "body": ""
+    },
+    {
+      "dir": ">",
+      "kind": "Request",
+      "channel": 1,
+      "request": 2,
+      "last": false,
+      "body": "1aa9020aa60253454c454354203120415320692c202d32204153206e65672c204341535428313834343637343430373337303935353136313520415320554e5349474e45442920415320752c20312e353020415320642c20434153542827323032342d30322d3239272041532044415445292041532064742c20434153542827323032342d30322d32392031333a34353a30312e32353027204153204441544554494d45283329292041532074732c204341535428272d3833383a35393a3539272041532054494d452920415320746d2c202768c3a96c6c6f2720415320732c204e554c4c204153206e2c205827303066662720415320622c204341535428302e3520415320444f55424c452920415320662c204a534f4e5f4f424a45435428276b272c203129204153206a"
+    },
+    {
+      "dir": "<",
+      "kind": "ResultHeader",
+      "channel": 1,
+      "request": 2,
+      "last": false,
+      "body": "0a0d0a016928043206626967696e740a0f0a036e656728043206626967696e740a0d0a017528083206626967696e740a100a0164280b3207646563696d616c38020a0e0a026474280c32046461746548010a140a027473280e32086461746574696d65380348010a0e0a02746d280d320474696d6548010a0e0a017328113207766172636861720a0d0a016e281132046e756c6c48010a0e0a016228123207766172636861720a0f0a0166280a3206646f75626c65381e0a0d0a016a281332046a736f6e4801"
+    },
+    {
+      "dir": "<",
+      "kind": "RowBatch",
+      "channel": 1,
+      "request": 2,
+      "last": false,
+      "body": "0100010100000000000000feffffffffffffffffffffffffffffff0196e807021de807021d0d2d0190d003000122000000163b3b000000000668c3a96c6c6f0200ff000000000000e03f087b226b223a20317d"
+    },
+    {
+      "dir": "<",
+      "kind": "Done",
+      "channel": 1,
+      "request": 2,
+      "last": true,
+      "body": ""
+    },
+    {
+      "dir": ">",
+      "kind": "Credit",
+      "channel": 1,
+      "request": 2,
+      "last": false,
+      "body": "0853"
+    },
+    {
+      "dir": ">",
+      "kind": "Request",
+      "channel": 1,
+      "request": 3,
+      "last": false,
+      "body": "1a460a2953454c454354203f2041532070312c203f2041532070322c203f2041532070332c203f2041532070342a040411111232130104f9ffffffffffffff0574c3ab7874020102"
+    },
+    {
+      "dir": "<",
+      "kind": "ResultHeader",
+      "channel": 1,
+      "request": 3,
+      "last": false,
+      "body": "0a0e0a02703128043206626967696e740a0f0a02703228113207766172636861720a0e0a027033281132046e756c6c48010a0f0a0270342811320776617263686172"
+    },
+    {
+      "dir": "<",
+      "kind": "RowBatch",
+      "channel": 1,
+      "request": 3,
+      "last": false,
+      "body": "0104f9ffffffffffffff0574c3ab7874020102"
+    },
+    {
+      "dir": "<",
+      "kind": "Done",
+      "channel": 1,
+      "request": 3,
+      "last": true,
+      "body": ""
+    },
+    {
+      "dir": ">",
+      "kind": "Credit",
+      "channel": 1,
+      "request": 3,
+      "last": false,
+      "body": "0813"
+    },
+    {
+      "dir": ">",
+      "kind": "Request",
+      "channel": 0,
+      "request": 4,
+      "last": false,
+      "body": "12020801"
+    },
+    {
+      "dir": "<",
+      "kind": "Done",
+      "channel": 0,
+      "request": 4,
+      "last": true,
+      "body": ""
+    },
+    {
+      "dir": ">",
+      "kind": "Goaway",
+      "channel": 0,
+      "request": 0,
+      "last": false,
+      "body": ""
+    }
+  ]
+}

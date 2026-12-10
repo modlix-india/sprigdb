@@ -1294,6 +1294,39 @@ async fn physical_database_names_read_as_the_logical_ones() {
     assert_eq!(select(&e, &f, &sql, &[]).await.unwrap(), ["3|name22"]);
 }
 
+/// An aggregate's first row reads its whole input inside one call, so the
+/// rows examined between rows can't keep it short on a runtime worker: a
+/// `COUNT(*)` over 500,000 rows held one for 56 s (SE1673). Past its time
+/// (none, in tests) its reads are refused and it runs again off the worker,
+/// with the same answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_aggregate_past_its_time_on_the_worker_runs_again_off_it() {
+    let (e, f, _d) = shop().await;
+    let xor = (1..=120u64).fold(0, |a, i| a ^ i);
+    for sql in [
+        "SELECT COUNT(*), BIT_XOR(id), MAX(id) FROM orders",
+        "SELECT COUNT(*), BIT_XOR(id), MAX(id) FROM orders WHERE amount >= 0",
+    ] {
+        let before = super::SHED_RUNS.load(Ordering::Relaxed);
+        let got = select(&e, &f, sql, &[]).await.unwrap();
+        assert_eq!(got, [format!("120|{xor}|120")], "{sql}");
+        assert!(
+            super::SHED_RUNS.load(Ordering::Relaxed) > before,
+            "{sql} didn't move off the worker"
+        );
+    }
+    // Ordered and grouped answers come back whole and in order.
+    let got = select(
+        &e,
+        &f,
+        "SELECT customer_id, COUNT(*) FROM orders GROUP BY customer_id ORDER BY customer_id LIMIT 3",
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(got.len(), 3, "{got:?}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn views_read_as_their_select() {
     let (e, f, _d) = shop().await;

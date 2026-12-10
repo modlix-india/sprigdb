@@ -5508,6 +5508,8 @@ impl Node {
             rate_at_end = b.rate(),
             slowest_step_ms = u64::try_from(b.pacer.slowest_step.as_millis()).unwrap_or(u64::MAX),
             worst_log_delay_ms = u64::try_from(b.pacer.worst_delay.as_millis()).unwrap_or(u64::MAX),
+            flush_waited_ms = u64::try_from(b.pacer.flush_waited.as_millis()).unwrap_or(u64::MAX),
+            budget_held_bytes = b.pacer.budget_held,
             "raft: a snapshot build's pacing"
         );
         let meta =

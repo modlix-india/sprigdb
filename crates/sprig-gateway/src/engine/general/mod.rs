@@ -76,6 +76,20 @@ const MEMORY_LIMIT: usize = 256 << 20;
 /// moves off the worker.
 const INLINE_ROWS: u64 = 4096;
 
+/// How long a statement reads on the runtime's worker before it moves off
+/// it, whatever its rows: an aggregate's or a sort's first row reads the
+/// whole input (SE1673).
+#[cfg(not(test))]
+const INLINE_TIME: std::time::Duration = std::time::Duration::from_millis(50);
+/// Tests: no time at all, so every statement that reads on a
+/// multi-threaded runtime takes the second run off the worker.
+#[cfg(test)]
+const INLINE_TIME: std::time::Duration = std::time::Duration::ZERO;
+
+/// Statements that ran again off the worker (tests).
+#[cfg(test)]
+pub(crate) static SHED_RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// A bound general `SELECT` (or `EXPLAIN SELECT`).
 #[derive(Debug)]
 pub(crate) struct General {
@@ -923,12 +937,18 @@ impl Engine {
             .filter(|_| !dry)
             .and_then(|_| tx.as_ref().map(Tx::interrupt_handle));
         let storage = TxStorage::new(tx, bounds, a.deadline);
+        let multi_thread = tokio::runtime::Handle::try_current()
+            .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
         // A locking read may wait for a lock, blocking its thread: it runs
         // off the runtime's worker from the start.
-        let off_worker = lock.is_some()
-            && !dry
-            && tokio::runtime::Handle::try_current()
-                .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+        let off_worker = lock.is_some() && !dry && multi_thread;
+        // Any other read runs its first stretch on the worker for at most
+        // INLINE_TIME; one that reads longer runs again off the worker.
+        let inline = !off_worker && !dry && multi_thread;
+        if inline {
+            storage.inline_for(INLINE_TIME);
+        }
+        let mut noted = false;
         let catalog = names::PlanCatalog::new(g);
         let mut session = a.seed.now();
         if let Some(f) = fulltext {
@@ -961,7 +981,8 @@ impl Engine {
                 _ => &g.stmt,
             };
             let mut plan = planner.plan(stmt, a.params)?;
-            if !g.explain && !dry {
+            if !g.explain && !dry && !noted {
+                noted = true;
                 crate::autoindex::usage::note_plan(a.tenant, g, &plan.explain);
             }
             let mut ctx = Ctx::with_params(&session, a.params);
@@ -1019,6 +1040,14 @@ impl Engine {
                     Some(r) => rows.push(r),
                     None => done = true,
                 }
+            }
+            if storage.end_inline() {
+                // Run again off the worker (below).
+                return Err(SqlError::new(
+                    1105,
+                    "HY000",
+                    "engine: a statement's first stretch moved off the worker",
+                ));
             }
             // A long answer goes to the client as the plan finds it, a
             // batch at a time, from the plan's thread (SE1259): only off
@@ -1151,7 +1180,17 @@ impl Engine {
             }
             r
         } else {
-            run()
+            let r = run();
+            // The first stretch ran out of its time on the worker (its
+            // reads were refused from then on, and nothing of it went
+            // out): the statement runs again, off the worker (SE1673).
+            if storage.take_shed() {
+                #[cfg(test)]
+                SHED_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                crate::offload::block_in_place(run)
+            } else {
+                r
+            }
         };
         // The plan and the planner are gone: the storage is this
         // function's alone again.

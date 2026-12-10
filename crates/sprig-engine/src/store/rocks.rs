@@ -103,6 +103,29 @@ impl CompactionCap {
     }
 }
 
+/// Reports the store's flushes and compactions to the process's
+/// background-write budget ([`sprig_common::diskpace::background`],
+/// SE1966), which paced writers give way to.
+struct BackgroundJobs;
+
+impl rust_rocksdb::event_listener::EventListener for BackgroundJobs {
+    fn on_flush_begin(&self, _: &rust_rocksdb::event_listener::FlushJobInfo) {
+        sprig_common::diskpace::background().flush_began();
+    }
+
+    fn on_flush_completed(&self, _: &rust_rocksdb::event_listener::FlushJobInfo) {
+        sprig_common::diskpace::background().flush_ended();
+    }
+
+    fn on_compaction_begin(&self, _: &rust_rocksdb::event_listener::CompactionJobInfo) {
+        sprig_common::diskpace::background().compaction_began();
+    }
+
+    fn on_compaction_completed(&self, _: &rust_rocksdb::event_listener::CompactionJobInfo) {
+        sprig_common::diskpace::background().compaction_ended();
+    }
+}
+
 /// The share of the volume's measured write rate RocksDB's flushes and
 /// compactions may take by default (SE1539, SE1870): the rest stays the
 /// Raft log's. On a 120 MB/s volume, 60% loaded 3 GB no slower than no
@@ -543,12 +566,29 @@ impl RocksStore {
         // with a bandwidth cap (OCI block volumes) an unpaced compaction
         // takes the whole volume for seconds and the node's Raft log syncs
         // wait behind it. By default a share of the volume's measured rate.
-        match CompactionCap::parse(std::env::var(COMPACTION_MBPS_VAR).ok().as_deref()).resolve(path)
-        {
+        let cap = CompactionCap::parse(std::env::var(COMPACTION_MBPS_VAR).ok().as_deref());
+        match cap.resolve(path) {
             CompactionCap::None | CompactionCap::Measure => {}
-            CompactionCap::Fixed(mb) => db_opts.set_ratelimiter(mb << 20, 100_000, 10),
+            CompactionCap::Fixed(mb) => {
+                db_opts.set_ratelimiter(mb << 20, 100_000, 10);
+                // The process's background-write budget learns the volume
+                // and the store's share of it (SE1966; measured once per
+                // volume, so this reads the result just taken).
+                if cap == CompactionCap::Measure
+                    && let Ok(vol) = measured_write_mbps(path)
+                {
+                    sprig_common::diskpace::background().set_volume(
+                        u64::try_from(vol).unwrap_or(0) << 20,
+                        u64::try_from(mb).unwrap_or(0) << 20,
+                    );
+                }
+            }
             CompactionCap::Auto(mb) => db_opts.set_auto_tuned_ratelimiter(mb << 20, 100_000, 10),
         }
+        // Paced background writers (snapshot builds, raft-engine's
+        // rewrites, the archive) give way to this store's flushes and
+        // compactions (SE1966).
+        db_opts.add_event_listener(BackgroundJobs);
         db_opts.set_write_buffer_manager(&wbm);
         db_opts.set_avoid_flush_during_shutdown(opts.tuning.avoid_flush_on_close);
         // Tickers only (cheap): the memory governor reads the block

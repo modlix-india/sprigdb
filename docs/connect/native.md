@@ -9,7 +9,7 @@ sidebar:
 
 SprigDB has its own binary protocol on port 54726. One connection carries many sessions side by side, pipelined requests, row batches with flow control, and cancellation by request. It runs the same SQL, with the same accounts, privileges, row-level security and error numbers, as the MySQL protocol on 3306.
 
-Its language is SDSQL, SprigDB's SQL, for every data model: tables, collections, key-value data, graphs, streams and queues, in one session and one transaction (see [SDSQL for each model](#sdsql-for-each-model)). Connect with `sprig --protocol native`, or from code with a SprigDB driver. The Rust driver (`sprig-driver`) comes first; drivers for TypeScript, Python, Java and Go follow. The listener is off by default. Driver authors: see the [native protocol reference](native-protocol.md).
+Its language is SDSQL, SprigDB's SQL, for every data model: tables, collections, key-value data, graphs, streams and queues, in one session and one transaction (see [SDSQL for each model](#sdsql-for-each-model)). Connect with `sprig --protocol native`, or from code with a SprigDB driver: Rust (`sprig-driver`), TypeScript and JavaScript (a promise API like `mysql2`'s), Python (DB-API 2.0), Java (JDBC 4.2) and Go (`database/sql`). They are in the repository's `drivers/` folder and are not on package registries yet. The listener is off by default. Driver authors: see the [native protocol reference](native-protocol.md).
 
 ## Enable the listener
 
@@ -148,6 +148,7 @@ The login name names the tenant: `acme.app` is user `app` of tenant `acme`. Ever
 A channel is a gateway session, with its own current database, variables, transaction and prepared statements. Open one on channel 0 with `open_channel`, naming a database if you like. A connection can hold up to `native.max_channels` channels, and their statements run side by side.
 
 - `SHOW PROCESSLIST` lists each channel as a session with protocol `native`.
+- `performance_schema.session_connect_attrs` lists the driver's name and version (`_client_name`, `_client_version`) and the attributes it sent, such as the Rust driver's `application`.
 - `KILL QUERY id` stops a channel's running statement. `KILL id` ends the channel (1927), and the rest of the connection carries on.
 - A drain, or a listener made stricter, sends `Goaway` (39000). Running statements finish, and each channel closes at its next point outside a transaction.
 - A session closed for a reason that holds for the whole connection ends the connection with `Goaway` and that error, after each channel's own error. Such reasons are the tenant served by another node (39502), a drain, a revoked account and a retired listener. A transaction still open finishes first. A `COMMIT` of unknown outcome (39441) ends only its own channel.
@@ -179,9 +180,21 @@ A request may set a deadline, a row cap or a byte cap:
 
 `Cancel` stops a running request, which answers `Done{cancelled}`. A cancelled request that hadn't started answers the same way at once.
 
+### Read your writes
+
+Each `Done` carries the session's read-your-writes token, and a request that committed also gets the commit's timestamp. Hand the token to another session, on any connection or node, and its reads see those writes, also when they run on a copy (see [Read routing](../performance/read-routing.md)). In the Rust driver:
+
+```rust
+let w = writer.query("INSERT INTO orders VALUES (1, 'new')").await?;
+reader.read_after(&w.ryw_token);
+let r = reader.query("SELECT status FROM orders WHERE id = 1").await?;
+```
+
+The token is the session's `@sprig_read_token`. Reads at a past timestamp (`as_of`) aren't served yet.
+
 ## Errors you may see
 
-Errors carry the same numbers and SQLSTATEs as on 3306, plus a name and whether a retry may help.
+Errors carry the same numbers and SQLSTATEs as on 3306, plus a name and whether a retry may help. A retryable error says how long to wait first, and 39502 names the node to reconnect to when the server knows it (see the [reference](native-protocol.md#statements)).
 
 | Code | When |
 |---|---|

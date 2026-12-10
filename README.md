@@ -29,7 +29,7 @@ Your applications connect as they already do, with a MySQL or MariaDB driver, `m
 ## Why SprigDB
 
 - **Many models, one store.** Tables, documents, key-value, vectors, full-text search, graphs, streams and queues in one engine, with transactions that span them.
-- **Your drivers connect as they are.** SprigDB speaks the MySQL 8.4 and MariaDB 11.8 protocols, the MongoDB wire protocol, Redis (RESP2 and RESP3), Neo4j's Bolt, Kafka and AMQP 0-9-1 and 1.0, plus its own REST and gRPC APIs. Each of the seven borrowed protocols is checked against the real server, run as a black box, and against its clients' own test suites ([numbers below](#compatibility-as-measured)).
+- **Your drivers connect as they are.** SprigDB speaks the MySQL 8.4 and MariaDB 11.8 protocols, the MongoDB wire protocol, Redis (RESP2 and RESP3), Neo4j's Bolt, Kafka and AMQP 0-9-1 and 1.0, plus its own REST and gRPC APIs and its own binary protocol on port 54726. Each of the seven borrowed protocols is checked against the real server, run as a black box, and against its clients' own test suites ([numbers below](#compatibility-as-measured)).
 - **Placement without a DBA.** On a cluster, each tenant's data is placed on nodes in distinct failure domains, replicated, and moved or re-replicated when a node drains or dies.
 - **Indexes without a DBA.** Automatic indexing designs indexes from slow SQL queries, proves them by planning with and without them, builds them online and drops them when unused. This first form works for SQL today; documents come next.
 - **Multi-tenant by design.** Tenant trees, inherited settings, grants per user and row-level security.
@@ -64,11 +64,12 @@ As of 5 December 2026. "Built" means the code is in this repository and its test
 | Logic | Built | Functions, triggers and schedules in SQL, JavaScript, KIRun and Lua |
 | Backups | Built | Daily backups and point-in-time restore, on one node and on three |
 | Studio and `sprig` | Built | The browser workspace and the terminal shell |
+| SprigDB's own protocol | Built, off by default | Port 54726: one connection with many sessions, SDSQL for every model, `sprig --protocol native`, and drivers for Rust, TypeScript, Python, Java (JDBC) and Go (`database/sql`), checked by one recorded conformance suite |
 | The single-node finish | Done | The code paths that date from SprigDB's earlier design on top of MariaDB are removed, and a CI guard keeps them out |
 | Copies and failover across nodes | In progress | Replication over Raft, failover by election, routing from any node, reads from copies, placement, moving copies and adding nodes are built. Passed on cloud VMs (3–4 December): recovery from a killed node in about 2 s with no acknowledged write lost, a 24-hour soak with 850 injected faults and no acknowledged write lost, a sixth node joining, reads from copies, routing, tenant creation rate, Raft write throughput. Still open: one SQL benchmark line, large moves with a short pause, a lease fix for a frozen machine |
 | One tenant across many nodes | In progress | Splitting tables into shards that are units of their own is built and passed its simulation gate. Deadlocks across nodes, schema changes across shards and backups across shards are being built; queries and every model across shards are planned |
 | Several data centres | Planned | Standby data centres with automatic failover, zero-loss placement across three, rows stored in their own region |
-| After that | Planned | Encryption at rest with per-tenant keys, a native SprigDB driver, external tables, materialized views, spatial indexes, analytic SQL on columnar storage, immutable tables, refreshable clones, a SQL firewall |
+| After that | Planned | Encryption at rest with per-tenant keys, external tables, materialized views, spatial indexes, analytic SQL on columnar storage, immutable tables, refreshable clones, a SQL firewall |
 
 The [roadmap](docs/roadmap.md) has the stages and milestones.
 

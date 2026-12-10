@@ -15,6 +15,12 @@
 //!   backup archive).
 //! - [`Pacer`] is the controller a background writer runs between its
 //!   steps.
+//! - [`Background`] is the process's one background-write budget (SE1966):
+//!   the store's share of the volume (SE1870) covers every background
+//!   writer, not the store alone. Paced writers write at most at the
+//!   store's cap, at most an eighth of the volume while the store compacts,
+//!   and wait while it flushes; the rest of the volume stays the Raft
+//!   log's.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -105,6 +111,142 @@ pub fn log_syncs() -> &'static Arc<LogSyncs> {
     S.get_or_init(Arc::default)
 }
 
+/// The process's background-write budget (SE1966): what the store
+/// (RocksDB) writes in the background now, and the share of the volume
+/// background writes may take. Paced writers ([`Pacer`]) keep within it.
+///
+/// On a volume with a bandwidth cap a snapshot build paced on the log
+/// syncs alone (65-145 MB/s, cap 160 MiB/s) took the volume by itself at
+/// times, and on top of a flush or a compaction at the store's cap (60% of
+/// the volume) a commit's log sync waited behind both: M10's last 46-75 ms
+/// gaps were in the build's window.
+#[derive(Debug)]
+pub struct Background {
+    origin: Instant,
+    /// Flushes running now.
+    flushes: AtomicU64,
+    /// When the flushes running now began (millis after `origin`, plus 1):
+    /// a flush that failed reports no end, so a count this old is ignored.
+    flush_since: AtomicU64,
+    /// Compactions running now.
+    compactions: AtomicU64,
+    /// The volume's measured write rate and the store's cap on it (bytes
+    /// a second; 0: not known).
+    volume_rate: AtomicU64,
+    store_cap: AtomicU64,
+}
+
+impl Default for Background {
+    fn default() -> Self {
+        Self {
+            origin: Instant::now(),
+            flushes: AtomicU64::new(0),
+            flush_since: AtomicU64::new(0),
+            compactions: AtomicU64::new(0),
+            volume_rate: AtomicU64::new(0),
+            store_cap: AtomicU64::new(0),
+        }
+    }
+}
+
+/// A count of running flushes older than this is taken for a flush that
+/// failed (RocksDB reports no end for it).
+const FLUSH_STALE: Duration = Duration::from_secs(60);
+
+impl Background {
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX - 1)
+    }
+
+    /// A flush of the store began.
+    pub fn flush_began(&self) {
+        if self.flushes.fetch_add(1, Ordering::AcqRel) == 0 {
+            self.flush_since.store(self.now_ms() + 1, Ordering::Release);
+        }
+    }
+
+    /// A flush of the store ended.
+    pub fn flush_ended(&self) {
+        if self
+            .flushes
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            == Ok(1)
+        {
+            self.flush_since.store(0, Ordering::Release);
+        }
+    }
+
+    /// A compaction of the store began.
+    pub fn compaction_began(&self) {
+        self.compactions.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// A compaction of the store ended.
+    pub fn compaction_ended(&self) {
+        let _ = self
+            .compactions
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+    }
+
+    /// Whether a flush runs now.
+    #[must_use]
+    pub fn flushing(&self) -> bool {
+        self.flushes.load(Ordering::Acquire) > 0
+            && match self.flush_since.load(Ordering::Acquire) {
+                0 => false,
+                t => {
+                    self.now_ms().saturating_sub(t - 1)
+                        < u64::try_from(FLUSH_STALE.as_millis()).unwrap_or(u64::MAX)
+                }
+            }
+    }
+
+    /// Whether a compaction runs now.
+    #[must_use]
+    pub fn compacting(&self) -> bool {
+        self.compactions.load(Ordering::Acquire) > 0
+    }
+
+    /// The store's volume was measured at `volume_rate` bytes a second, and
+    /// its flushes and compactions are capped at `store_cap` (SE1870).
+    pub fn set_volume(&self, volume_rate: u64, store_cap: u64) {
+        self.volume_rate.store(volume_rate, Ordering::Release);
+        self.store_cap.store(store_cap, Ordering::Release);
+    }
+
+    /// The most a paced writer may write a second now (`None`: the volume
+    /// wasn't measured, no limit): the store's cap, the background share
+    /// of the volume; while a compaction runs, an eighth of the volume
+    /// (the compaction takes the store's cap itself). Never under
+    /// [`MIN_RATE`].
+    #[must_use]
+    pub fn paced_cap(&self) -> Option<u64> {
+        let v = self.volume_rate.load(Ordering::Acquire);
+        let c = self.store_cap.load(Ordering::Acquire);
+        if v == 0 || c == 0 {
+            return None;
+        }
+        let cap = if self.compacting() {
+            (v / COMPACTION_SHARE_DIV).min(c)
+        } else {
+            c
+        };
+        Some(cap.max(MIN_RATE))
+    }
+}
+
+/// While the store compacts, paced writers take at most this fraction of
+/// the volume (an eighth: with the store's 60% it leaves the log about a
+/// quarter of the volume).
+const COMPACTION_SHARE_DIV: u64 = 8;
+
+/// The process's background-write budget (SE1966): every store of the
+/// process reports its flushes and compactions to it.
+pub fn background() -> &'static Arc<Background> {
+    static B: OnceLock<Arc<Background>> = OnceLock::new();
+    B.get_or_init(Arc::default)
+}
+
 /// Bytes a paced writer writes between its syncs: its I/O in flight ahead
 /// of a log sync is at most this (about 9 ms on a 120 MB/s volume).
 pub const STEP: u64 = 1 << 20;
@@ -131,6 +273,11 @@ pub const MIN_RATE: u64 = 4 << 20;
 /// one of them finish (a clear disk for it), not all.
 const YIELD_MAX: Duration = Duration::from_millis(20);
 
+/// The longest a step waits for the store's running flushes to end: a
+/// 64 MiB memtable at the store's cap on a 120 MB/s volume (72 MB/s) takes
+/// about 0.9 s.
+const FLUSH_YIELD_MAX: Duration = Duration::from_millis(1500);
+
 /// How long one half of the baseline's window lasts: the baseline is the
 /// fastest log sync seen in the last one to two of these.
 const BASE_WINDOW: Duration = Duration::from_secs(5);
@@ -147,9 +294,15 @@ const BASE_WINDOW: Duration = Duration::from_secs(5);
 ///   target, or when the step's own sync took [`SLOW_STEP`]); under it, or
 ///   with no log sync to go by, it speeds up by the cap over [`RAMP_STEPS`]
 ///   steps. Never under [`MIN_RATE`]. It starts at an eighth of the cap.
+/// - it keeps within the process's background-write budget
+///   ([`Background`], SE1966): at most [`Background::paced_cap`] (the
+///   store's cap; an eighth of the volume while the store compacts), and a
+///   step waits for the store's running flushes to end (up to 1.5 s, and
+///   for at most half the writer's time).
 #[derive(Debug)]
 pub struct Pacer {
     syncs: Arc<LogSyncs>,
+    bg: Arc<Background>,
     /// The rate cap (bytes a second; 0: unpaced, and not adapted).
     cap: u64,
     rate: u64,
@@ -163,6 +316,13 @@ pub struct Pacer {
     window: Instant,
     /// Time spent waiting for log syncs.
     pub yielded: Duration,
+    /// Time spent waiting for the store's flushes (SE1966).
+    pub flush_waited: Duration,
+    /// Bytes written while the background-write budget held the rate
+    /// under the writer's own (SE1966).
+    pub budget_held: u64,
+    /// When it was made: flushes may hold it for at most half its time.
+    born: Instant,
     /// Times the rate went down.
     pub slowed: u64,
     /// The slowest step sync.
@@ -176,9 +336,17 @@ impl Pacer {
     /// a second (0: no cap, no pacing; it still yields to running syncs).
     #[must_use]
     pub fn new(syncs: Arc<LogSyncs>, cap: u64) -> Self {
+        Self::with_background(syncs, cap, Arc::clone(background()))
+    }
+
+    /// [`Pacer::new`] giving way to `bg` instead of the process's
+    /// [`background`] (tests).
+    #[must_use]
+    pub fn with_background(syncs: Arc<LogSyncs>, cap: u64, bg: Arc<Background>) -> Self {
         let seen = syncs.last().0;
         Self {
             syncs,
+            bg,
             cap,
             rate: if cap == 0 {
                 0
@@ -192,6 +360,9 @@ impl Pacer {
             base: [Duration::MAX; 2],
             window: Instant::now(),
             yielded: Duration::ZERO,
+            flush_waited: Duration::ZERO,
+            budget_held: 0,
+            born: Instant::now(),
             slowed: 0,
             slowest_step: Duration::ZERO,
             worst_delay: Duration::ZERO,
@@ -207,26 +378,44 @@ impl Pacer {
     /// Waits until `n` more bytes may be written at the current rate; a
     /// change of rate starts a new window (idle time isn't saved up).
     pub fn wait(&mut self, n: usize) {
-        if self.rate != self.window_rate || self.start.elapsed() > Duration::from_secs(10) {
+        // Within the process's background-write budget (SE1966).
+        let rate = match self.bg.paced_cap() {
+            Some(cap) if self.rate != 0 && cap < self.rate => {
+                self.budget_held += n as u64;
+                cap
+            }
+            _ => self.rate,
+        };
+        if rate != self.window_rate || self.start.elapsed() > Duration::from_secs(10) {
             self.start = Instant::now();
             self.sent = 0;
-            self.window_rate = self.rate;
+            self.window_rate = rate;
         }
         self.sent += n as u64;
-        if self.rate == 0 {
+        if rate == 0 {
             return;
         }
         #[allow(clippy::cast_precision_loss)]
-        let due = Duration::from_secs_f64(self.sent as f64 / self.rate as f64);
+        let due = Duration::from_secs_f64(self.sent as f64 / rate as f64);
         let elapsed = self.start.elapsed();
         if due > elapsed {
             std::thread::sleep(due.saturating_sub(elapsed));
         }
     }
 
-    /// Before a step's sync: lets a log sync running now end first (at most
-    /// 20 ms).
+    /// Before a step's sync: lets the store's running flushes end first (at
+    /// most 1.5 s, and for at most half the writer's time so far, SE1966),
+    /// then a log sync running now (at most 20 ms).
     pub fn yield_to_log(&mut self) {
+        // Flushes may hold it back for at most half its time, so a writer
+        // under a stream of flushes still ends.
+        if self.flush_waited < self.born.elapsed() / 2 {
+            let began = Instant::now();
+            while self.bg.flushing() && began.elapsed() < FLUSH_YIELD_MAX {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            self.flush_waited += began.elapsed();
+        }
         let began = Instant::now();
         let done_before = self.syncs.last().0;
         while self.syncs.running_for().is_some()
@@ -327,5 +516,80 @@ mod tests {
         syncs.end(ms(1));
         // The process's own signal is one value.
         assert!(Arc::ptr_eq(log_syncs(), log_syncs()));
+    }
+    /// SE1966: a paced writer waits for the store's flushes before a step,
+    /// for at most half its time, and writes at most at the store's cap (an
+    /// eighth of the volume while a compaction runs).
+    #[test]
+    fn a_pacer_gives_way_to_the_stores_background_writes() {
+        let ms = Duration::from_millis;
+        let syncs = Arc::new(LogSyncs::default());
+        let bg = Arc::new(Background::default());
+        let mut p = Pacer::with_background(Arc::clone(&syncs), 160 << 20, Arc::clone(&bg));
+        // Nothing runs: no wait, no limit.
+        assert_eq!(bg.paced_cap(), None);
+        p.yield_to_log();
+        assert!(p.flush_waited < ms(20), "{:?}", p.flush_waited);
+        // A flush that ends after ~60 ms holds the step that long, once the
+        // writer has run long enough for it.
+        std::thread::sleep(ms(200));
+        bg.flush_began();
+        let b2 = Arc::clone(&bg);
+        let ender = std::thread::spawn(move || {
+            std::thread::sleep(ms(60));
+            b2.flush_ended();
+        });
+        let before = Instant::now();
+        p.yield_to_log();
+        let waited = before.elapsed();
+        ender.join().unwrap();
+        assert!(waited >= ms(50) && waited < ms(1000), "{waited:?}");
+        assert!(!bg.flushing());
+        // An unended flush holds it only up to half its time so far.
+        bg.flush_began();
+        let before = Instant::now();
+        p.yield_to_log();
+        p.yield_to_log();
+        let waited = before.elapsed();
+        assert!(waited <= FLUSH_YIELD_MAX + ms(200), "{waited:?}");
+        assert!(
+            p.flush_waited <= p.born.elapsed() / 2 + FLUSH_YIELD_MAX,
+            "{:?}",
+            p.flush_waited
+        );
+        bg.flush_ended();
+        bg.flush_ended(); // never under zero
+        assert!(!bg.flushing());
+        // The volume known: at most the store's cap, an eighth of the
+        // volume while a compaction runs.
+        assert_eq!(bg.paced_cap(), None, "volume not measured: no limit");
+        bg.set_volume(144 << 20, 87 << 20);
+        assert_eq!(bg.paced_cap(), Some(87 << 20));
+        bg.compaction_began();
+        assert_eq!(bg.paced_cap(), Some(18 << 20));
+        bg.set_volume(16 << 20, 10 << 20);
+        assert_eq!(bg.paced_cap(), Some(MIN_RATE));
+        bg.set_volume(144 << 20, 87 << 20);
+        // The pacer starts at an eighth of 160 MiB/s (20 MiB/s), over the
+        // compaction share: held to 18 MiB/s.
+        let before = Instant::now();
+        p.wait(3 << 20);
+        let took = before.elapsed();
+        assert_eq!(p.budget_held, 3 << 20);
+        assert!(took >= ms(150), "{took:?}");
+        // Without the compaction, at its cap it is held to the store's cap.
+        bg.compaction_ended();
+        p.rate = 160 << 20;
+        let before = Instant::now();
+        p.wait(9 << 20);
+        let took = before.elapsed();
+        assert_eq!(p.budget_held, 12 << 20);
+        // 9 MiB at 87 MiB/s: ~103 ms (at 160 MiB/s it would be ~56 ms).
+        assert!(took >= ms(85), "{took:?}");
+        // Under the cap: not held.
+        p.rate = 40 << 20;
+        p.wait(1 << 20);
+        assert_eq!(p.budget_held, 12 << 20);
+        assert!(Arc::ptr_eq(background(), background()));
     }
 }

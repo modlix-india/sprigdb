@@ -1,0 +1,84 @@
+//! N2 M17's simulation gate (step 7, SE1945): a tenant's merged change
+//! feed while its table splits, a shard splits again and the halves
+//! merge back, on three replicated engine nodes under kills, partitions,
+//! slow and lossy links, pauses, clock skew and leadership transfers
+//! (`sprig_testkit::sim::feed`). On every seed: the feed equals the
+//! committed history (each version once, logical keys, in merge-key
+//! order), a resume from any place on any node gives exactly the rest, and
+//! a tailer that read the feed across node switches and splits saw the
+//! same feed.
+//!
+//! `SPRIG_SIM_SEEDS=10000 cargo test -p sprig-testkit --test sim_feed`
+//! runs many seeds; CI runs the default (its `SPRIG_SIM_SEEDS`).
+
+#![allow(clippy::unwrap_used)]
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use sprig_testkit::sim::Sim;
+use sprig_testkit::sim::feed::{FeedCluster, FeedRunStats, FeedSimConfig};
+
+/// One run of the suite's body: the cluster, the workload under the plan,
+/// then the checks; its numbers go into `totals`.
+async fn run(
+    world: sprig_testkit::sim::World,
+    plan: sprig_testkit::sim::FaultPlan,
+    cfg: FeedSimConfig,
+    totals: Arc<Mutex<(u64, FeedRunStats)>>,
+) -> sprig_testkit::sim::SimResult {
+    let c = FeedCluster::start(&world, cfg);
+    let w = Arc::clone(&c);
+    tokio::join!(world.run_plan(&plan), w.run_workload());
+    let s = c.check().await?;
+    world.record(format!("stats {s:?}"));
+    let mut t = totals.lock().unwrap();
+    t.0 += 1;
+    t.1.add(&s);
+    Ok(())
+}
+
+/// SE1950 (finding 4): a tailer misses one change after a shard unit's
+/// leadership moves to a node whose clock is behind the frontier the
+/// previous leader's merge raised it to. Fails until M12's closed
+/// timestamps per unit; the cases are in `tests/regressions/feed-m12/`.
+#[test]
+#[ignore = "SE1950: fails until M12's closed timestamps per unit"]
+fn a_leadership_move_never_hides_a_change_from_a_tailer() {
+    let totals = Arc::new(Mutex::new((0u64, FeedRunStats::default())));
+    let cfg = FeedSimConfig::default();
+    let plan_cfg = cfg.clone();
+    Sim::new("feed-m12")
+        .seeds(0)
+        .max_time(Duration::from_secs(900))
+        .run_with_faults(
+            move |rng| FeedCluster::plan(rng, &plan_cfg),
+            move |world, plan| run(world, plan, cfg.clone(), Arc::clone(&totals)),
+        );
+}
+
+#[test]
+fn the_merged_feed_equals_the_history_across_splits_and_merges() {
+    let totals = Arc::new(Mutex::new((0u64, FeedRunStats::default())));
+    let cfg = FeedSimConfig::default();
+    let plan_cfg = cfg.clone();
+    let t = Arc::clone(&totals);
+    Sim::new("feed")
+        .seeds(20)
+        .max_time(Duration::from_secs(900))
+        .run_with_faults(
+            move |rng| FeedCluster::plan(rng, &plan_cfg),
+            move |world, plan| run(world, plan, cfg.clone(), Arc::clone(&t)),
+        );
+    let t = totals.lock().unwrap();
+    eprintln!("sim feed: {} runs, totals {:?}", t.0, t.1);
+    // Most runs split (the feed is merged), every run resumed, and the
+    // tailer moved between nodes.
+    if t.0 >= 5 {
+        let s = &t.1;
+        assert!(
+            s.merged * 2 >= t.0 && s.resumes > 0 && s.tail_opens > t.0 && s.tail_changes > 0,
+            "a part of the run never happened: {s:?}"
+        );
+    }
+}

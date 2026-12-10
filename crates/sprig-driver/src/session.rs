@@ -2,13 +2,14 @@
 //! variables, transaction and prepared statements.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use sprig_proto_native::frame::{Frame, Kind};
 use sprig_proto_native::messages::{
-    CloseChannel, ColumnType, Credit, Done, OpenChannel, Request, ResultHeader, SqlRequest,
-    request, sql_request,
+    CloseChannel, ColumnType, Credit, Done, OpenChannel, ReadOptions, Request, ResultHeader,
+    SqlRequest, request, sql_request,
 };
 use sprig_proto_native::rows::{RowEncoder, Value, WireType, decode_batch};
 use tokio::sync::mpsc;
@@ -88,6 +89,10 @@ pub struct ResultSet {
     pub cancelled: bool,
     /// The commit timestamp of a statement that committed; 0 otherwise.
     pub commit_ts: u64,
+    /// The session's read-your-writes token after the statement (empty
+    /// when it has none): pass it to [`Session::read_after`] on another
+    /// session or connection to read these writes there.
+    pub ryw_token: Vec<u8>,
 }
 
 impl ResultSet {
@@ -99,6 +104,7 @@ impl ResultSet {
         self.truncated = d.truncated;
         self.cancelled = d.cancelled;
         self.commit_ts = d.commit_ts;
+        self.ryw_token.clone_from(&d.ryw_token);
     }
 
     /// The position of the column named `name` (the name as the statement
@@ -140,6 +146,17 @@ pub struct Session {
     limits: Limits,
     running: Arc<Mutex<HashSet<u32>>>,
     closed: bool,
+    /// The newest read-your-writes token the server sent, and one to send
+    /// with the next request.
+    tokens: Mutex<Tokens>,
+    /// The session was inside a transaction after its last answer.
+    in_txn: AtomicBool,
+}
+
+#[derive(Debug, Default)]
+struct Tokens {
+    last: Vec<u8>,
+    next: Option<Vec<u8>>,
 }
 
 impl std::fmt::Debug for Session {
@@ -220,7 +237,78 @@ impl Session {
             limits: Limits::default(),
             running: Arc::new(Mutex::new(HashSet::new())),
             closed: false,
+            tokens: Mutex::default(),
+            in_txn: AtomicBool::new(false),
         })
+    }
+
+    /// Whether the session was inside a transaction after its last answer.
+    #[must_use]
+    pub fn in_transaction(&self) -> bool {
+        self.in_txn.load(Ordering::Acquire)
+    }
+
+    /// Whether the session can't run requests any more: it ended (killed,
+    /// or its tenant moved) or its connection closed.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.shared.is_closed() || self.shared.channel_ended(self.channel)
+    }
+
+    /// Whether a request of this session still waits for its answer (also
+    /// one whose caller stopped waiting).
+    pub(crate) fn busy(&self) -> bool {
+        self.shared.pending(self.channel)
+    }
+
+    /// The session's read-your-writes token: the newest one the server
+    /// sent (its last commit, or a token it was given), empty before the
+    /// first. Opaque bytes.
+    #[must_use]
+    pub fn ryw_token(&self) -> Vec<u8> {
+        self.tokens
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .last
+            .clone()
+    }
+
+    /// Makes this session's later reads see at least the writes `token`
+    /// names (a [`ResultSet::ryw_token`] or [`Session::ryw_token`] from
+    /// any session, on any node). It goes with the next request; the
+    /// session keeps it from then on.
+    pub fn read_after(&self, token: &[u8]) {
+        if !token.is_empty() {
+            self.tokens
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .next = Some(token.to_vec());
+        }
+    }
+
+    fn take_read(&self) -> Option<ReadOptions> {
+        let t = self
+            .tokens
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .next
+            .take()?;
+        Some(ReadOptions {
+            ryw_token: t,
+            ..ReadOptions::default()
+        })
+    }
+
+    fn saw_token(&self, token: &[u8]) {
+        if !token.is_empty() {
+            token.clone_into(
+                &mut self
+                    .tokens
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .last,
+            );
+        }
     }
 
     /// The channel number.
@@ -260,6 +348,7 @@ impl Session {
         });
         let req = Request {
             body: Some(request::Body::Sql(sql)),
+            read: self.take_read(),
             max_rows: self.limits.max_rows,
             max_bytes: self.limits.max_bytes,
             deadline_ms,
@@ -313,6 +402,8 @@ impl Session {
                 }
                 Kind::Done => {
                     let d: Done = f.decode()?;
+                    self.saw_token(&d.ryw_token);
+                    self.in_txn.store(d.in_transaction, Ordering::Release);
                     cur.finish(&d);
                     sets.push(std::mem::take(&mut cur));
                     types.clear();
@@ -405,7 +496,24 @@ impl Session {
                 params.len()
             )));
         }
-        let types: Vec<WireType> = stmt.params.iter().map(|c| c.wire).collect();
+        // Each value travels as its parameter's type when it fits that type,
+        // else as its own (text for a DECIMAL or a date, say); the server
+        // converts it as MySQL converts an execute's parameters.
+        let inferred = infer_types(params);
+        let types: Vec<WireType> = stmt
+            .params
+            .iter()
+            .zip(params)
+            .zip(inferred)
+            .map(|((c, v), own)| {
+                let mut one = RowEncoder::new(vec![c.wire]);
+                if one.push(std::slice::from_ref(v)).is_ok() {
+                    c.wire
+                } else {
+                    own
+                }
+            })
+            .collect();
         let scales = stmt.params.iter().map(|c| c.scale).collect();
         let (id, rx, _running) =
             self.request(sql_request::Op::Execute(stmt.id), &types, scales, params)?;

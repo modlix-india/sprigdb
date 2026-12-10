@@ -1,0 +1,28 @@
+[package]
+name = "sprig-driver-node"
+description = "SprigDB: Node.js bindings of the Rust driver for the native protocol (port 54726)"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+# Its own workspace: the server's build never builds it, and its lockfile is
+# its own (seeded from the server's, so shared crates keep their versions).
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# napi-rs: approved for drivers/typescript (Kiran, 10 Dec 2026).
+napi = { version = "3", default-features = false, features = ["napi8", "async"] }
+napi-derive = "3"
+sprig-driver = { path = "../../crates/sprig-driver" }
+tokio = { version = "1", features = ["sync"] }
+
+[build-dependencies]
+napi-build = "2"
+
+[profile.release]
+lto = true
+strip = "symbols"

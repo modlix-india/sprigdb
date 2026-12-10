@@ -5858,6 +5858,7 @@ dependencies = [
  "prost",
  "rustls",
  "rustls-native-certs",
+ "serde_json",
  "sprig-proto-mongo",
  "sprig-proto-native",
  "thiserror 2.0.21",

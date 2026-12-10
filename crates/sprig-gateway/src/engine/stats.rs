@@ -514,7 +514,7 @@ fn ask_as(tenant: u64, def: &Arc<TableDef>, wrote: bool) {
     };
     let def = Arc::clone(def);
     rt.spawn(async move {
-        let r = collect::analyze(tenant, &def, &collect::Ask::default()).await;
+        let r = collect::analyze_giving_way(tenant, &def).await;
         BUSY.store(false, Ordering::Release);
         if let Err(e) = r {
             tracing::debug!(

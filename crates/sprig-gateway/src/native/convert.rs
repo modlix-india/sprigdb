@@ -391,15 +391,75 @@ pub(super) fn error_message(e: &SprigError) -> messages::Error {
         .contains(&p.code)
         .then(|| SprigCode::from_number(p.code))
         .flatten();
+    let retryable =
+        e.retryable || sprig.is_some_and(SprigCode::retryable) || matches!(p.code, 1205 | 1213);
+    let retry_after_ms = if retryable {
+        retry_after_ms(p.code, &p.message)
+    } else {
+        0
+    };
     messages::Error {
         code: u32::from(p.code),
         name: sprig.map(|c| c.name().to_owned()).unwrap_or_default(),
         sqlstate: String::from_utf8_lossy(&p.sqlstate).into_owned(),
         message: p.message,
-        retryable: e.retryable
-            || sprig.is_some_and(SprigCode::retryable)
-            || matches!(p.code, 1205 | 1213),
-        retry_after_ms: 0,
+        retryable,
+        retry_after_ms,
         leader: String::new(),
     }
+}
+
+/// How long a client should wait before it retries after a retryable
+/// error `code` (0: at once). 39531 names its own delay in its message.
+fn retry_after_ms(code: u16, message: &str) -> u32 {
+    match code {
+        // Admission in steps after an outage: the delay the permit chose.
+        39531 => message
+            .split("retry in ")
+            .nth(1)
+            .and_then(|r| r.split(' ').next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(1000),
+        // The admission queue, and memory budgets: short waits.
+        39002 => 100,
+        39003 => 250,
+        // Limits and fences that clear in seconds.
+        39001 | 39530 | 38702 => 1000,
+        // No node took the login: an election is likely running.
+        39788 => 500,
+        _ => 0,
+    }
+}
+
+/// Fills `msg.leader` for the errors that name the unit's leader (39110,
+/// 39502): `host:port` of the native listener of the node leading
+/// `tenant`'s unit, when this node knows it.
+pub(super) async fn hint_leader(msg: &mut messages::Error, tenant: Option<u64>) {
+    if !matches!(msg.code, 39110 | 39502) {
+        return;
+    }
+    if let Some(t) = tenant {
+        msg.leader = leader_addr(t).await;
+    }
+}
+
+/// `host:port` of the native listener of the node leading `tenant`'s
+/// unit, from the node registry; empty when unknown (one node, an
+/// election running, or the registry slow to answer).
+async fn leader_addr(tenant: u64) -> String {
+    let crate::node_engine::UnitLeader::Node(n) = crate::node_engine::tenant_leader(tenant) else {
+        return String::new();
+    };
+    let Some(host) = crate::forward::host() else {
+        return String::new();
+    };
+    let Ok(Ok(recs)) =
+        tokio::time::timeout(std::time::Duration::from_secs(1), host.peers.gateways()).await
+    else {
+        return String::new();
+    };
+    recs.iter()
+        .find(|r| r.raft_node == Some(n))
+        .and_then(|r| Some(format!("{}:{}", r.addr, r.listeners.get("native")?)))
+        .unwrap_or_default()
 }

@@ -210,6 +210,14 @@ async fn native_thread(a: Arc<Args>, t: u64, warm: Instant, stop: Arc<AtomicBool
                 .await
                 .map(|_| 0),
             "scan" => s.query(SCAN).await.map(|r| r.rows.len() as u64),
+            "ping" => conn.ping().await.map(|_| 0),
+            "pointq" => s
+                .query(&format!(
+                    "SELECT v FROM bench WHERE id = {}",
+                    keys.next(rows)
+                ))
+                .await
+                .map(|r| r.rows.len() as u64),
             w => panic!("unknown workload {w}"),
         };
         let n = read.unwrap_or_else(|e| panic!("native {workload}: {e}"));
@@ -270,6 +278,20 @@ async fn mysql_thread(a: Arc<Args>, t: u64, warm: Instant, stop: Arc<AtomicBool>
             }
             "scan" => {
                 let r: Vec<mysql_async::Row> = c.query(SCAN).await.expect("scan");
+                r.len() as u64
+            }
+            "ping" => {
+                c.ping().await.expect("ping");
+                0
+            }
+            "pointq" => {
+                let r: Vec<mysql_async::Row> = c
+                    .query(format!(
+                        "SELECT v FROM bench WHERE id = {}",
+                        keys.next(rows)
+                    ))
+                    .await
+                    .expect("pointq");
                 r.len() as u64
             }
             w => panic!("unknown workload {w}"),

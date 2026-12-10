@@ -10,6 +10,12 @@
 //!   units or partition groups.
 //! - A split never takes a MongoDB collection, a native graph's objects or
 //!   a stream (39471), and `largest` picks only SQL tables.
+//! - A bank over a table split four ways, restored to moments mid-commit:
+//!   every restore holds the same total (SE1940).
+//! - N2 M17's live gate (SE1946): a bank split four ways while transfers
+//!   run, two shards merged back, the tenant's leading gateway killed; its
+//!   change stream holds every transfer whole and in order, and restores
+//!   to 20 moments hold the same total.
 //!
 //! ```sh
 //! SPRIG_LIVE_BACKUP_DIR=$PWD/target/live-backups tools/live/stack.sh up 3
@@ -146,6 +152,13 @@ async fn sql_as(h: &Http, n: u64, user: &str, db: &str, sql: &str) -> (u16, Valu
 
 async fn sql(h: &Http, n: u64, db: &str, q: &str) -> Value {
     let (st, v) = sql_as(h, n, &var("SPRIG_LIVE_USER"), db, q).await;
+    assert_eq!(st, 200, "{q}: {v}");
+    v
+}
+
+/// [`sql_as`] that must answer 200.
+async fn sql_by(h: &Http, n: u64, user: &str, db: &str, q: &str) -> Value {
+    let (st, v) = sql_as(h, n, user, db, q).await;
     assert_eq!(st, 200, "{q}: {v}");
     v
 }
@@ -923,6 +936,424 @@ async fn a_bank_across_shards_restores_whole_at_moments_mid_commit() {
     {
         let kill = (i == 9).then_some(300);
         let (sum, n) = restore_bank(&h, tenant, &format!("{name}bk{pid}x{i}"), *m, kill).await;
+        println!("moment {i} ({m}): sum {sum}, accounts {n}");
+        assert_eq!(
+            (sum, n),
+            (ACCOUNTS * 1000, ACCOUNTS),
+            "moment {i} ({m}): a commit across shards came back half"
+        );
+    }
+}
+
+/// What [`bank_stream`] read: the events (not heartbeats) in order, and how
+/// often it opened the stream.
+#[derive(Default)]
+struct Stream {
+    events: Vec<Value>,
+    opens: u64,
+}
+
+/// Reads `nbk_db.acct`'s change stream (Server-Sent Events) from now until
+/// `stop` on the gateway leading `tenant`, resuming after the last token
+/// whenever the stream ends (a gateway killed, a stalled feed: 39803). On
+/// the leader: a node that doesn't lead every unit of the tenant waits on
+/// its idle units until M12's closed timestamps (SE1950).
+async fn bank_stream(
+    h: Http,
+    tenant: u64,
+    user: String,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    out: std::sync::Arc<std::sync::Mutex<Stream>>,
+) {
+    let auth = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD
+            .encode(format!("{user}:{}", var("SPRIG_LIVE_PASSWORD")))
+    );
+    let mut last = String::new();
+    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+        let n = leader_of(&h, tenant).await;
+        let q = if last.is_empty() {
+            "?objects=acct".to_owned()
+        } else {
+            format!("?objects=acct&start_after={last}")
+        };
+        let req = hyper::Request::get(format!("{}/v1/databases/nbk_db/changes{q}", http_of(n)))
+            .header("accept", "text/event-stream")
+            .header("authorization", &auth)
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let resp = match tokio::time::timeout(Duration::from_secs(10), h.request(req)).await {
+            Ok(Ok(r)) if r.status() == 200 => r,
+            other => {
+                println!(
+                    "stream: open on gw{n}: {:?}",
+                    other.map(|r| r.map(|r| r.status()))
+                );
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                continue;
+            }
+        };
+        out.lock().unwrap().opens += 1;
+        let mut body = resp.into_body();
+        let mut buf = String::new();
+        loop {
+            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            let f = match tokio::time::timeout(Duration::from_secs(2), body.frame()).await {
+                Err(_) => continue,
+                Ok(Some(Ok(f))) => f,
+                Ok(_) => break,
+            };
+            let Ok(d) = f.into_data() else { continue };
+            buf.push_str(&String::from_utf8_lossy(&d));
+            while let Some(end) = buf.find("\n\n") {
+                let block: String = buf.drain(..end + 2).collect();
+                for line in block.lines() {
+                    let Some(data) = line.strip_prefix("data: ") else {
+                        continue;
+                    };
+                    let Ok(ev) = serde_json::from_str::<Value>(data.trim()) else {
+                        continue;
+                    };
+                    // An error ends the stream (39803 when a unit held the
+                    // merged feed back): it resumes after the last token.
+                    if !ev["error"].is_null() || !ev["code"].is_null() {
+                        println!("stream: gw{n} ended with {ev}");
+                        continue;
+                    }
+                    if let Some(t) = ev["resume_token"].as_str().filter(|t| !t.is_empty()) {
+                        t.clone_into(&mut last);
+                    }
+                    if ev["op"] != "heartbeat" {
+                        out.lock().unwrap().events.push(ev);
+                    }
+                }
+            }
+        }
+        println!("stream: ended on gw{n}; resuming on the tenant's leader");
+    }
+}
+
+/// The account and balance a stream event gives (`None`: not a row's): the
+/// key's `id`, and `bal` from the row image (`after`, an insert) or the
+/// changed columns (`update`).
+fn event_row(ev: &Value) -> Option<(i64, i64)> {
+    let int = |v: &Value| {
+        v.as_i64()
+            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+    };
+    let json = |f: &str| -> Option<Value> { serde_json::from_str(ev[f].as_str()?).ok() };
+    let id = int(&json("key")?["id"])?;
+    let bal = json("after")
+        .and_then(|a| int(&a["bal"]))
+        .or_else(|| json("update").and_then(|u| int(&u["bal"])))?;
+    Some((id, bal))
+}
+
+/// A stream event's commit timestamp (a number, or a string of one).
+fn event_hlc(ev: &Value) -> u64 {
+    ev["commit_hlc"]
+        .as_u64()
+        .or_else(|| ev["commit_hlc"].as_str().and_then(|s| s.parse().ok()))
+        .unwrap_or(0)
+}
+
+/// N2 M17's live gate (step 8, SE1946): a bank over a table split four
+/// ways while transfers run, two of its shards merged back, then the
+/// gateway leading the tenant killed and started again. The change stream,
+/// read from before the first transfer and resumed across the kill, holds
+/// every transfer whole and in commit order (applied in order, the total is
+/// 64,000 at every commit), ending at the table's final state; restores to
+/// 20 moments across the run each hold the same total.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "live: needs `stack.sh up 1|3` with SPRIG_LIVE_BACKUP_DIR, and SPRIG_LIVE_PORT, SPRIG_LIVE_TENANT, SPRIG_LIVE_USER, SPRIG_LIVE_PASSWORD, SPRIG_LIVE_ADMIN, SPRIG_LIVE_BIN, SPRIG_LIVE_STACK; tools/live/README.md"]
+async fn the_m17_gate_a_bank_stays_whole_in_its_feed_and_restores() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    const ACCOUNTS: i64 = 64;
+    let h = http();
+    // A tenant of its own: earlier tests leave idle shard units in the
+    // shared one, and a merged feed waits on idle units this node doesn't
+    // lead (SE1950).
+    let name = format!("m8g{}", std::process::id() % 100_000);
+    assert!(stack(&["tenant", &name]), "stack.sh tenant {name}");
+    let user = format!("{name}.app");
+    let tenant = tenant_id(&name);
+    let home = leader_of(&h, tenant).await;
+    sql_by(&h, home, &user, "-", "DROP DATABASE IF EXISTS nbk_db").await;
+    sql_by(&h, home, &user, "-", "CREATE DATABASE nbk_db").await;
+    let before = objects(&h, home, tenant).await;
+    sql_by(&h, home, &user, "nbk_db", "CREATE TABLE acct (id BIGINT NOT NULL PRIMARY KEY, bal BIGINT NOT NULL, pad VARCHAR(200) NOT NULL)").await;
+    let vals: Vec<String> = (0..ACCOUNTS)
+        .map(|i| format!("({i}, 1000, '{}')", "p".repeat(150)))
+        .collect();
+    sql_by(
+        &h,
+        home,
+        &user,
+        "nbk_db",
+        &format!("INSERT INTO acct (id, bal, pad) VALUES {}", vals.join(",")),
+    )
+    .await;
+    let table = *objects(&h, home, tenant)
+        .await
+        .keys()
+        .find(|o| !before.contains_key(o))
+        .expect("the table's object");
+    let (st, v) = admin(
+        &h,
+        home,
+        "/admin/v1/engine/backups:take",
+        &json!({"tenant": tenant}),
+    )
+    .await;
+    assert_eq!(st, 200, "backup: {v}");
+    // The stream, open before the first transfer.
+    let stop_stream = Arc::new(AtomicBool::new(false));
+    let stream = Arc::new(Mutex::new(Stream::default()));
+    let reader = tokio::spawn(bank_stream(
+        h.clone(),
+        tenant,
+        user.clone(),
+        stop_stream.clone(),
+        stream.clone(),
+    ));
+    let t0 = Instant::now();
+    while stream.lock().unwrap().opens == 0 {
+        assert!(
+            t0.elapsed() < Duration::from_secs(60),
+            "the stream never opened"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    // Transfers from 4 writers until the split, the merge and the kill are
+    // done (and 20 s at least); moments taken all along.
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut writers = Vec::new();
+    for w in 0..4u64 {
+        let (h, stop) = (h.clone(), stop.clone());
+        let user = user.clone();
+        writers.push(tokio::spawn(async move {
+            let (mut ok, mut failed) = (0u64, 0u64);
+            let mut x = w * 7919 + 1;
+            while !stop.load(Ordering::Relaxed) {
+                x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                let a = (x >> 33) % 64;
+                let b = (a + 1 + (x >> 40) % 63) % 64;
+                let amt = 1 + (x >> 50) % 50;
+                let q = format!("UPDATE acct SET bal = bal + CASE WHEN id = {a} THEN -{amt} ELSE {amt} END WHERE id IN ({a}, {b})");
+                let (st, _) = sql_as(&h, 1 + w % gateways(), &user, "nbk_db", &q).await;
+                if st == 200 { ok += 1 } else { failed += 1 }
+            }
+            (ok, failed)
+        }));
+    }
+    let moments = Arc::new(Mutex::new(Vec::new()));
+    let stop_moments = Arc::new(AtomicBool::new(false));
+    let clock = {
+        let (m, s) = (moments.clone(), stop_moments.clone());
+        tokio::spawn(async move {
+            while !s.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                m.lock().unwrap().push(now_ms());
+            }
+        })
+    };
+    let started = Instant::now();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    // A split four ways mid-run.
+    let (st, v) = admin(
+        &h,
+        home,
+        "/admin/v1/engine/shards:split",
+        &json!({"tenant": tenant, "object": table, "ways": 4}),
+    )
+    .await;
+    assert_eq!(st, 200, "split: {v}");
+    wait_retired(&h, home, tenant, v["job"].as_u64().unwrap()).await;
+    println!("split cut over at {:?}", started.elapsed());
+    // Two neighbouring shards merged back.
+    let (_, list) = admin(
+        &h,
+        home,
+        "/admin/v1/engine/shards:list",
+        &json!({"tenant": tenant}),
+    )
+    .await;
+    let map: Vec<u64> = list["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["object"].as_u64() == Some(table))
+        .and_then(|o| o["map"].as_array())
+        .map(|m| m.iter().filter_map(|r| r["shard"].as_u64()).collect())
+        .unwrap_or_default();
+    assert!(map.len() >= 2, "the table's map after the split: {list}");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let job = loop {
+        let (st, v) = admin(
+            &h,
+            home,
+            "/admin/v1/engine/shards:merge",
+            &json!({"tenant": tenant, "shards": [map[0], map[1]]}),
+        )
+        .await;
+        if st == 200 {
+            break v["job"].as_u64().unwrap();
+        }
+        assert!(
+            Instant::now() < deadline
+                && (v["retryable"] == true || v.to_string().contains("39470")),
+            "merge of shards {} and {}: {st} {v}",
+            map[0],
+            map[1]
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    };
+    wait_retired(&h, home, tenant, job).await;
+    println!(
+        "merge of shards {} and {} cut over at {:?}",
+        map[0],
+        map[1],
+        started.elapsed()
+    );
+    // The gateway leading the tenant killed, and started again.
+    let lead = leader_of(&h, tenant).await;
+    assert!(stack(&["kill", &format!("gw{lead}")]), "kill gw{lead}");
+    println!(
+        "gw{lead} (the tenant's leader) killed at {:?}",
+        started.elapsed()
+    );
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(stack(&["start", &format!("gw{lead}")]), "start gw{lead}");
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while !answers(&h, lead).await {
+        assert!(Instant::now() < deadline, "gw{lead} didn't come back");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    while started.elapsed() < Duration::from_secs(20) {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    stop.store(true, Ordering::Relaxed);
+    let (mut ok, mut failed) = (0, 0);
+    for w in writers {
+        let (o, f) = w.await.unwrap();
+        ok += o;
+        failed += f;
+    }
+    stop_moments.store(true, Ordering::Relaxed);
+    clock.await.unwrap();
+    println!(
+        "writers: {ok} transfers, {failed} refused, in {:?}",
+        started.elapsed()
+    );
+    assert!(ok > 0, "no transfer went through");
+    let home = leader_of(&h, tenant).await;
+    let v = sql_by(&h, home, &user, "nbk_db", "SELECT id, bal FROM acct").await;
+    let fin: BTreeMap<i64, i64> = rows(&v)
+        .iter()
+        .map(|r| {
+            // A balance can go below zero (transfers aren't checked).
+            let int = |v: &Value| {
+                v.as_i64()
+                    .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                    .unwrap_or_else(|| panic!("not a number: {v}"))
+            };
+            (int(&r[0]), int(&r[1]))
+        })
+        .collect();
+    assert_eq!(
+        (fin.values().sum::<i64>(), fin.len()),
+        (ACCOUNTS * 1000, usize::try_from(ACCOUNTS).unwrap()),
+        "the source after the bank"
+    );
+    // The stream: every transfer whole, in commit order, up to the final
+    // state.
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let (events, opens) = loop {
+        let (events, opens) = {
+            let s = stream.lock().unwrap();
+            (s.events.clone(), s.opens)
+        };
+        let mut state: BTreeMap<i64, i64> = (0..ACCOUNTS).map(|i| (i, 1000)).collect();
+        for ev in &events {
+            if let Some((id, bal)) = event_row(ev) {
+                state.insert(id, bal);
+            }
+        }
+        if state == fin || Instant::now() >= deadline {
+            if state != fin {
+                let off: Vec<String> = fin
+                    .iter()
+                    .filter(|(k, v)| state.get(*k) != Some(*v))
+                    .map(|(k, v)| format!("{k}: {:?} want {v}", state.get(k)))
+                    .collect();
+                println!(
+                    "stream: {} events, {opens} opens, not at the final state after 120 s: total {}, accounts off {off:?}",
+                    events.len(),
+                    state.values().sum::<i64>()
+                );
+            }
+            break (events, opens);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    stop_stream.store(true, Ordering::Relaxed);
+    let _ = reader.await;
+    let mut state: BTreeMap<i64, i64> = (0..ACCOUNTS).map(|i| (i, 1000)).collect();
+    let (mut commits, mut prev) = (0u64, 0u64);
+    for (i, ev) in events.iter().enumerate() {
+        let hlc = event_hlc(ev);
+        assert!(
+            hlc >= prev,
+            "event {i} goes back in commit order: {prev} then {ev}"
+        );
+        if hlc != prev {
+            let sum: i64 = state.values().sum();
+            assert_eq!(
+                sum,
+                ACCOUNTS * 1000,
+                "before event {i} (commit {hlc}) the stream's state totals {sum}: a transfer came half"
+            );
+            commits += 1;
+            prev = hlc;
+        }
+        let (id, bal) = event_row(ev).unwrap_or_else(|| panic!("event {i} has no row: {ev}"));
+        if ev["op"] != "update" {
+            println!("stream: event {i} is a {}: {ev}", ev["op"]);
+        }
+        state.insert(id, bal);
+    }
+    assert_eq!(state, fin, "the stream's final state");
+    println!(
+        "stream: {} events, {commits} commits, {opens} opens: every commit whole",
+        events.len()
+    );
+    assert!(
+        commits * 2 >= ok,
+        "the stream holds {commits} commits for {ok} transfers"
+    );
+    assert!(
+        archive_failures(&h).await.is_empty(),
+        "archive passes failed"
+    );
+    // Restores to 20 moments across the run.
+    let moments = moments.lock().unwrap().clone();
+    let pid = std::process::id() % 10_000;
+    let mut x = u64::from(pid) | 1;
+    let mut picked = BTreeSet::new();
+    while picked.len() < 20.min(moments.len()) {
+        x = x
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        picked.insert(moments[(x >> 33) as usize % moments.len()]);
+    }
+    for (i, m) in picked.iter().enumerate() {
+        let (sum, n) = restore_bank(&h, tenant, &format!("{name}m8{pid}x{i}"), *m, None).await;
         println!("moment {i} ({m}): sum {sum}, accounts {n}");
         assert_eq!(
             (sum, n),

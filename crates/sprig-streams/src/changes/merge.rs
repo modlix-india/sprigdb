@@ -9,8 +9,10 @@
 //! each input's frontier: no change at or below it will still come from it
 //!   - at the end of its log: the unit's resolved timestamp, raised to the
 //!     node's visible timestamp (taken before the read) when this node leads
-//!     the unit, or doesn't replicate it: a later commit takes a higher
-//!     timestamp, and every commit at or below the visible one is applied
+//!     the unit, or doesn't replicate it, and the unit's log has seen every
+//!     entry proposed when that was taken (a commit is visible from the
+//!     overlay before its entry reaches the change log: SE1948): a later
+//!     commit takes a higher timestamp
 //!   - while the unit holds a prepare record (its part of a commit across
 //!     units, not yet resolved there, which lands later with the
 //!     transaction's timestamp): held at what it was when the record
@@ -20,7 +22,9 @@
 //!   every unit, so its parts come out together
 //! ownership (N2P-14): a split's source holds its span's changes up to the
 //!   cutover's cut_ts, each target from it on; a change of a retired span
-//!   after its cut is dropped (none should exist: the fence refuses them)
+//!   after its cut is dropped (none should exist: the fence refuses them);
+//!   a shard unit whose whole span retired holds the frontier back no more
+//!   once its log holds every entry applied (SE1947)
 //! keys: a shard unit's changes are given back under shard 0 (the table, not
 //!   its shards: SE586's physical keys become logical)
 //! ```
@@ -150,6 +154,13 @@ struct Input {
     /// Spans the unit gave up at splits: (cut timestamp, ranges).
     retired: Vec<(u64, Vec<KeyRange>)>,
     shard_unit: bool,
+    /// A shard unit whose whole span retired, seen so on an earlier poll.
+    gone: bool,
+}
+
+/// Whether `inp` is a shard unit whose whole span retired here.
+fn inp_whole(inp: &Input) -> bool {
+    inp.shard_unit && !inp.retired.is_empty()
 }
 
 /// The merged feed of one tenant; see the module docs.
@@ -254,6 +265,7 @@ impl Merge {
                     hold: None,
                     retired: Vec::new(),
                     shard_unit: sprig_engine::shards::shard_of_unit(UnitId(u)).is_some(),
+                    gone: false,
                 },
             );
         }
@@ -291,6 +303,9 @@ impl Merge {
         for u in units {
             // Taken before the read: every commit at or below it is applied.
             let visible = engine.txn_shared().visible_ts().0;
+            // Read after it: every commit at or below `visible` has an
+            // index at or below this (SE1948).
+            let proposed = engine.consensus().proposed_index(UnitId(u));
             let leads = !engine.is_replicated_unit(UnitId(u)) || engine.leader_epoch(UnitId(u)) > 0;
             let retired: Vec<(u64, Vec<KeyRange>)> = engine
                 .split_states(UnitId(u))
@@ -299,6 +314,10 @@ impl Merge {
                 .map(|s| (s.cut_ts, s.spec.span_ranges(s.shard)))
                 .collect();
             let held = sprig_engine::txn::has_prepare_records(engine.store().as_ref(), u)?;
+            // Read after the split states: the apply step publishes the
+            // applied index after the split states, then hands the entries
+            // to the change log.
+            let applied = engine.last_applied_of(UnitId(u));
             let mut page_changes = Vec::new();
             let (end_cts, at_end) = {
                 let Some(inp) = self.inputs.get_mut(&u) else {
@@ -331,11 +350,31 @@ impl Merge {
                 }
                 self.buffer.insert(key, c);
             }
+            let log_top = self.log.head(u).0.index;
             let Some(inp) = self.inputs.get_mut(&u) else {
                 continue;
             };
-            let mut f = if at_end {
-                if leads { end_cts.max(visible) } else { end_cts }
+            // A shard unit whose whole span retired (it split or merged
+            // away) takes no change after its cut, and every change before
+            // its cutover is in its log once the log holds every entry the
+            // store applied: it holds nothing back from then on. Else a
+            // node that doesn't lead it would wait on it for good (its log's
+            // timestamp never moves again). Retired on an earlier poll: the
+            // applied index read since covers the cutover.
+            let whole = inp_whole(inp);
+            let done = whole && inp.gone && at_end && log_top >= applied;
+            let mut f = if done {
+                u64::MAX
+            } else if at_end {
+                // A commit is visible once it is in the overlay, before
+                // its entry is applied and handed to the change log: the
+                // visible timestamp counts only once the log has seen
+                // every entry proposed when it was read (SE1948).
+                if leads && log_top >= proposed {
+                    end_cts.max(visible)
+                } else {
+                    end_cts
+                }
             } else {
                 last
             };
@@ -347,6 +386,7 @@ impl Merge {
                 inp.hold = None;
             }
             inp.frontier = f;
+            inp.gone = whole;
         }
         let (bound, holder) = self
             .inputs

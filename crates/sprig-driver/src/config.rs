@@ -91,7 +91,9 @@ pub struct Config {
     pub login: Login,
     /// Body codecs to offer, in order; the server picks the first it allows.
     pub compression: Vec<Compression>,
-    /// For `SHOW PROCESSLIST`: the application's name.
+    /// The application's name: the connection attribute `application`,
+    /// which `performance_schema.session_connect_attrs` lists with the
+    /// driver's name and version.
     pub application: Option<String>,
     /// How long connecting and logging in may take.
     pub connect_timeout: Duration,

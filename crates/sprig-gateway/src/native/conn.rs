@@ -177,6 +177,15 @@ async fn write_loop<W: AsyncWrite + Unpin>(
                         return None;
                     }
                 }
+                Outbound::Frames(fs) => {
+                    for f in &fs {
+                        if let Err(e) = codec.encode(f, &mut buf) {
+                            tracing::debug!(error = %e, "a native frame didn't encode; closing");
+                            let _ = wr.shutdown().await;
+                            return None;
+                        }
+                    }
+                }
                 Outbound::Compression(c) => codec.set_compression(c),
                 Outbound::Release => {
                     release = true;
@@ -263,6 +272,7 @@ pub(super) async fn serve(fe: &NativeFrontend, conn: ClientConn) -> Result<()> {
         codec,
         bytes_in: metrics::counter!("sprig_native_bytes_total", "direction" => "in"),
     };
+    let mut connect_attrs = Vec::new();
     let greeted = tokio::time::timeout(
         handshake_timeout,
         handshake(
@@ -273,6 +283,7 @@ pub(super) async fn serve(fe: &NativeFrontend, conn: ClientConn) -> Result<()> {
             &facts,
             connection_id,
             resume.as_ref(),
+            &mut connect_attrs,
         ),
     )
     .await;
@@ -304,6 +315,7 @@ pub(super) async fn serve(fe: &NativeFrontend, conn: ClientConn) -> Result<()> {
         generation,
         peer,
         tls,
+        connect_attrs,
     });
     let mut mux = Mux {
         env,
@@ -337,10 +349,18 @@ pub(super) struct NativeResume {
     max_channels: u16,
     max_pipelined: usize,
     initial_window_bytes: u32,
+    /// The connection attributes from the client's `Hello`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    attrs: Vec<(String, String)>,
 }
 
 impl NativeResume {
-    fn new(limits: &Limits, compression: Compression, connection_id: u64) -> Self {
+    fn new(
+        limits: &Limits,
+        compression: Compression,
+        connection_id: u64,
+        attrs: Vec<(String, String)>,
+    ) -> Self {
         Self {
             compression: compression.name().to_owned(),
             connection_id,
@@ -348,6 +368,7 @@ impl NativeResume {
             max_channels: limits.max_channels,
             max_pipelined: limits.max_pipelined,
             initial_window_bytes: limits.initial_window_bytes,
+            attrs,
         }
     }
 
@@ -383,6 +404,36 @@ fn resume_of(stream: &MaybeTls<TcpStream>) -> Option<NativeResume> {
         return None;
     };
     serde_json::from_str(&f.take_resume()?).ok()
+}
+
+/// The connection attributes of `hello`, as a channel's session keeps
+/// them (`performance_schema.session_connect_attrs`, as on 3306): the
+/// driver's name and version as `_client_name` and `_client_version`, then
+/// the client's own attributes by name, within `max_bytes` in all.
+fn client_attrs(hello: &Hello, max_bytes: usize) -> Vec<(String, String)> {
+    let mut attrs = Vec::with_capacity(hello.attributes.len() + 2);
+    if !hello.driver_name.is_empty() {
+        attrs.push(("_client_name".to_owned(), hello.driver_name.clone()));
+    }
+    if !hello.driver_version.is_empty() {
+        attrs.push(("_client_version".to_owned(), hello.driver_version.clone()));
+    }
+    let mut own: Vec<(String, String)> = hello
+        .attributes
+        .iter()
+        .filter(|(k, _)| k.as_str() != "_client_name" && k.as_str() != "_client_version")
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    own.sort();
+    attrs.extend(own);
+    let (kept, dropped) = sprig_proto_mysql::handshake::limit_attrs(attrs, max_bytes);
+    if dropped > 0 {
+        tracing::debug!(
+            dropped,
+            "connection attributes over gateway.max_connect_attrs_bytes left out"
+        );
+    }
+    kept
 }
 
 /// How the handshake ended.
@@ -539,7 +590,11 @@ fn goaway_reason(code: u32) -> &'static str {
 
 /// Sends `Goaway` with `e` as its reason.
 async fn goaway(out: &Out, e: &SprigError, last_request: u32) {
-    let reason = convert::error_message(e);
+    send_goaway(out, convert::error_message(e), last_request).await;
+}
+
+/// Sends `Goaway` with `reason`.
+async fn send_goaway(out: &Out, reason: sprig_proto_native::messages::Error, last_request: u32) {
     metrics::counter!("sprig_native_goaways_total", "reason" => goaway_reason(reason.code))
         .increment(1);
     let g = Goaway {
@@ -561,7 +616,9 @@ async fn refuse(out: &Out, request: u32, e: &SprigError) {
 
 /// The preface, `Hello`/`Welcome` and the login. On a connection handed
 /// here (`resume`), the accepting node did the first two: the client's
-/// `AuthStart` comes first.
+/// `AuthStart` comes first. `attrs` gets the connection attributes the
+/// client's `Hello` named.
+#[allow(clippy::too_many_arguments)] // the connection's facts, and what it learns
 async fn handshake<R: AsyncRead + Unpin>(
     fe: &NativeFrontend,
     limits: &Limits,
@@ -570,8 +627,10 @@ async fn handshake<R: AsyncRead + Unpin>(
     facts: &ConnFacts,
     connection_id: u64,
     resume: Option<&NativeResume>,
+    attrs: &mut Vec<(String, String)>,
 ) -> Result<Greeted> {
     let compression = if let Some(r) = resume {
+        attrs.clone_from(&r.attrs);
         r.compression()
     } else {
         let Ok(Some(preface)) = reader.preface().await else {
@@ -585,6 +644,7 @@ async fn handshake<R: AsyncRead + Unpin>(
             return Ok(Greeted::Gone);
         };
         let hello: Hello = f.decode()?;
+        *attrs = client_attrs(&hello, fe.engine.frontend.current().max_connect_attrs);
         if hello.min_version > PROTOCOL_VERSION || hello.max_version < PROTOCOL_VERSION {
             let e = protocol_error(format!(
                 "no common protocol version: the client speaks {}..={}, the server {PROTOCOL_VERSION}",
@@ -633,7 +693,7 @@ async fn handshake<R: AsyncRead + Unpin>(
             to,
             tenant,
             auth_start: f,
-            resume: NativeResume::new(limits, compression, connection_id),
+            resume: NativeResume::new(limits, compression, connection_id, attrs.clone()),
         }));
     }
     let logged_in = login(fe, reader, out, facts, &start, f.request).await;
@@ -791,7 +851,10 @@ impl Mux {
                     return false;
                 }
                 Some(e) = self.closing.recv() => {
-                    goaway(self.out(), &e, self.last_request).await;
+                    // A move names the node the client reconnects to.
+                    let mut reason = convert::error_message(&e);
+                    convert::hint_leader(&mut reason, self.env.principal.tenant.map(|t| t.0)).await;
+                    send_goaway(self.out(), reason, self.last_request).await;
                     return false;
                 }
                 Some((ch, generation)) = self.ended.1.recv() => {
@@ -992,7 +1055,8 @@ mod handoff_tests {
             initial_window_bytes: 4096,
             ..Limits::default()
         };
-        let r = NativeResume::new(&promised, Compression::Zstd, 42);
+        let attrs = vec![("_client_name".to_owned(), "t".to_owned())];
+        let r = NativeResume::new(&promised, Compression::Zstd, 42, attrs);
         let back: NativeResume = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
         assert_eq!(back, r);
         assert_eq!(back.connection_id, 42);
@@ -1013,8 +1077,46 @@ mod handoff_tests {
             Limits::default().batch_rows,
             "not promised: the serving node's own"
         );
-        let plain = NativeResume::new(&promised, Compression::None, 1);
+        let plain = NativeResume::new(&promised, Compression::None, 1, Vec::new());
         assert_eq!(plain.compression(), Compression::None);
+        // A resume from a node that sent no attributes still reads.
+        let mut old = serde_json::to_value(&plain).unwrap();
+        assert!(old.get("attrs").is_none());
+        old.as_object_mut().unwrap().remove("attrs");
+        let back: NativeResume = serde_json::from_value(old).unwrap();
+        assert!(back.attrs.is_empty());
+    }
+
+    #[test]
+    fn hello_names_the_driver_and_its_attributes() {
+        let hello = Hello {
+            driver_name: "sprig-driver-rust".into(),
+            driver_version: "0.1.0".into(),
+            attributes: [
+                ("program_name".to_owned(), "billing".to_owned()),
+                ("_client_name".to_owned(), "spoof".to_owned()),
+                ("host".to_owned(), "app-7".to_owned()),
+            ]
+            .into_iter()
+            .collect(),
+            ..Hello::default()
+        };
+        let pairs = |v: &[(String, String)]| {
+            v.iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        assert_eq!(
+            pairs(&client_attrs(&hello, 1024)),
+            "_client_name=sprig-driver-rust,_client_version=0.1.0,host=app-7,program_name=billing"
+        );
+        // Over the limit: the rest is left out, in order.
+        assert_eq!(
+            pairs(&client_attrs(&hello, 40)),
+            "_client_name=sprig-driver-rust,host=app-7"
+        );
+        assert!(client_attrs(&Hello::default(), 1024).is_empty());
     }
 
     #[test]

@@ -204,11 +204,13 @@ impl UnitReader for PeerReader {
     }
 }
 
-/// Runs `f`, which blocks, off the runtime's worker when on one.
+/// Runs `f`, which blocks, off the runtime's worker when on one (through
+/// [`crate::offload::block_in_place`]: the wait holds no worker, so the
+/// stall guard neither reports nor stops the statement for it; SE1673).
 fn blocking<T>(f: impl FnOnce() -> T) -> T {
     match tokio::runtime::Handle::try_current() {
         Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(f)
+            crate::offload::block_in_place(f)
         }
         _ => f(),
     }

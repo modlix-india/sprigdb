@@ -292,19 +292,16 @@ impl Native {
         }
     }
 
-    /// Reads until the connection ends: the `Goaway` code it sent, if any.
-    async fn until_end(&mut self, within: Duration) -> Option<u32> {
-        let mut code = None;
+    /// Reads until the connection ends: the `Goaway` reason it sent, if
+    /// any.
+    async fn until_end(&mut self, within: Duration) -> Option<Error> {
+        let mut reason = None;
         while let Some(f) = self.frame(within).await {
             if f.kind == Kind::Goaway {
-                code = f
-                    .decode::<Goaway>()
-                    .ok()
-                    .and_then(|g| g.reason)
-                    .map(|r| r.code);
+                reason = f.decode::<Goaway>().ok().and_then(|g| g.reason);
             }
         }
-        code
+        reason
     }
 }
 
@@ -394,6 +391,17 @@ async fn logins_reach_the_leader_through_any_node_and_follow_it_when_it_moves() 
         println!(
             "node {n} ({codec:?}): forwarded {fwd0} -> {fwd1}, served on node {l1} {ok0} -> {ok1}"
         );
+        // The client's Hello reaches the serving node's session, handed
+        // over or not.
+        let attrs = c
+            .run(
+                "SELECT ATTR_VALUE FROM performance_schema.session_connect_attrs \
+                 WHERE ATTR_NAME = '_client_name'",
+            )
+            .await
+            .unwrap();
+        println!("node {n}: attrs {attrs:?}");
+        assert_eq!(attrs, vec![vec![Value::Text("native_handoff_live".into())]]);
         if n == l1 {
             assert!(
                 (fwd1 - fwd0).abs() < f64::EPSILON,
@@ -415,11 +423,23 @@ async fn logins_reach_the_leader_through_any_node_and_follow_it_when_it_moves() 
     stack(&["stop", &format!("gw{l1}")]);
     let end = held.until_end(Duration::from_secs(90)).await;
     println!("the held connection ended: Goaway {end:?}");
-    if let Some(code) = end {
+    if let Some(reason) = end {
+        let code = reason.code;
         assert!(
             [39_000, 39_502].contains(&code),
             "Goaway {code}: draining or moved"
         );
+        // A move may name the new leader's native listener: never the
+        // stopped node's.
+        println!("leader hint: {:?}", reason.leader);
+        if code == 39_502 && !reason.leader.is_empty() {
+            let others: Vec<String> = (1..=3u64).filter(|n| *n != l1).map(native).collect();
+            assert!(
+                others.contains(&reason.leader),
+                "{} in {others:?}",
+                reason.leader
+            );
+        }
     }
 
     // A new login through the same node reaches the new leader.
