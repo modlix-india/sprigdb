@@ -34,7 +34,7 @@ sprigctl --endpoint https://node1.example.com:8443 tenant backup-check acme --to
 
 These commands go to a gateway whose engine holds the tenant (`--endpoint`), which passes tenant lookups and creation on to the controller. A restore runs on the node that leads the target tenant; the gateway forwards it there.
 
-- `restore` creates a new tenant (`--as`, default `<tenant>-restored`) and restores into it the tenant as it stood at `--to`: the newest backup at or before that moment, plus the archived changes up to it. The original tenant isn't touched. A tenant whose tables are split over several shards comes back as it stood at that moment on every shard: a transaction that wrote to several shards is restored whole or not at all. When the restore is refused for now because a shard's leadership is moving (error 39110), `sprigctl` tries again for up to a minute.
+- `restore` creates a new tenant (`--as`, default `<tenant>-restored`) and restores into it the tenant as it stood at `--to`: the newest backup at or before that moment, plus the archived changes up to it. The original tenant isn't touched. A tenant whose tables are split over several shards comes back as it stood at that moment on every shard: a transaction that wrote to several shards is restored whole or not at all. When the restore is refused for now because a shard's leadership is moving (error 39110), `sprigctl` tries again for up to a minute. `tenant backup` does the same with a refusal that says to retry, such as 39470 `ER_SPRIG_SHARD_BUSY` while a node that just restarted catches up its stream log.
 - `backup-check` rebuilds the tenant as of a moment in a scratch engine on the gateway and prints its checksum, without creating anything.
 - A time is `now`, an RFC 3339 time (`2026-11-23T15:45:00+05:30`), milliseconds since the epoch, or a duration ago (`-30s`, `-15m`, `-2h`, `-1d`).
 
@@ -49,9 +49,26 @@ These commands go to a gateway whose engine holds the tenant (`--endpoint`), whi
 
 All are operator-only. On the node, `SPRIGDB_BACKUP_KEY_FILE` names the installation's backup key (default `<engine dir>/backup.key`, made on first use), `SPRIGDB_BACKUP_LOCATION` the default location, and `SPRIGDB_BACKUP=off` turns the service off.
 
-**Keep a copy of the backup key off the node.** Backups can't be read without it.
+**Keep a copy of the backup key off the node.** Backups can't be read without it. Each tenant's backups are sealed with backup keys of the tenant's own, kept in the backup location under `keys/<tenant>/` and wrapped by that key file; destroying them makes every backup of the tenant unreadable (see [Encryption at rest](../security/encryption-at-rest.md)).
 
 **On replicated nodes**, only the node that leads a tenant's unit archives it and takes its daily backup, and a change of leader hands that to the new leader. Give every node the same `SPRIGDB_BACKUP_LOCATION` (or `backup.location`), on object storage or a directory every node mounts, and a copy of the same key file. With the default location, each node's backups stay on its own disk.
+
+### A restore that didn't finish
+
+A restore first removes what the target tenant held. If the node stops during the restore (killed, crashed, lost power), or the restore fails after its first write, the tenant holds neither its old data nor all of the restored data. SprigDB marks it, on every copy, and refuses it rather than show a part-written tenant: logins, session tokens and every protocol answer 39561 `ER_SPRIG_RESTORE_UNFINISHED`, and open sessions close with it. Backups and the controller's own jobs still reach the tenant.
+
+```sh
+sprigctl --endpoint https://node1.example.com:8443 tenant restore-status acme-restored
+# finish it: run the same restore again into the held tenant
+sprigctl --endpoint https://node1.example.com:8443 tenant restore acme --to 2026-11-23T10:15:00Z --as acme-restored --retry
+# or leave the tenant empty and open it again (audited)
+sprigctl --endpoint https://node1.example.com:8443 tenant restore-cancel acme-restored --reason "restore abandoned" --empty
+```
+
+- `restore-status` shows the restore that holds the tenant.
+- `restore ... --retry` runs the restore again into a tenant an unfinished restore holds; without `--retry`, `restore` refuses a name that exists. When it finishes, the tenant takes clients again.
+- `restore-cancel --reason <why> --empty` empties every unit the restore wrote, brings back the tenant's own catalog records from before the restore (its accounts and settings), writes the reason to the audit log, and opens the tenant again.
+- The node's `sprig_backup_restores_unfinished` gauge counts held tenants, and `sprig_backup_restore_sessions_closed_total` the sessions closed because of one.
 
 ## Export a tenant
 

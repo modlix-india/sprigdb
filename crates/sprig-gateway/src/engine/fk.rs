@@ -311,6 +311,10 @@ impl Engine {
             return Ok(sp);
         }
         let sp = self.space(tenant, def).await?;
+        // A parent a version behind an online rewrite's switch (SE2002).
+        if let Some(g) = &sp.layout.next {
+            g.fence(tx)?;
+        }
         tx.hold(def, &sp);
         Ok(sp)
     }

@@ -47,7 +47,12 @@
 //! then go there only) and deletes the old one. On some seeds an `a` of 15
 //! doesn't convert: the backfill, or a writer's mark on the job (taken
 //! under the job record's lock, as the switch takes it), rolls the rewrite
-//! back through `delete_only` to absent, and its copies go.
+//! back through `delete_only` to absent, and its copies go. Before the
+//! switch the generation goes `backfilled` (SE2002), every coordinator
+//! holding it: a statement at it once the switch is in is refused (1412),
+//! as the product's statement sees the switch at its read view. Clients
+//! send some statements through the other coordinator, which may still
+//! hold the version before the switch.
 //!
 //! Invariants:
 //!
@@ -62,6 +67,13 @@
 //! 5. A switched rewrite's generation holds exactly a fresh conversion of
 //!    the final rows, and the old generation nothing; a rolled back one
 //!    leaves nothing in the next generation.
+//! 6. A statement reads its row, from the generation its version reads, as
+//!    its owner last committed it, or is refused (SE2002: a coordinator a
+//!    version behind the switch must not read the old generation).
+//! 7. The table's META key (its layout record, which each published
+//!    version writes through the tenant's unit, as a schema change does)
+//!    stays in the tenant's unit across the split and holds the last
+//!    version written; no shard holds it (SE1672 (a)).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -174,6 +186,10 @@ pub struct DdlRunStats {
     pub rewritten: u64,
     /// Rewrites rolled back (a value didn't convert).
     pub rewrites_rolled_back: u64,
+    /// Statements at `backfilled` refused once the switch was in (SE2002).
+    pub fenced: u64,
+    /// Statements whose row was read back (invariant 6).
+    pub reads_checked: u64,
 }
 
 impl DdlRunStats {
@@ -193,6 +209,8 @@ impl DdlRunStats {
         self.versions += s.versions;
         self.rewritten += s.rewritten;
         self.rewrites_rolled_back += s.rewrites_rolled_back;
+        self.fenced += s.fenced;
+        self.reads_checked += s.reads_checked;
     }
 }
 
@@ -220,6 +238,14 @@ fn row_key(id: u64) -> Vec<u8> {
 fn g_key(id: u64) -> Vec<u8> {
     let mut k = prefix(0, OBJECT, kind::PRIMARY, GEN);
     k.extend_from_slice(&id.to_be_bytes());
+    k
+}
+
+/// The table's layout record, a META key (SE1672 (a): it stays in the
+/// tenant's unit when the table splits).
+fn meta_key() -> Vec<u8> {
+    let mut k = prefix(0, OBJECT, kind::META, 0);
+    k.extend_from_slice(b"layout");
     k
 }
 
@@ -368,6 +394,9 @@ impl Drop for CloseOnDrop {
     }
 }
 
+/// A row's `(a, b)` as a client wrote it (`None`: deleted).
+type Row = Option<(u64, u64)>;
+
 /// An index's state in the modelled catalog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum IxState {
@@ -377,6 +406,9 @@ pub enum IxState {
     DeleteOnly,
     /// Writes keep its entries; no read uses it.
     WriteOnly,
+    /// The rewrite's generation only: as `WriteOnly`, backfilled, the
+    /// switch next; a statement at it checks the job's record (SE2002).
+    Backfilled,
     /// Reads may use it.
     Public,
 }
@@ -424,6 +456,9 @@ pub struct DdlCluster {
     coords: Vec<Mutex<Coord>>,
     /// The rows as their owners last committed them (`None`: deleted).
     rows: Mutex<BTreeMap<u64, Option<(u64, u64)>>>,
+    /// Every value each row held before its last (invariant 6 tells a read
+    /// of an older generation from a version still pending).
+    before: Mutex<BTreeMap<u64, BTreeSet<Row>>>,
     /// Whether a job is running (a split then answers busy).
     job_running: Mutex<bool>,
     /// The unique build's verdict: `Some(true)` when it went public.
@@ -432,6 +467,8 @@ pub struct DdlCluster {
     driver_done: Mutex<bool>,
     /// The seed's rewrite can't convert an `a` of 15.
     conv_fails: bool,
+    /// The last layout record version written (invariant 7).
+    meta_last: Mutex<u64>,
     /// The rewrite's job record: (a writer's value failed it, switched).
     /// Its lock is the record's, which a writer's transaction and the
     /// switch's both take (SE1665).
@@ -492,12 +529,14 @@ impl DdlCluster {
             catalog: Mutex::new(Catalog { version: 1, states }),
             coords,
             rows: Mutex::new(BTreeMap::new()),
+            before: Mutex::new(BTreeMap::new()),
             job_running: Mutex::new(false),
             unique_public: Mutex::new(None),
             split_done: Mutex::new(false),
             driver_done: Mutex::new(false),
             conv_fails: world.rng().fork().chance(0.3),
             rewrite: Mutex::new((false, false)),
+            meta_last: Mutex::new(0),
         });
         for m in &c.members {
             c.spawn_member(m);
@@ -824,6 +863,7 @@ impl DdlCluster {
         };
         lock(&self.stats).versions += 1;
         self.world.record(format!("ddl: version {v}: {what}"));
+        self.write_meta(v).await;
         while !self.all_hold(v) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -834,7 +874,11 @@ impl DdlCluster {
     /// One client's statements until `deadline`.
     async fn client(&self, cid: u64, deadline: tokio::time::Instant) {
         let rng = self.world.rng().fork();
-        let ci = usize::try_from(cid).unwrap_or(0) % self.coords.len();
+        let home = usize::try_from(cid).unwrap_or(0) % self.coords.len();
+        // Which coordinator each statement goes through: its own mostly,
+        // the other one at times (SE2002: it may hold an older version).
+        // Its own generator, from the seed, so the main sequence stays.
+        let route = SimRng::new(self.world.seed() ^ 0x5E20_0200 ^ cid);
         let mine: Vec<u64> = (0..self.cfg.rows)
             .filter(|id| id % self.cfg.clients == cid)
             .collect();
@@ -844,6 +888,11 @@ impl DdlCluster {
         while tokio::time::Instant::now() < deadline {
             tokio::time::sleep(rng.duration(Duration::from_millis(2), Duration::from_millis(25)))
                 .await;
+            let ci = if route.chance(0.3) {
+                (home + 1) % self.coords.len()
+            } else {
+                home
+            };
             let v = {
                 let mut c = lock(&self.coords[ci]);
                 if c.held == 0 {
@@ -891,6 +940,19 @@ impl DdlCluster {
             .copied()
             .unwrap_or([IxState::Absent; 3]);
         let old = lock(&self.rows).get(&id).copied().flatten();
+        // A statement at `backfilled` sees the switch at its view (SE2002).
+        let sg = states[2];
+        if sg == IxState::Backfilled && lock(&self.rewrite).1 {
+            lock(&self.stats).fenced += 1;
+            lock(&self.stats).refused += 1;
+            return;
+        }
+        // Invariant 6: what the version's generation holds is the row as
+        // its owner last committed it, from the rewrite's first state on
+        // (the table is split by then, its shards settled).
+        if sg != IxState::Absent && *lock(&self.split_done) {
+            self.check_read(id, v, sg, old).await;
+        }
         let new = match (old, rng.below(4)) {
             (Some((_, b)), 0) => Some((rng.below(16), b)),
             (Some((a, _)), 1) => Some((a, id * 10 + 1 + rng.below(9))),
@@ -899,7 +961,6 @@ impl DdlCluster {
             (None, _) => Some((rng.below(16), id * 10)),
         };
         // The rewrite (SE1665): the row as the new definition holds it.
-        let sg = states[2];
         let conv = new.map(|(a, b)| convert(self.conv_fails, a, b));
         if matches!(conv, Some(None)) {
             match sg {
@@ -910,7 +971,7 @@ impl DdlCluster {
                 }
                 // It fails the rewrite, in the write's own transaction; one
                 // a version behind a switch is refused (1412).
-                IxState::WriteOnly => {
+                IxState::WriteOnly | IxState::Backfilled => {
                     let mut j = lock(&self.rewrite);
                     if j.1 {
                         lock(&self.stats).refused += 1;
@@ -934,7 +995,11 @@ impl DdlCluster {
             lock(&self.stats).refused += 1;
             return;
         };
-        lock(&self.rows).insert(id, new);
+        if let Some(was) = lock(&self.rows).insert(id, new)
+            && was != new
+        {
+            lock(&self.before).entry(id).or_default().insert(was);
+        }
         if old.map(|o| o.1) != new.map(|n| n.1) {
             self.world.record(format!(
                 "ddl: row {id} b {:?} -> {:?} at v{v}",
@@ -949,8 +1014,12 @@ impl DdlCluster {
         // deletes the row's copy, `write_only` writes it (or deletes it when
         // the value doesn't convert).
         match (sg, &conv) {
-            (IxState::WriteOnly, Some(Some(v))) => ops.push((g_key(id), Some(v.clone()), None)),
-            (IxState::DeleteOnly | IxState::WriteOnly, _) if old.is_some() => {
+            (IxState::WriteOnly | IxState::Backfilled, Some(Some(v))) => {
+                ops.push((g_key(id), Some(v.clone()), None));
+            }
+            (IxState::DeleteOnly | IxState::WriteOnly | IxState::Backfilled, _)
+                if old.is_some() =>
+            {
                 ops.push((g_key(id), None, None));
             }
             _ => {}
@@ -987,6 +1056,62 @@ impl DdlCluster {
             self.write_entry(&k, val, only_if, cts).await;
         }
         lock(&self.stats).statements += 1;
+    }
+
+    /// Invariant 6 (SE2002): row `id` as the generation of a statement at
+    /// version `v` (the rewrite's state there: `sg`) holds it equals `want`,
+    /// the row as its owner last committed it. A read that can't be made
+    /// (no leader) is skipped; one that differs is read again for a while
+    /// (a leader still applying, a deposed one's version still pending)
+    /// and fails the run when it still gives a value the row held before:
+    /// an older generation's.
+    async fn check_read(&self, id: u64, v: u64, sg: IxState, want: Option<(u64, u64)>) {
+        let held = |r: Option<(u64, u64)>| {
+            if sg == IxState::Public {
+                r.and_then(|(a, b)| convert(self.conv_fails, a, b))
+            } else {
+                r.map(|(a, b)| row_value(a, b))
+            }
+        };
+        let key = if sg == IxState::Public {
+            g_key(id)
+        } else {
+            row_key(id)
+        };
+        let want = held(want);
+        let mut seen = None;
+        for _ in 0..100 {
+            if let Some(e) = self.placed_leader(&key)
+                && let Ok(mut t) = e.begin(TxnOptions::default())
+            {
+                let got = t.read_current(&key);
+                t.rollback();
+                if let Ok(got) = got {
+                    let got = got.map(|b| b.to_vec());
+                    if got == want {
+                        lock(&self.stats).reads_checked += 1;
+                        return;
+                    }
+                    seen = Some(got);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let Some(got) = seen else {
+            return;
+        };
+        let older = lock(&self.before)
+            .get(&id)
+            .is_some_and(|b| b.iter().any(|r| held(*r) == got));
+        if older {
+            self.world.fail(format!(
+                "row {id} read at v{v} ({sg:?}) holds {got:?}, an older value; its owner last committed {want:?}"
+            ));
+        } else {
+            self.world.record(format!(
+                "ddl: row {id} read at v{v} ({sg:?}) holds {got:?}, not {want:?} (a version still pending)"
+            ));
+        }
     }
 
     /// Writes row `id` (`None`: deletes it). Its commit timestamp once it
@@ -1081,6 +1206,43 @@ impl DdlCluster {
                     Ok(_) => return,
                     Err(err) if tries.is_multiple_of(200) => {
                         self.world.record(format!("ddl: an entry write: {err}"));
+                    }
+                    Err(_) => {}
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Writes the table's layout record (version `v`) through the tenant
+    /// unit's leader, as a schema change does, retried until it is known
+    /// done; then it is the record's last value (invariant 7).
+    async fn write_meta(&self, v: u64) {
+        let key = meta_key();
+        let mut tries = 0u64;
+        loop {
+            tries += 1;
+            self.retrying("the layout record", v, tries);
+            if let Some((_, e)) = self.leader(UnitId(TENANT)) {
+                let done: Result<(), String> = async {
+                    let mut t = e.begin(TxnOptions::default()).map_err(|e| e.to_string())?;
+                    t.put(key.clone(), v.to_be_bytes().to_vec())
+                        .map_err(|e| e.to_string())?;
+                    t.commit()
+                        .map_err(|e| e.to_string())?
+                        .wait_async()
+                        .await
+                        .map_err(|e| e.to_string())
+                }
+                .await;
+                match done {
+                    Ok(()) => {
+                        *lock(&self.meta_last) = v;
+                        return;
+                    }
+                    Err(err) if tries.is_multiple_of(200) => {
+                        self.world
+                            .record(format!("ddl: a layout record write: {err}"));
                     }
                     Err(_) => {}
                 }
@@ -1336,6 +1498,11 @@ impl DdlCluster {
             }
         }
         drop(views);
+        // Backfilled, held everywhere, before the switch (SE2002).
+        if !failed && !lock(&self.rewrite).0 {
+            self.publish("backfilled (rewrite)", |s| s[2] = IxState::Backfilled)
+                .await;
+        }
         // The switch reads the record's mark under its lock and marks it
         // switched in the same step.
         let switch = {
@@ -1790,6 +1957,33 @@ impl DdlCluster {
                 return Err("the replicas didn't converge".into());
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // Invariant 7 (SE1672 (a)): the layout record is in the tenant's
+        // unit, at its last version, and in no shard.
+        let want_meta = *lock(&self.meta_last);
+        if want_meta > 0 {
+            let (_, home) = self
+                .leader(UnitId(TENANT))
+                .ok_or("no leader of the tenant's unit")?;
+            let mk = meta_key();
+            let at_home = live(&home, &KeyRange::prefix(&mk));
+            let got = at_home.get(&tail(&mk)).cloned();
+            if got.as_deref() != Some(&want_meta.to_be_bytes()[..]) {
+                return Err(format!(
+                    "the layout record in the tenant's unit is {got:?}, not version {want_meta}"
+                )
+                .into());
+            }
+            for s in SHARDS {
+                let Some((_, e)) = self.leader(unit_of(s)) else {
+                    continue;
+                };
+                let mut sk = prefix(s, OBJECT, kind::META, 0);
+                sk.truncate(17);
+                if !live(&e, &KeyRange::prefix(&sk)).is_empty() {
+                    return Err(format!("shard {s} holds the table's META keys").into());
+                }
+            }
         }
         // The final rows, from each shard's leader.
         let mut rows: BTreeMap<u64, (u64, u64)> = BTreeMap::new();

@@ -89,7 +89,7 @@ CLIENT SETNAME orders~fra1
 | Pipelining | yes; the commands of a pipeline commit together, and each reply goes out once its commit is durable (see [Key-value](../data-models/key-value.md#how-a-command-runs)) |
 | Largest bulk string | `redis.max_bulk_bytes`, 16 MiB |
 | Largest command | `redis.max_command_bytes`, 64 MiB |
-| Cluster mode | no. Connect as a standalone client; `INFO` reports `cluster_enabled:0` |
+| Cluster mode | Off by default: connect as a standalone client, and `INFO` reports `cluster_enabled:0`. With `redis.cluster_mode` on for the tenant, Redis Cluster clients work (see [Sharded Redis databases](#sharded-redis-databases)) |
 | Replication, `MONITOR`, `DEBUG`, `SHUTDOWN`, `MODULE` | no |
 
 Any gateway accepts the connection and passes it to the node that leads the tenant's data, so one connection to any gateway reaches every key of the tenant. Don't configure a Redis Cluster client.
@@ -113,6 +113,22 @@ SELECT v FROM redis.db0 WHERE k = 'session:42';
 
 `SELECT` beyond the limit answers `ERR DB index is out of range`. `MOVE` and `COPY ... DB` work between databases. `SWAPDB` isn't supported.
 
+### Sharded Redis databases
+
+An operator can spread one Redis database over 2 to 4 shards, each holding a range of hash slots, while clients keep working:
+
+```sh
+sprigctl --endpoint https://node1.example.com:8443 shard split 42 --object redis:0 --ways 4
+sprigctl --endpoint https://node1.example.com:8443 shard list 42     # each shard's slots: [first, last]
+```
+
+- A key's slot is Redis Cluster's (`CLUSTER KEYSLOT` gives the same number), so keys with one hash tag (`{user1}.a`, `{user1}.b`) stay on one shard.
+- Every command keeps working through any gateway. A command whose keys are on several shards (`MSET`, `MGET`, a `DEL` of several keys, `SUNIONSTORE`, `RENAME`, `MULTI`/`EXEC`) commits on all of them at once, where Redis Cluster would refuse it with `CROSSSLOT`.
+- `DBSIZE`, `SCAN`, `KEYS` and `FLUSHDB` cover the whole database, and a `SCAN` cursor stays valid across a split.
+- A collection made before the split may sit on another shard than its key and so commit across shards until it is rewritten.
+
+**Redis Cluster clients.** Turn on `redis.cluster_mode` for the tenant (`ALTER TENANT SPRIG SET (redis.cluster_mode = true)`, or the settings API with scope `tenant:<name>`). Then `CLUSTER SLOTS`, `CLUSTER SHARDS` and `CLUSTER NODES` show each slot range and the gateway that leads its shard, by that gateway's Redis address, and a command whose first key is served by another gateway is answered `MOVED <slot> <host>:<port>`, so the client sends it there. Connections stay on the gateway they reached. Unlike Redis Cluster: there is no `ASK` (a slot changes shards only at a split's cut-over), replicas aren't listed, `SELECT` of another database still works, and multi-key commands across slots run. Without cluster mode, any connection is served for any key.
+
 ## What works
 
 | Family | Support | Notes |
@@ -134,7 +150,7 @@ SELECT v FROM redis.db0 WHERE k = 'session:42';
 | `INFO`, `TIME`, `COMMAND`, `ROLE`, `SLOWLOG`, `LATENCY`, `MEMORY`, `LASTSAVE` | yes | |
 | `WAIT`, `WAITAOF` | yes | Answer `0` and `1 0`: every write is already durable when it is acknowledged |
 | `SAVE`, `BGSAVE`, `BGREWRITEAOF` | no-op | Succeed and do nothing |
-| `CLUSTER` | partly | Answers as a single node, for clients that probe; don't use cluster mode |
+| `CLUSTER` | partly | Answers as a single node with every slot, unless the tenant is in `redis.cluster_mode`; then `CLUSTER SLOTS`, `SHARDS`, `NODES`, `MYID` and `INFO` describe each slot range's node |
 | Streams: `XADD`, `XRANGE`, `XREVRANGE`, `XLEN`, `XDEL`, `XTRIM`, `XSETID`, `XREAD`, `XREADGROUP`, `XGROUP`, `XACK`, `XPENDING`, `XCLAIM`, `XAUTOCLAIM`, `XINFO` | yes | Redis streams with consumer groups, stored as Redis keys. SprigDB's own [streams](../data-models/streams.md), for Kafka clients, are separate |
 | HyperLogLog (`PFADD`, `PFCOUNT`, `PFMERGE`) | yes | |
 | `SWAPDB`, `MONITOR` | no | 39840 |
@@ -186,7 +202,7 @@ See also [Search](../data-models/search.md#query-from-redis).
 ## How it differs from a Redis server
 
 - **Every write is durable.** A write command commits in SprigDB's storage engine before you get the reply; where the tenant is replicated, on a majority of its copies. There's no snapshot or append-only file to configure, and nothing is evicted to free memory.
-- **A tenant's keys live together.** Every Redis database of a tenant is in the tenant's own placement unit, so a `MULTI` or a script commits at once, whatever keys it touches. Hash tags are accepted and change nothing.
+- **A tenant's keys live together.** Every Redis database of a tenant is in the tenant's own placement unit until an operator splits it by hash slot, and a `MULTI` or a script commits at once, whatever keys it touches, split or not. Hash tags keep keys on one shard of a split database.
 - **Your grants apply.** A user who isn't a tenant administrator needs SQL grants on the Redis logical database (`redis` by default) to read or write its keys. A refused command answers `NOPERM this user has no permissions to run this command on this data: ...`.
 - **Commands on one key are linearizable.** Writes of a key run one after another; reads see the latest committed version.
 - **Row-level security applies per key.** Policies on `redis.db<n>` (see [Row-level security](../security/row-level-security.md#redis-databases)) limit a user they bind to the keys the policies allow: hidden keys read as absent, `KEYS`, `SCAN` and `DBSIZE` leave them out, and a write to a key outside the policies answers 39363. For such a user these answer `SPRIG RLS_UNSUPPORTED 39366`:
@@ -220,6 +236,7 @@ See also [Search](../data-models/search.md#query-from-redis).
 | `redis.notify_keyspace_events` | empty | Keyspace notification classes |
 | `redis.sharded_pubsub_hubs` | `8` | Hubs for sharded channels. Read when a gateway starts: a change applies after you restart the gateways, and every gateway in the data centre must use the same count |
 | `redis.scan_small_key_elements` | `128` | `HSCAN`, `SSCAN` and `ZSCAN` return keys this small whole |
+| `redis.cluster_mode` | `false` | Per tenant: present the tenant's Redis databases as a Redis Cluster (`CLUSTER SLOTS` per shard leader, `MOVED`) |
 
 ## Client examples
 

@@ -21,6 +21,9 @@
 //!           write_only, through Ingest (Engine::backfill_at, rows kind);
 //!           then the new unique indexes checked, and the job's record
 //!           read for a writer's failure
+//! backfilled   the state option 'backfilled', held behind the barrier
+//!           (SE2002): from it a statement a version behind the switch
+//!           gets 1412 instead of the old generation
 //! switch    the statement runs again, in REWRITE's switch mode: the built
 //!           generation becomes the table's, the catalog publishes the new
 //!           definition, the old generation is collected; the client gets
@@ -419,6 +422,15 @@ impl PassSession {
             .await?;
         tracing::info!(%tenant, db, table, rows, "online rewrite: the next generation's rows are written");
         eng.verify_next(tenant.0, &def, BATCH).await?;
+        // Every node holds `backfilled` before the switch (SE2002): a
+        // statement still at it once the switch is in sees the switch at
+        // its read view and is refused, and a write finds a row the new
+        // definition changed and is refused, rather than reading or
+        // overwriting the old generation.
+        let v = publish(svc, tenant, db, table, Some(GenState::Backfilled)).await?;
+        if let Some(ts) = self.tenant.as_deref_mut() {
+            ts.changed(v);
+        }
         Ok(rows)
     }
 }
@@ -457,7 +469,10 @@ async fn roll_back(
 ) -> Result<()> {
     let cat = svc.cache.get(tenant, Freshness::Latest).await?;
     if let Some(def) = crate::autoindex::ddl::table_def(svc, &cat, db, table) {
-        if def.next_gen == Some(GenState::WriteOnly) {
+        if matches!(
+            def.next_gen,
+            Some(GenState::WriteOnly | GenState::Backfilled)
+        ) {
             publish(svc, tenant, db, table, Some(GenState::DeleteOnly)).await?;
         }
         if def.next_gen.is_some() {

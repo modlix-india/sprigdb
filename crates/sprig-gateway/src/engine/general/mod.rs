@@ -853,12 +853,23 @@ impl Engine {
     fn general_exec(
         g: &General,
         spaces: Vec<Space>,
-        tx: Option<Tx>,
+        mut tx: Option<Tx>,
         a: &RunArgs<'_>,
         lock: Option<Lock>,
         mut stream: Option<&mut dyn RowStream>,
         mut answer: Option<&mut (dyn AnswerStream + Send)>,
     ) -> (Option<Tx>, Result<Rows>) {
+        // A definition a version behind an online rewrite's switch reads
+        // the old generation: refused at the statement's view (SE2002).
+        if let Some(t) = tx.as_mut() {
+            for sp in &spaces {
+                if let Some(next) = &sp.layout.next
+                    && let Err(e) = next.fence(t)
+                {
+                    return (tx, Err(e));
+                }
+            }
+        }
         // Without a transaction storage holds no rows: the plan is only
         // described.
         let dry = tx.is_none();

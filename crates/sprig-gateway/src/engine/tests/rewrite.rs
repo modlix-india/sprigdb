@@ -401,10 +401,157 @@ async fn a_row_the_backfill_cant_convert_fails_the_rewrite() {
     );
 }
 
+/// SE2002: a node a version behind the switch holds `backfilled`. Its
+/// statements see the switch at their read view and get 1412, and its
+/// writes find a row the new definition changed, or wrote, and get 1412,
+/// instead of reading the old generation or overwriting the new one.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // the states, the switch, then each check
+async fn a_statement_a_version_behind_the_switch_is_refused() {
+    let (e, mut f, _d) = sysbench(40).await;
+    change(
+        &e,
+        &mut f,
+        WITH_K,
+        "ALTER TABLE sbtest1 ADD INDEX k_1 (k)",
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let target = padded("char(40) NOT NULL DEFAULT ''");
+    let sql = "ALTER TABLE sbtest1 MODIFY pad char(40) NOT NULL DEFAULT ''";
+    prepare(&e, &mut f, &target, sql).await;
+    let dw = def_of(&f);
+    let version = dw.version;
+    let current = move || Some(version);
+    let (rows, _) = e
+        .backfill_at(
+            TENANT.0,
+            &dw,
+            nextgen::ROWS,
+            16,
+            Duration::ZERO,
+            &current,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    e.verify_next(TENANT.0, &dw, 16).await.unwrap();
+    change(
+        &e,
+        &mut f,
+        &in_state(WITH_K, GenState::Backfilled),
+        "ALTER TABLE sbtest1 LOCK=NONE",
+        None,
+        Some(Some(GenState::Backfilled)),
+    )
+    .await
+    .unwrap();
+    let d0 = def_of(&f);
+    assert_eq!(d0.next_gen, Some(GenState::Backfilled));
+    // Writes at `backfilled` keep both generations, as in `write_only`.
+    run(&e, &f, "UPDATE sbtest1 SET pad = 'kept' WHERE id = 4", &[])
+        .await
+        .unwrap();
+    run(&e, &f, "DELETE FROM sbtest1 WHERE id = 5", &[])
+        .await
+        .unwrap();
+    // What the node behind keeps: the definition's next generation, and
+    // rows as it read them from the old one.
+    let (g, old) = {
+        let sp = e.space(TENANT.0, &d0).await.unwrap();
+        let g = sp.layout.next.clone().unwrap();
+        assert_eq!(g.state, GenState::Backfilled);
+        let p = sp.rows();
+        let mut tx = e.begin(TxnOptions::default()).unwrap();
+        let mut old = std::collections::BTreeMap::new();
+        for (k, v) in tx.scan(&p, &keys::prefix_end(&p), false, 1_000).unwrap() {
+            let r = crate::engine::row::decode(&d0, &sp, &k, &v).unwrap();
+            old.insert(rows_now_id(&r), r);
+        }
+        let mut tx2 = e.begin(TxnOptions::default()).unwrap();
+        g.fence(&mut tx2).unwrap();
+        tx2.rollback();
+        tx.rollback();
+        (g, old)
+    };
+    // Before the switch a write's copy is its row's conversion.
+    let mut tx = e.begin(TxnOptions::default()).unwrap();
+    g.removed(&mut tx, &d0, &old[&4]).await.unwrap();
+    tx.rollback();
+    // The switch.
+    let rw = Arc::new(Mutex::new(Rewrite {
+        switch: true,
+        rows,
+        ..Rewrite::default()
+    }));
+    change(&e, &mut f, &target, sql, Some(&rw), None)
+        .await
+        .unwrap();
+    assert_eq!(def_of(&f).next_gen, None);
+    // Writes under the new definition.
+    run(&e, &f, "UPDATE sbtest1 SET pad = 'new' WHERE id = 9", &[])
+        .await
+        .unwrap();
+    run(
+        &e,
+        &f,
+        "INSERT INTO sbtest1(id, k, c, pad) VALUES (5, 1, 'c', 'again')",
+        &[],
+    )
+    .await
+    .unwrap();
+    // A statement at `backfilled` sees the switch at its view: 1412.
+    let mut tx = e.begin(TxnOptions::default()).unwrap();
+    let err = g.fence(&mut tx).unwrap_err();
+    assert_eq!(err.protocol().mysql_errno, 1412);
+    tx.rollback();
+    // A write that read row 9 from the old generation finds its copy
+    // changed; one inserting row 5 again finds the new definition's row.
+    let mut tx = e.begin(TxnOptions::default()).unwrap();
+    let err = g.removed(&mut tx, &d0, &old[&9]).await.unwrap_err();
+    assert_eq!(err.protocol().mysql_errno, 1412);
+    tx.rollback();
+    let mut five = old[&6].clone();
+    five[0] = Datum::Int(5);
+    let mut tx = e.begin(TxnOptions::default()).unwrap();
+    let err = g.written(&mut tx, &d0, &five).await.unwrap_err();
+    assert_eq!(err.protocol().mysql_errno, 1412);
+    tx.rollback();
+    // A row nobody changed after the switch still is its conversion.
+    let mut tx = e.begin(TxnOptions::default()).unwrap();
+    g.removed(&mut tx, &d0, &old[&10]).await.unwrap();
+    tx.rollback();
+    let o = run(
+        &e,
+        &f,
+        "SELECT pad FROM sbtest1 WHERE id IN (4, 5, 9) ORDER BY id",
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        o.rows,
+        vec![vec![s("kept")], vec![s("again")], vec![s("new")]]
+    );
+}
+
+/// A sysbench row's id.
+fn rows_now_id(r: &[Datum]) -> i64 {
+    match &r[0] {
+        Datum::Int(n) => *n,
+        d => panic!("id {d:?}"),
+    }
+}
+
 #[test]
 fn the_state_reads_from_the_primary_key_of_stored_text_only() {
     let d = table::parse(ObjectId(10), 3, DB, &in_state(WITH_K, GenState::WriteOnly)).unwrap();
     assert_eq!(d.next_gen, Some(GenState::WriteOnly));
+    let d = table::parse(ObjectId(10), 3, DB, &in_state(WITH_K, GenState::Backfilled)).unwrap();
+    assert_eq!(d.next_gen, Some(GenState::Backfilled));
     let d = table::parse(ObjectId(10), 3, DB, WITH_K).unwrap();
     assert_eq!(d.next_gen, None);
     // Users never see it.

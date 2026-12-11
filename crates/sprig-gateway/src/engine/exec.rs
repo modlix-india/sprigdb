@@ -898,6 +898,11 @@ impl Engine {
         a: &Args<'_>,
         found_rows: bool,
     ) -> Result<Outcome> {
+        // A definition a version behind an online rewrite's switch reads
+        // the old generation: refused (SE2002).
+        if let Some(g) = &sp.layout.next {
+            g.fence(tx)?;
+        }
         let mut o = Box::pin(self.statement_rows(sp, tx, plan, a, found_rows)).await?;
         let raised = a.take_conds();
         if !raised.is_empty() {

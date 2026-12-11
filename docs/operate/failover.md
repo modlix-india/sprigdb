@@ -63,6 +63,8 @@ What stays open: a resumed node that hears from no other node and has no countin
 
 Use a pool that reconnects, and retry transactions.
 
+When a tenant's home node restarts, its tenants' leaderships first go to another copy, and about 10 seconds after the home node is back it asks for them again. That planned move closes the MySQL and MariaDB sessions forwarded to the interim leader, so clients reconnect a second time. This is by design: home leaderships spread the tenants' leaders over the nodes.
+
 ## Watching failovers
 
 ```sh

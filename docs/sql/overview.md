@@ -72,7 +72,7 @@ A transaction commits as one entry in the tenant's log: on one node at once, and
 
 Schema changes go through SprigDB's catalog, so every gateway sees a new definition at the same moment:
 
-- `ALTER TABLE` makes a new schema version of the table. Adding a unique index and changes that copy the table are built online, with only a short hold at the end, and an unfinished build resumes after a restart.
+- `ALTER TABLE` makes a new schema version of the table. Adding an index or a unique index and changes that copy the table are built online, with only a short hold at the end, and an unfinished build resumes after a restart. On a table split over shards each shard's leader builds its part, paced by `ddl.backfill_mb_per_second` (16) and `ddl.backfill_parallel` (4); a change that converts a column's values (`MODIFY` to a narrower type or another type family, `NULL` to `NOT NULL`) in a strict-mode session keeps the table open to writes the whole time. `information_schema.SPRIG_DDL_JOBS` shows the changes in flight, and an `ALTER` no longer waits for automatic statistics to finish.
 - DDL inside a transaction commits it first, as in MySQL.
 - A DDL statement that names a table another DDL statement is still changing waits up to `catalog.ddl_wait_ms` (10000; tenant, data centre or global) for it, then fails with 39071 `ER_SPRIG_CATALOG_CONFLICT`, which is safe to retry.
 - Views and stored programs get your own account as `DEFINER` unless you name another account, which needs `SET_ANY_DEFINER`; see [Definers](tenants-and-accounts.md#definers).

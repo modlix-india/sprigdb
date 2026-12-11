@@ -865,6 +865,9 @@ pub(crate) const DELETE_ONLY: &str = "delete_only";
 /// Its value on a primary key for the next row generation's `write_only`
 /// (SE1665: writes also write the converted row there).
 pub(crate) const WRITE_ONLY: &str = "write_only";
+/// Its value on a primary key once the next generation is backfilled and
+/// checked, the state before the switch (SE2002).
+pub(crate) const BACKFILLED: &str = "backfilled";
 
 /// The next row generation's state an online rewrite publishes (SE1665):
 /// the engine's state option on the primary key, set to `state` (`None`:

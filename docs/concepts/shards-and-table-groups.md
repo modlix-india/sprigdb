@@ -16,7 +16,10 @@ A tenant's data is one **placement unit**: one Raft group, copied to other nodes
 - An operator splits one table into 2 to 4 shards with `sprigctl shard split`, splits a shard again, and merges two neighbouring shards.
 - A split copies nothing between nodes. Each copy of the unit copies the table into its new shards from its own data, and the switch-over is one small entry in the unit's log.
 - SQL doesn't change: a split table answers every statement as before.
-- SprigDB doesn't split tables by itself yet, and there are no table groups or distribution keys.
+- A **distribution key** keeps related rows together: rows with equal values in the leading primary-key columns you name land in one shard, and a **table group** splits several tables by the same key, so one customer's orders and order lines share a shard.
+- `CREATE TABLE ... SHARDS = n` splits a new table as soon as it is made.
+- A Redis database splits by hash slot, as Redis Cluster does.
+- SprigDB doesn't split tables by itself as they grow yet.
 
 ## Units
 
@@ -44,12 +47,35 @@ sprigctl --endpoint https://node1.example.com:8443 shard list 42
 | Command | Does |
 |---|---|
 | `shard split <tenant> --object <id>` | Splits the table with that object id out of the tenant's unit; `--object largest` picks the largest table not split yet |
+| `shard split <tenant> --object <id> --by <columns>` | Splits the table by a distribution key: leading primary-key columns, comma-separated |
+| `shard split <tenant> --object <id> --with <ids> --by <id>=<columns> ...` | Splits a table group: the tables in `--with` together with `--object`, each by its own key columns |
+| `shard split <tenant> --object redis:<n>` | Splits Redis database `n` by hash slot (see [Redis](../connect/redis.md#sharded-redis-databases)) |
 | `shard split <tenant> --shard <n>` | Splits a shard of a split table again |
 | `--ways <n>` | New shards per split, 2 to 4 (default 2) |
 | `shard merge <tenant> <a> <b>` | Merges two neighbouring shards of one table |
 | `shard list <tenant>` | The tenant's split and merge jobs and its tables' shard maps |
 
-Only tables split. A split that can't run fails with 39471 `ER_SPRIG_SPLIT_NOT_ALLOWED`, and the message says why: the object isn't a table, the table is already split (split one of its shards instead), or the shards to merge aren't neighbours.
+Only tables and Redis databases split. A split that can't run fails with 39471 `ER_SPRIG_SPLIT_NOT_ALLOWED`, and the message says why: the object isn't a table, the table is already split (split one of its shards instead), the shards to merge aren't neighbours, or a distribution key that doesn't fit (a column that isn't the primary key's next one, a table with no declared primary key, keys of a table group with different column types).
+
+### Distribution keys and table groups
+
+Without a distribution key, a row goes to the shard that the hash of its whole primary key picks, so two tables' related rows usually end up on different shards. With one, the hash of the key's leading columns picks the shard:
+
+```sh
+# orders (object 12) and order_lines (object 13), both keyed by warehouse first
+sprigctl --endpoint https://node1.example.com:8443 shard split 42 \
+    --object 12 --with 13 --by 12=o_w_id --by 13=ol_w_id --ways 4
+```
+
+- The key is a leading part of the table's primary key, named column by column in order.
+- Every table of a group needs a key, and the keys must have the same column types, so equal values hash alike and the group shares one set of shards.
+- Secondary and unique indexes keep their own placement, so lookups by them don't change.
+- The key is kept with the table: a later split of one of its shards, writes after the cut-over and a restore into another tenant all use it.
+- Finish a rolling upgrade before the first split with `--by`: an older node can't read the new split records.
+
+### Splitting a new table at once
+
+`CREATE TABLE ... SHARDS = n` (1 to 4) splits a new, empty table by its whole primary key right after it is made. `CREATE TABLE` waits up to 30 seconds for the cut-over, then answers anyway. `SHARDS` is SprigDB's own option: `SHOW CREATE TABLE` doesn't show it, and `ALTER TABLE ... SHARDS = n` fails with 1210. The tenant setting `placement.presplit` (0 to 4, default 0) gives every new table that many shards without the option, which is handy for running a test suite over shards.
 
 ### How a split stays online
 
@@ -69,8 +95,8 @@ A write that meets the cut-over fails with the retryable error 39110 `ER_SPRIG_S
 
 ## Not available yet
 
-- Table groups and distribution keys, and keeping related rows of several tables on one shard.
-- The sharding advisor, `SPRIG PIN`, `SPRIG SHOW ADVICE` and global lookup indexes (see [Sharding in SQL](../sql/sharding.md)).
+- The sharding advisor, `SPRIG PIN` and `SPRIG SHOW ADVICE` (see [Sharding in SQL](../sql/sharding.md)).
+- Sharding MongoDB collections, graphs, streams and queues: they stay in the tenant's unit (39471).
 - Splitting tables automatically as they grow.
 - Placing a split table's shards on different nodes from the rest of the tenant: today they are led on the tenant's home node. `sprigctl unit move` moves one copy of a tenant's unit to another node (see [Clusters](../operate/clusters.md#units)).
 

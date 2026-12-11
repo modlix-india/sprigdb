@@ -144,9 +144,10 @@ SHOW ENGINE INNODB MUTEX;
 |---|---|---|
 | `information_schema.SPRIG_SETTINGS` | `SETTING_SCOPE`, `TABLE_SCHEMA`, `TABLE_NAME`, `SETTING_NAME`, `VALUE`, `SOURCE_SCOPE`, `BOUNDS`, `CLAMPED` | [Settings](settings.md#information_schemasprig_settings) |
 | `information_schema.SPRIG_ROW_POLICIES` | `TABLE_SCHEMA`, `TABLE_NAME`, `POLICY_NAME`, `POLICY_MODE`, `COMMANDS`, `ROLES`, `USING_EXPR`, `CHECK_EXPR`, `RLS_ENABLED`, `RLS_FORCED` | [Row-level security](row-level-security.md#information_schemasprig_row_policies) |
+| `information_schema.SPRIG_DDL_JOBS` | `TABLE_SCHEMA`, `TABLE_NAME`, `JOB_ID`, `KIND`, `STATE`, `INDEXES`, `BACKFILLING`, `OWNER_NODE`, `SECONDS`, `HEARTBEAT_AGE`, `SHARDS`, `SHARDS_DONE`, `ROWS_DONE`, `PROGRESS` | The online schema changes in flight on the tenant's tables: one row per job, with the node that runs it, how long it has run, and how many shards and rows its backfill has done |
 | `information_schema.SPRIG_LOOKUP_INDEXES` | `TABLE_SCHEMA`, `TABLE_NAME`, `INDEX_NAME`, `COLUMN_NAME`, `IS_UNIQUE`, `ORIGIN`, `STATE`, `CONFLICTS`, `LOOKUP_ID`, `UPDATED_AT` | [Sharding](sharding.md#pins-advice-and-lookup-indexes) |
 
-Both are built per query from the tenant's catalog. They can't be used inside a view or stored program (39051). `SPRIG_SETTINGS` over 10,000 rows fails with 39052.
+They are built per query from the tenant's catalog. They can't be used inside a view or stored program (39051). `SPRIG_SETTINGS` over 10,000 rows fails with 39052.
 
 ```sql test
 SELECT COUNT(*) > 0 AS has_rows FROM information_schema.SPRIG_SETTINGS WHERE SETTING_SCOPE = 'tenant';

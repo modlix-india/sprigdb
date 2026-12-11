@@ -21,6 +21,14 @@
 //!           versions at that snapshot through `Ingest` (step 4's
 //!           machinery, `Engine::backfill_at`); the unique indexes then
 //!           checked from a newer snapshot
+//! backfilled   the same with 'backfilled' (SE2002): writes go on as in
+//!           write_only, and every node holds it before the switch. A
+//!           statement at it checks the job's record at its read view
+//!           ([`NextGen::fence`]: switched or gone is 1412), and a write
+//!           finds the row's copy as the conversion of the row it replaces
+//!           (else a newer definition wrote it: 1412), so a node a version
+//!           behind the switch neither reads the old generation after it
+//!           nor overwrites what the new definition wrote
 //! switch    the statement runs again with `ddl::REWRITE` in its switch
 //!           mode: the prepared generation becomes the table's (one
 //!           catalog version, the layout record's usual pending change),
@@ -40,7 +48,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use sprig_common::{ErrorKind, Result, SprigError};
-use sprig_engine::txn::{LockMode, TxnOptions};
+use sprig_engine::txn::LockMode;
 
 use super::alter::Plan;
 use super::ddl::{self, Session};
@@ -240,13 +248,37 @@ impl NextGen {
         Ok(out)
     }
 
+    /// A statement at this definition, at `tx`'s read view (SE2002): in
+    /// `backfilled`, the table's rewrite job must not have switched (the
+    /// record must still be a rewrite's, not public). A switch the view
+    /// sees committed before it, and so did every write under the new
+    /// definition, which this definition's generation doesn't hold.
+    ///
+    /// # Errors
+    /// 1412 when the change switched or ended; the store's.
+    pub(crate) fn fence(&self, tx: &mut Tx) -> Result<()> {
+        if self.state != GenState::Backfilled {
+            return Ok(());
+        }
+        let object = self.sp1.object;
+        let job = tx
+            .get(&keys::online_mark(self.sp1.tenant, object))?
+            .and_then(|v| DdlJob::decode(object, &v));
+        match job {
+            Some(j) if j.kind == JobKind::Rewrite && j.state < JobState::Public => Ok(()),
+            _ => Err(ddl::definition_changed()),
+        }
+    }
+
     /// A write changed or deleted row `old` (of definition `d0`): its copy
     /// in the next generation goes, with the copy's index entries (blind
     /// deletes: the copy may not be written yet, and a backfill writing it
-    /// later writes under them).
+    /// later writes under them). In `backfilled` the copy is locked and
+    /// must be the conversion of `old` (SE2002).
     ///
     /// # Errors
-    /// A lock error; the store's.
+    /// 1412 in `backfilled` when the copy isn't `old`'s conversion (a write
+    /// under the new definition changed it); a lock error; the store's.
     pub(crate) async fn removed(&self, tx: &mut Tx, d0: &TableDef, old: &[Datum]) -> Result<()> {
         // A row that doesn't convert has no copy: its conversion failed the
         // job (a writer's or the backfill's).
@@ -255,7 +287,18 @@ impl NextGen {
         };
         let (sp1, d1) = (&self.sp1, &*self.d1);
         if let Some(k) = keys::row_key_of(sp1, d1, &c) {
-            tx.delete_uncounted(Bytes::from(k)).await?;
+            let k = Bytes::from(k);
+            if self.state == GenState::Backfilled {
+                // Every row has its copy once the generation is backfilled;
+                // a write that read `old` from this definition's generation
+                // finds the copy changed or gone only when a write under
+                // the new one (past the switch) made it so.
+                let now = tx.lock_key(&k, LockMode::Exclusive).await?.flatten();
+                if now.as_deref() != Some(&row::encode(d1, sp1, &c)?[..]) {
+                    return Err(ddl::definition_changed());
+                }
+            }
+            tx.delete_uncounted(k).await?;
         }
         for ix in 0..d1.indexes.len() {
             if let Some((k, _)) = keys::index_entry(sp1, d1, ix, &c) {
@@ -265,17 +308,18 @@ impl NextGen {
         Ok(())
     }
 
-    /// A write wrote row `new` (of definition `d0`): in `write_only`, its
-    /// copy goes into the next generation, with its entries. A value that
-    /// doesn't convert, or a duplicate in a unique index of the new
-    /// definition, marks the job failed instead (the client's write goes
-    /// on).
+    /// A write wrote row `new` (of definition `d0`): in `write_only` and
+    /// `backfilled`, its copy goes into the next generation, with its
+    /// entries. A value that doesn't convert, or a duplicate in a unique
+    /// index of the new definition, marks the job failed instead (the
+    /// client's write goes on).
     ///
     /// # Errors
-    /// 1412 when the change already switched (or ended); a lock error; the
-    /// store's.
+    /// 1412 when the change already switched (or ended), and in
+    /// `backfilled` when a copy is there for a row that wasn't (a write
+    /// under the new definition made it); a lock error; the store's.
     pub(crate) async fn written(&self, tx: &mut Tx, d0: &TableDef, new: &[Datum]) -> Result<()> {
-        if self.state != GenState::WriteOnly {
+        if self.state == GenState::DeleteOnly {
             return Ok(());
         }
         let c = match self.convert(d0, new, 1) {
@@ -286,8 +330,21 @@ impl NextGen {
         let undo = tx.savepoint();
         let key = keys::row_key_of(sp1, d1, &c)
             .ok_or_else(|| SprigError::internal("engine: a key value of the wrong type"))?;
-        tx.put_new(Bytes::from(key), row::encode(d1, sp1, &c)?)
-            .await?;
+        let key = Bytes::from(key);
+        // The row's old copy, if it had one, went in this write
+        // (`removed`): in `backfilled` a copy still there is a newer
+        // definition's row.
+        if self.state == GenState::Backfilled
+            && tx
+                .lock_key(&key, LockMode::Exclusive)
+                .await?
+                .flatten()
+                .is_some()
+        {
+            tx.rollback_to(undo);
+            return Err(ddl::definition_changed());
+        }
+        tx.put_new(key, row::encode(d1, sp1, &c)?).await?;
         for ix in 0..d1.indexes.len() {
             let x = &d1.indexes[ix];
             let (k, v) = keys::index_entry(sp1, d1, ix, &c)
@@ -351,59 +408,31 @@ impl Engine {
         def: &TableDef,
         batch: usize,
     ) -> Result<()> {
-        let sp = self.space(tenant, def).await?;
-        let Some(g) = sp.layout.next.clone() else {
-            return Err(ddl::definition_changed());
+        let (object, mysql, any_unique) = {
+            let sp = self.space(tenant, def).await?;
+            let Some(g) = sp.layout.next.clone() else {
+                return Err(ddl::definition_changed());
+            };
+            (
+                g.sp1.object,
+                g.sess.env.mysql,
+                g.d1.indexes.iter().any(|x| x.unique),
+            )
         };
-        let (sp1, d1) = (&g.sp1, &*g.d1);
-        let uniques: Vec<usize> = (0..d1.indexes.len())
-            .filter(|&ix| d1.indexes[ix].unique)
-            .collect();
-        if !uniques.is_empty() {
-            let mut view = self.begin(TxnOptions {
-                read_only: true,
-                ..TxnOptions::default()
-            })?;
-            view.fill_cache(false);
-            let p = sp1.rows();
-            let end = keys::prefix_end(&p);
-            let mut lo = p;
-            let batch = batch.max(1);
-            loop {
-                let got = view.scan(&lo, &end, false, batch)?;
-                for (k, v) in &got {
-                    let row = row::decode(d1, sp1, k, v)?;
-                    for &ix in &uniques {
-                        let x = &d1.indexes[ix];
-                        if x.cols.iter().any(|&c| row[c].is_null()) {
-                            continue;
-                        }
-                        let Some((ik, iv)) = keys::index_entry(sp1, d1, ix, &row) else {
-                            continue;
-                        };
-                        if view.get(&ik)?.as_ref() != Some(&iv) {
-                            let name = if g.sess.env.mysql {
-                                format!("{}.{}", d1.name, x.name)
-                            } else {
-                                x.name.clone()
-                            };
-                            view.rollback();
-                            return Err(exec::duplicate(d1, &x.cols, &row, &name));
-                        }
-                    }
-                }
-                match got.last() {
-                    Some((k, _)) if got.len() == batch => lo = keys::prefix_end(k),
-                    _ => break,
-                }
-                tokio::task::yield_now().await;
-            }
-            // Only versions that are durable count (a deposed leader's
-            // in-flight commit may have been read).
-            view.gate().await?;
-            view.rollback();
+        // Shard by shard on each shard's leader, as an index's check is
+        // (SE2050).
+        if any_unique {
+            let version = def.version;
+            self.check_unique(
+                tenant,
+                def,
+                usize::MAX,
+                u32::try_from(batch.max(1)).unwrap_or(u32::MAX),
+                mysql,
+                &move || Some(version),
+            )
+            .await?;
         }
-        let object = sp1.object;
         match self.ddl_job(tenant, object)? {
             Some(j) => match &j.failed {
                 Some(f) => Err(failure_error(f)),

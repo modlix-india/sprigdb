@@ -443,6 +443,13 @@ pub(crate) enum GenState {
     DeleteOnly,
     /// Writes also write the row, converted, into the next generation.
     WriteOnly,
+    /// As `WriteOnly`, with the generation backfilled and checked: the
+    /// switch comes next (SE2002). A statement checks at its read view
+    /// that the switch hasn't happened (else 1412), and a write checks
+    /// that the row's copy is still the conversion of the row it replaces,
+    /// so a node a version behind the switch can't read or overwrite
+    /// stale values.
+    Backfilled,
 }
 
 impl GenState {
@@ -452,6 +459,8 @@ impl GenState {
             Some(Self::DeleteOnly)
         } else if v.eq_ignore_ascii_case(super::define::WRITE_ONLY) {
             Some(Self::WriteOnly)
+        } else if v.eq_ignore_ascii_case(super::define::BACKFILLED) {
+            Some(Self::Backfilled)
         } else {
             None
         }
@@ -462,6 +471,7 @@ impl GenState {
         match self {
             Self::DeleteOnly => super::define::DELETE_ONLY,
             Self::WriteOnly => super::define::WRITE_ONLY,
+            Self::Backfilled => super::define::BACKFILLED,
         }
     }
 }

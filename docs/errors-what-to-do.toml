@@ -344,8 +344,8 @@ meaning = "A cascading foreign-key action across table groups can't be applied: 
 what_to_do = "Use `RESTRICT` or `NO ACTION` and delete or update the child rows explicitly, or put parent and child tables in the same table group so MariaDB applies the action."
 
 [ER_SPRIG_SHARD_BUSY]
-meaning = "A split, merge or shard move holds a shard of the table, and the schema change waited `ddl.mover_wait_minutes` without the job finishing."
-what_to_do = "Retry when the job named in the message finishes (`sprigctl shard list <tenant>`)."
+meaning = "A split, merge or shard move holds a shard of the table, and the schema change waited `ddl.mover_wait_minutes` without the job finishing. Also: a backup or restore whose unit export found the node's stream log not yet caught up with the unit, after a restart; the message names the unit and where the stream log and the store stand."
+what_to_do = "Retry when the job named in the message finishes (`sprigctl shard list <tenant>`). For a backup or restore, retry: `sprigctl tenant backup` and `restore` retry by themselves for up to a minute."
 
 [ER_SPRIG_SPLIT_NOT_ALLOWED]
 meaning = "The split, merge or re-key can't run: the table group isn't active, the range is a single hash value, the shards to merge aren't adjacent, the request doesn't fit the shard map, or the object to split isn't a SQL table. On the storage engine only SQL tables split into shard units: MongoDB collections, graphs and streams stay in the tenant's unit until N2 M15, and the message names the object's model."

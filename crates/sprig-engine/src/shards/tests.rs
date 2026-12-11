@@ -1187,3 +1187,102 @@ fn a_redis_database_splits_by_hash_slot() {
     assert_eq!(got.len(), names.len() + 2);
     assert!(got.windows(2).all(|w| w[0].0 < w[1].0));
 }
+
+/// A META key of table `object` (an index or layout record), under `shard`.
+fn mkey(shard: u32, object: u32, name: &[u8]) -> Vec<u8> {
+    let mut k = KeyPrefix {
+        tenant: T,
+        shard,
+        object,
+        kind: kind::META,
+        index: 0,
+    }
+    .to_vec();
+    k.extend_from_slice(name);
+    k
+}
+
+/// SE1672 (a): a split leaves a table's META keys in the tenant's unit. The
+/// copy skips them, a write to them after the cutover isn't refused (they
+/// are no part of the retired span), and reads and scans of the table find
+/// them there.
+#[test]
+fn a_tables_meta_keys_stay_in_the_tenants_unit() {
+    let dir = TempDir::new("shards-meta");
+    let e = Engine::open(cfg(dir.path())).unwrap();
+    let tu = UnitId(T);
+    for i in 0..200 {
+        put(&e, key(0, 1, i), &format!("a{i}")).unwrap();
+    }
+    put(&e, mkey(0, 1, b"layout"), "v1").unwrap();
+    put(&e, mkey(0, 1, b"indexes"), "i1").unwrap();
+    let spec = SplitSpec {
+        job: 1,
+        tenant: T,
+        sources: vec![0],
+        objects: vec![1],
+        targets: vec![
+            Target { lo: 0, shard: 2 },
+            Target {
+                lo: 1 << 63,
+                shard: 3,
+            },
+        ],
+        dist: Vec::new(),
+    };
+    assert!(!spec.in_span(0, &mkey(0, 1, b"layout")));
+    assert!(spec.in_span(0, &key(0, 1, 7)));
+    step(&e, tu, &SplitCmd::Build(spec));
+    // A META write while the split builds isn't mirrored into a target.
+    put(&e, mkey(0, 1, b"layout"), "v2").unwrap();
+    copy_all(&e, tu, 1, 2_000);
+    cutover(&e, tu, 1);
+    assert_eq!(e.split_state(tu).unwrap().phase, Phase::Retired);
+    // Rows moved; META keys didn't.
+    assert!(e.shards().place(&key(0, 1, 7)).is_some());
+    assert_eq!(e.shards().place(&mkey(0, 1, b"layout")), None);
+    for s in [2, 3] {
+        assert_eq!(get(&e, &mkey(s, 1, b"layout")), None, "shard {s}");
+        assert_eq!(get(&e, &mkey(s, 1, b"indexes")), None, "shard {s}");
+    }
+    assert_eq!(get(&e, &mkey(0, 1, b"layout")).as_deref(), Some("v2"));
+    // A schema change's write after the cutover goes to the tenant's unit.
+    put(&e, mkey(0, 1, b"layout"), "v3").unwrap();
+    assert_eq!(get(&e, &mkey(0, 1, b"layout")).as_deref(), Some("v3"));
+    // A range of META keys alone stays whole; the whole table's range has
+    // their part in shard 0 beside each shard's.
+    let mut meta = KeyPrefix {
+        tenant: T,
+        shard: 0,
+        object: 1,
+        kind: kind::META,
+        index: 0,
+    }
+    .to_vec();
+    meta.truncate(17);
+    let meta_range = KeyRange::prefix(&meta);
+    assert!(e.shards().place_range(&meta_range).is_none());
+    let whole = keys::object_range(T, 0, 1);
+    let parts = e.shards().place_range(&whole).unwrap();
+    assert_eq!(parts.len(), 3, "{parts:?}");
+    assert!(
+        parts
+            .iter()
+            .any(|r| r.start.get(8..12) == Some(&[0; 4][..]))
+    );
+    // A scan of the whole table finds the rows and the META keys.
+    let mut t = e.begin(TxnOptions::default()).unwrap();
+    let got = t
+        .scan(&whole, crate::txn::Dir::Forward, 10_000, ReadMode::Snapshot)
+        .unwrap();
+    let metas = got
+        .iter()
+        .filter(|(k, _)| k.get(16) == Some(&kind::META))
+        .count();
+    assert_eq!(metas, 2);
+    assert_eq!(got.len(), 202);
+    // A Redis database's META keys are its keys' metadata: placed by slot.
+    let r = keys::REDIS_OBJECTS.start;
+    assert!(!meta_stays_home(&mkey(0, r, b"k")));
+    assert!(meta_stays_home(&mkey(0, 1, b"layout")));
+}

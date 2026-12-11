@@ -270,6 +270,22 @@ pub fn entry_hash_ruled(stored: &[u8], rule: Option<&Placement>) -> Option<u64> 
     logical_hash_ruled(logical_of(stored), rule)
 }
 
+/// Whether `key` (of a sharded object, any shard) is one of the keys a
+/// split leaves in the tenant's unit (SE1672 (a)): a table's `META` keys
+/// (its index record, layout record and row format marker), which every
+/// schema change writes from the node running it. Only objects without a
+/// model's rule: a Redis database's `META` keys are its keys' own
+/// metadata, placed by hash slot like the rest (`rules::default_rule`).
+#[must_use]
+pub fn meta_stays_home(key: &[u8]) -> bool {
+    key.get(16) == Some(&keys::kind::META)
+        && key
+            .get(12..16)
+            .and_then(|b| b.try_into().ok())
+            .map(u32::from_be_bytes)
+            .is_some_and(|o| rules::default_rule(o).is_none())
+}
+
 /// [`entry_hash_ruled`] of a logical key (no version suffix).
 #[must_use]
 pub fn logical_hash_ruled(l: &[u8], rule: Option<&Placement>) -> Option<u64> {
@@ -329,7 +345,8 @@ impl SplitSpec {
             return true;
         }
         let object = u32::from_be_bytes(key[12..16].try_into().unwrap_or([0; 4]));
-        self.objects.contains(&object)
+        // A table's META keys stay in the tenant's unit (SE1672 (a)).
+        self.objects.contains(&object) && !meta_stays_home(key)
     }
 
     /// The key ranges `source`'s span covers.
@@ -1521,6 +1538,11 @@ impl Shards {
         if let Some(r) = rules::default_rule(object) {
             return entry_hash_ruled(key, Some(&r));
         }
+        // A table's META keys stay in the tenant's unit (SE1672 (a)): no
+        // target takes them.
+        if meta_stays_home(key) {
+            return None;
+        }
         // A PRIMARY entry may follow a distribution key (the split route
         // records it in a shard's job too).
         if key.get(16) != Some(&keys::kind::PRIMARY) {
@@ -1535,6 +1557,10 @@ impl Shards {
     /// for any other key (it is its own physical key).
     pub(crate) fn place(&self, key: &[u8]) -> Option<Vec<u8>> {
         if !self.any() || key.len() < keys::PREFIX_LEN || key[8..12] != [0; 4] {
+            return None;
+        }
+        // A table's META keys stay in the tenant's unit (SE1672 (a)).
+        if meta_stays_home(key) {
             return None;
         }
         let tenant = u64::from_be_bytes(key[..8].try_into().ok()?);
@@ -1562,6 +1588,24 @@ impl Shards {
         let tenant = u64::from_be_bytes(head[..8].try_into().ok()?);
         let object = u32::from_be_bytes(head[12..16].try_into().ok()?);
         let map = self.object_map(tenant, object)?;
+        // A table's META keys stay in the tenant's unit (SE1672 (a)): a
+        // range of them alone is its own physical range there; a range
+        // that covers them and more gets their part there too.
+        let home = if rules::default_rule(object).is_none() {
+            let mut lo = head.to_vec();
+            lo.push(keys::kind::META);
+            let hi = keys::prefix_end(&lo)?;
+            if range.start.as_slice() >= lo.as_slice() && end <= hi.as_slice() {
+                return None;
+            }
+            let (a, b) = (
+                range.start.as_slice().max(lo.as_slice()),
+                end.min(hi.as_slice()),
+            );
+            (a < b).then(|| KeyRange::new(a.to_vec(), b.to_vec()))
+        } else {
+            None
+        };
         // A range its rule places whole (one Redis collection's elements)
         // is in one shard.
         if inside
@@ -1577,16 +1621,15 @@ impl Shards {
             )]);
         }
         Some(
-            map.shards()
-                .into_iter()
-                .map(|s| {
+            home.into_iter()
+                .chain(map.shards().into_iter().map(|s| {
                     let end = if inside {
                         with_shard(end, s)
                     } else {
                         keys::prefix_end(&with_shard(head, s)).unwrap_or_default()
                     };
                     KeyRange::new(with_shard(&range.start, s), end)
-                })
+                }))
                 .collect(),
         )
     }

@@ -347,6 +347,28 @@ impl std::fmt::Debug for Staged {
     }
 }
 
+/// The index name a unique index's check, shard by shard, goes by in
+/// `UnitBackfillRequest.index` (SE2050): this, then `m` (a duplicate's key
+/// named as MySQL names it) or `-`, then the index's name, or
+/// [`super::nextgen::ROWS`] for the unique indexes of an online rewrite's
+/// next generation. No index name holds a NUL.
+pub(crate) const CHECK: &str = "\u{0}check";
+
+/// The most rows a unique index's check reads per batch (SE2050).
+const CHECK_BATCH: u32 = 256;
+
+/// The name of a check of `inner` (see [`CHECK`]).
+pub(crate) fn check_name(inner: &str, mysql: bool) -> String {
+    format!("{CHECK}{}{inner}", if mysql { 'm' } else { '-' })
+}
+
+/// The index (or rewrite) a check's name names, and its MySQL naming.
+pub(crate) fn check_kind(index: &str) -> Option<(&str, bool)> {
+    let rest = index.strip_prefix(CHECK)?;
+    let mysql = rest.starts_with('m');
+    Some((rest.get(1..).unwrap_or_default(), mysql))
+}
+
 /// 1412: the statement's definition of the table is no longer the table's.
 pub(crate) fn definition_changed() -> SprigError {
     SprigError::standard(
@@ -2229,10 +2251,20 @@ impl Engine {
                 Ok::<u64, SprigError>(p.rows)
             }
         };
+        let t_fill = Instant::now();
         let rows: u64 = futures::future::try_join_all(shards.iter().map(|s| run(*s)))
             .await?
             .into_iter()
             .sum();
+        tracing::info!(
+            tenant,
+            object,
+            index = name,
+            rows,
+            shards = shards.len(),
+            took_ms = u64::try_from(t_fill.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "backfill: every shard is written"
+        );
         if job_id != 0 {
             let now = shared
                 .lock()
@@ -2242,8 +2274,20 @@ impl Engine {
                 .await?;
         }
         if !rows_kind && def.indexes[ix].unique {
-            let rows_per = usize::try_from(batch).unwrap_or(usize::MAX);
-            if let Err(e) = self.verify_unique(tenant, def, ix, rows_per, mysql).await {
+            let t_check = Instant::now();
+            let checked = self
+                .check_unique(tenant, def, ix, batch, mysql, current)
+                .await
+                .map(|_| ());
+            tracing::info!(
+                tenant,
+                object,
+                index = name,
+                ok = checked.is_ok(),
+                took_ms = u64::try_from(t_check.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "backfill: the unique index is checked"
+            );
+            if let Err(e) = checked {
                 // A duplicate's entries are one entry for two rows: a later
                 // attempt must not resume from shards marked done.
                 if job_id != 0 {
@@ -2279,6 +2323,10 @@ impl Engine {
         r: &sprig_api::proto::internal::UnitBackfillRequest,
     ) -> Result<sprig_api::proto::internal::UnitBackfillReply> {
         use crate::backfill_peer as bp;
+        // A unique index's check, shard by shard (SE2050).
+        if let Some((_, mysql)) = check_kind(&r.index) {
+            return self.check_chunk(tenant, def, ix, mysql, r).await;
+        }
         let reply = sprig_api::proto::internal::UnitBackfillReply::default;
         let Some(at) = bp::pin(&self.eng, tenant, r.job, r.shard, r.min_at, r.at_ts)? else {
             return Ok(sprig_api::proto::internal::UnitBackfillReply {
@@ -2419,64 +2467,254 @@ impl Engine {
         })
     }
 
-    /// A unique index's check after its backfill (SE1663): from a snapshot
-    /// newer than the backfill's, every row whose key values aren't NULL
-    /// must find its own entry under them. Writes after this snapshot keep
-    /// the index themselves (and refuse duplicates among the rows there
-    /// are), so the check holds from then on.
+    /// A unique index's check after its backfill (SE1663), shard by shard
+    /// on each source shard's leader (SE2050): from a read view newer than
+    /// the backfill's, every row whose key values aren't NULL must find its
+    /// own entry under them. Writes after the view keep the index
+    /// themselves (and refuse duplicates among the rows there are), so the
+    /// check holds from then on. `ix`: the index of `def`, or `usize::MAX`
+    /// for every unique index of the next generation an online rewrite
+    /// builds (its rows, SE1665). The shards run as a backfill's do, at
+    /// most `ddl.backfill_parallel` per node, each a call of
+    /// [`Self::check_chunk`] at a time, paced by its reads' latency. Gives
+    /// the rows checked.
     ///
     /// # Errors
-    /// 1062 for two rows with the same values; the store's.
-    async fn verify_unique(
+    /// 1062 for two rows with the same values; 1412 when the definition
+    /// changed; 39110 when a shard's leader can't be reached; the store's.
+    pub(crate) async fn check_unique(
         &self,
         tenant: u64,
         def: &TableDef,
         ix: usize,
-        batch: usize,
+        batch: u32,
         mysql: bool,
-    ) -> Result<()> {
-        let x = &def.indexes[ix];
+        current: &(dyn Fn() -> Option<u64> + Send + Sync),
+    ) -> Result<u64> {
+        use crate::backfill_peer as bp;
+        let object = object_of(def)?;
+        let shards = self
+            .eng
+            .object_map(tenant, object)
+            .map_or_else(|| vec![0], |m| m.shards());
+        let inner = if ix == usize::MAX {
+            super::nextgen::ROWS.to_owned()
+        } else {
+            def.indexes
+                .get(ix)
+                .map(|x| x.name.clone())
+                .ok_or_else(|| SprigError::internal("engine: no index to check"))?
+        };
+        let name = check_name(&inner, mysql);
+        let mb = crate::reader::tenant_value_latest(&bp::BACKFILL_MB_PER_SECOND, tenant)
+            .await
+            .unwrap_or(bp::BACKFILL_MB_PER_SECOND.default);
+        let parallel = crate::reader::tenant_value_latest(&bp::BACKFILL_PARALLEL, tenant)
+            .await
+            .unwrap_or(bp::BACKFILL_PARALLEL.default);
+        let ceiling = mb.saturating_mul(1 << 20);
+        let parallel = usize::try_from(parallel.max(1)).unwrap_or(1);
+        let slots: Mutex<HashMap<u64, Arc<tokio::sync::Semaphore>>> = Mutex::default();
+        let run = |shard: u32| {
+            let (slots, name) = (&slots, &name);
+            async move {
+                let unit = bp::source_unit(tenant, shard);
+                let slot = {
+                    let mut m = slots.lock().unwrap_or_else(PoisonError::into_inner);
+                    Arc::clone(
+                        m.entry(bp::leader_node(unit))
+                            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(parallel))),
+                    )
+                };
+                let _permit = slot
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| SprigError::internal("engine: a check slot closed"))?;
+                let (mut rows, mut resume, mut done) = (0u64, Vec::new(), false);
+                let (mut rate, mut base) = (0u64, 0u64);
+                while !done {
+                    if current() != Some(def.version) {
+                        return Err(definition_changed());
+                    }
+                    let req = sprig_api::proto::internal::UnitBackfillRequest {
+                        tenant,
+                        unit,
+                        shard,
+                        job: 0,
+                        object,
+                        index: name.clone(),
+                        table_version: def.version,
+                        min_at: 0,
+                        at_ts: 0,
+                        resume_after: resume.clone(),
+                        bytes_per_second: rate,
+                        max_bytes_per_second: ceiling,
+                        base_latency_us: base,
+                        budget_ms: u64::try_from(bp::CHUNK.as_millis()).unwrap_or(5000),
+                        batch_rows: batch,
+                    };
+                    let r = bp::chunk_routed(self, def, ix, &req).await?;
+                    rows += r.rows;
+                    resume = r.resume_after;
+                    done = r.done;
+                    (rate, base) = (r.bytes_per_second, r.base_latency_us);
+                }
+                Ok::<u64, SprigError>(rows)
+            }
+        };
+        Ok(
+            futures::future::try_join_all(shards.iter().map(|s| run(*s)))
+                .await?
+                .into_iter()
+                .sum(),
+        )
+    }
+
+    /// One call's work of a unique index's check on one source shard
+    /// (SE2050), on the node leading the shard's unit: its rows from after
+    /// `r.resume_after`, `r.batch_rows` at a time, read with a view of its
+    /// own (newer than the backfill's), and each batch's entries read in
+    /// one batched read (one request per unit holding them), for about
+    /// `r.budget_ms`, paced by those reads' latency as a backfill is by its
+    /// writes'. `ix`: as for [`Self::check_unique`]; `mysql`: a duplicate's
+    /// key named as MySQL names it.
+    ///
+    /// # Errors
+    /// 1062 for a row that doesn't find its own entry; 1412 when the
+    /// definition changed; 39110 when a version it read isn't durable in
+    /// time; the store's.
+    #[allow(clippy::too_many_lines)] // the rows, their entries, the comparison, the pace
+    pub(crate) async fn check_chunk(
+        &self,
+        tenant: u64,
+        def: &TableDef,
+        ix: usize,
+        mysql: bool,
+        r: &sprig_api::proto::internal::UnitBackfillRequest,
+    ) -> Result<sprig_api::proto::internal::UnitBackfillReply> {
+        use crate::backfill_peer as bp;
+        bp::confirm_leading(&self.eng, r.unit).await?;
+        let sp = self.space(tenant, def).await?;
+        // An online rewrite's next generation: its rows, its unique
+        // indexes.
+        let next = if ix == usize::MAX {
+            Some(sp.layout.next.clone().ok_or_else(definition_changed)?)
+        } else {
+            None
+        };
+        let (d, rs): (&TableDef, &Space) = match &next {
+            Some(g) => (&g.d1, &g.sp1),
+            None => (def, &sp),
+        };
+        let uniques: Vec<usize> = match &next {
+            Some(_) => (0..d.indexes.len())
+                .filter(|&i| d.indexes[i].unique)
+                .collect(),
+            None => vec![ix],
+        };
+        let first = sprig_engine::shards::with_shard(&rs.rows(), r.shard);
+        let end = keys::prefix_end(&first);
+        let mut lo = if r.resume_after.is_empty() {
+            first
+        } else {
+            keys::prefix_end(&r.resume_after)
+        };
         // A read-only transaction of its own, not a view at a timestamp:
-        // its reads of shards led on other nodes go to their leaders (or,
-        // with routing off, wait for this replica to catch up), where a
-        // view at a timestamp reads this node's copies as they are.
+        // its reads of entries in units led on other nodes go to their
+        // leaders (or, with routing off, wait for this replica to catch
+        // up).
         let mut view = self.begin(TxnOptions {
             read_only: true,
             ..TxnOptions::default()
         })?;
         view.fill_cache(false);
-        let sp = self.space(tenant, def).await?;
-        let p = sp.rows();
-        let end = keys::prefix_end(&p);
-        let mut lo = p;
-        loop {
+        let mut pace = bp::Pace::new(
+            r.bytes_per_second,
+            r.max_bytes_per_second,
+            r.base_latency_us,
+        );
+        // Short batches: each is read, decoded and compared on the
+        // runtime's worker between two yields.
+        let batch = usize::try_from(r.batch_rows.clamp(1, CHECK_BATCH)).unwrap_or(1);
+        let budget = Duration::from_millis(r.budget_ms.clamp(1, 60_000));
+        let started = Instant::now();
+        let (mut rows, mut bytes) = (0u64, 0u64);
+        let mut last = r.resume_after.clone();
+        let done = loop {
             let got = view.scan(&lo, &end, false, batch)?;
+            let mut decoded = Vec::with_capacity(got.len());
+            // (entry key, entry value, row, index).
+            let mut want: Vec<(Vec<u8>, Bytes, usize, usize)> = Vec::new();
             for (k, v) in &got {
-                let row = row::decode(def, &sp, k, v)?;
-                if x.cols.iter().any(|&c| row[c].is_null()) {
-                    continue;
+                let row = row::decode(d, rs, k, v)?;
+                for &u in &uniques {
+                    if d.indexes[u].cols.iter().any(|&c| row[c].is_null()) {
+                        continue;
+                    }
+                    if let Some((ik, iv)) = keys::index_entry(rs, d, u, &row) {
+                        bytes += (ik.len() + iv.len()) as u64;
+                        want.push((ik, iv, decoded.len(), u));
+                    }
                 }
-                let Some((ik, iv)) = keys::index_entry(&sp, def, ix, &row) else {
-                    continue;
+                decoded.push(row);
+            }
+            if !want.is_empty() {
+                let t0 = Instant::now();
+                let found = {
+                    let ks: Vec<&[u8]> = want.iter().map(|w| w.0.as_slice()).collect();
+                    view.get_many(&ks)?
                 };
-                if view.get(&ik)?.as_ref() != Some(&iv) {
-                    let key = if mysql {
-                        format!("{}.{}", def.name, x.name)
-                    } else {
-                        x.name.clone()
-                    };
-                    view.rollback();
-                    return Err(exec::duplicate(def, &x.cols, &row, &key));
+                pace.observe(t0.elapsed());
+                for ((_, iv, at, u), f) in want.iter().zip(found) {
+                    if f.as_ref() != Some(iv) {
+                        let x = &d.indexes[*u];
+                        let key = if mysql {
+                            format!("{}.{}", d.name, x.name)
+                        } else {
+                            x.name.clone()
+                        };
+                        let row = &decoded[*at];
+                        view.rollback();
+                        return Err(exec::duplicate(d, &x.cols, row, &key));
+                    }
                 }
             }
-            match got.last() {
-                Some((k, _)) if got.len() == batch => lo = keys::prefix_end(k),
-                _ => break,
+            rows += got.len() as u64;
+            if let Some((k, _)) = got.last() {
+                last = k.to_vec();
             }
-            tokio::task::yield_now().await;
+            if got.len() < batch {
+                break true;
+            }
+            lo = keys::prefix_end(&last);
+            let pause = pace.wait(bytes, started.elapsed());
+            if pause.is_zero() {
+                tokio::task::yield_now().await;
+            } else {
+                tokio::time::sleep(pause).await;
+            }
+            if started.elapsed() >= budget {
+                break false;
+            }
+        };
+        // Only durable versions count (SE2003: a deposed leader's in-flight
+        // commit may have been read).
+        match tokio::time::timeout(bp::GATE_WAIT, view.gate()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(bp::not_durable(&e.to_string())),
+            Err(_) => return Err(bp::not_durable("still pending")),
         }
         view.rollback();
-        Ok(())
+        Ok(sprig_api::proto::internal::UnitBackfillReply {
+            at_ts: 0,
+            rows,
+            bytes,
+            resume_after: last,
+            done,
+            restart: false,
+            bytes_per_second: pace.rate,
+            base_latency_us: pace.base_us,
+        })
     }
 
     /// Records that a user's statement builds indexes `names` of table

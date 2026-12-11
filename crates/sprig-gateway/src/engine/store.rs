@@ -403,6 +403,15 @@ impl Tx {
         self.t.get_snapshot(key)
     }
 
+    /// Several keys at the read view, in the order given: keys of a unit
+    /// led on another node in one request per unit.
+    ///
+    /// # Errors
+    /// The store's.
+    pub(crate) fn get_many(&mut self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        self.t.get_snapshot_many(keys)
+    }
+
     /// With `false`, scans leave the blocks they read from disk out of the
     /// block cache (a whole-table pass: SE1753).
     pub(crate) fn fill_cache(&mut self, fill: bool) {

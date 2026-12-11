@@ -34,6 +34,8 @@ sprigctl node finalize 0.9.1       # once every node runs 0.9.1
 
 While nodes of the old and the new version run side by side, the new binary keeps writing what the old one reads. A new log command, snapshot format or record version is used only once the data centre's **cluster version** reaches the version that introduced it: `sprigctl node finalize`, or `rollout --finalize` at the end. Until then any node can go back to the old binary. After it, a node whose binary is older than the cluster version refuses to start.
 
+Placement (each tenant's unit on three nodes, led by its home) is on by default on replicated nodes since 7 December 2026. Every node must use the same `SPRIGDB_ENGINE_PLACEMENT` value. When you upgrade from a build where it was off, set `SPRIGDB_ENGINE_PLACEMENT=off` on the new nodes until every node runs the new build, then remove it and restart each node, or upgrade every node in one restart. Tenants made while it was off are adopted where they are: nothing moves.
+
 On Kubernetes, the engine nodes' StatefulSet uses `OnDelete`, so a rollout replaces pods only as you (or `sprigctl node rollout`) delete them. See [Deploy on Kubernetes](deploy-kubernetes.md#storage-engine-nodes).
 
 ## The order

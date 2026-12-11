@@ -16,14 +16,23 @@
 //!   duplicate values fails with 1062 and leaves nothing behind. Needs
 //!   three gateways with placement on, else it skips; with the default
 //!   shard leaders (`home`, SE1614) and with them spread
-//!   (`SPRIGDB_ENGINE_SHARD_LEADERS=spread`). Spread, a schema change's
-//!   first try may be refused with 39110 (the table's META keys sit in a
-//!   shard led elsewhere, SE1672) and is retried, as clients do (SE1600).
+//!   (`SPRIGDB_ENGINE_SHARD_LEADERS=spread`). Spread too, the change's
+//!   first try isn't refused with 39110: the table's META keys stay in the
+//!   tenant's unit (SE1672 (a)).
 //!
 //! - A rewriting column change (`MODIFY pad CHAR(40)`, a narrowing) is built online
 //!   as the table's next row generation (SE1665) while another gateway
 //!   writes: no client write fails or is told 1412; a change whose rows
 //!   don't fit answers 1265 and leaves nothing behind.
+//!
+//! - Around a rewrite's switch, a gateway a catalog version behind never
+//!   reads the old generation, nor overwrites what the new definition wrote
+//!   (SE2002): counters incremented and read back through gateways 2 and 3
+//!   in turn, through three rewrites, never read back less than their
+//!   owner counted, and end at their counts (1412 is a retry). With
+//!   sessions on the gateway they reach (`SPRIGDB_ENGINE_SESSIONS_ANYWHERE`,
+//!   M13) the gateways run the statements themselves; without, they hand
+//!   them to the tenant's leader and the test checks the forwarded path.
 //!
 //! Runs on the stack of `tools/live/stack.sh` (one gateway is enough for
 //! the drops; three exercise the barrier across nodes, and the split
@@ -401,12 +410,23 @@ async fn an_index_on_a_split_table_is_built_on_each_shards_leader() {
         })
     };
     let t1 = Instant::now();
-    must_retrying(
-        &mut c,
-        "ALTER TABLE big ADD INDEX ka (a), ADD UNIQUE INDEX ub (b)",
-    )
-    .await
-    .unwrap_or_else(|e| panic!("ADD INDEX ka, UNIQUE ub: {e}"));
+    // The table's META keys stay in the tenant's unit (SE1672 (a)): with
+    // its shards led anywhere, the change's own writes go to the home, so
+    // its first try isn't refused with 39110.
+    let q = "ALTER TABLE big ADD INDEX ka (a), ADD UNIQUE INDEX ub (b)";
+    match c.query_drop(q).await {
+        Ok(()) => {}
+        Err(mysql_async::Error::Server(s)) if s.code == 39110 => {
+            panic!("{q}: refused on its first try (SE1672): {}", s.message)
+        }
+        Err(e) if retryable(&e) => {
+            println!("{q}: refused as retryable, again: {e}");
+            must_retrying(&mut c, q)
+                .await
+                .unwrap_or_else(|e| panic!("ADD INDEX ka, UNIQUE ub: {e}"));
+        }
+        Err(e) => panic!("ADD INDEX ka, UNIQUE ub: {e}"),
+    }
     println!("ADD INDEX ka, UNIQUE ub: {:?}", t1.elapsed());
     tokio::time::sleep(Duration::from_millis(500)).await;
     stop.store(true, Ordering::Relaxed);
@@ -624,6 +644,174 @@ async fn a_rewrite_builds_the_next_generation_while_clients_write() {
         .await
         .unwrap_or_else(|e| panic!("ADD INDEX kp after the failed rewrite: {e}"));
     must_retrying(&mut c, &format!("DROP DATABASE {REWRITE_DB}"))
+        .await
+        .unwrap_or_else(|e| panic!("DROP DATABASE: {e}"));
+}
+
+const BEHIND_DB: &str = "online_ddl_behind";
+
+/// What the counter clients saw: increments done, read-backs short of the
+/// count (stale), 1412s retried, other failures.
+#[derive(Debug, Default)]
+struct Counted {
+    incremented: AtomicU64,
+    stale: AtomicU64,
+    told_1412: AtomicU64,
+    failed: AtomicU64,
+}
+
+/// One statement through `c`, retried on the refusals a client retries
+/// and on 1412 (counted); `None` after another error (counted).
+async fn counted_query(c: &mut Conn, q: &str, seen: &Counted) -> Option<Vec<Row>> {
+    loop {
+        match c.query::<Row, _>(q).await {
+            Ok(rows) => return Some(rows),
+            Err(mysql_async::Error::Server(s)) if s.code == 1412 => {
+                seen.told_1412.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(mysql_async::Error::Server(s)) if matches!(s.code, 1020 | 1213 | 1205 | 39110) => {}
+            Err(e) => {
+                println!("counter client: {q}: {e}");
+                seen.failed.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// SE2002: a gateway one catalog version behind a rewrite's switch neither
+/// reads the old generation nor overwrites rows the new definition wrote.
+/// Clients each own counters; each increment goes through one of gateways
+/// 2 and 3 and is read back through the other at once, while gateway 1
+/// rewrites the table three times. No read-back is short of the owner's
+/// count, and every counter ends at it (no lost increment). Needs three
+/// gateways (else it skips).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "live: needs three gateways (SPRIG_LIVE_GW{1,2,3}_MARIADB), SPRIG_LIVE_USER, SPRIG_LIVE_PASSWORD; tools/live/README.md"]
+async fn a_gateway_behind_a_rewrites_switch_never_reads_the_old_generation() {
+    if opt("SPRIG_LIVE_GW2_MARIADB").is_none() || opt("SPRIG_LIVE_GW3_MARIADB").is_none() {
+        println!("skipped: needs three gateways");
+        return;
+    }
+    let rows: u64 = opt("SPRIG_BEHIND_ROWS")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4_000);
+    let clients: u64 = 6;
+    let mut c = connect("SPRIG_LIVE_GW1_MARIADB").await;
+    must(&mut c, &format!("DROP DATABASE IF EXISTS {BEHIND_DB}")).await;
+    must(&mut c, &format!("CREATE DATABASE {BEHIND_DB}")).await;
+    must(&mut c, &format!("USE {BEHIND_DB}")).await;
+    must(
+        &mut c,
+        "CREATE TABLE cnt (id INT PRIMARY KEY, n INT NOT NULL, pad CHAR(60) NOT NULL DEFAULT '')",
+    )
+    .await;
+    let mut id = 0u64;
+    while id < rows {
+        let mut q = String::from("INSERT INTO cnt VALUES ");
+        for i in id..(id + 500).min(rows) {
+            if i > id {
+                q.push(',');
+            }
+            q.push_str(&format!("({i}, 0, 'p{i}')"));
+        }
+        must(&mut c, &q).await;
+        id += 500;
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let seen = Arc::new(Counted::default());
+    let mut tasks = Vec::new();
+    for k in 0..clients {
+        let (stop, seen) = (Arc::clone(&stop), Arc::clone(&seen));
+        tasks.push(tokio::spawn(async move {
+            let mut a = connect("SPRIG_LIVE_GW2_MARIADB").await;
+            let mut b = connect("SPRIG_LIVE_GW3_MARIADB").await;
+            a.query_drop(format!("USE {BEHIND_DB}")).await.unwrap();
+            b.query_drop(format!("USE {BEHIND_DB}")).await.unwrap();
+            // A few counters of this client's, hit often.
+            let mine: Vec<u64> = (0..8).map(|j| k + j * clients).collect();
+            let mut counts = vec![0i64; mine.len()];
+            let mut n = 0usize;
+            while !stop.load(Ordering::Relaxed) {
+                let j = n % mine.len();
+                let (w, r) = if n.is_multiple_of(2) {
+                    (&mut a, &mut b)
+                } else {
+                    (&mut b, &mut a)
+                };
+                n += 1;
+                let up = format!("UPDATE cnt SET n = n + 1 WHERE id = {}", mine[j]);
+                if counted_query(w, &up, &seen).await.is_none() {
+                    continue;
+                }
+                counts[j] += 1;
+                seen.incremented.fetch_add(1, Ordering::Relaxed);
+                let q = format!("SELECT n FROM cnt WHERE id = {}", mine[j]);
+                if let Some(got) = counted_query(r, &q, &seen).await {
+                    let v: i64 = got.first().and_then(|row| row.get(0)).unwrap_or(-1);
+                    if v < counts[j] {
+                        println!(
+                            "stale read: counter {} read {v} after its owner counted {}",
+                            mine[j], counts[j]
+                        );
+                        seen.stale.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            (mine, counts)
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    for width in [40, 30, 20] {
+        let q = format!("ALTER TABLE cnt MODIFY pad CHAR({width}) NOT NULL DEFAULT ''");
+        let t = Instant::now();
+        must_retrying(&mut c, &q)
+            .await
+            .unwrap_or_else(|e| panic!("{q}: {e}"));
+        println!("{q}: {:?}", t.elapsed());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    stop.store(true, Ordering::Relaxed);
+    let mut want = Vec::new();
+    for t in tasks {
+        let (mine, counts) = t.await.unwrap();
+        want.extend(mine.into_iter().zip(counts));
+    }
+    println!(
+        "counters: {} increments, {} stale reads, {} told 1412 (retried), {} failed",
+        seen.incremented.load(Ordering::Relaxed),
+        seen.stale.load(Ordering::Relaxed),
+        seen.told_1412.load(Ordering::Relaxed),
+        seen.failed.load(Ordering::Relaxed)
+    );
+    let text = create_text(&mut c, "cnt").await;
+    assert!(text.contains("char(20)"), "{text}");
+    let mut lost = 0;
+    for (id, count) in &want {
+        let v: i64 = c
+            .query_first(format!("SELECT n FROM cnt WHERE id = {id}"))
+            .await
+            .unwrap()
+            .unwrap();
+        if v != *count {
+            println!("counter {id} ends at {v}, its owner counted {count}");
+            lost += 1;
+        }
+    }
+    assert_eq!(
+        seen.failed.load(Ordering::Relaxed),
+        0,
+        "client statements failed"
+    );
+    assert_eq!(
+        seen.stale.load(Ordering::Relaxed),
+        0,
+        "reads of the old generation"
+    );
+    assert_eq!(lost, 0, "counters that lost increments");
+    assert!(seen.incremented.load(Ordering::Relaxed) > 0);
+    must_retrying(&mut c, &format!("DROP DATABASE {BEHIND_DB}"))
         .await
         .unwrap_or_else(|e| panic!("DROP DATABASE: {e}"));
 }

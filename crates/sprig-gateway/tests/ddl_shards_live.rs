@@ -182,6 +182,23 @@ struct Bench {
     p99_ms: f64,
 }
 
+/// Each second's 99th percentile latency (ms) from sysbench's interim
+/// reports (`[ 5s ] thds: 16 tps: ... lat (ms,99%): 123.45 ...`), with
+/// `SPRIG_DDL_LIVE_REPORT=1` (to tell a short stall from a slow run).
+fn per_second_p99(out: &str) -> Vec<f64> {
+    out.lines()
+        .filter(|l| l.trim_start().starts_with('['))
+        .filter_map(|l| {
+            l.split_once("lat (ms,99%):")?
+                .1
+                .split_whitespace()
+                .next()?
+                .parse()
+                .ok()
+        })
+        .collect()
+}
+
 /// The number after `label` on its line of sysbench's report.
 fn after(out: &str, label: &str) -> Option<f64> {
     out.lines()
@@ -196,7 +213,14 @@ fn after(out: &str, label: &str) -> Option<f64> {
 
 /// One sysbench command (`prepare` or `run`) through gateway `addr`.
 fn sysbench(addr: &str, cmd: &str, rows: u64, threads: u64, secs: u64) -> Bench {
+    sysbench_report(addr, cmd, rows, threads, secs).0
+}
+
+/// [`sysbench`], with each second's p99 when `SPRIG_DDL_LIVE_REPORT=1`
+/// (else none).
+fn sysbench_report(addr: &str, cmd: &str, rows: u64, threads: u64, secs: u64) -> (Bench, Vec<f64>) {
     let (host, port) = addr.rsplit_once(':').unwrap();
+    let report = opt("SPRIG_DDL_LIVE_REPORT").as_deref() == Some("1") && cmd == "run";
     let out = Command::new("sysbench")
         .args([
             "oltp_read_write".to_owned(),
@@ -216,7 +240,7 @@ fn sysbench(addr: &str, cmd: &str, rows: u64, threads: u64, secs: u64) -> Bench 
             format!("--threads={threads}"),
             format!("--time={secs}"),
             "--percentile=99".to_owned(),
-            "--report-interval=0".to_owned(),
+            format!("--report-interval={}", u8::from(report)),
             cmd.to_owned(),
         ])
         .output()
@@ -232,11 +256,14 @@ fn sysbench(addr: &str, cmd: &str, rows: u64, threads: u64, secs: u64) -> Bench 
         "sysbench {cmd} failed: {text}\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    Bench {
-        txns: after(&text, "transactions:").unwrap_or(0.0) as u64,
-        errors: after(&text, "ignored errors:").unwrap_or(0.0) as u64,
-        p99_ms: after(&text, "99th percentile:").unwrap_or(0.0),
-    }
+    (
+        Bench {
+            txns: after(&text, "transactions:").unwrap_or(0.0) as u64,
+            errors: after(&text, "ignored errors:").unwrap_or(0.0) as u64,
+            p99_ms: after(&text, "99th percentile:").unwrap_or(0.0),
+        },
+        per_second_p99(&text),
+    )
 }
 
 /// Count and checksum of `sbtest1` through index `ix` (`None`: a scan
@@ -410,10 +437,14 @@ async fn four_changes_of_a_split_table_under_sysbench() {
             let mut runs = Vec::new();
             while !stop.load(Ordering::Relaxed) {
                 let at = t_load.elapsed().as_secs();
-                let b = sysbench(&g, "run", rows, threads, 20);
+                let (b, each) = sysbench_report(&g, "run", rows, threads, 20);
                 // Each run's place in time, to tell which change a slow one
                 // overlapped.
-                println!("run at {at} s through {g}: {b:?}");
+                if each.is_empty() {
+                    println!("run at {at} s through {g}: {b:?}");
+                } else {
+                    println!("run at {at} s through {g}: {b:?}; each second's p99 {each:?}");
+                }
                 runs.push(b);
             }
             runs

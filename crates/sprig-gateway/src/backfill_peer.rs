@@ -553,13 +553,15 @@ pub(crate) async fn serve_backfill(r: UnitBackfillRequest) -> Result<UnitBackfil
         .and_then(|(db, table)| crate::autoindex::ddl::table_def(svc, &cat, &db, &table))
         .filter(|d| d.version == r.table_version)
         .ok_or_else(crate::engine::ddl::definition_changed)?;
-    // An online rewrite's rows (SE1665) are no index's.
-    let ix = if crate::engine::nextgen::rows_kind(&r.index).is_some() {
+    // A unique index's check (SE2050) names the index (or the rewrite)
+    // after its prefix. An online rewrite's rows (SE1665) are no index's.
+    let name = crate::engine::ddl::check_kind(&r.index).map_or(r.index.as_str(), |(n, _)| n);
+    let ix = if crate::engine::nextgen::rows_kind(name).is_some() {
         usize::MAX
     } else {
         def.indexes
             .iter()
-            .position(|x| x.name.eq_ignore_ascii_case(&r.index))
+            .position(|x| x.name.eq_ignore_ascii_case(name))
             .ok_or_else(crate::engine::ddl::definition_changed)?
     };
     crate::engine::engine()?
