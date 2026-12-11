@@ -1082,6 +1082,44 @@ fn rules_round_trip_and_need_the_newer_records() {
 /// elements, land in the shard holding its slot; a collection's range reads
 /// from that shard alone; writes after the cutover follow the same rule.
 #[test]
+fn a_shard_job_places_a_redis_entry_by_slot_without_the_map() {
+    // A replica that applies a shard's job before the tenant unit's log
+    // gave it the database's map (each unit replays on its own after a
+    // restart) still places every entry by its slot: the job's copy and
+    // mirror agree on every replica.
+    let dir = TempDir::new("shards-redis-nomap");
+    let e = Engine::open(cfg(dir.path())).unwrap();
+    assert!(e.object_map(T, REDIS_DB0).is_none());
+    let spec = SplitSpec {
+        job: 41,
+        tenant: T,
+        sources: vec![2],
+        objects: Vec::new(),
+        targets: vec![
+            Target { lo: 0, shard: 4 },
+            Target {
+                lo: 1 << 62,
+                shard: 5,
+            },
+        ],
+        dist: Vec::new(),
+    };
+    for i in 0..64 {
+        let name = format!("k{i}").into_bytes();
+        let slot = redis_slot(&name);
+        let k = keys::versioned(&with_shard(&rmeta(&name), 2), keys::Ts(7));
+        assert_eq!(
+            e.shards().hash_in(&spec, &k),
+            Some(rules::slot_hash(slot)),
+            "metadata of {name:?}"
+        );
+        let uid = rules::slotted_uid(i + 1, slot);
+        let el = keys::versioned(&with_shard(&relem(uid, b"f"), 2), keys::Ts(7));
+        assert_eq!(e.shards().hash_in(&spec, &el), Some(rules::slot_hash(slot)));
+    }
+}
+
+#[test]
 fn a_redis_database_splits_by_hash_slot() {
     let dir = TempDir::new("shards-redis");
     let e = Engine::open(cfg(dir.path())).unwrap();

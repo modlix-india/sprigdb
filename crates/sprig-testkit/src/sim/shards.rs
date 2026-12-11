@@ -26,6 +26,13 @@
 //! and cutovers run; the driver reads so on every node with each cutover's
 //! fence closed and again once its leader applied it.
 //!
+//! With `redis` set the moving object is a Redis database instead
+//! (SE1646): it leaves shard 0 under the hash-slot rule, its rows are
+//! Redis keys' metadata (a third of them sharing hash tags) and its unique
+//! values elements of collections whose uids carry their slot, so every
+//! "routing hash" below is the slot's; readers also read one collection's
+//! own range, which the engine serves from the one shard of its slot.
+//!
 //! Invariants, checked while the run goes (6, 7) and once everything is
 //! healed and every replica of every unit has the same checksum:
 //!
@@ -118,6 +125,10 @@ pub struct ShardSimConfig {
     /// before its Raft node starts: what a suite attaches to every replica
     /// (`sim::feed`'s change logs).
     pub on_open: Option<OnOpen>,
+    /// The moving object is a Redis database split by hash slot (SE1646)
+    /// rather than a SQL table: rows are Redis keys' metadata, unique
+    /// values elements of collections whose uids carry their slot.
+    pub redis: bool,
 }
 
 /// A hook on each opened engine: node id, incarnation, the engine, and the
@@ -154,6 +165,7 @@ impl Default for ShardSimConfig {
                 ..RaftConfig::default()
             },
             on_open: None,
+            redis: false,
         }
     }
 }
@@ -209,25 +221,212 @@ impl ShardRunStats {
     }
 }
 
-/// An entry key of the moving table: `kind`/`index` then `suffix`.
-fn entry_key(shard: u32, kind: u8, index: u16, suffix: &[u8]) -> Vec<u8> {
-    let mut k = KeyPrefix {
-        tenant: TENANT,
-        shard,
-        object: OBJECT,
-        kind,
-        index,
-    }
-    .to_vec();
-    k.extend_from_slice(suffix);
-    k
+/// How the moving object's entries look and where they go: a SQL table
+/// (rows `P,0|id`, unique values `U,1|u..`, each placed by its whole key),
+/// or a Redis database (SE1646): rows are keys' metadata `M,0|str(key)`,
+/// some keys sharing a hash tag, and unique values are elements
+/// `E,0|uid|f` of collections whose uids carry their key's slot, all
+/// placed by hash slot.
+#[derive(Debug, Clone, Copy)]
+struct Layout {
+    redis: bool,
 }
 
-fn row_key(shard: u32, object: u32, id: u64) -> Vec<u8> {
+impl Layout {
+    /// The moving object.
+    fn object(self) -> u32 {
+        if self.redis {
+            keys::REDIS_OBJECTS.start
+        } else {
+            OBJECT
+        }
+    }
+
+    /// The rows' kind and index.
+    fn row_kind(self) -> (u8, u16) {
+        if self.redis {
+            (kind::META, 0)
+        } else {
+            (kind::PRIMARY, 0)
+        }
+    }
+
+    /// The unique values' kind and index.
+    fn uniq_kind(self) -> (u8, u16) {
+        if self.redis {
+            (kind::ELEMENTS, 0)
+        } else {
+            (kind::UNIQUE, 1)
+        }
+    }
+
+    /// An entry key of the moving object: `kind`/`index` then `suffix`.
+    fn entry_key(self, shard: u32, kind: u8, index: u16, suffix: &[u8]) -> Vec<u8> {
+        let mut k = KeyPrefix {
+            tenant: TENANT,
+            shard,
+            object: self.object(),
+            kind,
+            index,
+        }
+        .to_vec();
+        k.extend_from_slice(suffix);
+        k
+    }
+
+    /// Row `id`'s Redis key: a third of the keys share one of four hash
+    /// tags (so they share a slot, and a shard).
+    fn redis_key(id: u64) -> String {
+        if id.is_multiple_of(3) {
+            format!("{{t{}}}k{id}", id % 4)
+        } else {
+            format!("k{id}")
+        }
+    }
+
+    /// Row `id`'s key bytes after the prefix.
+    fn row_suffix(self, id: u64) -> Vec<u8> {
+        if self.redis {
+            let mut s = Vec::new();
+            keys::memcmp::put_bytes(&mut s, Self::redis_key(id).as_bytes());
+            s
+        } else {
+            id.to_be_bytes().to_vec()
+        }
+    }
+
+    /// The row a key's bytes after the prefix name.
+    fn row_of(self, suffix: &[u8]) -> Option<u64> {
+        if self.redis {
+            let (key, rest) = keys::memcmp::get_bytes(suffix).ok()?;
+            if !rest.is_empty() {
+                return None;
+            }
+            let key = String::from_utf8(key).ok()?;
+            let (_, id) = key.rsplit_once('k')?;
+            let id = id.parse().ok()?;
+            (Self::redis_key(id) == key).then_some(id)
+        } else {
+            <[u8; 8]>::try_from(suffix).ok().map(u64::from_be_bytes)
+        }
+    }
+
+    /// Row `id`'s key under `shard`.
+    fn row_key(self, shard: u32, id: u64) -> Vec<u8> {
+        let (k, i) = self.row_kind();
+        self.entry_key(shard, k, i, &self.row_suffix(id))
+    }
+
+    /// Row `id`'s routing hash: of its whole key, or its key's slot.
+    fn row_hash(self, id: u64) -> u64 {
+        if self.redis {
+            shards::rules::slot_hash(shards::redis_slot(Self::redis_key(id).as_bytes()))
+        } else {
+            shards::route_hash(&id.to_be_bytes())
+        }
+    }
+
+    /// Unique value `u`'s collection uid (Redis): slotted by the slot of a
+    /// key of its own.
+    fn uniq_uid(u: u64) -> u64 {
+        shards::rules::slotted_uid(u, shards::redis_slot(format!("u{u}").as_bytes()))
+    }
+
+    /// The unique entry's key bytes for value `u` (after the prefix).
+    fn uniq_suffix(self, u: u64) -> Vec<u8> {
+        if self.redis {
+            let mut s = Self::uniq_uid(u).to_be_bytes().to_vec();
+            s.push(b'f');
+            s
+        } else {
+            let mut s = b"u".to_vec();
+            s.extend_from_slice(&u.to_be_bytes());
+            s
+        }
+    }
+
+    /// The unique value a key's bytes after the prefix name.
+    fn uniq_of(self, suffix: &[u8]) -> Option<u64> {
+        if self.redis {
+            let uid = suffix
+                .strip_suffix(b"f")
+                .and_then(|s| <[u8; 8]>::try_from(s).ok())
+                .map(u64::from_be_bytes)?;
+            let u = (uid & !shards::rules::UID_SLOTTED) >> 14;
+            (Self::uniq_uid(u) == uid).then_some(u)
+        } else {
+            suffix
+                .strip_prefix(b"u")
+                .and_then(|s| <[u8; 8]>::try_from(s).ok())
+                .map(u64::from_be_bytes)
+        }
+    }
+
+    /// The unique entry of `u` under `shard`.
+    fn uniq_key(self, shard: u32, u: u64) -> Vec<u8> {
+        let (k, i) = self.uniq_kind();
+        self.entry_key(shard, k, i, &self.uniq_suffix(u))
+    }
+
+    /// Unique value `u`'s routing hash: of its own key, or its uid's slot.
+    fn uniq_hash(self, u: u64) -> u64 {
+        if self.redis {
+            shards::rules::uid_hash(Self::uniq_uid(u))
+        } else {
+            shards::route_hash(&self.uniq_suffix(u))
+        }
+    }
+
+    /// Every row under `shard`.
+    fn row_range(self, shard: u32) -> KeyRange {
+        let (k, i) = self.row_kind();
+        KeyRange::prefix(&self.entry_key(shard, k, i, &[]))
+    }
+
+    /// Every unique entry under `shard`.
+    fn uniq_range(self, shard: u32) -> KeyRange {
+        let (k, i) = self.uniq_kind();
+        KeyRange::prefix(&self.entry_key(shard, k, i, &[]))
+    }
+
+    /// One Redis collection's elements (value `u`'s), under shard 0: a
+    /// range the engine places whole in one shard.
+    fn collection_range(self, u: u64) -> KeyRange {
+        let (k, i) = self.uniq_kind();
+        KeyRange::prefix(&self.entry_key(0, k, i, &Self::uniq_uid(u).to_be_bytes()))
+    }
+
+    /// What [`values_at`] keys row `id` by (see [`tail`]).
+    fn row_tail(self, id: u64) -> Vec<u8> {
+        self.row_key(0, id)[12..].to_vec()
+    }
+
+    /// The unique value a [`tail`] of the unique entries names.
+    fn uniq_of_tail(self, t: &[u8]) -> Option<u64> {
+        let head = self.uniq_range(0).start[12..].to_vec();
+        t.strip_prefix(head.as_slice())
+            .and_then(|s| self.uniq_of(s))
+    }
+
+    /// The routing hash of a [`tail`]: of its bytes after the prefix, or by
+    /// the Redis slot rule.
+    fn tail_hash(self, t: &[u8]) -> u64 {
+        if self.redis {
+            let mut l = vec![0u8; 12];
+            l.extend_from_slice(t);
+            shards::Placement::RedisSlot.hash(&l).unwrap_or(0)
+        } else {
+            shards::route_hash(t.get(keys::PREFIX_LEN - 12..).unwrap_or_default())
+        }
+    }
+}
+
+/// A key of an object that never moves (`STAY`).
+fn stay_key(id: u64) -> Vec<u8> {
     let mut k = KeyPrefix {
         tenant: TENANT,
-        shard,
-        object,
+        shard: 0,
+        object: STAY,
         kind: kind::PRIMARY,
         index: 0,
     }
@@ -236,47 +435,21 @@ fn row_key(shard: u32, object: u32, id: u64) -> Vec<u8> {
     k
 }
 
-/// The unique index's key bytes for value `u` (after the prefix).
-fn uniq_suffix(u: u64) -> Vec<u8> {
-    let mut s = b"u".to_vec();
-    s.extend_from_slice(&u.to_be_bytes());
-    s
-}
-
-/// The unique index's entry of `u` under `shard`.
-fn uniq_key(shard: u32, u: u64) -> Vec<u8> {
-    entry_key(shard, kind::UNIQUE, 1, &uniq_suffix(u))
-}
-
-/// Every entry of one kind and index of the table under `shard`.
-fn kind_range(shard: u32, kind: u8, index: u16) -> KeyRange {
-    KeyRange::prefix(&entry_key(shard, kind, index, &[]))
-}
-
-/// What [`values_at`] keys an entry by: the key after `tenant | shard`,
-/// so a row and its copy under another shard agree.
-fn tail(kind: u8, index: u16, suffix: &[u8]) -> Vec<u8> {
-    entry_key(0, kind, index, suffix)[12..].to_vec()
-}
-
-/// The routing hash of a [`tail`]: of its bytes after the prefix.
-fn tail_hash(t: &[u8]) -> u64 {
-    shards::route_hash(t.get(keys::PREFIX_LEN - 12..).unwrap_or_default())
-}
-
 fn unit_of(shard: u32) -> UnitId {
     shards::shard_unit(TENANT, shard).unwrap_or(UnitId(TENANT))
 }
 
 /// The jobs a run tries, in order: the table out of the tenant's unit
-/// into shards 2 and 3; shard 2 into 4 and 5; 4 and 5 back into 6.
-fn jobs() -> Vec<SplitSpec> {
+/// into shards 2 and 3; shard 2 into 4 and 5; 4 and 5 back into 6. A Redis
+/// database leaves shard 0 under its slot rule (the targets' bounds are
+/// slot boundaries: slots 8192 and 4096).
+fn jobs(lay: Layout) -> Vec<SplitSpec> {
     vec![
         SplitSpec {
             job: 1,
             tenant: TENANT,
             sources: vec![0],
-            objects: vec![OBJECT],
+            objects: vec![lay.object()],
             targets: vec![
                 Target { lo: 0, shard: 2 },
                 Target {
@@ -284,7 +457,11 @@ fn jobs() -> Vec<SplitSpec> {
                     shard: 3,
                 },
             ],
-            dist: Vec::new(),
+            dist: if lay.redis {
+                vec![(lay.object(), shards::Placement::RedisSlot)]
+            } else {
+                Vec::new()
+            },
         },
         SplitSpec {
             job: 2,
@@ -318,10 +495,6 @@ struct Map(Vec<(u64, u32)>);
 impl Map {
     fn start() -> Map {
         Map(vec![(0, 0)])
-    }
-
-    fn route(&self, id: u64) -> u32 {
-        self.route_hash(shards::route_hash(&id.to_be_bytes()))
     }
 
     fn route_hash(&self, h: u64) -> u32 {
@@ -462,6 +635,8 @@ fn double_claim(ops: &[ClaimOp]) -> Option<(ClaimOp, ClaimOp)> {
 pub struct ShardCluster {
     world: World,
     cfg: ShardSimConfig,
+    /// The moving object's layout (SQL table or Redis database).
+    lay: Layout,
     members: Vec<Arc<Member>>,
     stats: Mutex<ShardRunStats>,
     rows: Mutex<BTreeMap<u64, RowLog>>,
@@ -488,7 +663,8 @@ fn visible(raw: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Every key of `range` as of `at` (newest version at or below it), by the
-/// key after `tenant | shard` (see [`tail`]); deleted keys left out.
+/// key after `tenant | shard` (a row and its copy under another shard
+/// agree); deleted keys left out.
 fn values_at(e: &Engine, range: &KeyRange, at: u64) -> BTreeMap<Vec<u8>, Vec<u8>> {
     let mut out = BTreeMap::new();
     let mut it = e.store().iter(Cf::Data, IterOpts::range(range));
@@ -553,8 +729,11 @@ impl ShardCluster {
     #[must_use]
     pub fn start(world: &World, cfg: ShardSimConfig) -> Arc<Self> {
         let origin = tokio::time::Instant::now();
+        // Each mode its own directory: both suites run in one process, from
+        // the same seeds.
         let base = std::env::temp_dir().join(format!(
-            "sprig-sim-shards-{}-{}",
+            "sprig-sim-shards{}-{}-{}",
+            if cfg.redis { "-redis" } else { "" },
             std::process::id(),
             world.seed()
         ));
@@ -572,6 +751,7 @@ impl ShardCluster {
             .collect();
         let c = Arc::new(Self {
             world: world.clone(),
+            lay: Layout { redis: cfg.redis },
             cfg,
             members,
             stats: Mutex::new(ShardRunStats::default()),
@@ -746,9 +926,9 @@ impl ShardCluster {
                 let done = async {
                     let mut t = e.begin(TxnOptions::default()).ok()?;
                     for id in 0..self.cfg.rows {
-                        t.put(row_key(0, OBJECT, id), b"init".to_vec()).ok()?;
+                        t.put(self.lay.row_key(0, id), b"init".to_vec()).ok()?;
                     }
-                    t.put(row_key(0, STAY, 1), b"stays".to_vec()).ok()?;
+                    t.put(stay_key(1), b"stays".to_vec()).ok()?;
                     t.commit().ok()?.wait_async().await.ok()
                 };
                 if done.await.is_some() {
@@ -825,7 +1005,9 @@ impl ShardCluster {
     /// the leader of that shard's unit.
     fn logical_leader(&self, h: u64) -> Option<(u32, UnitId, Engine)> {
         let (_, home) = self.leader(UnitId(TENANT))?;
-        let shard = home.object_map(TENANT, OBJECT).map_or(0, |m| m.route(h));
+        let shard = home
+            .object_map(TENANT, self.lay.object())
+            .map_or(0, |m| m.route(h));
         let unit = unit_of(shard);
         if let Some((_, e)) = self.leader(unit) {
             Some((shard, unit, e))
@@ -841,8 +1023,7 @@ impl ShardCluster {
     /// entry deleted), so delete markers cross splits too.
     async fn claim(&self, cid: u64, seq: u64, rng: &SimRng) {
         let u = rng.below(self.cfg.uniques.max(1));
-        let suffix = uniq_suffix(u);
-        let Some((shard, _, eng)) = self.logical_leader(shards::route_hash(&suffix)) else {
+        let Some((shard, _, eng)) = self.logical_leader(self.lay.uniq_hash(u)) else {
             return;
         };
         let owner = format!("c{cid}u{seq}");
@@ -856,7 +1037,7 @@ impl ShardCluster {
         let mut wrote: Option<Option<String>> = None;
         let res = async {
             let mut txn = eng.begin(TxnOptions::default())?;
-            let key = uniq_key(0, u);
+            let key = self.lay.uniq_key(0, u);
             if txn.read_current(&key)?.is_some() {
                 if !release {
                     txn.rollback();
@@ -944,7 +1125,7 @@ impl ShardCluster {
     fn read_once(&self, id: NodeId, e: &Engine, rng: &SimRng) {
         let units: Vec<UnitId> = std::iter::once(UnitId(TENANT))
             .chain(
-                e.object_map(TENANT, OBJECT)
+                e.object_map(TENANT, self.lay.object())
                     .map(|m| m.shards())
                     .unwrap_or_default()
                     .into_iter()
@@ -956,25 +1137,54 @@ impl ShardCluster {
         let full_before = leads_all();
         let at_cutover = units.iter().any(|u| e.cutover_pending(*u));
         let pid = rng.below(self.cfg.rows);
+        // A Redis collection's own range (one value's elements), which the
+        // engine reads from the one shard its uid's slot routes to.
+        let coll = self.lay.redis.then(|| {
+            self.lay
+                .collection_range(rng.below(self.cfg.uniques.max(1)))
+        });
         let res = (|| {
             let mut t = e.begin(TxnOptions::default())?;
             let rows = t.scan(
-                &kind_range(0, kind::PRIMARY, 0),
+                &self.lay.row_range(0),
                 Dir::Forward,
                 usize::try_from(self.cfg.rows).unwrap_or(usize::MAX) * 2 + 8,
                 ReadMode::Snapshot,
             )?;
             let uniq = t.scan(
-                &kind_range(0, kind::UNIQUE, 1),
+                &self.lay.uniq_range(0),
                 Dir::Forward,
                 usize::try_from(self.cfg.uniques).unwrap_or(usize::MAX) * 2 + 8,
                 ReadMode::Snapshot,
             )?;
-            let point = t.get_snapshot(&row_key(0, OBJECT, pid))?;
+            let point = t.get_snapshot(&self.lay.row_key(0, pid))?;
+            let one = match &coll {
+                Some(r) => Some(t.scan(r, Dir::Forward, 8, ReadMode::Snapshot)?),
+                None => None,
+            };
             t.rollback();
-            Ok::<_, sprig_common::SprigError>((rows, uniq, point))
+            Ok::<_, sprig_common::SprigError>((rows, uniq, point, one))
         })();
-        let Ok((rows, uniq, point)) = res else { return };
+        let Ok((rows, uniq, point, one)) = res else {
+            return;
+        };
+        // The collection's read agrees with the whole scan in the same view.
+        if let (Some(r), Some(one)) = (&coll, &one) {
+            let want: Vec<_> = uniq
+                .iter()
+                .filter(|(k, _)| r.contains(k))
+                .cloned()
+                .collect();
+            if *one != want {
+                self.world.fail(format!(
+                    "shards: n{id} read a collection's range {} as {} entries; the whole scan has {}",
+                    hex(&r.start),
+                    one.len(),
+                    want.len()
+                ));
+                return;
+            }
+        }
         let full = full_before && leads_all();
         {
             let mut st = lock(&self.stats);
@@ -982,8 +1192,8 @@ impl ShardCluster {
             st.full_reads += u64::from(full);
             st.reads_at_cutover += u64::from(at_cutover);
         }
-        let row_prefix = entry_key(0, kind::PRIMARY, 0, &[]);
-        let uniq_prefix = entry_key(0, kind::UNIQUE, 1, &[]);
+        let row_prefix = self.lay.row_range(0).start;
+        let uniq_prefix = self.lay.uniq_range(0).start;
         let tried = lock(&self.tried).clone();
         let ok_value = |rid: u64, v: &[u8]| {
             v == b"init"
@@ -995,8 +1205,7 @@ impl ShardCluster {
         for (k, v) in &rows {
             let rid = k
                 .strip_prefix(row_prefix.as_slice())
-                .and_then(|s| <[u8; 8]>::try_from(s).ok())
-                .map(u64::from_be_bytes);
+                .and_then(|s| self.lay.row_of(s));
             let Some(rid) = rid.filter(|r| *r < self.cfg.rows) else {
                 self.world.fail(format!(
                     "shards: a scan on n{id} returned a key outside the table: {}",
@@ -1007,7 +1216,7 @@ impl ShardCluster {
             if !seen.insert(rid) {
                 self.world.fail(format!(
                     "shards: a scan on n{id} returned row {rid} twice (map {:?})",
-                    e.object_map(TENANT, OBJECT).map(|m| m.shards())
+                    e.object_map(TENANT, self.lay.object()).map(|m| m.shards())
                 ));
                 return;
             }
@@ -1022,7 +1231,7 @@ impl ShardCluster {
         if full && seen.len() as u64 != self.cfg.rows {
             self.world.fail(format!(
                 "shards: a scan on n{id}, leading every unit of its map {:?}, saw {} rows of {}{}",
-                e.object_map(TENANT, OBJECT).map(|m| m.shards()),
+                e.object_map(TENANT, self.lay.object()).map(|m| m.shards()),
                 seen.len(),
                 self.cfg.rows,
                 if at_cutover {
@@ -1054,9 +1263,7 @@ impl ShardCluster {
         for (k, v) in &uniq {
             let u = k
                 .strip_prefix(uniq_prefix.as_slice())
-                .and_then(|s| s.strip_prefix(b"u"))
-                .and_then(|s| <[u8; 8]>::try_from(s).ok())
-                .map(u64::from_be_bytes);
+                .and_then(|s| self.lay.uniq_of(s));
             let Some(u) = u else {
                 self.world.fail(format!(
                     "shards: a scan of the unique index on n{id} returned {}",
@@ -1143,12 +1350,12 @@ impl ShardCluster {
             // By logical key (the engine places it), or by this client's map.
             let logical = rng.chance(self.cfg.logical);
             let (shard, unit, e) = if logical {
-                match self.logical_leader(shards::route_hash(&id.to_be_bytes())) {
+                match self.logical_leader(self.lay.row_hash(id)) {
                     Some(x) => x,
                     None => continue,
                 }
             } else {
-                let shard = map.route(id);
+                let shard = map.route_hash(self.lay.row_hash(id));
                 let unit = unit_of(shard);
                 let Some((_, e)) = self.leader(unit) else {
                     if shard != 0 {
@@ -1175,7 +1382,7 @@ impl ShardCluster {
             if !logical && self.cfg.two_rows > 0.0 && rng.chance(self.cfg.two_rows) {
                 for _ in 0..8 {
                     let id2 = rng.below(self.cfg.rows);
-                    let s2 = map.route(id2);
+                    let s2 = map.route_hash(self.lay.row_hash(id2));
                     if id2 != id && e.leader_epoch(unit_of(s2)) > 0 {
                         second = Some((id2, s2));
                         break;
@@ -1186,9 +1393,9 @@ impl ShardCluster {
             let mut cts = 0u64;
             let res = async {
                 let mut t = e.begin(TxnOptions::default())?;
-                t.put(row_key(key_shard, OBJECT, id), value.as_bytes().to_vec())?;
+                t.put(self.lay.row_key(key_shard, id), value.as_bytes().to_vec())?;
                 if let Some((id2, s2)) = second {
-                    t.put(row_key(s2, OBJECT, id2), value.as_bytes().to_vec())?;
+                    t.put(self.lay.row_key(s2, id2), value.as_bytes().to_vec())?;
                 }
                 let c = t.commit()?;
                 cts = c.cts().0;
@@ -1256,7 +1463,7 @@ impl ShardCluster {
     async fn driver(&self, deadline: tokio::time::Instant) {
         let rng = self.world.rng().fork();
         tokio::time::sleep(rng.duration(Duration::from_millis(200), Duration::from_secs(2))).await;
-        for spec in jobs() {
+        for spec in jobs(self.lay) {
             *lock(&self.driving) = spec.source_units();
             let done = self.run_job(&spec, &rng, deadline).await;
             lock(&self.driving).clear();
@@ -1500,7 +1707,7 @@ impl ShardCluster {
         // The final map, from the sources' replicated states (5).
         let mut map = Map::start();
         let mut cut: Vec<(SplitSpec, u32, u64)> = Vec::new();
-        for spec in jobs() {
+        for spec in jobs(self.lay) {
             let states: Vec<Option<shards::SourceState>> = spec
                 .sources
                 .iter()
@@ -1561,7 +1768,7 @@ impl ShardCluster {
             let mut held: BTreeMap<u32, BTreeMap<Vec<u8>, Vec<u8>>> = BTreeMap::new();
             for s in &serving {
                 let r = if *s == 0 {
-                    keys::object_range(TENANT, 0, OBJECT)
+                    keys::object_range(TENANT, 0, self.lay.object())
                 } else {
                     keys::shard_range(TENANT, *s)
                 };
@@ -1569,8 +1776,8 @@ impl ShardCluster {
             }
             let rows = lock(&self.rows).clone();
             for (rid, log) in &rows {
-                let row_tail = tail(kind::PRIMARY, 0, &rid.to_be_bytes());
-                let want = map.route(*rid);
+                let row_tail = self.lay.row_tail(*rid);
+                let want = map.route_hash(self.lay.row_hash(*rid));
                 for (s, vals) in &held {
                     let got = vals
                         .get(&row_tail)
@@ -1592,7 +1799,7 @@ impl ShardCluster {
                             }
                             let mut versions = Vec::new();
                             for sh in [0u32, 2, 3, 4, 5, 6] {
-                                let k = row_key(sh, OBJECT, *rid);
+                                let k = self.lay.row_key(sh, *rid);
                                 let mut it = e
                                     .store()
                                     .iter(Cf::Data, IterOpts::range(&KeyRange::prefix(&k)));
@@ -1627,14 +1834,10 @@ impl ShardCluster {
             // (8) each unique value's entry in the shard its own key's hash
             // routes to, and only there, holding its acknowledged claim.
             let claims = lock(&self.claims).clone();
-            let uniq_head = tail(kind::UNIQUE, 1, b"u");
             let mut found: BTreeMap<u64, (u32, String)> = BTreeMap::new();
             for s in &serving {
-                for (k, v) in values_at(&e, &kind_range(*s, kind::UNIQUE, 1), u64::MAX) {
-                    let u = k
-                        .strip_prefix(uniq_head.as_slice())
-                        .and_then(|x| <[u8; 8]>::try_from(x).ok())
-                        .map(u64::from_be_bytes);
+                for (k, v) in values_at(&e, &self.lay.uniq_range(*s), u64::MAX) {
+                    let u = self.lay.uniq_of_tail(&k);
                     let Some(u) = u else {
                         return Err(format!(
                             "shards: n{id} holds a unique entry {} in shard {s}",
@@ -1642,7 +1845,7 @@ impl ShardCluster {
                         )
                         .into());
                     };
-                    let want = map.route_hash(shards::route_hash(&uniq_suffix(u)));
+                    let want = map.route_hash(self.lay.uniq_hash(u));
                     if *s != want {
                         return Err(format!(
                             "shards: unique value {u} on n{id} is in shard {s}; its key routes to {want}"
@@ -1671,7 +1874,7 @@ impl ShardCluster {
             }
             // The object that never moved is still in shard 0, and only there.
             let stay = values_at(&e, &keys::object_range(TENANT, 0, STAY), u64::MAX);
-            let stay_tail = row_key(0, STAY, 1)[12..].to_vec();
+            let stay_tail = stay_key(1)[12..].to_vec();
             if stay.get(&stay_tail).map(Vec::as_slice) != Some(b"stays".as_slice()) {
                 return Err(format!("shards: the unmoved object on n{id} holds {stay:?}").into());
             }
@@ -1690,7 +1893,7 @@ impl ShardCluster {
                 .collect();
             for (spec, src, cut_ts) in &cut_here {
                 let span = if *src == 0 {
-                    keys::object_range(TENANT, 0, OBJECT)
+                    keys::object_range(TENANT, 0, self.lay.object())
                 } else {
                     keys::shard_range(TENANT, *src)
                 };
@@ -1711,7 +1914,7 @@ impl ShardCluster {
                 for t in &spec.targets {
                     let after = values_at(&e, &keys::shard_range(TENANT, t.shard), last);
                     for (k, v) in &before {
-                        let h = tail_hash(k);
+                        let h = self.lay.tail_hash(k);
                         if spec.route(h) != t.shard {
                             continue;
                         }
@@ -1725,7 +1928,9 @@ impl ShardCluster {
                     }
                     if spec.sources.len() == 1 {
                         for k in after.keys() {
-                            if spec.route(tail_hash(k)) == t.shard && !before.contains_key(k) {
+                            if spec.route(self.lay.tail_hash(k)) == t.shard
+                                && !before.contains_key(k)
+                            {
                                 return Err(format!(
                                     "shards: job {} on n{id}: target {} at the cutover holds a row the source didn't",
                                     spec.job, t.shard
@@ -1753,7 +1958,7 @@ impl ShardCluster {
         if unit == UnitId(TENANT)
             && let Ok(mut t) = e.begin(TxnOptions::default())
         {
-            let _ = t.put(row_key(0, STAY, 2), b"nudge".to_vec());
+            let _ = t.put(stay_key(2), b"nudge".to_vec());
             if let Ok(c) = t.commit() {
                 let _ = c.wait_async().await;
             }

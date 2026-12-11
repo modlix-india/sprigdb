@@ -13,6 +13,13 @@
 //! unique values claimed once, entries where SE582 puts them, equal
 //! checksums) hold on every seed.
 //!
+//! `redis_slots_split_and_merge`: the same with a Redis database as the
+//! moving object (SE1646): it leaves shard 0 under the hash-slot rule, its
+//! rows are Redis keys (some sharing a hash tag) and its unique values
+//! elements of collections whose uids carry their slot; every entry ends in
+//! the shard its slot routes to, and a collection's own range reads from
+//! one shard what the whole scan sees.
+//!
 //! `SPRIG_SIM_SEEDS=10000 cargo test -p sprig-testkit --test sim_split`
 //! runs many seeds; CI runs the default (its `SPRIG_SIM_SEEDS`). The
 //! regression cases in `tests/regressions/shards/` run first.
@@ -27,11 +34,25 @@ use sprig_testkit::sim::shards::{ShardCluster, ShardRunStats, ShardSimConfig};
 
 #[test]
 fn shards_split_and_merge_on_engine_units() {
+    run("shards", ShardSimConfig::default());
+}
+
+#[test]
+fn redis_slots_split_and_merge() {
+    run(
+        "shards_redis",
+        ShardSimConfig {
+            redis: true,
+            ..ShardSimConfig::default()
+        },
+    );
+}
+
+fn run(suite: &str, cfg: ShardSimConfig) {
     let totals = Arc::new(Mutex::new((0u64, ShardRunStats::default())));
-    let cfg = ShardSimConfig::default();
     let plan_cfg = cfg.clone();
     let t = Arc::clone(&totals);
-    Sim::new("shards")
+    Sim::new(suite)
         .seeds(30)
         .max_time(Duration::from_secs(900))
         .run_with_faults(
@@ -53,7 +74,7 @@ fn shards_split_and_merge_on_engine_units() {
             },
         );
     let t = totals.lock().unwrap();
-    eprintln!("sim shards: {} runs, totals {:?}", t.0, t.1);
+    eprintln!("sim {suite}: {} runs, totals {:?}", t.0, t.1);
     // Most runs carry all three jobs through despite the faults.
     assert!(
         t.1.jobs_done * 2 >= t.0 * 3,

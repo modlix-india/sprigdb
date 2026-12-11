@@ -818,14 +818,19 @@ fn split(e: &Engine, tenant: u64, body: &Value, cat: &SplitCatalog) -> Result<Va
     let spec = if let Some(shard) = body.get("shard").and_then(Value::as_u64) {
         // A shard of a sharded table splits again.
         let shard = u32::try_from(shard).map_err(|_| bad("'shard' is too large"))?;
-        let (object, lo, hi) = shard0_objects(e, tenant)
+        let (object, lo, hi, rule) = shard0_objects(e, tenant)
             .into_iter()
             .map(|(o, _)| o)
             .chain(redis_databases())
             .filter_map(|o| Some((o, e.object_map(tenant, o)?)))
             .find_map(|(o, m)| {
                 let i = m.ranges.iter().position(|(_, s)| *s == shard)?;
-                Some((o, m.ranges[i].0, m.ranges.get(i + 1).map(|r| r.0)))
+                Some((
+                    o,
+                    m.ranges[i].0,
+                    m.ranges.get(i + 1).map(|r| r.0),
+                    m.rule.clone(),
+                ))
             })
             .ok_or_else(|| bad(format!("shard {shard} serves no table here")))?;
         tables = vec![object];
@@ -841,8 +846,11 @@ fn split(e: &Engine, tenant: u64, body: &Value, cat: &SplitCatalog) -> Result<Va
                 .zip(ids)
                 .map(|(lo, shard)| Target { lo, shard })
                 .collect(),
-            // The table's map keeps its distribution key (the engine reads it).
-            dist: Vec::new(),
+            // The table's placement rule (its distribution key, or its
+            // model's), recorded in this job too: every replica copies by
+            // the job's own record, even one whose map of the table isn't
+            // derived yet when it applies the job.
+            dist: rule.map(|r| vec![(object, r)]).unwrap_or_default(),
         }
     } else {
         // A table leaves the tenant's unit.

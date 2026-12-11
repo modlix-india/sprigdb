@@ -1513,10 +1513,17 @@ impl Shards {
         if let Some(r) = spec.rule_of(object) {
             return entry_hash_ruled(key, Some(r));
         }
-        // A PRIMARY entry may follow a distribution key; any entry of a
-        // model's object follows its rule.
-        let primary = key.get(16) == Some(&keys::kind::PRIMARY);
-        if !primary && rules::default_rule(object).is_none() {
+        // A model's object has its model's rule, whatever this replica's
+        // map says: a shard's job may apply here before the tenant unit's
+        // log replayed the job that gave the map its rule (each unit
+        // replays on its own after a restart), and a Redis database is
+        // only ever placed by slot (`rules::fits`).
+        if let Some(r) = rules::default_rule(object) {
+            return entry_hash_ruled(key, Some(&r));
+        }
+        // A PRIMARY entry may follow a distribution key (the split route
+        // records it in a shard's job too).
+        if key.get(16) != Some(&keys::kind::PRIMARY) {
             return entry_hash(key);
         }
         let map = self.object_map(spec.tenant, object);
