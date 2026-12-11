@@ -117,6 +117,8 @@ impl UnitSnapshots for WeakSnapshots {
 enum Role {
     Lead(UnitId, u64),
     StepDown(UnitId),
+    /// Another replica asks to close the unit's timestamp (SE2006).
+    Close(UnitId, u64),
 }
 
 fn tell(engine: &WeakEngine, r: Role) {
@@ -132,6 +134,7 @@ fn tell(engine: &WeakEngine, r: Role) {
             tracing::debug!(unit = u.0, "raft: no longer leading the unit here");
             e.step_down(u);
         }
+        Role::Close(u, ts) => e.close_here(u, ts),
     }
 }
 
@@ -184,6 +187,15 @@ impl Observer for Roles {
     fn on_lease_end(&self, group: GroupId, term: u64, at: Instant) {
         if let Some(n) = &self.next {
             n.on_lease_end(group, term, at);
+        }
+    }
+
+    fn on_close_want(&self, group: GroupId, ts: u64) {
+        // In order with the leadership changes before it: a close asked
+        // after this node took the unit is proposed under that epoch.
+        self.send(Role::Close(UnitId(group), ts));
+        if let Some(n) = &self.next {
+            n.on_close_want(group, ts);
         }
     }
 

@@ -759,7 +759,7 @@ pub(crate) fn bind(cx: &BindCtx<'_>, stmt: &Statement) -> Result<Option<Plan>> {
                     }
                     continue;
                 }
-                let v = c.compile(&a.value)?;
+                let v = c.compile(&a.value).map_err(in_set_value)?;
                 assignable(&def, ci, &v)?;
                 c.hint(&v, def.columns[ci].ty);
                 let v = c.assigned(&a.value, v, &def.columns[ci]);
@@ -876,6 +876,20 @@ fn compiler<'a>(
         backslash: cx.backslash,
         hints: Vec::new(),
     }
+}
+
+/// 1054 for a column an `UPDATE`'s `SET` value reads: in 'SELECT', as
+/// MariaDB names it ('field list' on 3306), not the filter's 'WHERE'
+/// (SE2011).
+fn in_set_value(e: SprigError) -> SprigError {
+    if matches!(
+        e.kind,
+        sprig_common::ErrorKind::Standard { errno: 1054, .. }
+    ) && let Some(head) = e.message.strip_suffix(" in 'WHERE'")
+    {
+        return SprigError::standard(1054, *b"42S22", format!("{head} in 'SELECT'"));
+    }
+    e
 }
 
 /// What `SET col = DEFAULT` assigns: the column's default; `None` for a
@@ -1910,5 +1924,13 @@ mod tests {
         assert_eq!(physical_db(t, "t61306000001_d3_g4_s5"), Some(DbId(3)));
         assert_eq!(physical_db(t, "t61306000002_d3_g4_s5"), None);
         assert_eq!(physical_db(t, "shop"), None);
+    }
+
+    #[test]
+    fn a_set_values_unknown_column_is_in_select() {
+        let e = super::in_set_value(super::super::expr::unknown_column("nosuch", "WHERE"));
+        assert_eq!(e.message, "Unknown column 'nosuch' in 'SELECT'");
+        let other = super::in_set_value(super::super::expr::unknown_column("x", "SET"));
+        assert_eq!(other.message, "Unknown column 'x' in 'SET'");
     }
 }

@@ -208,6 +208,14 @@ tokenizers = { version = "=0.23.2", default-features = false, features = ["fancy
 # entry type. lz4-sys (MIT, builds liblz4, BSD-2-Clause) is shared by both.
 rust-rocksdb = { version = "=0.54.0", default-features = false, features = ["lz4", "zstd", "bindgen-runtime"] }
 raft-engine = { version = "=0.4.2", default-features = false }
+# RocksDB's encrypted environment (SE2023; Kiran's E0-9 and E0-10 approvals of
+# the C++ shim): sprig-engine's build script compiles a small shim against the
+# RocksDB headers rust-librocksdb-sys exports (DEP_ROCKSDB_INCLUDE), so it
+# names that crate directly (the version rust-rocksdb already uses; its
+# features stay rust-rocksdb's), and builds the shim with `cc` (already
+# librocksdb-sys's build tool). Neither adds a package to Cargo.lock.
+rust-librocksdb-sys = { version = "=0.49.0", default-features = false }
+cc = "=1.11.1"
 protobuf = "=2.28.0"
 # Replication (approved by Kiran: raft-rs in SE76, the two crates again on 22 Nov
 # 2026), pinned. raft (tikv/raft-rs, Apache-2.0) and raft-proto (Apache-2.0)

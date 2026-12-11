@@ -82,6 +82,14 @@ fn settle(e: &Engine) {
     }
 }
 
+/// `cfg` sealing with `e`'s keyring.
+fn sealed_like(e: &Engine, mut cfg: sprig_engine::EngineConfig) -> sprig_engine::EngineConfig {
+    if let Some(k) = e.keyring() {
+        cfg.encryption = sprig_engine::crypt::Choice::With(k.clone());
+    }
+    cfg
+}
+
 fn round_trip(store: StoreKind) {
     let (da, db) = (Dir::new("snap-a"), Dir::new("snap-b"));
     let a = Engine::open(engine_cfg(&da, store, SyncMode::Off)).unwrap();
@@ -93,7 +101,9 @@ fn round_trip(store: StoreKind) {
     if store == StoreKind::Rocks {
         assert!(x.files.len() > 1, "small files: {}", x.files.len());
     }
-    let b = Engine::open(engine_cfg(&db, store, SyncMode::Off)).unwrap();
+    // The target node seals with the same node keys as the source here:
+    // SST files carry the key that sealed them (SE2023).
+    let b = Engine::open(sealed_like(&a, engine_cfg(&db, store, SyncMode::Off))).unwrap();
     let got = b.ingest_unit(UnitId(7), &x.files).unwrap();
     assert_eq!(got, x.index);
     assert_eq!(b.unit_checksum(UnitId(7)).unwrap(), x.checksum);
@@ -119,7 +129,7 @@ fn round_trip(store: StoreKind) {
         return;
     }
     drop(b);
-    let b = Engine::open(engine_cfg(&db, store, SyncMode::Off)).unwrap();
+    let b = Engine::open(sealed_like(&a, engine_cfg(&db, store, SyncMode::Off))).unwrap();
     assert_eq!(get(&b, &key(7, 5000)).as_deref(), Some(&b"next"[..]));
     assert_eq!(get(&a, &key(7, 1)), get(&b, &key(7, 1)));
 }
@@ -245,7 +255,11 @@ fn an_export_under_writes_is_consistent() {
         .unwrap();
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let n = w.join().unwrap();
-    let b = Engine::open(engine_cfg(&db, StoreKind::Rocks, SyncMode::Off)).unwrap();
+    let b = Engine::open(sealed_like(
+        &a,
+        engine_cfg(&db, StoreKind::Rocks, SyncMode::Off),
+    ))
+    .unwrap();
     assert_eq!(b.ingest_unit(UnitId(7), &x.files).unwrap(), x.index);
     let mut present = 0;
     for i in 0..n {

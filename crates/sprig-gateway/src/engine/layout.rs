@@ -22,6 +22,13 @@
 //!   catalog published it. It is applied when the engine first sees the new
 //!   definition, and discarded when the next change finds it unapplied.
 //!
+//! - **A generation being built** (N2 M16 step 5b, SE1665): a rewriting
+//!   change made online across nodes and shards prepares the next
+//!   generation here (its definition's text, how each column is converted,
+//!   its index numbers) before the table's definition names its state;
+//!   every writer then keeps that generation (`super::nextgen`) until the
+//!   change switches to it or rolls back.
+//!
 //! A table without a layout record never had its columns changed: its
 //! column ids are the positions in its definition, its rows are version 1
 //! of generation 0.
@@ -54,6 +61,9 @@ pub(crate) struct Layout {
     /// `AUTO_INCREMENT` counter starts at 1 again, whatever start the
     /// definition's text still names.
     pub restart_counter: bool,
+    /// The next generation a rewriting change is building, which writes
+    /// keep while the definition names its state (SE1665).
+    pub next: Option<Arc<super::nextgen::NextGen>>,
 }
 
 impl Layout {
@@ -64,6 +74,7 @@ impl Layout {
             older: Vec::new(),
             row_gen: 0,
             restart_counter: false,
+            next: None,
         }
     }
 
@@ -240,6 +251,56 @@ pub(crate) struct Pending {
     pub dropped: Vec<(u16, bool)>,
 }
 
+/// The next generation a rewriting change builds online across nodes and
+/// shards (N2 M16 step 5b, SE1665): what every node needs to keep it while
+/// the table's definition names its state, and to switch to it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Building {
+    /// The generation the rows are written into.
+    pub generation: u16,
+    /// The catalog version of the definition the change started from.
+    pub base: u64,
+    /// The new definition's text.
+    pub text: String,
+    /// Its column list.
+    pub ver: Ver,
+    /// Per column of the new definition, where its value comes from.
+    pub src: Vec<super::alter::Src>,
+    /// The servers report the rows as copied for this change.
+    pub reports_rows: bool,
+    /// The statement's rules for storing values.
+    pub env: super::assign::Env,
+    /// The statement's database (messages).
+    pub db: String,
+    /// The statement's time (seconds, microseconds).
+    pub now: (i64, u32),
+    /// The `CHECK` constraints of the new definition every row must pass.
+    pub validate: Vec<usize>,
+    /// The new definition's index numbers, all new.
+    pub indexes: indexes::Record,
+    /// The old definition's index numbers, whose entries go at the switch.
+    pub dropped: Vec<(u16, bool)>,
+}
+
+impl Building {
+    /// The key ranges (key kind, key index number) it writes.
+    pub(crate) fn ranges(&self) -> Vec<(u8, u16)> {
+        use sprig_engine::keys::kind;
+        let mut v = vec![(kind::PRIMARY, self.generation)];
+        for e in &self.indexes.entries {
+            v.push((
+                if e.sig.unique {
+                    kind::UNIQUE
+                } else {
+                    kind::SECONDARY
+                },
+                e.id,
+            ));
+        }
+        v
+    }
+}
+
 /// The layout record.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct LayoutRecord {
@@ -265,6 +326,9 @@ pub(crate) struct LayoutRecord {
     /// part of the table and still have to be deleted: an older row
     /// generation, a dropped index, what a discarded change wrote.
     pub garbage: Vec<(u8, u16)>,
+    /// The next generation an online rewrite is building (SE1665); boxed,
+    /// so the record stays small in the futures that hold it.
+    pub building: Option<Box<Building>>,
 }
 
 impl LayoutRecord {
@@ -281,6 +345,7 @@ impl LayoutRecord {
             older: Vec::new(),
             pending: None,
             garbage: Vec::new(),
+            building: None,
         }
     }
 
@@ -299,6 +364,7 @@ impl LayoutRecord {
                 .collect::<Result<Vec<_>>>()?,
             row_gen: self.row_gen,
             restart_counter: self.truncated == version,
+            next: None,
         })
     }
 
@@ -390,6 +456,11 @@ impl LayoutRecord {
             b.put_u8(*kind);
             b.put_u16_le(*id);
         }
+        // A trailer older records don't have (SE1665).
+        if let Some(g) = &self.building {
+            b.put_u8(1);
+            put_building(&mut b, g);
+        }
         b.freeze()
     }
 
@@ -439,6 +510,14 @@ impl LayoutRecord {
         for _ in 0..n {
             garbage.push((r.u8()?, r.u16()?));
         }
+        let building = if r.0.is_empty() {
+            None
+        } else {
+            match r.u8()? {
+                1 => Some(Box::new(get_building(&mut r)?)),
+                _ => return None,
+            }
+        };
         r.0.is_empty().then_some(Self {
             at,
             truncated,
@@ -449,8 +528,142 @@ impl LayoutRecord {
             older,
             pending,
             garbage,
+            building,
         })
     }
+}
+
+fn put_building(b: &mut BytesMut, g: &Building) {
+    use super::alter::Src;
+    b.put_u16_le(g.generation);
+    b.put_u64_le(g.base);
+    put_bytes(b, g.text.as_bytes());
+    put_ver(b, &g.ver);
+    b.put_u16_le(u16::try_from(g.src.len()).unwrap_or(u16::MAX));
+    for s in &g.src {
+        let (tag, i) = match *s {
+            Src::Added => (0u8, 0usize),
+            Src::Computed => (1, 0),
+            Src::Kept(i) => (2, i),
+            Src::Converted(i) => (3, i),
+        };
+        b.put_u8(tag);
+        b.put_u32_le(u32::try_from(i).unwrap_or(u32::MAX));
+    }
+    b.put_u8(u8::from(g.reports_rows));
+    put_env(b, &g.env);
+    put_bytes(b, g.db.as_bytes());
+    b.put_i64_le(g.now.0);
+    b.put_u32_le(g.now.1);
+    b.put_u16_le(u16::try_from(g.validate.len()).unwrap_or(u16::MAX));
+    for v in &g.validate {
+        b.put_u32_le(u32::try_from(*v).unwrap_or(u32::MAX));
+    }
+    put_bytes(b, &g.indexes.encode());
+    put_ids(b, &g.dropped);
+}
+
+fn get_building(r: &mut Reader<'_>) -> Option<Building> {
+    use super::alter::Src;
+    let generation = r.u16()?;
+    let base = r.u64()?;
+    let text = String::from_utf8(r.bytes()?.to_vec()).ok()?;
+    let ver = get_ver(r)?;
+    let n = r.u16()?;
+    let mut src = Vec::with_capacity(usize::from(n));
+    for _ in 0..n {
+        let tag = r.u8()?;
+        let i = r.u32()? as usize;
+        src.push(match tag {
+            0 => Src::Added,
+            1 => Src::Computed,
+            2 => Src::Kept(i),
+            3 => Src::Converted(i),
+            _ => return None,
+        });
+    }
+    let reports_rows = r.u8()? != 0;
+    let env = get_env(r)?;
+    let db = String::from_utf8(r.bytes()?.to_vec()).ok()?;
+    let now = (r.u64()?.cast_signed(), r.u32()?);
+    let n = r.u16()?;
+    let mut validate = Vec::with_capacity(usize::from(n));
+    for _ in 0..n {
+        validate.push(r.u32()? as usize);
+    }
+    let indexes = indexes::Record::decode(r.bytes()?)?;
+    let dropped = get_ids(r)?;
+    Some(Building {
+        generation,
+        base,
+        text,
+        ver,
+        src,
+        reports_rows,
+        env,
+        db,
+        now,
+        validate,
+        indexes,
+        dropped,
+    })
+}
+
+/// The flags of [`super::assign::Env`] a conversion reads, in bit order.
+fn put_env(b: &mut BytesMut, e: &super::assign::Env) {
+    let flags = [
+        e.strict,
+        e.mysql,
+        e.no_zero_date,
+        e.no_zero_in_date,
+        e.allow_invalid_dates,
+        e.round_fraction,
+        e.no_auto_value_on_zero,
+        e.no_fk_checks,
+        e.conn_latin1,
+    ];
+    let mut bits = 0u16;
+    for (i, f) in flags.iter().enumerate() {
+        if *f {
+            bits |= 1 << i;
+        }
+    }
+    b.put_u16_le(bits);
+    match e.tz {
+        None => b.put_u8(0),
+        Some(z) => {
+            b.put_u8(1);
+            b.put_i32_le(z);
+        }
+    }
+    b.put_u16_le(e.auto_inc.0);
+    b.put_u16_le(e.auto_inc.1);
+}
+
+fn get_env(r: &mut Reader<'_>) -> Option<super::assign::Env> {
+    let bits = r.u16()?;
+    let on = |i: u16| bits & (1 << i) != 0;
+    let tz = match r.u8()? {
+        0 => None,
+        1 => Some(r.u32()?.cast_signed()),
+        _ => return None,
+    };
+    let auto_inc = (r.u16()?, r.u16()?);
+    Some(super::assign::Env {
+        strict: on(0),
+        mysql: on(1),
+        no_zero_date: on(2),
+        no_zero_in_date: on(3),
+        allow_invalid_dates: on(4),
+        round_fraction: on(5),
+        no_auto_value_on_zero: on(6),
+        tz,
+        no_fk_checks: on(7),
+        last_insert_id: 0,
+        conn: 0,
+        conn_latin1: on(8),
+        auto_inc,
+    })
 }
 
 fn put_bytes(b: &mut BytesMut, s: &[u8]) {

@@ -52,6 +52,7 @@ pub mod gc;
 pub mod hlc;
 pub mod mvcc;
 pub mod overlay;
+pub mod participant;
 pub mod remote;
 mod shared;
 pub mod testing;
@@ -65,6 +66,10 @@ use sprig_common::Result;
 
 pub use durable::DurableTicket;
 pub use hlc::Ts;
+pub use participant::{
+    LockOp, LockReply, OutcomeReq, PartError, PartRef, PartResult, PrepareReq, RemoteOutcome,
+    ResolveReq, UnitParticipant,
+};
 pub use remote::{ReadAt, ReadOutcome, RemoteRead, ScanPage, ScanReq, Uncertain, UnitReader};
 pub(crate) use shared::cross::PREPARE as CROSS_PREPARE;
 pub(crate) use shared::cross::prepared_write_keys;
@@ -420,6 +425,18 @@ pub trait CommitPath: Send + Sync {
     fn max_offset_ms(&self) -> u64 {
         remote::DEFAULT_MAX_OFFSET_MS
     }
+    /// Whether locks and writes of units led elsewhere may go to their
+    /// leaders' participants (S2, `replication.remote_participant`):
+    /// asked once when a transaction begins.
+    fn remote_participants(&self) -> bool {
+        false
+    }
+    /// The participant on `unit`'s leader elsewhere (S2); `None` keeps the
+    /// one-node rule (SE142). Asked once per unit and transaction.
+    fn unit_participant(&self, unit: u64) -> Option<std::sync::Arc<dyn UnitParticipant>> {
+        let _ = unit;
+        None
+    }
 }
 
 impl CommitPath for Engine {
@@ -545,6 +562,14 @@ impl CommitPath for Engine {
 
     fn remote_reader(&self, unit: u64) -> Option<std::sync::Arc<dyn UnitReader>> {
         self.remote_reader_for(unit)
+    }
+
+    fn remote_participants(&self) -> bool {
+        self.remote_participant()
+    }
+
+    fn unit_participant(&self, unit: u64) -> Option<std::sync::Arc<dyn UnitParticipant>> {
+        self.unit_participant_for(unit)
     }
 
     fn max_offset_ms(&self) -> u64 {

@@ -68,6 +68,7 @@ pub(crate) mod locking;
 pub(crate) mod memgov;
 pub(crate) mod meta;
 pub(crate) mod multiwrite;
+pub(crate) mod nextgen;
 pub(crate) mod paramtype;
 pub(crate) mod partition;
 pub(crate) mod plan;

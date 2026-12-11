@@ -268,6 +268,7 @@ impl StateMachine for StoreMachine {
     /// flush sees all of a write across units or none of it, so the store
     /// can't keep one unit's half of a relaxed commit whose log tail a
     /// crash then loses.
+    #[allow(clippy::too_many_lines)] // one pass over the group's entries, step by step
     fn apply_group(&self, parts: &[(UnitId, &[LogEntry])]) -> Result<()> {
         let began = std::time::Instant::now();
         let observers = self
@@ -290,6 +291,14 @@ impl StateMachine for StoreMachine {
             let mut splits = false;
             let mut part_max: Option<keys::Ts> = None;
             for e in *entries {
+                // A closed timestamp (SE2006) counts in the unit's highest
+                // timestamp as a commit's would: a node that takes the
+                // lead, reads here or restarts moves its clock past it.
+                // The store doesn't keep the entry's put.
+                if let Some(ts) = crate::closed::closed_of(*unit, &e.data) {
+                    part_max = Some(part_max.map_or(keys::Ts(ts), |m| m.max(keys::Ts(ts))));
+                    continue;
+                }
                 if let Some(cmd) = crate::shards::command_of(*unit, &e.data) {
                     born.extend(self.apply_split(*unit, &cmd, &mut batch, part_max)?);
                     // An index backfill's entries are versions at its
@@ -597,6 +606,10 @@ struct Inner {
     /// Snapshot reads of shards led elsewhere: the switch and the reader
     /// (`txn::remote`, seam S3).
     remote: txn::remote::RemoteSlot,
+    /// The remote participant: the switch, the participant, and the
+    /// proxies here for other nodes' transactions (`txn::participant`,
+    /// seam S2).
+    part: txn::participant::PartSlot,
 }
 
 impl Drop for Inner {
@@ -724,7 +737,17 @@ impl Engine {
     /// # Errors
     /// The store or the log failed to open, or replay failed.
     #[allow(clippy::too_many_lines)]
-    pub fn open(cfg: EngineConfig) -> Result<Engine> {
+    pub fn open(mut cfg: EngineConfig) -> Result<Engine> {
+        // Encryption is settled before anything is written (SE2024).
+        std::fs::create_dir_all(&cfg.data_dir).map_err(|e| {
+            SprigError::internal(format!("create {}", cfg.data_dir.display())).with_source(e)
+        })?;
+        let keyring = crate::crypt::open_dir(&cfg.data_dir, &cfg.encryption)?;
+        cfg.encryption = match &keyring {
+            Some(k) => crate::crypt::Choice::With(Arc::clone(k)),
+            None => crate::crypt::Choice::Off,
+        };
+        cfg.log.keyring.clone_from(&keyring);
         let budgets = match &cfg.governor {
             Some(g) => Budgets::governed(&cfg.budget, g),
             None => Budgets::new(&cfg.budget),
@@ -743,6 +766,7 @@ impl Engine {
                         tuning: cfg.rocks.clone(),
                         gc: Some(rule),
                         resizable: cfg.governor.is_some(),
+                        keyring: keyring.clone(),
                     },
                 )?);
                 (r.clone(), Some(r))
@@ -831,6 +855,7 @@ impl Engine {
                 checkpointer: Mutex::new(None),
                 cross_resolver: std::sync::atomic::AtomicBool::new(false),
                 remote: txn::remote::RemoteSlot::default(),
+                part: txn::participant::PartSlot::default(),
                 cfg,
             }),
         };
@@ -881,6 +906,7 @@ impl Engine {
     /// (the simulator) or an idle node calls it. Never blocks on the log.
     pub fn resolve_cross_unit(&self) {
         self.inner.txn.drive_cross(self);
+        self.sweep_proxies();
     }
 
     /// The sorted store.
@@ -1113,7 +1139,7 @@ impl Engine {
                 loop {
                     std::thread::sleep(CROSS_RESOLVE_EVERY);
                     let Some(e) = weak.upgrade() else { return };
-                    if e.txn_shared().cross_unit_open() > 0 {
+                    if e.txn_shared().cross_unit_open() > 0 || e.proxies_open() > 0 {
                         e.resolve_cross_unit();
                     }
                 }
@@ -1241,6 +1267,12 @@ impl Engine {
     /// The remote-read switch and reader (`txn::remote`).
     pub(crate) fn remote_slot(&self) -> &txn::remote::RemoteSlot {
         &self.inner.remote
+    }
+
+    /// The remote participant's switch, participant and proxies
+    /// (`txn::participant`).
+    pub(crate) fn part_slot(&self) -> &txn::participant::PartSlot {
+        &self.inner.part
     }
 
     /// Sets the oldest timestamp any reader may still need.
@@ -1663,6 +1695,13 @@ impl Engine {
     #[must_use]
     pub fn data_dir(&self) -> &Path {
         &self.inner.cfg.data_dir
+    }
+
+    /// The keyring sealing this node's files, when its data directory is
+    /// encrypted (SE2020, SE2024).
+    #[must_use]
+    pub fn keyring(&self) -> Option<&Arc<crate::crypt::Keyring>> {
+        self.inner.cfg.encryption.keyring()
     }
 }
 

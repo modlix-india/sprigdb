@@ -674,6 +674,17 @@ impl Tx {
         }
     }
 
+    /// [`Tx::delete`] of a key that may not exist, not counted as a row
+    /// gone (an online rewrite's copy in the next generation, SE1665).
+    ///
+    /// # Errors
+    /// As for [`Tx::put`].
+    pub(crate) async fn delete_uncounted(&mut self, key: Bytes) -> Result<()> {
+        self.t.lock(&key, CURRENT).await?;
+        super::ddl::note_write(self.eng, &key);
+        self.t.delete(key)
+    }
+
     /// Deletes `key`, locking it first.
     ///
     /// # Errors

@@ -320,7 +320,7 @@ impl<B: Batch> Cx<'_, B> {
                     Some(ZBody::Inline(items))
                 } else {
                     // Too big to stay inline: member and index entries.
-                    let uid = self.take_uid()?;
+                    let uid = self.take_uid(key)?;
                     for (s, m) in &items {
                         self.z_put(uid, *s, m)?;
                     }

@@ -84,6 +84,12 @@ pub trait Observer: Send + Sync {
     fn on_snapshot_resumed(&self, group: GroupId, to: NodeId, offset: u64, total: u64) {
         let _ = (group, to, offset, total);
     }
+    /// A replica of `group` asked this node, which it takes for the
+    /// group's leader, to close the group's timestamp at or above `ts`
+    /// (SE2006). Called on the driver, with no group locked.
+    fn on_close_want(&self, group: GroupId, ts: u64) {
+        let _ = (group, ts);
+    }
 }
 
 struct NoObserver;
@@ -863,6 +869,10 @@ struct Inner {
     /// `replication.lease_ms_uncounted` (ns; 0: off): the longest a leader
     /// with no counting second clock uses its lease ([`Node::usable_lease`]).
     uncounted_lease_ns: AtomicU64,
+    /// Asks to close groups' timestamps, by the leader they go to
+    /// ([`Node::want_closed`]): sent at the end of the driver's next turn,
+    /// one frame per leader.
+    close_wants: Mutex<BTreeMap<NodeId, BTreeMap<GroupId, u64>>>,
 }
 
 /// A node hosting Raft groups. Clones share the node.
@@ -1032,6 +1042,7 @@ impl Node {
                     NEXT.fetch_add(1, Ordering::Relaxed)
                 ))
             }))
+            .with_keyring(opts.config.snapshot_keyring.clone())
         } else {
             crate::snapfile::Snaps::default()
         };
@@ -1094,6 +1105,7 @@ impl Node {
             stop_watch: crate::clockwatch::StopWatch::default(),
             stops_counted: Default::default(),
             uncounted_lease_ns: AtomicU64::new(uncounted),
+            close_wants: Mutex::default(),
         });
         let node = Node { inner };
         node.join_governor();
@@ -2241,6 +2253,43 @@ impl Node {
         drop(g);
         self.mark_dirty(group);
         Ok(slot)
+    }
+
+    /// A reader here waits on `group`, which another replica leads: asks
+    /// that leader to close the group's timestamp at or above `ts`
+    /// (SE2006). The asks of one driver turn go to each leader together,
+    /// in one frame of their own (a build before kind 5 drops it whole);
+    /// nothing when no other leader is known.
+    pub fn want_closed(&self, group: GroupId, ts: u64) {
+        let Some(cell) = self.cell(group) else {
+            return;
+        };
+        let leader = lock(&cell.g).raw.raft.leader_id;
+        if leader == raft::INVALID_ID || leader == self.inner.id {
+            return;
+        }
+        let first = {
+            let mut w = lock(&self.inner.close_wants);
+            let first = w.is_empty();
+            let t = w.entry(leader).or_default().entry(group).or_insert(ts);
+            *t = (*t).max(ts);
+            first
+        };
+        if first {
+            self.inner.wake.notify_one();
+        }
+    }
+
+    /// Sends the asks [`Node::want_closed`] gathered.
+    fn send_close_wants(&self) {
+        let wants = std::mem::take(&mut *lock(&self.inner.close_wants));
+        for (to, groups) in wants {
+            let items = groups
+                .into_iter()
+                .map(|(group, ts)| Item::CloseWant { group, ts })
+                .collect();
+            self.send_items(to, items);
+        }
     }
 
     /// Asks the leader to hand leadership to `to`. The lease stops, for the
@@ -3850,6 +3899,7 @@ impl Node {
             self.ping_peers(now, &mut out);
         }
         self.flush(&mut out, &mut ctrl, now);
+        self.send_close_wants();
         for p in lock(&self.inner.peers).values_mut() {
             p.acks.clear();
         }
@@ -3974,8 +4024,10 @@ impl Node {
         // stepped (or dropped), a newer term they brought no longer holds
         // the group's lease back (`note_newer_terms`, SE1823).
         let mut terms_seen: Vec<(GroupId, u64)> = Vec::new();
+        let mut close_wants: Vec<(GroupId, u64)> = Vec::new();
         for it in frame.items {
             match it {
+                Item::CloseWant { group, ts } => close_wants.push((group, ts)),
                 Item::SnapChunk {
                     group,
                     id,
@@ -4204,6 +4256,14 @@ impl Node {
                         }
                     }
                 }
+            }
+        }
+        for (group, ts) in close_wants {
+            let leads = self
+                .cell(group)
+                .is_some_and(|c| lock(&c.g).raw.raft.state == StateRole::Leader);
+            if leads {
+                self.inner.observer.on_close_want(group, ts);
             }
         }
         for (gid, term) in terms_seen {
@@ -5204,7 +5264,10 @@ impl Node {
                 let gate = lock(&cell.restore_gate);
                 let started = Instant::now();
                 node.restore_delay();
-                let outcome = std::fs::File::open(&inc.path)
+                let outcome = node
+                    .inner
+                    .snaps
+                    .open_file(&inc.path)
                     .map_err(|e| RaftError::Storage(format!("open a snapshot file: {e}")))
                     .and_then(|f| {
                         let mut r = std::io::BufReader::with_capacity(crate::snapfile::CHUNK, f);
@@ -5313,7 +5376,10 @@ impl Node {
                 "the snapshot's file is not here (any more)".into(),
             ));
         };
-        let f = std::fs::File::open(&inc.path)
+        let f = self
+            .inner
+            .snaps
+            .open_file(&inc.path)
             .map_err(|e| RaftError::Storage(format!("open a snapshot file: {e}")))?;
         let mut r = std::io::BufReader::with_capacity(crate::snapfile::CHUNK, f);
         let started = Instant::now();
@@ -5466,13 +5532,14 @@ impl Node {
         path: &std::path::Path,
     ) -> Result<(SnapshotMetadata, u64, u64), RaftError> {
         let io = |e: std::io::Error| RaftError::Storage(format!("a snapshot file: {e}"));
-        let f = std::fs::File::create(path).map_err(io)?;
+        // Sealed with the unit's tenant key when the node encrypts (SE2027).
+        let (f, cipher) = self.inner.snaps.create_file(path, cell.id).map_err(io)?;
         // Paced and polite to the log's syncs (SE1522); counts its bytes for
         // the log pin (SE1520).
         let mut w = std::io::BufWriter::with_capacity(
             crate::snapfile::CHUNK,
             crate::snapfile::BuildWriter::new(
-                crate::snapfile::SyncedFile::hashed(f),
+                crate::snapfile::SyncedFile::hashed(f).sealed(cipher),
                 Arc::clone(&self.inner.log_syncs),
                 Arc::clone(&cell.building_bytes),
                 self.inner.snapshot_rate.load(Ordering::Relaxed),
@@ -5499,7 +5566,7 @@ impl Node {
         std::io::Write::flush(&mut w).map_err(io)?;
         w.get_mut().finish().map_err(io)?;
         let b = w.get_ref();
-        let len = b.get_ref().get_ref().metadata().map_err(io)?.len();
+        let len = b.get_ref().plain_len().map_err(io)?;
         let hash = b.get_ref().fingerprint().unwrap_or(0);
         tracing::info!(
             bytes = len,
@@ -5817,7 +5884,7 @@ impl Node {
             if lock(&self.inner.whole_peers).contains(&to) {
                 return Stepped::Done(self.send_whole(&s.t, pace));
             }
-            match std::fs::File::open(&s.t.file.path) {
+            match self.inner.snaps.open_file(&s.t.file.path) {
                 Ok(f) => s.file = Some(f),
                 Err(_) => return Stepped::Done(false),
             }
@@ -6200,9 +6267,16 @@ impl Node {
             );
             return false;
         }
-        let Ok(data) = std::fs::read(&t.file.path) else {
+        let mut data = Vec::with_capacity(len);
+        if self
+            .inner
+            .snaps
+            .open_file(&t.file.path)
+            .and_then(|mut f| std::io::Read::read_to_end(&mut f, &mut data))
+            .is_err()
+        {
             return false;
-        };
+        }
         if data.len() != len {
             return false;
         }
@@ -6618,6 +6692,7 @@ fn item_bytes(it: &Item) -> usize {
         Item::Quiesce { .. } => 32,
         Item::SnapChunk { data, .. } => 64 + data.len(),
         Item::SnapOffer { .. } | Item::SnapHave { .. } => 80,
+        Item::CloseWant { .. } => 24,
     }
 }
 

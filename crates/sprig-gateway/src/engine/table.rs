@@ -433,6 +433,39 @@ impl ForeignKey {
     }
 }
 
+/// The state of the next row generation an online rewriting change builds
+/// (N2 M16 step 5b, SE1665), named by the engine's state option on the
+/// primary key of the definition the change started from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GenState {
+    /// Writes delete a changed or deleted row's copy in the next
+    /// generation, and add none.
+    DeleteOnly,
+    /// Writes also write the row, converted, into the next generation.
+    WriteOnly,
+}
+
+impl GenState {
+    /// The state the option's value names.
+    pub(crate) fn named(v: &str) -> Option<Self> {
+        if v.eq_ignore_ascii_case(super::define::DELETE_ONLY) {
+            Some(Self::DeleteOnly)
+        } else if v.eq_ignore_ascii_case(super::define::WRITE_ONLY) {
+            Some(Self::WriteOnly)
+        } else {
+            None
+        }
+    }
+
+    /// The option's value.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::DeleteOnly => super::define::DELETE_ONLY,
+            Self::WriteOnly => super::define::WRITE_ONLY,
+        }
+    }
+}
+
 /// A table as the engine serves it.
 #[derive(Debug, Clone)]
 pub(crate) struct TableDef {
@@ -496,6 +529,9 @@ pub(crate) struct TableDef {
     /// keyspace; the graph of each is built from the rows by the
     /// apply-time framework.
     pub vectors: Vec<VecKey>,
+    /// The state of the next row generation an online rewrite builds
+    /// (SE1665): writes keep it ([`super::nextgen`]).
+    pub next_gen: Option<GenState>,
 }
 
 /// A vector index's distance (MariaDB's `DISTANCE` option).
@@ -1551,6 +1587,9 @@ pub(crate) fn parse(object: ObjectId, version: u64, db: DbId, create_sql: &str) 
     }
     let mut cols: Vec<RawCol> = Vec::new();
     let mut pk: Vec<RawPart> = Vec::new();
+    // The state of the next row generation an online rewrite builds
+    // (SE1665): the engine's state option on the primary key.
+    let mut next_gen = None;
     let mut keys: Vec<(String, Vec<RawPart>, bool, bool, bool)> = Vec::new();
     let mut fts: Vec<(String, Vec<RawPart>, Option<String>)> = Vec::new();
     // `VECTOR` keys: name, column, ignored, options (lower-case name, value).
@@ -1740,6 +1779,16 @@ pub(crate) fn parse(object: ObjectId, version: u64, db: DbId, create_sql: &str) 
                 };
                 if p.word("USING") {
                     let _ = p.ident();
+                }
+                while let Some(Tok::Ident(o)) = p.peek().cloned() {
+                    if !o.eq_ignore_ascii_case(super::define::STATE_OPTION) {
+                        break;
+                    }
+                    p.i += 1;
+                    let (true, Some(Tok::Str(v))) = (p.punct('='), p.next()) else {
+                        return bad("the primary key's state option");
+                    };
+                    next_gen = GenState::named(&v);
                 }
                 pk = l;
             }
@@ -2323,6 +2372,7 @@ pub(crate) fn parse(object: ObjectId, version: u64, db: DbId, create_sql: &str) 
         fulltext: Vec::new(),
         search: Vec::new(),
         vectors: Vec::new(),
+        next_gen,
     };
     def.index_sigs = super::indexes::sigs(&def);
     for (n, l, parser) in fts {

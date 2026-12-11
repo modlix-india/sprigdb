@@ -44,6 +44,7 @@ use crate::http::sink::{ChannelSink, Item, http_caps};
 use crate::http::sql::SqlEngine;
 use crate::mysql::answer::{LocalEnv, answer};
 use crate::mysql::local;
+use crate::mysql::settings::FrontendSettings;
 use crate::pipeline::{
     Abandon, ExecCtx, ExecSummary, LoginInfo, Request, ResultSink, SessionExec, StmtRef,
 };
@@ -247,6 +248,26 @@ struct Chan {
     /// The session's read-your-writes token: its last commit, or a token
     /// a request gave it.
     token: Arc<AtomicU64>,
+    /// The front end's settings, read when the channel opened (as a MySQL
+    /// connection reads them when it connects): a request reads none.
+    fs: FrontendSettings,
+    /// `sprig_native_requests_total` by operation and result.
+    counters: Counters,
+}
+
+/// The request counters of one channel, registered on first use.
+#[derive(Default)]
+struct Counters(HashMap<(&'static str, &'static str), metrics::Counter>);
+
+impl Counters {
+    fn count(&mut self, op: &'static str, result: &'static str) {
+        self.0
+            .entry((op, result))
+            .or_insert_with(
+                || metrics::counter!("sprig_native_requests_total", "op" => op, "result" => result),
+            )
+            .increment(1);
+    }
 }
 
 /// Which channel ended, and the generation of its entry.
@@ -429,6 +450,8 @@ impl Chan {
             stmts: HashMap::new(),
             next_stmt: 0,
             token,
+            fs,
+            counters: Counters::default(),
         };
         if !open.database.is_empty() {
             let mut cx = ExecCtx {
@@ -552,8 +575,7 @@ impl Chan {
             Ok(()) => "ok",
             Err(_) => "error",
         };
-        metrics::counter!("sprig_native_requests_total", "op" => op, "result" => result)
-            .increment(1);
+        self.counters.count(op, result);
         if let Err(e) = r
             && !sink.finished()
         {
@@ -762,7 +784,7 @@ impl Chan {
         sink: &mut NativeSink,
     ) -> Result<Option<ExecSummary>> {
         let engine = &env.engine;
-        let fs = engine.frontend.current();
+        let fs = &self.fs;
         if let Request::Query { sql, .. } = &req
             && let Some(l) = local::classify(sql)
         {
@@ -789,6 +811,7 @@ impl Chan {
             return Ok(None);
         }
         let prepare = matches!(req, Request::Prepare { .. });
+        let large_statement = self.fs.large_statement;
         let Chan {
             session,
             exec,
@@ -798,7 +821,7 @@ impl Chan {
             ..
         } = self;
         let handle = Arc::clone(session.handle());
-        let (size, threshold) = (req.size(), fs.large_statement);
+        let (size, threshold) = (req.size(), large_statement);
         let gone_fut = sink.reader_gone();
         let mut cx = ExecCtx {
             session,

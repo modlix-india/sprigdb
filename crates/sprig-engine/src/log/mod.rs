@@ -107,6 +107,8 @@ pub struct LogConfig {
     /// simulator). Waits that block a thread ([`Ticket::wait`]) then only
     /// return once someone steps.
     pub manual: bool,
+    /// Seals the log's files with the node key (SE2022); `None`: plaintext.
+    pub keyring: Option<Arc<crate::crypt::Keyring>>,
 }
 
 impl Default for LogConfig {
@@ -121,6 +123,7 @@ impl Default for LogConfig {
             compress_min_bytes: 4 << 10,
             sim: None,
             manual: false,
+            keyring: None,
         }
     }
 }
@@ -665,7 +668,7 @@ impl LocalLog {
             enable_log_recycle: false,
             ..raft_engine::Config::default()
         };
-        let fs = Arc::new(LogFs::new(cfg.sync, cfg.sim.clone()));
+        let fs = Arc::new(LogFs::new(cfg.sync, cfg.sim.clone()).with_keyring(cfg.keyring.clone()));
         let engine = open_engine(&rcfg, &fs)?;
         let sh = Arc::new(Shared {
             engine,

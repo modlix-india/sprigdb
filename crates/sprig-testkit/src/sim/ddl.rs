@@ -39,6 +39,16 @@
 //! refused by the job record (the model of SE1660's exclusion). Some seeds
 //! give two initial rows the same `b`, so the unique build must roll back.
 //!
+//! A fourth job rewrites the rows into the table's next generation (N2 M16
+//! step 5b, SE1665): its state goes `delete_only` (a write deletes the
+//! row's copy there), `write_only` (a write also writes the row, converted:
+//! `b` one up), a per-shard backfill writes each row's copy with `Ingest` at
+//! the shard's snapshot, and the switch publishes the generation (writes
+//! then go there only) and deletes the old one. On some seeds an `a` of 15
+//! doesn't convert: the backfill, or a writer's mark on the job (taken
+//! under the job record's lock, as the switch takes it), rolls the rewrite
+//! back through `delete_only` to absent, and its copies go.
+//!
 //! Invariants:
 //!
 //! 1. Statements in flight never span more than two adjacent versions
@@ -49,6 +59,9 @@
 //! 3. Every index that ends `absent` (dropped, or rolled back) leaves no
 //!    entry behind.
 //! 4. A unique build that went public held no duplicate at its check.
+//! 5. A switched rewrite's generation holds exactly a fresh conversion of
+//!    the final rows, and the old generation nothing; a rolled back one
+//!    leaves nothing in the next generation.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -80,6 +93,8 @@ const STAY: u32 = 2;
 const IX_K: u16 = 1;
 /// The unique index `u (b)`.
 const IX_U: u16 = 2;
+/// The table's next row generation, which the rewrite builds (SE1665).
+const GEN: u16 = 1;
 /// The shards the table is split into.
 const SHARDS: [u32; 4] = [2, 3, 4, 5];
 /// The job id of the split.
@@ -155,6 +170,10 @@ pub struct DdlRunStats {
     pub transfers: u64,
     /// Versions published.
     pub versions: u64,
+    /// Rewrites switched to the next generation.
+    pub rewritten: u64,
+    /// Rewrites rolled back (a value didn't convert).
+    pub rewrites_rolled_back: u64,
 }
 
 impl DdlRunStats {
@@ -172,6 +191,8 @@ impl DdlRunStats {
         self.splits_refused += s.splits_refused;
         self.transfers += s.transfers;
         self.versions += s.versions;
+        self.rewritten += s.rewritten;
+        self.rewrites_rolled_back += s.rewrites_rolled_back;
     }
 }
 
@@ -193,6 +214,22 @@ fn row_key(id: u64) -> Vec<u8> {
     let mut k = prefix(0, OBJECT, kind::PRIMARY, 0);
     k.extend_from_slice(&id.to_be_bytes());
     k
+}
+
+/// Row `id`'s key in the next generation.
+fn g_key(id: u64) -> Vec<u8> {
+    let mut k = prefix(0, OBJECT, kind::PRIMARY, GEN);
+    k.extend_from_slice(&id.to_be_bytes());
+    k
+}
+
+/// What a value fails when the rewrite can't convert it.
+const CONVERT: &str = "doesn't convert";
+
+/// A row `(a, b)` as the rewrite's new definition holds it: `b` one up;
+/// `None` when it doesn't convert (`fails` seeds: an `a` of 15).
+fn convert(fails: bool, a: u64, b: u64) -> Option<Vec<u8>> {
+    (!(fails && a == 15)).then(|| row_value(a, b + 1))
 }
 
 /// `k`'s entry of row `id` with `a`.
@@ -349,15 +386,15 @@ pub enum IxState {
 struct Catalog {
     version: u64,
     /// Per version, `[k, u]`.
-    states: BTreeMap<u64, [IxState; 2]>,
+    states: BTreeMap<u64, [IxState; 3]>,
 }
 
 impl Catalog {
-    fn now(&self) -> [IxState; 2] {
+    fn now(&self) -> [IxState; 3] {
         self.states
             .get(&self.version)
             .copied()
-            .unwrap_or([IxState::Absent; 2])
+            .unwrap_or([IxState::Absent; 3])
     }
 }
 
@@ -393,6 +430,12 @@ pub struct DdlCluster {
     unique_public: Mutex<Option<bool>>,
     split_done: Mutex<bool>,
     driver_done: Mutex<bool>,
+    /// The seed's rewrite can't convert an `a` of 15.
+    conv_fails: bool,
+    /// The rewrite's job record: (a writer's value failed it, switched).
+    /// Its lock is the record's, which a writer's transaction and the
+    /// switch's both take (SE1665).
+    rewrite: Mutex<(bool, bool)>,
 }
 
 impl std::fmt::Debug for DdlCluster {
@@ -439,7 +482,7 @@ impl DdlCluster {
             })
             .collect();
         let mut states = BTreeMap::new();
-        states.insert(1, [IxState::Absent; 2]);
+        states.insert(1, [IxState::Absent; 3]);
         let coords = cfg.coordinators.iter().map(|_| Mutex::default()).collect();
         let c = Arc::new(Self {
             world: world.clone(),
@@ -453,6 +496,8 @@ impl DdlCluster {
             unique_public: Mutex::new(None),
             split_done: Mutex::new(false),
             driver_done: Mutex::new(false),
+            conv_fails: world.rng().fork().chance(0.3),
+            rewrite: Mutex::new((false, false)),
         });
         for m in &c.members {
             c.spawn_member(m);
@@ -746,7 +791,7 @@ impl DdlCluster {
 
     /// Publishes the next version with `f` applied to the states, once the
     /// current one is held everywhere; then waits until the new one is.
-    async fn publish(&self, what: &str, f: impl Fn(&mut [IxState; 2])) {
+    async fn publish(&self, what: &str, f: impl Fn(&mut [IxState; 3])) {
         let mut waits = 0u64;
         loop {
             let v = lock(&self.catalog).version;
@@ -838,12 +883,13 @@ impl DdlCluster {
     }
 
     /// One statement on row `id` at version `v`: its row, then its entries.
+    #[allow(clippy::too_many_lines)] // the row, then each index and the generation as its state says
     async fn statement(&self, id: u64, v: u64, rng: &SimRng) {
         let states = lock(&self.catalog)
             .states
             .get(&v)
             .copied()
-            .unwrap_or([IxState::Absent; 2]);
+            .unwrap_or([IxState::Absent; 3]);
         let old = lock(&self.rows).get(&id).copied().flatten();
         let new = match (old, rng.below(4)) {
             (Some((_, b)), 0) => Some((rng.below(16), b)),
@@ -852,7 +898,39 @@ impl DdlCluster {
             (Some(o), _) => Some((rng.below(16), o.1)),
             (None, _) => Some((rng.below(16), id * 10)),
         };
-        let Some(cts) = self.write_row(id, new).await else {
+        // The rewrite (SE1665): the row as the new definition holds it.
+        let sg = states[2];
+        let conv = new.map(|(a, b)| convert(self.conv_fails, a, b));
+        if matches!(conv, Some(None)) {
+            match sg {
+                // Under the new definition such a value is the client's error.
+                IxState::Public => {
+                    lock(&self.stats).refused += 1;
+                    return;
+                }
+                // It fails the rewrite, in the write's own transaction; one
+                // a version behind a switch is refused (1412).
+                IxState::WriteOnly => {
+                    let mut j = lock(&self.rewrite);
+                    if j.1 {
+                        lock(&self.stats).refused += 1;
+                        return;
+                    }
+                    if !j.0 {
+                        self.world
+                            .record(format!("ddl: row {id}'s new value fails the rewrite"));
+                    }
+                    j.0 = true;
+                }
+                _ => {}
+            }
+        }
+        let (key, val) = if sg == IxState::Public {
+            (g_key(id), conv.clone().flatten())
+        } else {
+            (row_key(id), new.map(|(a, b)| row_value(a, b)))
+        };
+        let Some(cts) = self.write_row(id, key, val).await else {
             lock(&self.stats).refused += 1;
             return;
         };
@@ -865,8 +943,18 @@ impl DdlCluster {
             ));
         }
         // The entries, as the version's states say.
-        let [sk, su] = states;
+        let [sk, su, _] = states;
         let mut ops: Vec<EntryOp> = Vec::new();
+        // The next generation, as the version's state says: `delete_only`
+        // deletes the row's copy, `write_only` writes it (or deletes it when
+        // the value doesn't convert).
+        match (sg, &conv) {
+            (IxState::WriteOnly, Some(Some(v))) => ops.push((g_key(id), Some(v.clone()), None)),
+            (IxState::DeleteOnly | IxState::WriteOnly, _) if old.is_some() => {
+                ops.push((g_key(id), None, None));
+            }
+            _ => {}
+        }
         let a_changed = old.map(|o| o.0) != new.map(|n| n.0);
         let b_changed = old.map(|o| o.1) != new.map(|n| n.1);
         if a_changed {
@@ -903,13 +991,12 @@ impl DdlCluster {
 
     /// Writes row `id` (`None`: deletes it). Its commit timestamp once it
     /// is known committed; `None` when it changed nothing.
-    async fn write_row(&self, id: u64, new: Option<(u64, u64)>) -> Option<u64> {
-        let key = row_key(id);
+    async fn write_row(&self, id: u64, key: Vec<u8>, new: Option<Vec<u8>>) -> Option<u64> {
         let e = self.placed_leader(&key)?;
         let attempted = async {
             let mut t = e.begin(TxnOptions::default()).ok()?;
-            match new {
-                Some((a, b)) => t.put(key.clone(), row_value(a, b)).ok()?,
+            match &new {
+                Some(v) => t.put(key.clone(), v.clone()).ok()?,
                 None => t.delete(key.clone()).ok()?,
             }
             Some(t.commit())
@@ -924,7 +1011,7 @@ impl DdlCluster {
             return Some(cts);
         }
         // The outcome is unknown: read the row until a leader answers.
-        let want = new.map(|(a, b)| row_value(a, b));
+        let want = new;
         let mut tries = 0u64;
         loop {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1055,16 +1142,22 @@ impl DdlCluster {
         }
     }
 
-    /// The three jobs, in order.
+    /// The four jobs, in order.
     async fn driver(&self, limit: tokio::time::Instant) {
         let rng = self.world.rng().fork();
         tokio::time::sleep(rng.duration(Duration::from_millis(500), Duration::from_secs(6))).await;
-        let jobs: [(&str, usize, bool); 3] =
-            [("add k", 0, true), ("add u", 1, true), ("drop k", 0, false)];
+        let jobs: [(&str, usize, bool); 4] = [
+            ("add k", 0, true),
+            ("add u", 1, true),
+            ("drop k", 0, false),
+            ("rewrite", 2, true),
+        ];
         let mut all = true;
         for (n, (what, ix, add)) in jobs.into_iter().enumerate() {
             *lock(&self.job_running) = true;
-            let done = if add {
+            let done = if ix == 2 {
+                self.rewrite_rows(n as u64 + 10, &rng, limit).await
+            } else if add {
                 self.add_index(ix, n as u64 + 10, &rng, limit).await
             } else {
                 self.drop_index(ix, &rng).await;
@@ -1180,9 +1273,102 @@ impl DdlCluster {
         true
     }
 
+    /// The rewrite (N2 M16 step 5b, SE1665): the next generation's states,
+    /// its backfill (each row converted), then the switch, or a roll back
+    /// when a value didn't convert (the backfill's, or a writer's mark).
+    /// False when it ran out of time.
+    async fn rewrite_rows(&self, job: u64, rng: &SimRng, limit: tokio::time::Instant) -> bool {
+        self.publish("delete_only (rewrite)", |s| s[2] = IxState::DeleteOnly)
+            .await;
+        self.publish("write_only (rewrite)", |s| s[2] = IxState::WriteOnly)
+            .await;
+        let floor = loop {
+            if let Some((_, e)) = self.leader(UnitId(TENANT)) {
+                break e.txn_shared().visible_ts().0;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        if rng.chance(0.5) {
+            self.try_split();
+        }
+        let mut record: BTreeMap<u32, Progress> =
+            SHARDS.iter().map(|s| (*s, Progress::default())).collect();
+        let mut views: BTreeMap<u32, (NodeId, sprig_engine::txn::Txn)> = BTreeMap::new();
+        let mut failed = false;
+        while !failed && record.values().any(|p| !p.done) {
+            if tokio::time::Instant::now() > limit {
+                return false;
+            }
+            if rng.chance(0.02) {
+                lock(&self.stats).crashes += 1;
+                views.clear();
+                for p in record.values_mut() {
+                    if !p.done && rng.chance(0.5) {
+                        *p = Progress::default();
+                        lock(&self.stats).restarts += 1;
+                    }
+                }
+            }
+            let shard = *rng.pick(&SHARDS);
+            if record[&shard].done {
+                continue;
+            }
+            match self
+                .backfill_batch(2, job, shard, floor, &mut record, &mut views)
+                .await
+            {
+                Ok(()) => {
+                    tokio::time::sleep(
+                        rng.duration(Duration::from_millis(10), Duration::from_millis(150)),
+                    )
+                    .await;
+                }
+                Err(why) if why.contains(CONVERT) => {
+                    self.world
+                        .record(format!("ddl: the rewrite's backfill: {why}"));
+                    failed = true;
+                }
+                Err(why) => {
+                    self.world
+                        .record(format!("ddl: rewrite backfill of shard {shard}: {why}"));
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        }
+        drop(views);
+        // The switch reads the record's mark under its lock and marks it
+        // switched in the same step.
+        let switch = {
+            let mut j = lock(&self.rewrite);
+            if !failed && !j.0 {
+                j.1 = true;
+            }
+            j.1
+        };
+        if !switch {
+            self.world.record("ddl: the rewrite rolls back");
+            self.publish("delete_only (rewrite roll back)", |s| {
+                s[2] = IxState::DeleteOnly;
+            })
+            .await;
+            self.publish("absent (rewrite roll back)", |s| s[2] = IxState::Absent)
+                .await;
+            self.delete_entries(2).await;
+            lock(&self.stats).rewrites_rolled_back += 1;
+            return true;
+        }
+        self.publish("switched (rewrite)", |s| s[2] = IxState::Public)
+            .await;
+        // Every statement holds the switch: the old generation goes.
+        self.delete_entries(3).await;
+        lock(&self.stats).rewritten += 1;
+        true
+    }
+
     /// One batch of shard `shard`'s backfill on its leader: its rows at its
     /// snapshot after the resume key, their entries written by `Ingest` at
     /// the snapshot through the entries' units' leaders.
+    #[allow(clippy::too_many_lines)] // the snapshot, the read, its gate, the entries
     async fn backfill_batch(
         &self,
         ix: usize,
@@ -1252,15 +1438,33 @@ impl DdlCluster {
                 ReadMode::Snapshot,
             )
             .map_err(|e| e.to_string())?;
+        // As the gateway does: nothing is written from a version read while
+        // it is still pending (a deposed leader's in-flight commit); the
+        // view goes, and the next batch reads at the snapshot again.
+        let gate = view.reply_gate();
+        if !gate.is_durable() {
+            let ok = matches!(
+                tokio::time::timeout(Duration::from_secs(5), gate.wait_async()).await,
+                Ok(Ok(()))
+            );
+            if !ok {
+                views.remove(&shard);
+                return Err("a version read at the snapshot isn't durable".into());
+            }
+        }
         let mut entries = Vec::with_capacity(got.len());
         for (k, v) in &got {
             let (Some(id), Some((a, b))) = (id_of(&k[..]), decode_row(v)) else {
                 return Err("a row that doesn't decode".into());
             };
-            entries.push(if ix == 0 {
-                (k_key(a, id), Vec::new())
-            } else {
-                (u_key(b), id.to_be_bytes().to_vec())
+            entries.push(match ix {
+                0 => (k_key(a, id), Vec::new()),
+                1 => (u_key(b), id.to_be_bytes().to_vec()),
+                // The rewrite: the row, converted, in the next generation.
+                _ => match convert(self.conv_fails, a, b) {
+                    Some(copy) => (g_key(id), copy),
+                    None => return Err(format!("row {id} {CONVERT}")),
+                },
             });
         }
         if !entries.is_empty() {
@@ -1431,10 +1635,12 @@ impl DdlCluster {
 
     /// Deletes every entry of index `ix` in every shard unit, on its leader.
     async fn delete_entries(&self, ix: usize) {
-        let (k, i) = if ix == 0 {
-            (kind::SECONDARY, IX_K)
-        } else {
-            (kind::UNIQUE, IX_U)
+        // 2: the next generation's rows; 3: the old generation's.
+        let (k, i) = match ix {
+            0 => (kind::SECONDARY, IX_K),
+            1 => (kind::UNIQUE, IX_U),
+            2 => (kind::PRIMARY, GEN),
+            _ => (kind::PRIMARY, 0),
         };
         for shard in SHARDS {
             let unit = unit_of(shard);
@@ -1588,19 +1794,51 @@ impl DdlCluster {
         // The final rows, from each shard's leader.
         let mut rows: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
         let mut entries: [BTreeMap<Vec<u8>, Vec<u8>>; 2] = [BTreeMap::new(), BTreeMap::new()];
+        // The rewrite (SE1665): once switched the rows are the next
+        // generation's (each `b` one up), and the old generation is empty;
+        // rolled back (absent), the next generation is empty.
+        let sg = lock(&self.catalog).now()[2];
+        let (gen_now, gen_other) = if sg == IxState::Public {
+            (GEN, Some(0))
+        } else if sg == IxState::Absent {
+            (0, Some(GEN))
+        } else {
+            (0, None)
+        };
+        if matches!(sg, IxState::DeleteOnly | IxState::WriteOnly) && *lock(&self.driver_done) {
+            return Err(format!("the rewrite ended {sg:?} with its job done").into());
+        }
+        let mut converted: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
         for shard in SHARDS {
             let (_, e) = self
                 .leader(unit_of(shard))
                 .ok_or_else(|| format!("shard {shard} has no leader"))?;
+            if let Some(g) = gen_other {
+                let left = live(
+                    &e,
+                    &KeyRange::prefix(&prefix(shard, OBJECT, kind::PRIMARY, g)),
+                );
+                if !left.is_empty() {
+                    return Err(format!(
+                        "generation {g} kept {} rows with the rewrite {sg:?}",
+                        left.len()
+                    )
+                    .into());
+                }
+            }
             for (t, v) in live(
                 &e,
-                &KeyRange::prefix(&prefix(shard, OBJECT, kind::PRIMARY, 0)),
+                &KeyRange::prefix(&prefix(shard, OBJECT, kind::PRIMARY, gen_now)),
             ) {
                 let mut k = prefix(0, OBJECT, kind::PRIMARY, 0);
                 k.truncate(12);
                 k.extend_from_slice(&t);
                 let id = id_of(&k).ok_or("a row key that doesn't decode")?;
-                let r = decode_row(&v).ok_or("a row that doesn't decode")?;
+                let mut r = decode_row(&v).ok_or("a row that doesn't decode")?;
+                if gen_now == GEN {
+                    converted.insert(id, v.clone());
+                    r.1 = r.1.wrapping_sub(1);
+                }
                 if rows.insert(id, r).is_some() {
                     return Err(format!("row {id} is in two shards").into());
                 }
@@ -1626,6 +1864,17 @@ impl DdlCluster {
                 "rows differ from the clients' last commits: {rows:?} vs {want_rows:?}"
             )
             .into());
+        }
+        // A switched generation is a fresh conversion of the final rows.
+        if gen_now == GEN {
+            for (id, (a, b)) in &want_rows {
+                if converted.get(id) != convert(self.conv_fails, *a, *b).as_ref() {
+                    return Err(format!(
+                        "row {id}'s copy in the next generation isn't its conversion"
+                    )
+                    .into());
+                }
+            }
         }
         let states = lock(&self.catalog).now();
         let fresh_k: BTreeMap<Vec<u8>, Vec<u8>> = rows

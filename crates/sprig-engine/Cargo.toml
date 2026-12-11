@@ -9,14 +9,26 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+# Encryption at rest (HR-11, SE2020-SE2028): the AES block cipher for
+# AES-256-CTR (approved 4 Dec for ER-920 and 20 Nov for E0-9), ring's
+# AES-256-GCM, HKDF and randomness, and zeroize; all already in the tree.
+aes.workspace = true
 bytes.workspace = true
 flate2.workspace = true
 protobuf.workspace = true
 raft-engine.workspace = true
+ring.workspace = true
 rust-rocksdb.workspace = true
+# Exports RocksDB's headers to build.rs for the encryption shim (SE2023).
+rust-librocksdb-sys.workspace = true
 sprig-common.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+zeroize.workspace = true
+
+[build-dependencies]
+# Builds RocksDB's encrypted-environment shim, src/store/encenv.cc (SE2023).
+cc.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

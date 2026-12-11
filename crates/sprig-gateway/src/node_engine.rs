@@ -1520,8 +1520,13 @@ fn start_raft(engine: &Engine, r: &RaftSetup, dir: PathBuf) -> Result<()> {
     }
     let notes_dir = dir.with_file_name("raft-notes");
     let snapshots_dir = dir.with_file_name("raft-snapshots");
-    let store = sprig_raft::EngineLogStore::open(dir, SyncMode::Full, None)
-        .map_err(|e| raft_err(e.to_string()))?;
+    let store = sprig_raft::EngineLogStore::open_sealed(
+        dir,
+        SyncMode::Full,
+        None,
+        engine.keyring().cloned(),
+    )
+    .map_err(|e| raft_err(e.to_string()))?;
     store.set_sync_pipeline(
         std::env::var(RAFT_SYNC_PIPELINE_VAR)
             .ok()
@@ -1578,6 +1583,8 @@ fn start_raft(engine: &Engine, r: &RaftSetup, dir: PathBuf) -> Result<()> {
                 // the Raft log; paced by `replication.snapshot_mb_per_second`
                 // (its default until the ops loop reads the setting).
                 snapshot_dir: Some(snapshots_dir),
+                // Sealed with each unit's tenant key (SE2027).
+                snapshot_keyring: engine.keyring().cloned(),
                 snapshot_bytes_per_second: crate::ops::report::SNAPSHOT_MB_PER_SECOND.default << 20,
                 // `replication.lease_reads` (SE1821); the ops loop follows
                 // the setting from here on.

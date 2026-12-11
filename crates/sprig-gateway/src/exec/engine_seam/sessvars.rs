@@ -389,6 +389,54 @@ fn default_of(persona: Persona, name: &str) -> Option<(Kind, &'static str)> {
     v.map(|v| (*kind, v))
 }
 
+/// Whether `name` is a variable only the other port's server has (in
+/// [`DEFAULTS`], with no value for `persona`'s server): reading or setting
+/// it is that server's 1193 (SE2012; each checked against `mysql:8.4` and
+/// `mariadb:11.8`). The session may still keep it for the engine's own
+/// use (3306 keeps MariaDB's `innodb_snapshot_isolation` off).
+pub(super) fn other_servers(persona: Persona, name: &str) -> bool {
+    DEFAULTS.iter().any(|d| d.0 == name) && default_of(persona, name).is_none()
+}
+
+/// The first variable `sql` reads (`@@x`) or sets (`SET x = ...`) that
+/// only the other port's server has ([`other_servers`]); `None` for
+/// anything else.
+pub(in crate::exec) fn other_servers_var(
+    sql: &[u8],
+    opts: LexOptions,
+    persona: Persona,
+) -> Option<String> {
+    let head = sql.trim_ascii_start();
+    let set = head.len() > 3
+        && head[..3].eq_ignore_ascii_case(b"SET")
+        && !head[3].is_ascii_alphanumeric()
+        && head[3] != b'_';
+    if !set && !sql.windows(2).any(|w| w == b"@@") {
+        return None;
+    }
+    let tokens = lex::lex(sql, &opts).ok()?;
+    let sig: Vec<&Token> = tokens.iter().filter(|t| !t.kind.is_trivia()).collect();
+    for (k, t) in sig.iter().enumerate() {
+        let name = match t.kind {
+            TokenKind::SysVar => sysvar_name(t.bytes(sql)).0,
+            // `SET [SESSION] x = ...`: the variable it sets.
+            TokenKind::Word
+                if set
+                    && sig.get(k + 1).is_some_and(|n| {
+                        n.kind == TokenKind::Op && matches!(n.bytes(sql), b"=" | b":=")
+                    }) =>
+            {
+                String::from_utf8_lossy(t.bytes(sql)).to_ascii_lowercase()
+            }
+            _ => continue,
+        };
+        if other_servers(persona, &name) {
+            return Some(name);
+        }
+    }
+    None
+}
+
 /// The port's server's default `sql_mode` (a new session's, and what
 /// `SET sql_mode = DEFAULT` gives).
 pub(super) fn default_sql_mode(on_mysql: bool) -> &'static str {
@@ -843,6 +891,9 @@ impl Snapshot {
     /// value), from the same sources as [`VarSource::sysvar`], which reads
     /// it as a literal; `None` for a variable the gateway doesn't know.
     fn text(&self, name: &str, global: bool) -> Option<String> {
+        if other_servers(self.persona, name) {
+            return None;
+        }
         if name == "server_uuid" {
             return self.server_uuid.clone();
         }
@@ -906,6 +957,9 @@ impl Snapshot {
         names.extend(HANDSHAKE_VARS.iter().map(|n| (*n).to_owned()));
         names
             .retain(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
+        // The other server's variables the session keeps for the engine
+        // aren't this server's (SE2012).
+        names.retain(|n| !other_servers(self.persona, n));
         names
             .into_iter()
             .filter_map(|n| {
@@ -929,6 +983,9 @@ fn shown(kind: Kind, v: &str) -> String {
 
 impl VarSource for Snapshot {
     fn sysvar(&self, name: &str, global: bool) -> Option<String> {
+        if other_servers(self.persona, name) {
+            return None;
+        }
         let kind = kind_of(name);
         if name == "server_uuid" {
             return self
@@ -1309,6 +1366,17 @@ impl PassSession {
         }
     }
 
+    /// 1193 for a statement that reads or sets a variable only the other
+    /// port's server has ([`other_servers_var`], SE2012).
+    pub(in crate::exec) fn other_servers_var_error(&self, text: &[u8]) -> Option<SprigError> {
+        let name = other_servers_var(text, self.lex_opts().0, self.persona)?;
+        Some(SprigError::standard(
+            1193,
+            *b"HY000",
+            format!("Unknown system variable '{name}'"),
+        ))
+    }
+
     /// The variables `SHOW VARIABLES` and `information_schema`'s variable
     /// tables list on an engine-only tenant: (name, session value, global
     /// value), by name (SE641).
@@ -1674,6 +1742,45 @@ mod tests {
     }
 
     #[test]
+    fn the_other_servers_variables_are_1193() {
+        let my = |s: &str| other_servers_var(s.as_bytes(), LexOptions::mysql84(), Persona::MySql84);
+        let ma = |s: &str| other_servers_var(s.as_bytes(), LexOptions::mariadb(), Persona::MariaDb);
+        // mysql:8.4 answers 1193 for each of these; mariadb:11.8 has them.
+        for v in [
+            "tx_isolation",
+            "tx_read_only",
+            "max_statement_time",
+            "character_set_collations",
+            "innodb_snapshot_isolation",
+        ] {
+            assert_eq!(my(&format!("SELECT @@{v}")).as_deref(), Some(v));
+            assert_eq!(my(&format!("SELECT @@SESSION.{v} + 1")).as_deref(), Some(v));
+            assert_eq!(my(&format!("SET SESSION {v} = 1")).as_deref(), Some(v));
+            assert_eq!(ma(&format!("SELECT @@{v}")), None);
+        }
+        // And the other way round.
+        assert_eq!(
+            ma("SET max_execution_time = 5").as_deref(),
+            Some("max_execution_time")
+        );
+        assert_eq!(
+            ma("SELECT @@cte_max_recursion_depth").as_deref(),
+            Some("cte_max_recursion_depth")
+        );
+        assert_eq!(my("SET max_execution_time = 5"), None);
+        // Strings, columns and the port's own variables are left alone.
+        assert_eq!(my("SELECT '@@tx_isolation'"), None);
+        assert_eq!(my("UPDATE t SET tx_isolation = 1"), None);
+        assert_eq!(my("SELECT @@transaction_isolation"), None);
+        assert_eq!(
+            my("SET sql_select_limit = @@session.sql_select_limit"),
+            None
+        );
+        // Not in the table: not judged here.
+        assert_eq!(my("SELECT @@no_such_variable"), None);
+    }
+
+    #[test]
     fn reads_become_literals() {
         assert_eq!(
             rw("SELECT @@autocommit, @@session.sql_mode AS m"),
@@ -1774,6 +1881,30 @@ mod rows_tests {
             handshake: 45,
             server_uuid: (persona == Persona::MySql84).then(|| server_uuid(7)),
         }
+    }
+
+    /// 3306 keeps MariaDB's `innodb_snapshot_isolation` and
+    /// `character_set_collations` for the engine; MySQL 8.4 has neither, so
+    /// neither reads nor lists (SE2012).
+    #[test]
+    fn the_other_servers_variables_are_neither_read_nor_listed() {
+        let mut s = snap(Persona::MySql84);
+        s.vars
+            .insert("innodb_snapshot_isolation".to_owned(), "OFF".to_owned());
+        s.vars
+            .insert("character_set_collations".to_owned(), "x=y".to_owned());
+        assert_eq!(s.sysvar("innodb_snapshot_isolation", false), None);
+        assert_eq!(s.text("character_set_collations", false), None);
+        let rows = s.rows();
+        assert!(
+            rows.iter()
+                .all(|r| r.0 != "innodb_snapshot_isolation" && r.0 != "character_set_collations"),
+            "{rows:?}"
+        );
+        assert!(rows.iter().any(|r| r.0 == "max_execution_time"));
+        let m = snap(Persona::MariaDb);
+        assert!(m.sysvar("max_statement_time", false).is_some());
+        assert_eq!(m.sysvar("max_execution_time", false), None);
     }
 
     /// `SHOW VARIABLES` shows what `SELECT @@x` reads: each row's session

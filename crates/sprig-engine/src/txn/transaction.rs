@@ -16,6 +16,7 @@ use super::durable::DurableTicket;
 use super::errors;
 use super::hlc::Ts;
 use super::mvcc::{self, VersionScan};
+use super::participant::{LockOp, LockReply, PartError, PartRef, SCAN_PAGE_ROWS, UnitParticipant};
 use super::remote::{ReadAt, ReadOutcome, RemoteRead, RemoteScan, RemoteUnit, Uncertain};
 use super::write_set::{Mark, WriteSet};
 use super::{CommitPath, Dir, Isolation, Persona, ReadMode, TxnOptions, TxnShared};
@@ -130,6 +131,23 @@ impl InsertLock {
             dup: LockMode::Exclusive,
             wait: Wait::Block,
             check_snapshot: false,
+        }
+    }
+
+    /// The duplicate check's lock, the wait and the snapshot check (S2's
+    /// wire form).
+    #[must_use]
+    pub const fn parts(self) -> (LockMode, Wait, bool) {
+        (self.dup, self.wait, self.check_snapshot)
+    }
+
+    /// [`InsertLock::parts`] back.
+    #[must_use]
+    pub const fn from_parts(dup: LockMode, wait: Wait, check_snapshot: bool) -> Self {
+        Self {
+            dup,
+            wait,
+            check_snapshot,
         }
     }
 
@@ -481,7 +499,30 @@ pub struct Txn {
     /// Whether its scans put the blocks they read from disk into the block
     /// cache ([`Txn::set_fill_cache`]).
     fill_cache: bool,
+    /// S2: whether locks and writes of shard units led on other nodes go
+    /// to their leaders' participants (`replication.remote_participant`
+    /// when the transaction began, on a replicated engine).
+    part_on: bool,
+    /// S2: the units it locks through a participant on their leader.
+    pub(super) parts: Vec<PartUnit>,
+    /// S2: units looked at that aren't served by a participant.
+    no_parts: Vec<u64>,
+    /// S2: its identity across the cluster, once it has a part elsewhere.
+    gtxn: Option<crate::locks::GlobalTxn>,
 }
+
+/// A unit led by another node that a transaction locks through the
+/// participant on the unit's leader (S2).
+pub(super) struct PartUnit {
+    pub(super) unit: u64,
+    pub(super) handle: Arc<dyn UnitParticipant>,
+    /// A request reached its proxy.
+    pub(super) opened: bool,
+}
+
+/// `xlocked`'s mark for a key whose row existed when a participant locked
+/// it: a later write in any statement needs no insert check there.
+const PART_EXISTS: u32 = u32::MAX;
 
 /// The longest a transaction with participants on several units waits for
 /// a lock under `innodb_lock_wait_timeout` (chapter 18's rule): the backstop
@@ -640,6 +681,7 @@ impl Txn {
         let id = path.shared().next_txn_id();
         let follows = path.follows();
         let remote_on = follows && opts.isolation != Isolation::Serializable && path.remote_reads();
+        let part_on = path.remote_participants();
         let mut t = Self {
             path,
             id,
@@ -671,6 +713,10 @@ impl Txn {
             admitted_seq: 0,
             locks_made: 0,
             fill_cache: true,
+            part_on,
+            parts: Vec::new(),
+            no_parts: Vec::new(),
+            gtxn: None,
         };
         // A consistent snapshot opens the view at once. (SERIALIZABLE with
         // snapshot isolation opens it when the first statement starts: see
@@ -680,6 +726,287 @@ impl Txn {
             t.view_opened();
         }
         t
+    }
+
+    /// A proxy (S2): this node's transaction standing for one coordinated
+    /// on another node, on a unit this node leads. It takes the remote
+    /// transaction's locks here, with its options and read view; it never
+    /// routes anything to another node itself.
+    pub(super) fn begin_proxy(
+        path: Arc<dyn CommitPath>,
+        opts: TxnOptions,
+        view: Option<Ts>,
+    ) -> Txn {
+        let mut t = Self::begin_on(path, opts);
+        t.remote_on = false;
+        t.part_on = false;
+        if let Some(ts) = view {
+            t.view = Some(t.shared().open_view_at(t.id, ts));
+        }
+        t
+    }
+
+    /// Brings a proxy to the coordinator's statement and read view (S2):
+    /// statements started until its number matches; the view moved to the
+    /// coordinator's (READ COMMITTED takes one per statement).
+    pub(super) fn proxy_sync(&mut self, stmt: u32, view: Option<Ts>) {
+        let mut n = 0;
+        while self.stmt_seq < stmt && n < 1_000_000 {
+            self.begin_statement();
+            n += 1;
+        }
+        if stmt != 0 && self.stmt_seq != stmt {
+            // Wrapped, or far apart: one new statement and the number.
+            self.begin_statement();
+            self.stmt_seq = stmt;
+        }
+        if self.view != view && self.phase == Phase::Active {
+            if let Some(v) = self.view.take() {
+                self.shared().close_view(self.id, v);
+            }
+            if let Some(ts) = view {
+                self.view = Some(self.shared().open_view_at(self.id, ts));
+            }
+        }
+    }
+
+    /// A write's locking alone (S2's `Write` on a proxy): the X lock if not
+    /// held, and for a put of a new row the wait while another
+    /// transaction's gap lock covers the key. `written`: the coordinator
+    /// already wrote the key (not a new row to anyone else).
+    ///
+    /// # Errors
+    /// As for [`Txn::put`].
+    pub(super) fn lock_for_write(&mut self, key: &Bytes, put: bool, written: bool) -> Result<()> {
+        self.ensure_active()?;
+        self.ensure_writable()?;
+        let (passed, took) = if let Some(passed) = self.xlocked.get(key) {
+            (*passed == self.stmt_seq, false)
+        } else {
+            self.lock_blocking(key, LockRequest::write())?;
+            (false, true)
+        };
+        if !passed && !written && put && self.shared().locks.has_gaps() {
+            self.insert_check(key, took)?;
+        }
+        Ok(())
+    }
+
+    /// [`Txn::unlock`], saying whether the lock was given back.
+    pub(super) fn unlock_reporting(&mut self, key: &Bytes) -> bool {
+        let had = self.xlocked.contains_key(key) || self.stmt_fresh.iter().any(|k| k == key);
+        self.unlock(key);
+        had && !self.xlocked.contains_key(key)
+    }
+
+    /// Whether the transaction locked rows of a unit led by another node
+    /// through its participant (S2).
+    #[must_use]
+    pub fn has_remote_parts(&self) -> bool {
+        !self.parts.is_empty()
+    }
+
+    /// S2: the participant serving `key`'s unit, when the unit is a shard
+    /// unit led by another node and S2 is on (asked once per unit).
+    fn part_of(&mut self, key: &[u8]) -> Option<usize> {
+        if !self.part_on {
+            return None;
+        }
+        let unit = self.path.unit_of(key);
+        if let Some(i) = self.parts.iter().position(|p| p.unit == unit) {
+            return Some(i);
+        }
+        if self.no_parts.contains(&unit) {
+            return None;
+        }
+        let h = crate::shards::shard_of_unit(crate::log::UnitId(unit))
+            .and_then(|_| self.path.unit_participant(unit));
+        if let Some(handle) = h {
+            self.parts.push(PartUnit {
+                unit,
+                handle,
+                opened: false,
+            });
+            Some(self.parts.len() - 1)
+        } else {
+            self.no_parts.push(unit);
+            None
+        }
+    }
+
+    /// The transaction's part on `parts[i]`'s unit, as its participant
+    /// must follow it now.
+    fn part_ref(&mut self, i: usize) -> PartRef {
+        let gtxn = *self
+            .gtxn
+            .get_or_insert_with(|| super::participant::global_of(self.path.shared(), self.id));
+        let unit = self.parts[i].unit;
+        PartRef {
+            unit,
+            tenant: crate::shards::unit_tenant(crate::log::UnitId(unit)),
+            gtxn,
+            coord_epoch: 0,
+            opts: self.opts,
+            view: self.view,
+            stmt: self.stmt_seq,
+            opened: self.parts[i].opened,
+        }
+    }
+
+    /// Every part's [`PartRef`] with its participant (the commit's
+    /// remote participants).
+    fn part_refs(&mut self) -> Vec<(u64, Arc<dyn UnitParticipant>, PartRef)> {
+        (0..self.parts.len())
+            .map(|i| {
+                let at = self.part_ref(i);
+                (self.parts[i].unit, Arc::clone(&self.parts[i].handle), at)
+            })
+            .collect()
+    }
+
+    /// One locking request on `parts[i]`'s unit, through its participant.
+    async fn part_call(&mut self, i: usize, op: LockOp, how: How) -> Result<LockReply> {
+        self.ensure_active()?;
+        self.ensure_writable()?;
+        self.check_interrupt()?;
+        let at = self.part_ref(i);
+        let h = Arc::clone(&self.parts[i].handle);
+        let flag = Arc::clone(&self.interrupt);
+        let interrupted = move || flag.load(Ordering::Acquire) != 0;
+        let out = match how {
+            How::Async => h.lock_async(&at, op, &interrupted).await,
+            How::Blocking => h.lock(&at, op, &interrupted),
+        };
+        // Any answer but "not led here" means the proxy exists now.
+        let reached = match &out {
+            Ok(_) => true,
+            Err(e) => e.ends_txn || e.error.code() != Some(sprig_common::SprigCode::ShardMoved),
+        };
+        if reached {
+            self.parts[i].opened = true;
+        }
+        out.map_err(|e| self.part_failed(e))
+    }
+
+    /// A participant's refusal, with its scope: the whole transaction
+    /// when it ended there, else the statement.
+    fn part_failed(&mut self, e: PartError) -> SprigError {
+        let no = errors::errno(&e.error);
+        if e.ends_txn {
+            let reason = match no {
+                Some(1213) => AbortReason::Deadlock,
+                Some(1020) => AbortReason::CheckRead,
+                Some(1205) => AbortReason::Timeout {
+                    rollback_on_timeout: true,
+                },
+                _ => AbortReason::LeaderChange,
+            };
+            return self.abort(reason, e.error);
+        }
+        if matches!(no, Some(1317 | 1969 | 3024)) {
+            self.rollback_statement();
+            return e.error;
+        }
+        self.statement_error(e.error)
+    }
+
+    /// Rolls back every proxy the transaction has (best effort).
+    fn release_parts(&mut self, except: &[u64]) {
+        if self.parts.is_empty() {
+            return;
+        }
+        for (unit, h, at) in self.part_refs() {
+            if !except.contains(&unit) {
+                h.release(&at, false);
+            }
+        }
+    }
+
+    /// A remote locking scan of one physical range (S2): pages locked on
+    /// the unit's leader; the coordinator's own writes win; with a row
+    /// filter the pages are [`SCAN_PAGE_ROWS`] and rows it rejects are
+    /// given back under READ COMMITTED.
+    #[allow(clippy::too_many_arguments)]
+    async fn part_scan(
+        &mut self,
+        i: usize,
+        range: &KeyRange,
+        dir: Dir,
+        limit: usize,
+        req: LockRequest,
+        mut keep: Option<RowPred<'_>>,
+        how: How,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        let mut out = Vec::new();
+        let mut r = range.clone();
+        let filtered = keep.is_some();
+        loop {
+            let page = if filtered {
+                SCAN_PAGE_ROWS.min(limit.max(1))
+            } else {
+                limit
+            };
+            let LockReply::Rows(rows) = self
+                .part_call(
+                    i,
+                    LockOp::Scan {
+                        range: r.clone(),
+                        dir,
+                        limit: page,
+                        req,
+                    },
+                    how,
+                )
+                .await?
+            else {
+                return Err(SprigError::internal(
+                    "a remote locking scan answered no rows",
+                ));
+            };
+            let n = rows.len();
+            let last = rows.last().map(|(k, _)| k.clone());
+            for (k, v) in rows {
+                if req.mode == LockMode::Exclusive {
+                    self.xlocked.entry(k.clone()).or_insert(PART_EXISTS);
+                }
+                let v = match self.writes.get(&k) {
+                    Some(Some(own)) => own.clone(),
+                    Some(None) => continue,
+                    None => v,
+                };
+                if let Some(f) = keep.as_mut()
+                    && !f(&k, &v)
+                {
+                    if self.opts.isolation == Isolation::ReadCommitted
+                        && self.writes.get(&k).is_none()
+                    {
+                        let gone = self
+                            .part_call(i, LockOp::Unlock { key: k.clone() }, how)
+                            .await?;
+                        if gone == LockReply::Granted(true) {
+                            self.xlocked.remove(&k);
+                        }
+                    }
+                    continue;
+                }
+                out.push((k, v));
+                if out.len() >= limit {
+                    return Ok(out);
+                }
+            }
+            let Some(last) = last else { return Ok(out) };
+            if !filtered || n < page {
+                return Ok(out);
+            }
+            match dir {
+                Dir::Forward => {
+                    let mut next = last.to_vec();
+                    next.push(0);
+                    r.start = next;
+                }
+                Dir::Reverse => r.end = Some(last.to_vec()),
+            }
+        }
     }
 
     fn shared(&self) -> &TxnShared {
@@ -1526,6 +1853,15 @@ impl Txn {
         if let Some(v) = self.writes.get(key) {
             return Ok(v.clone());
         }
+        if let Some(i) = self.part_of(key) {
+            let k = Bytes::copy_from_slice(key);
+            return match run_now(self.part_call(i, LockOp::Current { key: k }, How::Blocking))? {
+                LockReply::Value(v) => Ok(v),
+                _ => Err(SprigError::internal(
+                    "a remote current read answered no value",
+                )),
+            };
+        }
         Ok(self.latest(key)?.and_then(|(_, v)| v))
     }
 
@@ -2281,6 +2617,26 @@ impl Txn {
     ) -> Result<Option<Grant>> {
         let placed = self.phys_bytes(key);
         let key = &placed;
+        if let Some(i) = self.part_of(key) {
+            let r = self
+                .part_call(
+                    i,
+                    LockOp::Lock {
+                        key: key.clone(),
+                        req: *req,
+                    },
+                    how,
+                )
+                .await?;
+            let granted = r == LockReply::Granted(true);
+            if granted && req.mode == LockMode::Exclusive {
+                self.xlocked.entry(key.clone()).or_insert(0);
+            }
+            return Ok(granted.then_some(Grant {
+                new: false,
+                waited: false,
+            }));
+        }
         self.ensure_active()?;
         self.ensure_writable()?;
         self.check_interrupt()?;
@@ -2318,6 +2674,31 @@ impl Txn {
     async fn lock_get_core(&mut self, key: &Bytes, req: &LockRequest, how: How) -> Result<Locked> {
         let placed = self.phys_bytes(key);
         let key = &placed;
+        if let Some(i) = self.part_of(key) {
+            let r = self
+                .part_call(
+                    i,
+                    LockOp::Get {
+                        key: key.clone(),
+                        req: *req,
+                    },
+                    how,
+                )
+                .await?;
+            let LockReply::Row(locked) = r else {
+                return Err(SprigError::internal(
+                    "a remote locking read answered no row",
+                ));
+            };
+            if req.mode == LockMode::Exclusive && matches!(locked, Locked::Row(Some(_))) {
+                self.xlocked.entry(key.clone()).or_insert(PART_EXISTS);
+            }
+            // This transaction's own write wins.
+            return Ok(match (locked, self.writes.get(key)) {
+                (Locked::Row(_), Some(own)) => Locked::Row(own.clone()),
+                (l, _) => l,
+            });
+        }
         let Some(grant) = self.lock_core(key, req, how).await? else {
             return Ok(Locked::Skipped);
         };
@@ -2381,6 +2762,14 @@ impl Txn {
         if self.opts.isolation != Isolation::ReadCommitted || self.writes.get(key).is_some() {
             return;
         }
+        if let Some(i) = self.part_of(key) {
+            if let Ok(LockReply::Granted(true)) =
+                run_now(self.part_call(i, LockOp::Unlock { key: key.clone() }, How::Blocking))
+            {
+                self.xlocked.remove(key);
+            }
+            return;
+        }
         if let Some(pos) = self.stmt_fresh.iter().rposition(|k| k == key) {
             self.stmt_fresh.swap_remove(pos);
             self.xlocked.remove(key);
@@ -2407,6 +2796,16 @@ impl Txn {
             for r in &parts {
                 self.lock_gap(r)?;
             }
+            return Ok(());
+        }
+        if let Some(i) = self.part_of(&range.start) {
+            run_now(self.part_call(
+                i,
+                LockOp::Gap {
+                    range: range.clone(),
+                },
+                How::Blocking,
+            ))?;
             return Ok(());
         }
         let lo = Pos::at(Bytes::copy_from_slice(&range.start));
@@ -2557,6 +2956,9 @@ impl Txn {
         how: How,
     ) -> Result<Vec<(Bytes, Bytes)>> {
         let Some(parts) = self.path.place_range(range) else {
+            if let Some(i) = self.part_of(&range.start) {
+                return self.part_scan(i, range, dir, limit, req, keep, how).await;
+            }
             return self
                 .scan_lock_core(range, dir, limit, req, keep, semi_consistent, how)
                 .await;
@@ -2567,6 +2969,10 @@ impl Txn {
                 Some(f) => Some(&mut **f),
                 None => None,
             };
+            if let Some(i) = self.part_of(&r.start) {
+                all.extend(self.part_scan(i, r, dir, limit, req, k, how).await?);
+                continue;
+            }
             all.extend(
                 self.scan_lock_core(r, dir, limit, req, k, semi_consistent, how)
                     .await?,
@@ -2834,6 +3240,38 @@ impl Txn {
     ) -> Result<InsertProbe> {
         let placed = self.phys_bytes(key);
         let key = &placed;
+        if let Some(i) = self.part_of(key) {
+            let r = self
+                .part_call(
+                    i,
+                    LockOp::Insert {
+                        key: key.clone(),
+                        how: il,
+                    },
+                    how,
+                )
+                .await?;
+            let LockReply::Probe(probe) = r else {
+                return Err(SprigError::internal(
+                    "a remote insert lock answered no probe",
+                ));
+            };
+            match &probe {
+                InsertProbe::Free => {
+                    self.xlocked.insert(key.clone(), self.stmt_seq);
+                }
+                InsertProbe::Exists(_) if il.dup == LockMode::Exclusive => {
+                    self.xlocked.entry(key.clone()).or_insert(PART_EXISTS);
+                }
+                InsertProbe::Exists(_) => {}
+            }
+            // This transaction's own writes decide what the key holds.
+            return Ok(match self.writes.get(key) {
+                Some(Some(v)) => InsertProbe::Exists(v.clone()),
+                Some(None) => InsertProbe::Free,
+                None => probe,
+            });
+        }
         self.ensure_active()?;
         self.ensure_writable()?;
         let wait = if il.wait == Wait::SkipLocked {
@@ -2981,7 +3419,29 @@ impl Txn {
             self.admit_write()?;
             self.admitted_seq = self.stmt_seq;
         }
-        let (passed, took) = if let Some(passed) = self.xlocked.get(&key) {
+        let remote = self.part_of(&key);
+        let (passed, took) = if let Some(i) = remote {
+            // S2: the lock (and a new row's insert check) on the unit's
+            // leader, unless an earlier request already settled them.
+            let settled = self
+                .xlocked
+                .get(&key)
+                .is_some_and(|p| value.is_none() || *p == self.stmt_seq || *p == PART_EXISTS);
+            if !settled {
+                let written = self.writes.get(&key).is_some();
+                run_now(self.part_call(
+                    i,
+                    LockOp::Write {
+                        key: key.clone(),
+                        put: value.is_some(),
+                        written,
+                    },
+                    How::Blocking,
+                ))?;
+                self.xlocked.entry(key.clone()).or_insert(0);
+            }
+            (true, false)
+        } else if let Some(passed) = self.xlocked.get(&key) {
             (*passed == self.stmt_seq, false)
         } else {
             // A blind write: take the lock here. Async callers lock first.
@@ -3159,6 +3619,7 @@ impl Txn {
         self.close_view();
         if self.writes.is_empty() && self.notes.is_empty() {
             self.shared().locks.release_all(self.id);
+            self.release_parts(&[]);
             self.finish(Phase::Done);
             return Ok(CommitTicket::new(
                 None,
@@ -3172,7 +3633,21 @@ impl Txn {
         let writes = std::mem::take(&mut self.writes).into_writes();
         let notes = std::mem::take(&mut self.notes);
         let path = self.path.clone();
-        match path.shared().commit_full(
+        // S2: the units it locked through participants elsewhere.
+        let mut remote = super::shared::Remotes::new();
+        let mut written: Vec<u64> = Vec::new();
+        if !self.parts.is_empty() {
+            for (u, h, at) in self.part_refs() {
+                remote.insert(u, (h, at));
+            }
+            for (k, _) in &writes {
+                let u = path.unit_of(k);
+                if remote.contains_key(&u) && !written.contains(&u) {
+                    written.push(u);
+                }
+            }
+        }
+        let done = path.shared().commit_full(
             &*path,
             self.id,
             writes,
@@ -3180,7 +3655,14 @@ impl Txn {
             None,
             &notes,
             &self.dep,
-        ) {
+            &remote,
+        );
+        // Proxies that only locked are rolled back now; those with writes
+        // were prepared or committed (and a failed commit rolls them back).
+        let keep: &[u64] = if done.is_ok() { &written } else { &[] };
+        self.release_parts(keep);
+        self.parts.clear();
+        match done {
             Ok(done) => {
                 self.finish(Phase::Done);
                 Ok(CommitTicket {
@@ -3225,6 +3707,8 @@ impl Txn {
         self.inserted.clear();
         self.close_view();
         self.shared().locks.release_all(self.id);
+        self.release_parts(&[]);
+        self.parts.clear();
         self.shared()
             .stats
             .rollbacks

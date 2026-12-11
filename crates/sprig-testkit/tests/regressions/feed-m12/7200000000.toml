@@ -1,0 +1,6 @@
+suite = "feed-m12"
+seed = 7200000000
+failure = "feed: the probe's feed stalled: it read 0 of its 50 writes in 5 s after the last"
+
+[plan]
+faults = []

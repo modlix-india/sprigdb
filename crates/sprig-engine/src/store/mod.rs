@@ -13,6 +13,7 @@
 //! ([`ReadTier::CacheOnly`]): a read that would touch the disk then returns
 //! [`Read::WouldBlock`], and the caller retries it off the async worker.
 
+pub mod encenv;
 mod mem;
 mod rocks;
 

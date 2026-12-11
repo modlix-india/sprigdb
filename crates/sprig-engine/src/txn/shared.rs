@@ -22,6 +22,7 @@ use crate::store::Cf;
 pub(super) mod cross;
 
 pub(crate) use cross::Committed;
+pub(crate) use cross::Remotes;
 use cross::Share;
 
 const VIEW_SHARDS: usize = 16;
@@ -664,6 +665,7 @@ impl TxnShared {
             also_delete,
             notes,
             &DurableTicket::Ready,
+            &Remotes::new(),
         )?;
         Ok((done.cts, done.ticket.max(done.later)))
     }
@@ -686,6 +688,7 @@ impl TxnShared {
         also_delete: Option<&[u8]>,
         notes: &[super::transaction::Extra],
         dep: &DurableTicket,
+        remote: &Remotes,
     ) -> Result<Committed> {
         use super::transaction::Extra;
         self.drive_cross(path);
@@ -713,6 +716,76 @@ impl TxnShared {
         if parts.is_empty() {
             parts.entry(notes_unit).or_default();
         }
+        // S2: units served by a participant on their leader elsewhere.
+        let far: Remotes = remote
+            .iter()
+            .filter(|(u, _)| parts.contains_key(u))
+            .map(|(u, x)| (*u, x.clone()))
+            .collect();
+        if !far.is_empty() {
+            // Notes and plain writes go only with a unit led here; a delete
+            // of a reserved key (XA) likewise. Those fall back to moving
+            // the unit's leadership (SE142).
+            if let Some((u, _)) = parts
+                .iter()
+                .find(|(u, p)| far.contains_key(u) && (!p.extras.is_empty() || p.delete.is_some()))
+            {
+                path.request_lead(*u);
+                return Err(sprig_common::SprigError::new(
+                    sprig_common::SprigCode::ShardMoved,
+                    format!(
+                        "unit {u} is led by another node and the commit carries notes for it; its leadership is moving here; retry"
+                    ),
+                ));
+            }
+            if parts.len() == 1 {
+                // One unit, led elsewhere: its leader commits it alone.
+                let Some((u, part)) = parts.into_iter().next() else {
+                    return Err(sprig_common::SprigError::internal("commit: no part"));
+                };
+                let Some((h, at)) = far.get(&u) else {
+                    return Err(sprig_common::SprigError::internal("commit: no participant"));
+                };
+                let req = crate::txn::participant::PrepareReq {
+                    anchor: 0,
+                    txid: 0,
+                    units: vec![u],
+                    writes: part.writes,
+                    one_phase: true,
+                    durability,
+                };
+                let cts = h.prepare(at, &req).map_err(|e| e.error)?;
+                // The session's next read view sees it.
+                self.observe(cts);
+                crate::reads::note_commit(cts.0);
+                self.stats.commits.fetch_add(1, Ordering::Relaxed);
+                return Ok(Committed {
+                    cts,
+                    ticket: DurableTicket::Ready,
+                    later: DurableTicket::Ready,
+                });
+            }
+            // The commit point is an entry of a unit led here: when every
+            // written unit is led elsewhere, the tenant's own unit anchors
+            // (an empty share) if this node leads it.
+            if parts.keys().all(|u| far.contains_key(u)) {
+                let first = *parts.keys().next().unwrap_or(&0);
+                let tenant = crate::shards::unit_tenant(crate::log::UnitId(first));
+                let home = crate::Engine::unit_of_tenant(tenant).0;
+                if path.leader_epoch_of(home) == 0 || far.contains_key(&home) {
+                    let most = parts
+                        .iter()
+                        .max_by_key(|(_, p)| p.writes.len())
+                        .map_or(first, |(u, _)| *u);
+                    path.request_lead(most);
+                    return Err(sprig_common::SprigError::new(
+                        sprig_common::SprigCode::ShardMoved,
+                        "the transaction's units are all led by other nodes and this node leads none of its tenant's units; retry",
+                    ));
+                }
+                parts.entry(home).or_default();
+            }
+        }
         if parts.len() > 1 {
             let first = (!notes.is_empty()).then_some(notes_unit);
             let shares: BTreeMap<u64, Share> = parts
@@ -729,7 +802,7 @@ impl TxnShared {
                     )
                 })
                 .collect();
-            let done = self.commit_across(path, txn, shares, durability, first, dep)?;
+            let done = self.commit_across(path, txn, shares, durability, first, dep, &far)?;
             self.wait_visible(done.cts);
             crate::reads::note_commit(done.cts.0);
             let n = self.stats.commits.fetch_add(1, Ordering::Relaxed) + 1;

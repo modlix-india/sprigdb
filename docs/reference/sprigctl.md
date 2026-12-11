@@ -229,24 +229,26 @@ Tenants
 Usage: sprigctl tenant [OPTIONS] <COMMAND>
 
 Commands:
-  create        Create a tenant and bootstrap its catalog (returns once active)
-  list          List tenants
-  show          Show a tenant: state, ancestry, catalog cluster and versions
-  delete        Delete a leaf tenant and drop its catalog
-  user          A tenant's users, created by an operator (inside the tenant, CREATE USER does the same)
-  export        Export a tenant: schemas, rows, users and grants, settings
-  import        Load a tenant export into a tenant and verify checksums and grants
-  settings      The tenant's own setting rows (tenant, database and object scope)
-  suspend       Suspend a tenant and its subtree: logins fail with 39303, open sessions close (auth.close_sessions_on_revoke), triggers, sinks and schedules wait
-  resume        Resume a suspended tenant: logins and background work start again
-  backup        Take a backup of the tenant's engine data now (on the gateway at --endpoint)
-  backups       List the tenant's backups
-  restore       Restore the tenant as it stood at a moment into a new tenant
-  backup-check  Rebuild the tenant as of a moment in a scratch engine and print its checksum
-  issuer        The tenant's token issuers: OIDC providers whose JWTs log in, and their claim mappings
-  token-login   Let an account log in with an issuer's tokens: its token method, needed on every protocol
-  residency     Show or set a tenant's data residency
-  help          Print this message or the help of the given subcommand(s)
+  create          Create a tenant and bootstrap its catalog (returns once active)
+  list            List tenants
+  show            Show a tenant: state, ancestry, catalog cluster and versions
+  delete          Delete a leaf tenant and drop its catalog
+  user            A tenant's users, created by an operator (inside the tenant, CREATE USER does the same)
+  export          Export a tenant: schemas, rows, users and grants, settings
+  import          Load a tenant export into a tenant and verify checksums and grants
+  settings        The tenant's own setting rows (tenant, database and object scope)
+  suspend         Suspend a tenant and its subtree: logins fail with 39303, open sessions close (auth.close_sessions_on_revoke), triggers, sinks and schedules wait
+  resume          Resume a suspended tenant: logins and background work start again
+  backup          Take a backup of the tenant's engine data now (on the gateway at --endpoint)
+  backups         List the tenant's backups
+  restore         Restore the tenant as it stood at a moment into a new tenant
+  restore-status  Whether an unfinished restore holds the tenant (it then refuses clients)
+  restore-cancel  Cancel the tenant's unfinished restore: it is left empty of data, with its own catalog records from before the restore, and takes clients again
+  backup-check    Rebuild the tenant as of a moment in a scratch engine and print its checksum
+  issuer          The tenant's token issuers: OIDC providers whose JWTs log in, and their claim mappings
+  token-login     Let an account log in with an issuer's tokens: its token method, needed on every protocol
+  residency       Show or set a tenant's data residency
+  help            Print this message or the help of the given subcommand(s)
 
 Options:
       --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
@@ -596,6 +598,55 @@ Options:
       --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
       --to <to>                    The moment: now, RFC 3339, ms since the epoch, or -30s/-15m/-2h/-1d
       --as <as>                    The new tenant's name (default <tenant>-restored)
+      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
+      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
+      --retry                      Run the restore again into --as, a tenant an unfinished restore holds
+      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
+      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
+      --dc <dc>                    Data center to act in
+  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
+      --dry-run                    Show what would change
+      --yes                        Don't ask for confirmation
+  -h, --help                       Print help
+```
+
+#### `sprigctl tenant restore-status`
+
+```text
+Whether an unfinished restore holds the tenant (it then refuses clients)
+
+Usage: sprigctl tenant restore-status [OPTIONS] <name>
+
+Arguments:
+  <name>  Tenant name
+
+Options:
+      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
+      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
+      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
+      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
+      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
+      --dc <dc>                    Data center to act in
+  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
+      --dry-run                    Show what would change
+      --yes                        Don't ask for confirmation
+  -h, --help                       Print help
+```
+
+#### `sprigctl tenant restore-cancel`
+
+```text
+Cancel the tenant's unfinished restore: it is left empty of data, with its own catalog records from before the restore, and takes clients again
+
+Usage: sprigctl tenant restore-cancel [OPTIONS] --reason <reason> <name>
+
+Arguments:
+  <name>  Tenant name
+
+Options:
+      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
+      --reason <reason>            Why (written to the audit log)
+      --empty                      Acknowledge that the tenant is left empty of data (required)
       --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
       --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
       --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
@@ -1551,13 +1602,15 @@ Arguments:
 
 Options:
       --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
-      --object <object>            The table's object id, or `largest` (the largest SQL table not split yet). Only SQL tables split: MongoDB collections, graphs and streams stay in the tenant's unit until N2 M15 (39471)
+      --object <object>            The table's object id, `largest` (the largest SQL table not split yet), or `redis:<n>` (Redis database n, split by hash slot). MongoDB collections, graphs and streams stay in the tenant's unit until N2 M15 shards them (39471)
       --shard <shard>              A shard of a sharded table, to split again
       --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
       --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
       --ways <ways>                New shards, 2 to 4 (default 2)
+      --by <by>                    Distribution key: leading primary-key columns, comma-separated (`w_id`), for every table split; or `<object>=<columns>` once per table of a group. Rows with equal values land in one shard (SE1617)
       --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
       --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
+      --with <with>                More tables (object ids, comma-separated) to split together with --object as a table group; needs --by
       --dc <dc>                    Data center to act in
   -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
       --dry-run                    Show what would change

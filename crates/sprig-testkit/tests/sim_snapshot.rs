@@ -112,6 +112,49 @@ fn global_snapshot_reads_see_acknowledged_transfers_under_skew() {
     }
 }
 
+/// Seam S2 (N2 M13 step 3, SE1621 to SE1626): the same bank with spread
+/// owners and the global snapshot, and transfers between shards owned by
+/// different nodes coordinated on the home through the remote participant
+/// (locks on the owners' proxies, prepares in the owners' logs, the commit
+/// point on the home, resolutions pushed or asked for). Kills, pauses and
+/// partitions hit coordinators and participants; every invariant holds and
+/// nothing is left prepared or locked once healed.
+#[test]
+fn remote_participant_transfers_across_owners_stay_whole() {
+    let totals = Arc::new(Mutex::new((0u64, SnapshotRunStats::default())));
+    let cfg = SnapshotSimConfig {
+        spread: true,
+        global_snapshot: true,
+        remote_participant: true,
+        skew_ms: 100,
+        drift_ppm: 500,
+        beyond_bound: 0.0,
+        ..SnapshotSimConfig::default()
+    };
+    let plan_cfg = SnapshotSimConfig {
+        max_offset_ms: 200,
+        ..cfg.clone()
+    };
+    let t = Arc::clone(&totals);
+    Sim::new("snapshot_s2")
+        .seeds(200)
+        .max_time(Duration::from_secs(600))
+        .run_with_faults(
+            move |rng| SnapshotCluster::plan(rng, &plan_cfg),
+            move |world, plan| body(world, plan, cfg.clone(), Some(Arc::clone(&t))),
+        );
+    let t = totals.lock().unwrap();
+    eprintln!("sim snapshot s2: {} runs, totals {:?}", t.0, t.1);
+    if t.0 >= 10 {
+        let s = &t.1;
+        assert!(
+            s.acked_remote > 0 && s.reads > 0 && s.reads_overlapped > 0,
+            "a part of the workload never ran: {s:?}"
+        );
+        assert!(s.restarts > 0, "no node was ever killed: {s:?}");
+    }
+}
+
 /// The window has teeth: with no bound (`max_offset_ms` 0, so a view's
 /// limit is the home's own clock) a read on the home misses transfers that
 /// owners with clocks ahead acknowledged before it started.

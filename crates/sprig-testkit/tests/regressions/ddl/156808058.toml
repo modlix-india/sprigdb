@@ -1,0 +1,21 @@
+suite = "ddl"
+seed = 156808058
+failure = "index 1 isn't a fresh build of the rows: 126 entries vs 125; extra [[0, 0, 0, 1, 85, 0, 2, 0, 0, 0, 0, 0, 0, 0, 82]], missing []"
+
+[[plan.faults]]
+at_ms = 1548
+kind = "pause"
+node = "n2"
+for_ms = 593
+
+[[plan.faults]]
+at_ms = 12873
+kind = "kill"
+node = "n2"
+
+[[plan.faults]]
+at_ms = 16437
+kind = "partition"
+a = ["n3", "n1"]
+b = ["n2"]
+for_ms = 2348

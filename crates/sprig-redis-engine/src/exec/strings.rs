@@ -237,7 +237,7 @@ impl<B: Batch> Cx<'_, B> {
         v[off..end].copy_from_slice(data);
         let n = v.len();
         if n > CHUNK_THRESHOLD {
-            let uid = self.take_uid()?;
+            let uid = self.take_uid(key)?;
             for (ci, c) in v.chunks(CHUNK).enumerate() {
                 // A chunk of zeros needn't be stored: it reads as zeros.
                 if c.iter().any(|b| *b != 0) {

@@ -62,6 +62,12 @@ pub struct EngineConfig {
     /// memtables and the pools from the node's load. `None`: the split in
     /// `budget` is fixed.
     pub governor: Option<std::sync::Arc<sprig_common::memgov::Governor>>,
+    /// Encryption at rest (SE2024): by default as the data directory's
+    /// marker says, and on for a new directory unless
+    /// `SPRIGDB_ENCRYPTION=off`. After [`crate::Engine::open`], the
+    /// engine's copy ([`crate::Engine::config`]) is `With` the keyring in
+    /// use, or `Off`.
+    pub encryption: crate::crypt::Choice,
 }
 
 /// The clock an engine takes its commit timestamps from.
@@ -92,6 +98,7 @@ impl EngineConfig {
             replicated: false,
             txn: crate::txn::UnitConfig::default(),
             governor: None,
+            encryption: crate::crypt::Choice::Env,
         }
     }
 }

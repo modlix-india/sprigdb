@@ -23,7 +23,9 @@
 //! ```
 //!
 //! `Ingest` and `Backfill` (n2-m16 step 4, SE1666) serve an online index
-//! build's backfill: [`crate::backfill_peer`] holds both sides.
+//! build's backfill: [`crate::backfill_peer`] holds both sides. `Lock`,
+//! `Prepare`, `Release`, `Resolve` and `Outcome` are the remote participant
+//! (n2-m13, seam S2): [`participant`] holds both sides.
 //!
 //! `SPRIGDB_ENGINE_GLOBAL_SNAPSHOT=on|off` overrides the setting (tests,
 //! benchmarks).
@@ -38,8 +40,10 @@ use sprig_api::proto::internal::unit_peer_client::UnitPeerClient;
 use sprig_api::proto::internal::unit_peer_server::{UnitPeer, UnitPeerServer};
 use sprig_api::proto::internal::{
     UnitBackfillReply, UnitBackfillRequest, UnitGetRequest, UnitIngestReply, UnitIngestRequest,
-    UnitNotLed, UnitReadAt, UnitReadReply, UnitRow, UnitRows, UnitScanRequest, UnitTxnRef,
-    UnitUncertain, unit_read_reply,
+    UnitLockReply, UnitLockRequest, UnitNotLed, UnitOutcomeReply, UnitOutcomeRequest,
+    UnitPrepareReply, UnitPrepareRequest, UnitReadAt, UnitReadReply, UnitReleaseReply,
+    UnitReleaseRequest, UnitResolveReply, UnitResolveRequest, UnitRow, UnitRows, UnitScanRequest,
+    UnitTxnRef, UnitUncertain, unit_read_reply,
 };
 use sprig_common::{Result, SprigCode, SprigError};
 use sprig_engine::keys::KeyRange;
@@ -51,6 +55,8 @@ use sprig_engine::{Engine, Ts};
 use sprig_settings::{Apply, HardBounds, Scopes, Setting};
 
 use crate::node_engine::{self, UnitLeader};
+
+pub mod participant;
 
 /// `replication.global_snapshot`: snapshot reads of shards led on other
 /// nodes go to their leaders at the transaction's timestamp. On by default
@@ -113,8 +119,10 @@ fn env_override() -> Option<bool> {
 pub fn start(stop: sprig_common::CancellationToken) {
     tokio::spawn(async move {
         let mut installed = false;
+        let mut part_installed = false;
         loop {
             if let Ok(e) = node_engine::engine() {
+                participant::apply(&e, &mut part_installed);
                 if !installed {
                     e.set_unit_reader(Some(Arc::new(PeerReader)));
                     installed = true;
@@ -617,6 +625,51 @@ impl UnitPeer for UnitPeerService {
             Ok(reply) => Ok(tonic::Response::new(reply)),
             Err(e) => Err(refusal(unit, &e).await),
         }
+    }
+
+    async fn lock(
+        &self,
+        request: tonic::Request<UnitLockRequest>,
+    ) -> std::result::Result<tonic::Response<UnitLockReply>, tonic::Status> {
+        participant::serve_lock(request.into_inner())
+            .await
+            .map(tonic::Response::new)
+    }
+
+    async fn prepare(
+        &self,
+        request: tonic::Request<UnitPrepareRequest>,
+    ) -> std::result::Result<tonic::Response<UnitPrepareReply>, tonic::Status> {
+        participant::serve_prepare(request.into_inner())
+            .await
+            .map(tonic::Response::new)
+    }
+
+    async fn release(
+        &self,
+        request: tonic::Request<UnitReleaseRequest>,
+    ) -> std::result::Result<tonic::Response<UnitReleaseReply>, tonic::Status> {
+        participant::serve_release(request.into_inner())
+            .await
+            .map(tonic::Response::new)
+    }
+
+    async fn resolve(
+        &self,
+        request: tonic::Request<UnitResolveRequest>,
+    ) -> std::result::Result<tonic::Response<UnitResolveReply>, tonic::Status> {
+        participant::serve_resolve(request.into_inner())
+            .await
+            .map(tonic::Response::new)
+    }
+
+    async fn outcome(
+        &self,
+        request: tonic::Request<UnitOutcomeRequest>,
+    ) -> std::result::Result<tonic::Response<UnitOutcomeReply>, tonic::Status> {
+        participant::serve_outcome(request.into_inner())
+            .await
+            .map(tonic::Response::new)
     }
 }
 

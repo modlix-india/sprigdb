@@ -706,6 +706,13 @@ impl PassSession {
         // (exec/engine_seam/fast.rs).
         let entry = text.clone();
         self.eng.entry = Some(entry.clone());
+        // A variable only the other port's server has: 1193, as this
+        // port's server answers (SE2012).
+        if self.tenant.is_some()
+            && let Some(e) = self.other_servers_var_error(text)
+        {
+            return self.fail(out, &e).await;
+        }
         if let Some(f) = self.fast_take()
             && let Some(step) = Box::pin(self.engine_fast(cx, text, &f, more, format, out)).await?
         {
@@ -1876,7 +1883,11 @@ impl PassSession {
             return Box::pin(self.ddl(cx, &sp, target, original, s, out)).await;
         }
         if is_ddl_kind(sp.info.kind) && !sp.info.nested_ddl {
-            return Ok(Route::Done(self.fail(out, &ddl_unsupported()).await?));
+            // Text that isn't a statement (`DROP TABLE;`): the server's
+            // syntax error, not a shape the catalog can't route (SE2010).
+            let e = super::engine_seam::unparsed::cut_short(original, self.persona)
+                .unwrap_or_else(ddl_unsupported);
+            return Ok(Route::Done(self.fail(out, &e).await?));
         }
         match sp.action {
             // A routine's results hold what its body computed, with backend
@@ -2308,11 +2319,11 @@ impl PassSession {
         .await;
         // A tenant without MariaDB: a statement nothing here could parse
         // is a syntax error (1064, as the server would answer), not one
-        // that "needs MariaDB".
+        // that "needs MariaDB"; SQL the server takes and the engine doesn't
+        // run yet is 39960 naming it (SE2010).
         let step = step.map_err(|e| {
             if e.code() == Some(sprig_common::SprigCode::NotOnEngine) && self.engine_only() {
-                super::engine_seam::syntax_error(&text, self.persona == Persona::MySql84)
-                    .unwrap_or(e)
+                super::engine_seam::unparsed::answer(&text, self.persona).unwrap_or(e)
             } else {
                 e
             }

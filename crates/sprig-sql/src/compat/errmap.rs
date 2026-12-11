@@ -297,6 +297,16 @@ pub fn reworded(e: &WireError) -> Option<WireError> {
                 format!("Can't DROP '{name}'; check that column/key exists"),
             ))
         }
+        // The gateway's own syntax errors are worded as MariaDB's (SE2010).
+        1064 if m.contains("your MariaDB server version") => Some(WireError::new(
+            1064,
+            e.sqlstate,
+            m.replacen(
+                "your MariaDB server version",
+                "your MySQL server version",
+                1,
+            ),
+        )),
         4092 => {
             let name = m.strip_prefix("Unknown VIEW: ")?;
             Some(WireError::new(
@@ -516,6 +526,25 @@ mod tests {
         assert!(for_persona(Persona::MariaDb, &e).is_none());
         let s = SprigError::standard(1969, *b"70100", "x");
         assert!(for_persona(Persona::MySql84, &s).is_none());
+    }
+
+    #[test]
+    fn the_gateways_own_syntax_errors_read_mysql_on_3306() {
+        let e = SprigError::standard(
+            1064,
+            *b"42000",
+            "You have an error in your SQL syntax; check the manual that corresponds to your \
+             MariaDB server version for the right syntax to use near '' at line 1",
+        );
+        let m = for_persona(Persona::MySql84, &e).unwrap();
+        assert_eq!(m.protocol().mysql_errno, 1064);
+        assert!(
+            m.message.contains("your MySQL server version"),
+            "{}",
+            m.message
+        );
+        assert!(m.message.ends_with("near '' at line 1"), "{}", m.message);
+        assert!(for_persona(Persona::MariaDb, &e).is_none());
     }
 
     #[test]

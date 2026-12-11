@@ -79,6 +79,65 @@ tokio::task_local! {
     pub(crate) static DROP_STATES: ();
 }
 
+tokio::task_local! {
+    /// Set while an online rewrite (SE1665, [`super::nextgen`]) publishes a
+    /// state of the table's next row generation: the change sets the
+    /// engine's state option on the primary key to it (`None`: takes it
+    /// out), and goes on while the generation is being built.
+    pub(crate) static GEN_STATE: Option<super::table::GenState>;
+}
+
+tokio::task_local! {
+    /// Set while a user's rewriting change runs online across nodes and
+    /// shards (SE1665): its first run prepares the next generation instead
+    /// of copying the rows ([`Rewrite::prepared`]); its second, once the
+    /// generation is built, switches to it.
+    pub(crate) static REWRITE: Arc<Mutex<Rewrite>>;
+}
+
+/// An online rewrite's run of its statement (SE1665).
+#[derive(Debug, Default)]
+pub(crate) struct Rewrite {
+    /// The run switches to the built generation (else it prepares one).
+    pub switch: bool,
+    /// The rows the backfill wrote (the switch reports them).
+    pub rows: u64,
+    /// The new definition's text (set by the DDL path before staging).
+    pub text: Option<String>,
+    /// The run prepared a generation (its statement then fails with an
+    /// error nobody sees, and publishes nothing).
+    pub prepared: bool,
+}
+
+/// Row `old` of `d0` as `d1` holds it under plan `plan` (an online
+/// rewrite's writers and backfill, SE1665); `n`: its number in messages.
+///
+/// # Errors
+/// The servers' errors for a value `d1` can't hold.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn convert_row(
+    d0: &TableDef,
+    d1: &TableDef,
+    plan: &Plan,
+    sess: &Session,
+    validate: &[usize],
+    now: (i64, u32),
+    old: &[Datum],
+    n: u64,
+) -> Result<Vec<Datum>> {
+    let mut cv = Convert {
+        d0,
+        d1,
+        plan,
+        sess,
+        conds: Vec::new(),
+        validate: validate.to_vec(),
+        now,
+        unchanged: false,
+    };
+    Engine::converted(&mut cv, old, n)
+}
+
 /// Whether `name` is one of the user's online-built indexes of this task.
 fn user_online(name: &str) -> bool {
     USER_ONLINE
@@ -202,6 +261,21 @@ fn stop_noting(at: CopyAt) {
     {
         COPYING_NOW.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+/// Tables whose garbage an online rewrite's switch left to a background
+/// pass (SE2004): (engine address, tenant, object).
+fn deferred() -> &'static Mutex<HashSet<CopyAt>> {
+    static DEFERRED: OnceLock<Mutex<HashSet<CopyAt>>> = OnceLock::new();
+    DEFERRED.get_or_init(Mutex::default)
+}
+
+/// Whether table `at`'s garbage is left to a background pass.
+fn deferred_here(eng: usize, tenant: u64, object: u32) -> bool {
+    deferred()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(&(eng, tenant, object))
 }
 
 /// A table's online build mark: its object number, the mark's owner (node
@@ -711,7 +785,12 @@ impl Engine {
             }
             self.forget(tenant, object);
         }
-        self.collect(tenant, object, &mut rec).await?;
+        // An online rewrite's switch leaves the old generation to a paced
+        // pass of its own ([`Engine::collect_deferred`]): deleting millions
+        // of keys here held the table for most of an hour (SE2004).
+        if !deferred_here(self.id(), tenant, object) {
+            self.collect(tenant, object, &mut rec).await?;
+        }
         if def.version < rec.at {
             return Err(definition_changed());
         }
@@ -737,7 +816,139 @@ impl Engine {
             rec.at = def.version;
             self.write_layout(tenant, object, &rec).await?;
         }
-        rec.layout(def.version)
+        let mut l = rec.layout(def.version)?;
+        // The next generation an online rewrite builds, which the writers
+        // of a definition naming its state keep (SE1665).
+        if let (Some(state), Some(b)) = (def.next_gen, &rec.building) {
+            l.next = Some(Arc::new(super::nextgen::NextGen::load(
+                tenant, object, def, b, state,
+            )?));
+        }
+        Ok(l)
+    }
+
+    /// [`super::nextgen`]'s roll back, the table's lock held: the next
+    /// generation's keys become garbage and are deleted.
+    pub(super) async fn discard_building_locked(&self, tenant: u64, object: u32) -> Result<()> {
+        let Some(mut rec) = self.read_layout(tenant, object)? else {
+            return Ok(());
+        };
+        let Some(b) = rec.building.take() else {
+            return Ok(());
+        };
+        rec.garbage.extend(b.ranges());
+        self.write_layout(tenant, object, &rec).await?;
+        self.forget(tenant, object);
+        self.collect(tenant, object, &mut rec).await
+    }
+
+    /// The garbage an online rewrite's switch left (SE2004): each range
+    /// deleted a batch per transaction, pausing `pause` between batches,
+    /// without holding the table (no statement reads those keys any more);
+    /// then, holding it, the record drops the ranges deleted. Later
+    /// statements collect inline again.
+    ///
+    /// # Errors
+    /// The store's (the ranges stay in the record: the next statement that
+    /// builds the table's keyspace deletes them).
+    pub(crate) async fn collect_deferred(
+        &self,
+        tenant: u64,
+        object: u32,
+        pause: Duration,
+    ) -> Result<()> {
+        let r = async {
+            let Some(rec) = self.read_layout(tenant, object)? else {
+                return Ok(());
+            };
+            let ranges = rec.garbage.clone();
+            for (k, id) in &ranges {
+                let mut p = keys::rows_prefix(tenant, object, *id);
+                p[16] = *k;
+                let end = keys::prefix_end(&p);
+                let mut tries = 0u32;
+                loop {
+                    let r = async {
+                        let mut tx = self.begin(TxnOptions::default())?;
+                        let batch = tx.scan(&p, &end, false, WALK_BATCH)?;
+                        let n = batch.len();
+                        for (k, _) in batch {
+                            tx.delete(k).await?;
+                        }
+                        tx.finish().await?;
+                        Ok::<usize, SprigError>(n)
+                    }
+                    .await;
+                    // A shard led elsewhere (its first write pulls it home,
+                    // SE1600), a conflict: the batch again, a while longer.
+                    let n = match r {
+                        Ok(n) => n,
+                        Err(e)
+                            if e.retryable
+                                || e.code() == Some(sprig_common::SprigCode::ShardMoved) =>
+                        {
+                            tries += 1;
+                            if tries > 600 {
+                                return Err(e);
+                            }
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    tries = 0;
+                    if n < WALK_BATCH {
+                        break;
+                    }
+                    if pause.is_zero() {
+                        tokio::task::yield_now().await;
+                    } else {
+                        tokio::time::sleep(pause).await;
+                    }
+                }
+            }
+            let _held = self.table_lock(tenant, object).lock_owned().await;
+            if let Some(mut now) = self.read_layout(tenant, object)? {
+                now.garbage.retain(|g| !ranges.contains(g));
+                self.write_layout(tenant, object, &now).await?;
+            }
+            Ok(())
+        }
+        .await;
+        self.undefer(tenant, object);
+        r
+    }
+
+    /// Table `object`'s garbage is collected inline again (a rewrite's
+    /// switch that didn't finish, or its pass ended).
+    pub(crate) fn undefer(&self, tenant: u64, object: u32) {
+        deferred()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&(self.id(), tenant, object));
+    }
+
+    /// Waits up to `wait` while table `object` builds a next generation
+    /// (SE1665) for a change that isn't one of that rewrite's own steps.
+    async fn wait_building_done(&self, tenant: u64, object: u32, wait: Duration) -> Result<()> {
+        if GEN_STATE.try_with(|_| ()).is_ok() || REWRITE.try_with(|_| ()).is_ok() {
+            return Ok(());
+        }
+        let deadline = Instant::now() + wait;
+        while self
+            .read_layout(tenant, object)?
+            .is_some_and(|r| r.building.is_some())
+        {
+            if Instant::now() >= deadline {
+                return Err(SprigError::standard(
+                    1205,
+                    *b"HY000",
+                    "Lock wait timeout exceeded; try restarting transaction (an online change of the table is running)",
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Ok(())
     }
 
     /// Makes later statements on the table wait for the caller (which
@@ -892,6 +1103,9 @@ impl Engine {
         sess: &Session,
     ) -> Result<Staged> {
         let object = object_of(d0)?;
+        // An online rewrite's next generation (SE1665) is built first:
+        // only its own steps change the table meanwhile.
+        self.wait_building_done(tenant, object, sess.wait).await?;
         let guard = self.table_lock(tenant, object).lock_owned().await;
         // The table as the old definition has it (an earlier change the
         // catalog published is applied first).
@@ -910,6 +1124,13 @@ impl Engine {
         let mut rec = self
             .read_layout(tenant, object)?
             .unwrap_or_else(|| LayoutRecord::first(d0));
+        // A rewrite began between the wait above and the lock.
+        if rec.building.is_some()
+            && GEN_STATE.try_with(|_| ()).is_err()
+            && REWRITE.try_with(|_| ()).is_err()
+        {
+            return Err(lock_wait_timeout());
+        }
         // An earlier change that was staged and never published.
         if rec.pending.is_some() {
             rec.discard();
@@ -1085,6 +1306,51 @@ impl Engine {
             } else {
                 built.is_empty() && !validate.is_empty()
             };
+        // N2 M16 step 5b (SE1665): a rewrite made online across nodes and
+        // shards prepares the next generation here, and switches to it
+        // once it is built (`super::nextgen`).
+        if let Ok(rw) = REWRITE.try_with(Arc::clone) {
+            let switch = rw.lock().unwrap_or_else(PoisonError::into_inner).switch;
+            if switch {
+                return self
+                    .rewrite_switch(guard, tenant, object, d0, d1, &plan, rec, &rw)
+                    .await;
+            }
+            let eligible = copy
+                && copy_online
+                && sess.env.strict
+                && !d0.hidden
+                && !d1.hidden
+                && d0.pk_name == "PRIMARY"
+                && d1.pk_name == "PRIMARY"
+                && d0.partition.is_none()
+                && d1.partition.is_none()
+                && d1.fulltext.is_empty()
+                && d1.vectors.is_empty()
+                && rec.building.is_none()
+                && new_gen.is_some();
+            if eligible {
+                let b = super::layout::Building {
+                    generation: new_gen.unwrap_or_default(),
+                    base: d0.version,
+                    text: String::new(),
+                    ver: plan.ver.clone(),
+                    src: plan.src.clone(),
+                    reports_rows: plan.reports_rows,
+                    env: sess.env,
+                    db: sess.db.clone(),
+                    now,
+                    validate,
+                    indexes: Record { next, entries },
+                    dropped,
+                };
+                return self
+                    .rewrite_prepare(
+                        guard, tenant, object, d0, d1, &plan, &irec, rec, b, sess, &rw,
+                    )
+                    .await;
+            }
+        }
         // What this step is about to write is garbage until the change is
         // recorded as pending (a crash in between leaves nothing behind
         // that the next change wouldn't delete). An online copy lists it
@@ -1149,6 +1415,7 @@ impl Engine {
                     older: Vec::new(),
                     row_gen: new_gen.unwrap_or(rec.row_gen),
                     restart_counter: false,
+                    next: None,
                 }),
             };
             let reports_rows = plan.reports_rows;
@@ -1271,6 +1538,166 @@ impl Engine {
             tenant,
             object,
             rows,
+            conds: Vec::new(),
+        })
+    }
+
+    /// An online rewrite's first run (SE1665): the next generation `b` is
+    /// recorded in the table's layout record (its index numbers reserved),
+    /// after the servers' type checks; then the statement fails with an
+    /// error its caller swallows (`rw.prepared`), so nothing is published.
+    #[allow(clippy::too_many_arguments)]
+    async fn rewrite_prepare(
+        &self,
+        guard: tokio::sync::OwnedMutexGuard<()>,
+        tenant: u64,
+        object: u32,
+        d0: &TableDef,
+        d1: &TableDef,
+        plan: &Plan,
+        irec: &Record,
+        mut rec: LayoutRecord,
+        mut b: super::layout::Building,
+        sess: &Session,
+        rw: &Arc<Mutex<Rewrite>>,
+    ) -> Result<Staged> {
+        let Some(text) = rw
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .text
+            .clone()
+        else {
+            return Err(SprigError::internal(
+                "engine: an online rewrite without its definition's text",
+            ));
+        };
+        b.text = text;
+        let mut cv = Convert {
+            d0,
+            d1,
+            plan,
+            sess,
+            conds: Vec::new(),
+            validate: b.validate.clone(),
+            now: b.now,
+            unchanged: false,
+        };
+        // MariaDB checks the changed columns' types before any row.
+        cv.types_check()?;
+        rec.next_gen = b.generation.saturating_add(1);
+        let next = b.indexes.next;
+        rec.building = Some(Box::new(b));
+        let mut tx = self.begin(TxnOptions::default())?;
+        tx.put_new(Bytes::from(keys::layout_key(tenant, object)), rec.encode())
+            .await?;
+        tx.put_new(
+            Bytes::from(keys::index_record_key(tenant, object)),
+            Record {
+                next,
+                entries: irec.entries.clone(),
+            }
+            .encode(),
+        )
+        .await?;
+        tx.finish().await?;
+        rw.lock().unwrap_or_else(PoisonError::into_inner).prepared = true;
+        drop(guard);
+        // A standard error: the catalog's DDL path then knows nothing
+        // changed and rolls its marks back (an internal one is an unknown
+        // outcome its reconciler would chase).
+        Err(SprigError::standard(
+            1105,
+            *b"HY000",
+            "engine: an online rewrite's next generation was prepared",
+        ))
+    }
+
+    /// An online rewrite's second run (SE1665): the built generation
+    /// becomes the change's pending one (the catalog's publish of `d1`
+    /// applies it, and the old generation goes), in one transaction with
+    /// the job's record, which must not be marked failed and is marked
+    /// switched (a writer a definition behind then gets 1412).
+    ///
+    /// # Errors
+    /// The failure a writer marked; 1412 when the built generation isn't
+    /// this change's.
+    #[allow(clippy::too_many_arguments)]
+    async fn rewrite_switch(
+        &self,
+        guard: tokio::sync::OwnedMutexGuard<()>,
+        tenant: u64,
+        object: u32,
+        d0: &TableDef,
+        d1: &TableDef,
+        plan: &Plan,
+        mut rec: LayoutRecord,
+        rw: &Arc<Mutex<Rewrite>>,
+    ) -> Result<Staged> {
+        use super::ddljob::{DdlJob, JobKind, JobState};
+        let Some(b) = rec.building.take() else {
+            return Err(definition_changed());
+        };
+        let b = *b;
+        let same = b.ver == plan.ver
+            && b.src == plan.src
+            && b.indexes.entries.len() == d1.index_sigs.len()
+            && d1
+                .index_sigs
+                .iter()
+                .all(|s| b.indexes.entries.iter().any(|e| e.sig == *s));
+        if !same {
+            return Err(definition_changed());
+        }
+        let rows = rw.lock().unwrap_or_else(PoisonError::into_inner).rows;
+        let jk = Bytes::from(keys::online_mark(tenant, object));
+        let mut tx = self.begin(TxnOptions::default())?;
+        let job = tx
+            .lock_key(&jk, sprig_engine::txn::LockMode::Exclusive)
+            .await?
+            .flatten()
+            .and_then(|v| DdlJob::decode(object, &v));
+        match job {
+            Some(mut j) if j.kind == JobKind::Rewrite => {
+                if let Some(f) = &j.failed {
+                    tx.rollback();
+                    return Err(super::nextgen::failure_error(f));
+                }
+                j.state = JobState::Public;
+                tx.put(jk, Bytes::from(j.encode())).await?;
+            }
+            _ => {
+                tx.rollback();
+                return Err(definition_changed());
+            }
+        }
+        // The generation left behind is deleted by a paced pass after the
+        // switch, not by the statement that applies it (SE2004).
+        deferred()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert((self.id(), tenant, object));
+        rec.next_col = plan.next_col;
+        rec.pending = Some(Pending {
+            base: d0.version,
+            ver: b.ver.clone(),
+            copied: Some(b.generation),
+            built: b
+                .indexes
+                .entries
+                .iter()
+                .map(|e| (e.id, e.sig.unique))
+                .collect(),
+            indexes: b.indexes,
+            dropped: b.dropped,
+        });
+        tx.put_new(Bytes::from(keys::layout_key(tenant, object)), rec.encode())
+            .await?;
+        tx.finish().await?;
+        Ok(Staged {
+            _guard: guard,
+            tenant,
+            object,
+            rows: plan.reports_rows.then_some(rows),
             conds: Vec::new(),
         })
     }
@@ -1646,11 +2073,17 @@ impl Engine {
     ) -> Result<(u64, u64)> {
         use super::ddljob::ShardProgress;
         use crate::backfill_peer as bp;
-        let Some(ix) = def
-            .indexes
-            .iter()
-            .position(|x| x.name.eq_ignore_ascii_case(name))
-        else {
+        // An online rewrite's rows (SE1665: `name` is
+        // `super::nextgen::ROWS`), or an index's entries.
+        let rows_kind = super::nextgen::rows_kind(name).is_some();
+        let found = if rows_kind {
+            Some(usize::MAX)
+        } else {
+            def.indexes
+                .iter()
+                .position(|x| x.name.eq_ignore_ascii_case(name))
+        };
+        let Some(ix) = found else {
             return Err(SprigError::internal(format!(
                 "engine: the table has no index {name} to build"
             )));
@@ -1732,7 +2165,11 @@ impl Engine {
                         shard,
                         job: job_id,
                         object,
-                        index: def.indexes[ix].name.clone(),
+                        index: if rows_kind {
+                            super::nextgen::rows_name(p.rows)
+                        } else {
+                            def.indexes[ix].name.clone()
+                        },
                         table_version: def.version,
                         min_at,
                         at_ts: p.at,
@@ -1804,7 +2241,7 @@ impl Engine {
             self.update_ddl_job(tenant, object, move |j| j.shards = now)
                 .await?;
         }
-        if def.indexes[ix].unique {
+        if !rows_kind && def.indexes[ix].unique {
             let rows_per = usize::try_from(batch).unwrap_or(usize::MAX);
             if let Err(e) = self.verify_unique(tenant, def, ix, rows_per, mysql).await {
                 // A duplicate's entries are one entry for two rows: a later
@@ -1833,6 +2270,7 @@ impl Engine {
     ///
     /// # Errors
     /// The store's; the ingest's.
+    #[allow(clippy::too_many_lines)] // an index's entries or a rewrite's rows, one loop
     pub(crate) async fn backfill_chunk(
         &self,
         tenant: u64,
@@ -1853,6 +2291,13 @@ impl Engine {
         bp::confirm_leading(&self.eng, r.unit).await?;
         bp::catch_up(&self.eng, at).await?;
         let sp = self.space(tenant, def).await?;
+        // An online rewrite's rows (SE1665): each converted, written with
+        // its entries into the next generation.
+        let rows_base = super::nextgen::rows_kind(&r.index);
+        let next = match rows_base {
+            Some(_) => Some(sp.layout.next.clone().ok_or_else(definition_changed)?),
+            None => None,
+        };
         let first = sprig_engine::shards::with_shard(&sp.rows(), r.shard);
         let end = keys::prefix_end(&first);
         let mut lo = if r.resume_after.is_empty() {
@@ -1874,13 +2319,45 @@ impl Engine {
         let batch = usize::try_from(r.batch_rows.max(1)).unwrap_or(1);
         let budget = Duration::from_millis(r.budget_ms.clamp(1, 60_000));
         let started = Instant::now();
+        let mut gate_wait = Duration::ZERO;
         let (mut rows, mut bytes) = (0u64, 0u64);
         let mut last = r.resume_after.clone();
         let done = loop {
             let got = view.scan(&lo, &end, false, batch)?;
+            // A version read at the snapshot may still be pending here (its
+            // commit proposed, not yet durable): nothing is written from it
+            // until it is. A leader deposed meanwhile drops it, and the
+            // owner calls again (found by sim_ddl: a deposed leader's
+            // in-flight write left an entry for a value that never
+            // committed).
+            let g0 = Instant::now();
+            let gated = tokio::time::timeout(bp::GATE_WAIT, view.gate()).await;
+            gate_wait += g0.elapsed();
+            match gated {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => return Err(bp::not_durable(&e.to_string())),
+                Err(_) => {
+                    tracing::info!(
+                        tenant,
+                        shard = r.shard,
+                        "backfill: a batch's reads stayed pending for {:?}",
+                        bp::GATE_WAIT
+                    );
+                    return Err(bp::not_durable("still pending"));
+                }
+            }
             let mut entries = Vec::with_capacity(got.len());
-            for (k, v) in &got {
+            for (i, (k, v)) in got.iter().enumerate() {
                 let row = row::decode(def, &sp, k, v)?;
+                if let Some(g) = &next {
+                    let n = rows_base.unwrap_or_default() + rows + i as u64 + 1;
+                    let new = g.convert(def, &row, n)?;
+                    for (ik, iv) in g.keys_of(&new)? {
+                        bytes += (ik.len() + iv.len()) as u64;
+                        entries.push((ik, iv));
+                    }
+                    continue;
+                }
                 let Some((ik, iv)) = keys::index_entry(&sp, def, ix, &row) else {
                     return Err(SprigError::internal(
                         "engine: an index value of the wrong type",
@@ -1913,6 +2390,16 @@ impl Engine {
             }
         };
         view.rollback();
+        if gate_wait >= Duration::from_millis(500) {
+            tracing::info!(
+                tenant,
+                shard = r.shard,
+                rows,
+                took_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                gate_ms = u64::try_from(gate_wait.as_millis()).unwrap_or(u64::MAX),
+                "backfill: a call waited for pending reads"
+            );
+        }
         // Rows per source shard, counted on the node that read them (N2 M16
         // step 6).
         metrics::counter!("sprig_ddl_backfill_rows_total", "shard" => r.shard.to_string())
@@ -2084,6 +2571,9 @@ impl Engine {
     /// 1205 when the table's users don't finish in time; the store's.
     pub(crate) async fn truncate(&self, tenant: u64, def: &TableDef, sess: &Session) -> Result<()> {
         let object = object_of(def)?;
+        // An online rewrite's next generation (SE1665) is built first: its
+        // copies would outlive the rows.
+        self.wait_building_done(tenant, object, sess.wait).await?;
         let lock = self.table_lock(tenant, object);
         let _guard = lock.lock().await;
         let sp = match self.cached(tenant, object, def) {

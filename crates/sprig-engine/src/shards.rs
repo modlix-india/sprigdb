@@ -56,6 +56,9 @@ use crate::keys::{self, KeyRange};
 use crate::log::UnitId;
 use crate::store::{BatchOp, Cf, IterOpts, SortedStore, StoreBatch};
 
+pub mod rules;
+pub use rules::{Placement, redis_slot};
+
 /// Marks a shard's unit (bit 61). Partition groups use bit 62.
 pub const SHARD_UNIT: u64 = 1 << 61;
 /// The first shard that is a unit of its own: shard 0 holds the catalog
@@ -207,12 +210,13 @@ pub struct SplitSpec {
     pub objects: Vec<u32>,
     /// The targets, by `lo` ascending.
     pub targets: Vec<Target>,
-    /// Distribution keys (N2P-12) of objects that leave shard 0 in this
-    /// job: their rows are placed by the hash of these leading primary-key
-    /// columns instead of the whole key. Empty: the whole key (SE582).
-    /// Objects split together with equal keys form a table group: one key
-    /// value's rows share a shard.
-    pub dist: Vec<(u32, DistKey)>,
+    /// Placement rules (SE1645, [`rules`]) of objects that leave shard 0
+    /// in this job. A distribution key (N2P-12) places a table's rows by
+    /// the hash of its leading primary-key columns instead of the whole
+    /// key; objects split together with equal keys form a table group, so
+    /// one key value's rows share a shard. A Redis database is placed by
+    /// hash slot. An object without one: by its whole key (SE582).
+    pub dist: Vec<(u32, Placement)>,
 }
 
 /// A table's distribution key (N2P-12): the leading columns of its primary
@@ -259,6 +263,22 @@ pub fn entry_hash_by(stored: &[u8], dist: Option<&DistKey>) -> Option<u64> {
     logical_hash_by(logical_of(stored), dist)
 }
 
+/// The routing hash of a stored key placed by `rule` ([`rules`], SE1645);
+/// by its whole key without one.
+#[must_use]
+pub fn entry_hash_ruled(stored: &[u8], rule: Option<&Placement>) -> Option<u64> {
+    logical_hash_ruled(logical_of(stored), rule)
+}
+
+/// [`entry_hash_ruled`] of a logical key (no version suffix).
+#[must_use]
+pub fn logical_hash_ruled(l: &[u8], rule: Option<&Placement>) -> Option<u64> {
+    match rule {
+        Some(r) => r.hash(l),
+        None => l.get(keys::PREFIX_LEN..).map(route_hash),
+    }
+}
+
 /// [`entry_hash_by`] of a logical key (no version suffix): what a write
 /// is placed by. A logical key must not go through [`logical_of`], which
 /// would take its last 8 bytes for a version.
@@ -277,6 +297,12 @@ impl SplitSpec {
     /// The distribution key this job gives `object`, if any.
     #[must_use]
     pub fn dist_of(&self, object: u32) -> Option<&DistKey> {
+        self.rule_of(object).and_then(Placement::dist)
+    }
+
+    /// The placement rule this job gives `object`, if any (SE1645).
+    #[must_use]
+    pub fn rule_of(&self, object: u32) -> Option<&Placement> {
         self.dist.iter().find(|(o, _)| *o == object).map(|(_, d)| d)
     }
 
@@ -364,6 +390,15 @@ impl SplitSpec {
         }
         if self.sources.contains(&1) || (self.sources.len() > 1 && self.sources.contains(&0)) {
             return Err(bad("this shard can't be a source"));
+        }
+        if let Some(o) = self
+            .objects
+            .iter()
+            .find(|o| !rules::fits(**o, self.rule_of(**o)))
+        {
+            return Err(bad(&format!(
+                "object {o} needs its model's placement rule (a Redis database splits by hash slot)"
+            )));
         }
         Ok(())
     }
@@ -497,14 +532,28 @@ impl Enc {
     /// Distribution keys: written after a spec only where the record had
     /// room for more (a `Build` command's end, a version-2 source state),
     /// so records without them read as before.
-    fn dist(&mut self, d: &[(u32, DistKey)]) {
-        self.u32(len32(d.len()));
-        for (object, k) in d {
-            self.u32(*object);
+    fn dist(&mut self, d: &[(u32, Placement)]) {
+        let keys: Vec<(u32, &DistKey)> = d
+            .iter()
+            .filter_map(|(o, p)| Some((*o, p.dist()?)))
+            .collect();
+        self.u32(len32(keys.len()));
+        for (object, k) in keys {
+            self.u32(object);
             self.u32(len32(k.cols.len()));
             for c in &k.cols {
                 self.key_column(c);
             }
+        }
+    }
+    /// Model rules (SE1645), after the distribution keys: written only when
+    /// there are any, so records without them read as before.
+    fn rules(&mut self, d: &[(u32, Placement)]) {
+        let n = d.iter().filter(|(_, p)| p.dist().is_none()).count();
+        self.u32(len32(n));
+        for (object, p) in d.iter().filter(|(_, p)| p.dist().is_none()) {
+            self.u32(*object);
+            self.u8(p.tag());
         }
     }
     fn key_column(&mut self, c: &KeyColumn) {
@@ -668,14 +717,24 @@ impl<'a> Dec<'a> {
             dist: Vec::new(),
         })
     }
-    fn dist(&mut self) -> Result<Vec<(u32, DistKey)>> {
+    fn dist(&mut self) -> Result<Vec<(u32, Placement)>> {
         let n = self.count()?;
         (0..n)
             .map(|_| {
                 let object = self.u32()?;
                 let m = self.count()?;
                 let cols = (0..m).map(|_| self.key_column()).collect::<Result<_>>()?;
-                Ok((object, DistKey { cols }))
+                Ok((object, Placement::Dist(DistKey { cols })))
+            })
+            .collect()
+    }
+    fn rules(&mut self) -> Result<Vec<(u32, Placement)>> {
+        let n = self.count()?;
+        (0..n)
+            .map(|_| {
+                let object = self.u32()?;
+                let rule = Placement::of_tag(self.u8()?).ok_or_else(corrupt)?;
+                Ok((object, rule))
             })
             .collect()
     }
@@ -782,6 +841,9 @@ impl SplitCmd {
                 if !s.dist.is_empty() {
                     e.dist(&s.dist);
                 }
+                if s.dist.iter().any(|(_, p)| p.dist().is_none()) {
+                    e.rules(&s.dist);
+                }
             }
             SplitCmd::Chunk { job, from, to } => {
                 e.u8(2);
@@ -839,6 +901,9 @@ impl SplitCmd {
                 let mut s = d.spec()?;
                 if !d.0.is_empty() {
                     s.dist = d.dist()?;
+                }
+                if !d.0.is_empty() {
+                    s.dist.extend(d.rules()?);
                 }
                 SplitCmd::Build(s)
             }
@@ -910,9 +975,15 @@ impl SplitCmd {
 impl SourceState {
     fn encode(&self) -> Vec<u8> {
         let mut e = Enc(Vec::with_capacity(64));
-        // Version 2 only with distribution keys, so states written without
-        // them stay readable by builds that don't know them.
-        e.u8(if self.spec.dist.is_empty() { 1 } else { 2 });
+        // Version 2 only with distribution keys, 3 with model rules
+        // (SE1645), so states written without them stay readable by builds
+        // that don't know them.
+        let ruled = self.spec.dist.iter().any(|(_, p)| p.dist().is_none());
+        e.u8(match (self.spec.dist.is_empty(), ruled) {
+            (true, _) => 1,
+            (false, false) => 2,
+            (false, true) => 3,
+        });
         e.spec(&self.spec);
         e.u32(self.shard);
         e.u8(match self.phase {
@@ -923,13 +994,16 @@ impl SourceState {
         if !self.spec.dist.is_empty() {
             e.dist(&self.spec.dist);
         }
+        if ruled {
+            e.rules(&self.spec.dist);
+        }
         e.0
     }
 
     fn decode(b: &[u8]) -> Result<SourceState> {
         let mut d = Dec(b);
         let version = d.u8()?;
-        if !matches!(version, 1 | 2) {
+        if !matches!(version, 1..=3) {
             return Err(corrupt());
         }
         let mut spec = d.spec()?;
@@ -940,8 +1014,11 @@ impl SourceState {
             _ => return Err(corrupt()),
         };
         let cut_ts = d.u64()?;
-        if version == 2 {
+        if version >= 2 {
             spec.dist = d.dist()?;
+        }
+        if version == 3 {
+            spec.dist.extend(d.rules()?);
         }
         Ok(SourceState {
             spec,
@@ -1081,9 +1158,10 @@ pub struct ObjectMap {
     pub ranges: Vec<(u64, u32)>,
     /// One per job that shaped it.
     pub epoch: u64,
-    /// Its distribution key (N2P-12), set by the job that took it out of
-    /// shard 0; `None`: rows are placed by their whole key.
-    pub dist: Option<DistKey>,
+    /// Its placement rule (SE1645), set by the job that took it out of
+    /// shard 0: a distribution key (N2P-12) or a model's rule; `None`:
+    /// entries are placed by their whole key.
+    pub rule: Option<Placement>,
 }
 
 impl ObjectMap {
@@ -1101,6 +1179,12 @@ impl ObjectMap {
     #[must_use]
     pub fn shards(&self) -> Vec<u32> {
         self.ranges.iter().map(|r| r.1).collect()
+    }
+
+    /// Its distribution key, when its rule is one.
+    #[must_use]
+    pub fn dist(&self) -> Option<&DistKey> {
+        self.rule.as_ref().and_then(Placement::dist)
     }
 }
 
@@ -1380,7 +1464,7 @@ impl Shards {
         let mut map = ObjectMap {
             ranges: first.spec.targets.iter().map(|t| (t.lo, t.shard)).collect(),
             epoch: 1,
-            dist: first.spec.dist_of(object).cloned(),
+            rule: first.spec.rule_of(object).cloned(),
         };
         // Follow later jobs on its shards, each once all its sources cut
         // over.
@@ -1422,20 +1506,21 @@ impl Shards {
     }
 
     /// The routing hash a job `spec` gives a stored key in its span: by the
-    /// key's object's distribution key (the job's own, for an object that
-    /// leaves shard 0 now; else the object's map's) for a row entry, else
-    /// by the whole key.
+    /// key's object's placement rule (the job's own, for an object that
+    /// leaves shard 0 now; else the object's map's), else by the whole key.
     fn hash_in(&self, spec: &SplitSpec, key: &[u8]) -> Option<u64> {
         let object = u32::from_be_bytes(key.get(12..16)?.try_into().ok()?);
-        let own = spec.dist_of(object).cloned();
-        let dist = match own {
-            Some(d) => Some(d),
-            None if key.get(16) == Some(&keys::kind::PRIMARY) => self
-                .object_map(spec.tenant, object)
-                .and_then(|m| m.dist.clone()),
-            None => None,
-        };
-        entry_hash_by(key, dist.as_ref())
+        if let Some(r) = spec.rule_of(object) {
+            return entry_hash_ruled(key, Some(r));
+        }
+        // A PRIMARY entry may follow a distribution key; any entry of a
+        // model's object follows its rule.
+        let primary = key.get(16) == Some(&keys::kind::PRIMARY);
+        if !primary && rules::default_rule(object).is_none() {
+            return entry_hash(key);
+        }
+        let map = self.object_map(spec.tenant, object);
+        entry_hash_ruled(key, map.as_ref().and_then(|m| m.rule.as_ref()))
     }
 
     /// The physical key of `key` (a logical key of a sharded object, under
@@ -1448,7 +1533,7 @@ impl Shards {
         let tenant = u64::from_be_bytes(key[..8].try_into().ok()?);
         let object = u32::from_be_bytes(key[12..16].try_into().ok()?);
         let map = self.object_map(tenant, object)?;
-        let h = logical_hash_by(key, map.dist.as_ref())?;
+        let h = logical_hash_ruled(key, map.rule.as_ref())?;
         Some(with_shard(key, map.route(h)))
     }
 
@@ -1470,6 +1555,20 @@ impl Shards {
         let tenant = u64::from_be_bytes(head[..8].try_into().ok()?);
         let object = u32::from_be_bytes(head[12..16].try_into().ok()?);
         let map = self.object_map(tenant, object)?;
+        // A range its rule places whole (one Redis collection's elements)
+        // is in one shard.
+        if inside
+            && let Some(h) = map
+                .rule
+                .as_ref()
+                .and_then(|r| r.range_hash(&range.start, end))
+        {
+            let s = map.route(h);
+            return Some(vec![KeyRange::new(
+                with_shard(&range.start, s),
+                with_shard(end, s),
+            )]);
+        }
         Some(
             map.shards()
                 .into_iter()
@@ -2124,6 +2223,17 @@ impl Shards {
 }
 
 impl crate::Engine {
+    /// The unit a logical key is placed in: its shard's unit when its
+    /// object is sharded here (by the object's placement rule, SE1645),
+    /// else the unit the key names.
+    #[must_use]
+    pub fn placed_unit(&self, key: &[u8]) -> UnitId {
+        match self.shards().place(key) {
+            Some(p) => crate::unit_of_key(&p),
+            None => crate::unit_of_key(key),
+        }
+    }
+
     /// `unit`'s split state, when it is the source of a job: its building
     /// job, else its latest retired one.
     #[must_use]

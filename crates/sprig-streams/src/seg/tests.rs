@@ -7,12 +7,22 @@ use sprig_engine::{Engine, EngineConfig, StoreKind};
 use super::testing::{TempDir, batch_bytes, batch_with, records_of};
 use super::*;
 
+/// One keyring for every engine of these tests (see `engine`).
+static RING: std::sync::OnceLock<Option<std::sync::Arc<sprig_engine::crypt::Keyring>>> =
+    std::sync::OnceLock::new();
+
 fn engine(dir: &Path) -> Engine {
     let mut c = EngineConfig::new(dir.join("engine"));
     c.store = StoreKind::Rocks;
     c.checkpoint_interval = Duration::ZERO;
     c.log.sync = SyncMode::Off;
     c.budget.engine_mb = 64;
+    // Every engine of these tests seals with one keyring, as the nodes of
+    // one installation share their keys' KEK, so a unit's SST files move
+    // between them (SE2023).
+    if let Some(k) = RING.get_or_init(sprig_engine::crypt::ephemeral_keyring) {
+        c.encryption = sprig_engine::crypt::Choice::With(std::sync::Arc::clone(k));
+    }
     // A test that reopens its directory can find the engine it dropped
     // still closing: the stream log's apply observer may hold the last
     // handle on the log writer's thread, and the store's lock is free only
@@ -1396,4 +1406,34 @@ async fn a_carry_resumes_over_its_own_prefix_and_refuses_other_records() {
     // A tenant holding nothing: fine.
     a.check_carry_target(Some(&moved_to(13)), 13).unwrap();
     a.check_carry_target(None, 13).unwrap();
+}
+
+/// A unit's export waits for the stream log to apply through the
+/// snapshot's index, then refuses as retryable (a backup or restore asked
+/// again goes on), naming the unit and where each side stands. It was an
+/// internal error (39999) that `sprigctl` didn't retry (m17fin, after a
+/// gateway restart).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_export_ahead_of_the_stream_log_is_refused_as_retryable() {
+    let d = TempDir::new("export-wait");
+    let l = open(d.path());
+    put(&l, key(0), &batch_bytes(2, 1_000, 10)).await;
+    let at = l.inner.engine.last_applied_of(U5);
+    // Caught up: the export goes out at once.
+    let mut out = Vec::new();
+    l.inner
+        .export_unit_within(U5.0, at, &mut out, Duration::from_millis(50))
+        .unwrap();
+    assert!(!out.is_empty());
+    // An index past what the log applied: refused after the wait.
+    let e = l
+        .inner
+        .export_unit_within(U5.0, at + 5, &mut Vec::new(), Duration::from_millis(50))
+        .unwrap_err();
+    assert_eq!(e.code(), Some(SprigCode::ShardBusy), "{e}");
+    assert!(e.code().is_some_and(SprigCode::retryable), "{e}");
+    assert!(
+        e.message.contains(&format!("unit {}", U5.0)) && e.message.contains("retry"),
+        "{e}"
+    );
 }

@@ -862,6 +862,22 @@ pub(crate) const STATE_OPTION: &str = "sprig_state";
 /// Its value for F1's `delete_only`: writes delete the key's entries and
 /// add none.
 pub(crate) const DELETE_ONLY: &str = "delete_only";
+/// Its value on a primary key for the next row generation's `write_only`
+/// (SE1665: writes also write the converted row there).
+pub(crate) const WRITE_ONLY: &str = "write_only";
+
+/// The next row generation's state an online rewrite publishes (SE1665):
+/// the engine's state option on the primary key, set to `state` (`None`:
+/// taken out).
+fn set_next_gen(d: &mut Def, state: Option<crate::engine::table::GenState>) {
+    for k in d.keys.iter_mut().filter(|k| k.kind == KeyKind::Primary) {
+        k.opts
+            .retain(|(n, _)| !n.eq_ignore_ascii_case(STATE_OPTION));
+        if let Some(s) = state {
+            k.opts.push((STATE_OPTION.to_owned(), s.name().to_owned()));
+        }
+    }
+}
 
 /// The engine's state option of a key in its stored text, if one is next:
 /// `` `sprig_state`='delete_only' ``.
@@ -2696,6 +2712,8 @@ pub(crate) fn like(src: &Def, name: &str) -> Def {
     let mut d = src.clone();
     name.clone_into(&mut d.name);
     d.fks.clear();
+    // An online rewrite's state is the source's own (SE1665).
+    set_next_gen(&mut d, None);
     d.keys
         .retain(|k| !sprig_common::names::is_auto_index(&k.name));
     d
@@ -2708,7 +2726,16 @@ pub(crate) fn like(src: &Def, name: &str) -> Def {
 /// 1064 and the definition errors.
 pub(crate) fn alter(def: &Def, sql: &str, cx: &Ctx) -> Result<Def, SprigError> {
     let toks = tokens(sql, cx.mysql)?;
-    alter::apply(def, &toks, cx).map_err(|f| to_error(f, sql, &toks, cx.mysql))
+    let mut d = alter::apply(def, &toks, cx).map_err(|f| to_error(f, sql, &toks, cx.mysql))?;
+    // The next row generation's state (SE1665) is set only by an online
+    // rewrite's own steps (`engine::ddl::GEN_STATE`); any other change of
+    // the table (its switch to the new generation among them) takes it
+    // out.
+    let state = crate::engine::ddl::GEN_STATE
+        .try_with(|s| *s)
+        .unwrap_or(None);
+    set_next_gen(&mut d, state);
+    Ok(d)
 }
 
 /// The definition renamed (`RENAME TABLE`).

@@ -869,6 +869,20 @@ impl EngineLogStore {
         sync: SyncMode,
         sim: Option<Arc<SimDisk>>,
     ) -> Result<Arc<Self>, RaftError> {
+        Self::open_sealed(dir, sync, sim, None)
+    }
+
+    /// [`EngineLogStore::open`], with its files sealed by `keyring`'s node
+    /// key (SE2022; the engine's keyring, [`sprig_engine::Engine::keyring`]).
+    ///
+    /// # Errors
+    /// raft-engine failed to open.
+    pub fn open_sealed(
+        dir: impl AsRef<Path>,
+        sync: SyncMode,
+        sim: Option<Arc<SimDisk>>,
+        keyring: Option<Arc<sprig_engine::crypt::Keyring>>,
+    ) -> Result<Arc<Self>, RaftError> {
         let dir = dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&dir)
             .map_err(|e| RaftError::Storage(format!("create {}: {e}", dir.display())))?;
@@ -881,7 +895,7 @@ impl EngineLogStore {
             enable_log_recycle: false,
             ..raft_engine::Config::default()
         };
-        let fs = Arc::new(LogFs::new(sync, sim));
+        let fs = Arc::new(LogFs::new(sync, sim).with_keyring(keyring));
         let opened = Arc::clone(&fs);
         // Opening reads the files; raft-engine's per-thread read cache must
         // start empty (several logs can live in one process).

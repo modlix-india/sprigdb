@@ -914,7 +914,7 @@ impl Archiver {
         applied: u64,
         complete: u64,
     ) -> Result<(u64, u64, u64, bool)> {
-        let key = keys.key_for(tenant_of(u))?;
+        let key = keys.key_in(target, tenant_of(u))?;
         let replicated = engine.is_replicated_unit(u);
         let (mut segs, mut n, mut bytes, mut gap) = (0u64, 0u64, 0u64, false);
         // Indexes per read, sized from the entries read so far so that one
@@ -1085,7 +1085,7 @@ pub fn read_head_full(
     keys: &dyn KeyProvider,
     u: UnitId,
 ) -> Result<Option<(u64, u64)>> {
-    head_with(target, &keys.key_for(tenant_of(u))?, u)
+    head_with(target, &keys.key_in(target, tenant_of(u))?, u)
 }
 
 /// [`read_head_full`] with the tenant's key at hand.

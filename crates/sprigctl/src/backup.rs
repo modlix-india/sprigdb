@@ -4,7 +4,10 @@
 //! which serves the node-local routes under `/admin/v1/engine/backups`
 //! and passes tenant lookups and creation on to the controller.
 //!
-//! - `backup <tenant>`: a backup now (daily backups run on their own).
+//! - `backup <tenant>`: a backup now (daily backups run on their own). A
+//!   refusal that says to retry (39470: the stream log on the gateway
+//!   hasn't caught up with a unit yet, as after a restart) is retried for
+//!   up to a minute.
 //! - `backups <tenant>`: the tenant's backups.
 //! - `restore <tenant> --to <time> [--as <name>]`: creates tenant `<name>`
 //!   (default `<tenant>-restored`) and restores into it the tenant as it
@@ -39,7 +42,8 @@ use crate::render::table;
 use crate::{Failed, Output, print};
 
 const ROUTE: &str = "/admin/v1/engine/backups";
-/// How long `tenant restore` retries a refusal that says to retry.
+/// How long `tenant restore` and `tenant backup` retry a refusal that says
+/// to retry.
 const RESTORE_RETRY_FOR: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Adds the commands to `sprigctl tenant`.
@@ -486,9 +490,19 @@ pub(crate) async fn run(
     let id = tenant_id(c, &name).await?;
     match cmd {
         "backup" => {
-            let v: Value = c
-                .post(&format!("{ROUTE}:take"), &json!({"tenant": id}))
-                .await?;
+            let deadline = std::time::Instant::now() + RESTORE_RETRY_FOR;
+            let v: Value = loop {
+                let r = c
+                    .post::<_, Value>(&format!("{ROUTE}:take"), &json!({"tenant": id}))
+                    .await;
+                match r {
+                    Err(e) if e.retryable() && std::time::Instant::now() < deadline => {
+                        eprintln!("sprigctl: the backup was refused for now, retrying: {e}");
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    }
+                    r => break r?,
+                }
+            };
             print(out, &v, |v| {
                 let m = &v["manifest"];
                 format!(
@@ -611,6 +625,15 @@ mod tests {
         );
         assert!(!bad.retryable());
         assert!(!CallError::Transport("http://x: connection refused".into()).retryable());
+        // A unit's export ahead of the stream log (after a restart): a
+        // backup or a restore retries it.
+        let behind = CallError::Transport(
+            "http://x/admin/v1/engine/backups:take: HTTP 409 Conflict: \
+             {\"code\":39470,\"name\":\"ER_SPRIG_SHARD_BUSY\",\"message\":\"stream log: not \
+             caught up with unit 5's snapshot index 9; retry\",\"retryable\":true}"
+                .into(),
+        );
+        assert!(behind.retryable());
     }
 
     #[test]

@@ -59,7 +59,7 @@ fn syntax(near: &str) -> SprigError {
         *b"42000",
         format!(
             "You have an error in your SQL syntax; check the manual that corresponds to your \
-             server version for the right syntax to use near '{near}'"
+             MariaDB server version for the right syntax to use near '{near}' at line 1"
         ),
     )
 }
@@ -147,8 +147,11 @@ impl<'a> P<'a> {
     fn err(&self) -> SprigError {
         let near = self.peek().map_or_else(String::new, |t| {
             String::from_utf8_lossy(&self.sql[t.start as usize..])
+                .trim_end()
+                .trim_end_matches(';')
+                .trim_end()
                 .chars()
-                .take(40)
+                .take(80)
                 .collect()
         });
         syntax(&near)

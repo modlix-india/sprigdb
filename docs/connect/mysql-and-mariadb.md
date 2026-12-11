@@ -236,14 +236,17 @@ both ports   autocommit, sql_mode, time_zone, character_set_client,
              sql_safe_updates, sql_big_selects, sql_quote_show_create, sql_notes,
              sql_warnings, auto_increment_increment, auto_increment_offset,
              big_tables, default_storage_engine, innodb_lock_wait_timeout,
-             block_encryption_mode, innodb_snapshot_isolation
+             block_encryption_mode
 3306 only    max_execution_time, cte_max_recursion_depth
-3307 only    max_statement_time, max_recursive_iterations, tx_isolation, tx_read_only
+3307 only    max_statement_time, max_recursive_iterations, tx_isolation, tx_read_only,
+             innodb_snapshot_isolation
 ```
 
-Each port keeps its own server's names. On 3306, as on MySQL 8.4, there is no `max_statement_time`: `SET max_statement_time = ...` fails with 1193; use `max_execution_time` (milliseconds). On 3307, `SET max_execution_time = ...` fails with 1193. On 3306, `tx_isolation` and `tx_read_only` (removed in MySQL 8.0) fail with 39960; use `transaction_isolation` and `transaction_read_only`.
+Each port keeps its own server's names. Reading or setting a variable only the other port's server has fails with 1193 (`Unknown system variable`), as on that port's server, and `SHOW VARIABLES` doesn't list it. On 3306, as on MySQL 8.4, there is no `max_statement_time`: use `max_execution_time` (milliseconds). `tx_isolation` and `tx_read_only` (removed in MySQL 8.0) fail with 1193 there; use `transaction_isolation` and `transaction_read_only`. On 3307, `max_execution_time` and `cte_max_recursion_depth` fail with 1193.
 
-`optimizer_switch` and `lc_time_names` aren't kept: reading or setting them fails with 39960. `default_tmp_storage_engine` and `character_set_collations` read as the server's default, but setting them fails with 39960.
+A value may be another variable or an expression: `SET sql_select_limit = @@session.sql_select_limit` and `SET auto_increment_increment = @v` work on both ports.
+
+`optimizer_switch` and `lc_time_names` aren't kept: reading or setting them fails with 39960. `default_tmp_storage_engine` reads as the server's default, but setting it fails with 39960. On 3307, so does `character_set_collations`; 3306 has no such variable (1193).
 
 User variables (`SET @v = ...`) and `LAST_INSERT_ID()` follow the session too.
 
@@ -251,7 +254,7 @@ The gateway owns `wait_timeout`, `interactive_timeout`, `net_read_timeout`, `net
 
 `SET GLOBAL` never changes the server for other tenants. With `SYSTEM_VARIABLES_ADMIN`, `SET GLOBAL` of `sql_mode`, `time_zone`, `transaction_isolation`, `max_execution_time` (3306) or `wait_timeout` sets the tenant's default for new sessions; any other variable fails with 1227. See [SET GLOBAL sets the tenant's defaults](../sql/overview.md#set-global-sets-the-tenants-defaults).
 
-On 3306, `innodb_snapshot_isolation` starts `OFF`, so a `REPEATABLE READ` update never fails with 1020, as in MySQL (which has no such variable); on 3307 it starts `ON`, as in MariaDB 11.8.
+On 3306 a `REPEATABLE READ` update never fails with 1020, as in MySQL, which has no `innodb_snapshot_isolation`. On 3307 the variable starts `ON`, as in MariaDB 11.8, and you may turn it off.
 
 ### sql_mode
 

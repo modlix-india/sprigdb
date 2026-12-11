@@ -274,6 +274,9 @@ pub struct RocksOptions {
     /// `HyperClock` cache, which evicts only when something is inserted
     /// (SE904).
     pub resizable: bool,
+    /// Seals every file RocksDB writes with this keyring's node key, through
+    /// its encrypted environment (SE2023); `None`: plaintext.
+    pub keyring: Option<std::sync::Arc<crate::crypt::Keyring>>,
 }
 
 impl std::fmt::Debug for RocksOptions {
@@ -284,6 +287,7 @@ impl std::fmt::Debug for RocksOptions {
             .field("tuning", &self.tuning)
             .field("gc", &self.gc.is_some())
             .field("resizable", &self.resizable)
+            .field("sealed", &self.keyring.is_some())
             .finish()
     }
 }
@@ -296,6 +300,7 @@ impl Default for RocksOptions {
             tuning: crate::config::RocksTuning::default(),
             gc: None,
             resizable: false,
+            keyring: None,
         }
     }
 }
@@ -555,7 +560,16 @@ impl RocksStore {
             cache.clone(),
         );
 
+        // Encryption at rest (SE2023): every file through RocksDB's encrypted
+        // environment, sealed with the node key.
+        let env = match &opts.keyring {
+            Some(k) => Some(super::encenv::encrypted_env(k)?),
+            None => None,
+        };
         let mut db_opts = Options::default();
+        if let Some(env) = &env {
+            db_opts.set_env(env);
+        }
         db_opts.create_if_missing(true);
         db_opts.create_missing_column_families(true);
         db_opts.set_atomic_flush(true);
@@ -617,6 +631,10 @@ impl RocksStore {
             .collect::<Vec<_>>();
         let db = DB::open_cf_descriptors(&db_opts, path, cfs).map_err(|e| rocks_err(&e, "open"))?;
         let mut sst_opts = cf_options(&opts.tuning, opts.memtable_bytes, &cache, &wbm, None);
+        // SST files written for ingestion are sealed like the store's own.
+        if let Some(env) = &env {
+            sst_opts.set_env(env);
+        }
         // SST files written for ingestion (a snapshot restore stages GBs)
         // go to disk as they are written, not in one burst of dirty pages
         // that makes the kernel throttle every writer of the host.

@@ -764,6 +764,10 @@ impl Consensus for RaftConsensus {
 }
 
 impl ReplicatedLog for RaftConsensus {
+    fn want_closed(&self, unit: UnitId, ts: u64) {
+        self.node.want_closed(unit.0, ts);
+    }
+
     fn checkpoint(
         &self,
         flush_store: &dyn Fn() -> Result<()>,

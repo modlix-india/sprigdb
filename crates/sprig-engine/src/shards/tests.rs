@@ -764,12 +764,12 @@ fn distribution_keys_round_trip_and_old_records_still_read() {
             },
         ],
         dist: vec![
-            (1, by_w()),
+            (1, Placement::Dist(by_w())),
             (
                 3,
-                DistKey {
+                Placement::Dist(DistKey {
                     cols: vec![by_w().cols[0], text],
-                },
+                }),
             ),
         ],
     };
@@ -866,7 +866,7 @@ fn a_table_group_splits_by_its_distribution_key() {
                 shard: 4,
             },
         ],
-        dist: vec![(1, by_w()), (3, by_w())],
+        dist: vec![(1, Placement::Dist(by_w())), (3, Placement::Dist(by_w()))],
     };
     step(&e, tu, &SplitCmd::Build(spec.clone()));
     // A write during the build is mirrored by the same rule.
@@ -874,8 +874,8 @@ fn a_table_group_splits_by_its_distribution_key() {
     copy_all(&e, tu, 21, 2_000);
     cutover(&e, tu, 21);
     let map1 = e.object_map(T, 1).unwrap();
-    assert_eq!(map1.dist, Some(by_w()));
-    assert_eq!(e.object_map(T, 3).unwrap().dist, Some(by_w()));
+    assert_eq!(map1.dist(), Some(&by_w()));
+    assert_eq!(e.object_map(T, 3).unwrap().dist(), Some(&by_w()));
     let shard_of = |object: u32, w: i32, id: i32| -> u32 {
         let hits: Vec<u32> = [2, 3, 4]
             .into_iter()
@@ -911,4 +911,241 @@ fn a_table_group_splits_by_its_distribution_key() {
             "a late order of w={w}"
         );
     }
+}
+
+// ----- placement rules (SE1645) and Redis hash slots (SE1646) ---------------
+
+const REDIS_DB0: u32 = keys::REDIS_OBJECTS.start;
+
+/// A Redis database's entry: `prefix(kind, index) | user`.
+fn rkey(kind: u8, index: u16, user: &[u8]) -> Vec<u8> {
+    let mut k = KeyPrefix {
+        tenant: T,
+        shard: 0,
+        object: REDIS_DB0,
+        kind,
+        index,
+    }
+    .to_vec();
+    k.extend_from_slice(user);
+    k
+}
+
+fn rstr(s: &[u8]) -> Vec<u8> {
+    let mut v = Vec::new();
+    memcmp::put_bytes(&mut v, s);
+    v
+}
+
+/// The metadata entry of Redis key `key`.
+fn rmeta(key: &[u8]) -> Vec<u8> {
+    rkey(b'M', 0, &rstr(key))
+}
+
+/// An element entry of collection `uid`.
+fn relem(uid: u64, field: &[u8]) -> Vec<u8> {
+    let mut u = uid.to_be_bytes().to_vec();
+    u.extend_from_slice(&rstr(field));
+    rkey(b'E', 0, &u)
+}
+
+#[test]
+fn redis_slots_match_redis_cluster() {
+    // Values `CLUSTER KEYSLOT` answers (Redis Cluster's documented CRC16).
+    assert_eq!(redis_slot(b"foo"), 12_182);
+    assert_eq!(redis_slot(b"bar"), 5_061);
+    assert_eq!(redis_slot(b"hello"), 866);
+    assert_eq!(redis_slot(b""), 0);
+    // A hash tag places keys together; an empty tag is no tag.
+    assert_eq!(
+        redis_slot(b"{user1000}.following"),
+        redis_slot(b"{user1000}.followers")
+    );
+    assert_eq!(redis_slot(b"{user1000}.x"), redis_slot(b"user1000"));
+    assert_eq!(redis_slot(b"foo{}{bar}"), redis_slot(b"foo{}{bar}"));
+    assert_ne!(redis_slot(b"foo{}{bar}"), redis_slot(b"bar"));
+    assert_eq!(redis_slot(b"foo{{bar}}zap"), redis_slot(b"{bar"));
+    assert_eq!(redis_slot(b"foo{bar}{zap}"), redis_slot(b"bar"));
+    for s in [0u16, 1, 866, 16_383] {
+        assert_eq!(rules::slot_of_hash(rules::slot_hash(s)), s);
+        assert_eq!(rules::slot_of_hash(rules::slot_hash(s) + (1 << 49)), s);
+    }
+}
+
+#[test]
+fn a_redis_entry_is_placed_by_its_keys_slot() {
+    let r = Placement::RedisSlot;
+    let h = |k: &[u8]| r.hash(k).unwrap();
+    let slot = |k: &[u8]| rules::slot_hash(redis_slot(k));
+    // Metadata, scan index, expiry and hash-due entries: the key's slot.
+    assert_eq!(h(&rmeta(b"foo")), slot(b"foo"));
+    let mut scan = 0xdead_beef_u64.to_be_bytes().to_vec();
+    scan.extend_from_slice(&rstr(b"{u1}.a"));
+    assert_eq!(h(&rkey(b'M', 1, &scan)), slot(b"u1"));
+    for index in [0, 1] {
+        let mut x = 1_700_000_000_000_u64.to_be_bytes().to_vec();
+        x.extend_from_slice(&rstr(b"bar"));
+        assert_eq!(h(&rkey(b'X', index, &x)), slot(b"bar"));
+    }
+    // A key with a zero byte reads back whole.
+    assert_eq!(h(&rmeta(b"a\0b")), slot(b"a\0b"));
+    // Elements, score entries and dead uids: the uid's slot.
+    let uid = rules::slotted_uid(77, redis_slot(b"foo"));
+    assert_eq!(h(&relem(uid, b"f1")), slot(b"foo"));
+    assert_eq!(h(&rkey(b'Z', 0, &uid.to_be_bytes())), slot(b"foo"));
+    assert_eq!(h(&rkey(b'M', 3, &uid.to_be_bytes())), slot(b"foo"));
+    // A uid from before slots: by its own hash, the same every time.
+    assert_eq!(h(&relem(5, b"a")), h(&relem(5, b"zzz")));
+    assert_eq!(h(&relem(5, b"a")), route_hash(&5u64.to_be_bytes()));
+    // The counter, scripts and anything unreadable: slot 0.
+    assert_eq!(h(&rkey(b'C', 0, &[3])), 0);
+    assert_eq!(h(&rkey(b'A', 0, &rstr(b"sha"))), 0);
+    assert_eq!(h(&rkey(b'M', 0, b"\x01\x02")), 0);
+    // One collection's range is whole; a wider one isn't.
+    let one = (
+        rkey(b'E', 0, &uid.to_be_bytes()),
+        rkey(b'E', 0, &(uid + 1).to_be_bytes()),
+    );
+    assert_eq!(r.range_hash(&one.0, &one.1), Some(slot(b"foo")));
+    assert_eq!(r.range_hash(&relem(uid, b"m"), &one.1), Some(slot(b"foo")));
+    assert_eq!(
+        r.range_hash(&one.0, &rkey(b'E', 0, &(uid + 2).to_be_bytes())),
+        None
+    );
+    assert_eq!(r.range_hash(&rmeta(b"a"), &rmeta(b"b")), None);
+    // The rule only fits Redis databases, and they need it.
+    assert!(rules::fits(REDIS_DB0, Some(&r)));
+    assert!(!rules::fits(REDIS_DB0, None));
+    assert!(!rules::fits(1, Some(&r)));
+    assert!(rules::fits(1, None));
+    assert_eq!(
+        rules::default_rule(REDIS_DB0 + 3),
+        Some(Placement::RedisSlot)
+    );
+    assert_eq!(rules::default_rule(1), None);
+}
+
+fn redis_spec(job: u64) -> SplitSpec {
+    SplitSpec {
+        job,
+        tenant: T,
+        sources: vec![0],
+        objects: vec![REDIS_DB0],
+        targets: vec![
+            Target { lo: 0, shard: 2 },
+            Target {
+                lo: rules::slot_hash(8_192),
+                shard: 3,
+            },
+        ],
+        dist: vec![(REDIS_DB0, Placement::RedisSlot)],
+    }
+}
+
+#[test]
+fn rules_round_trip_and_need_the_newer_records() {
+    let spec = redis_spec(5);
+    spec.validate().unwrap();
+    let c = SplitCmd::Build(spec.clone());
+    assert_eq!(SplitCmd::decode(&c.encode()).unwrap(), c);
+    let st = SourceState {
+        spec: spec.clone(),
+        shard: 0,
+        phase: Phase::Building,
+        cut_ts: 0,
+    };
+    let b = st.encode();
+    assert_eq!(b[0], 3);
+    assert_eq!(SourceState::decode(&b).unwrap(), st);
+    // A distribution key and a model rule in one record.
+    let mut both = spec.clone();
+    both.objects.push(1);
+    both.dist.insert(0, (1, Placement::Dist(by_w())));
+    let c = SplitCmd::Build(both.clone());
+    assert_eq!(SplitCmd::decode(&c.encode()).unwrap(), c);
+    // A Redis database without its rule, or a table with it, is refused.
+    let mut bare = spec.clone();
+    bare.dist.clear();
+    assert!(bare.validate().is_err());
+    let mut wrong = spec;
+    wrong.objects = vec![1];
+    wrong.dist = vec![(1, Placement::RedisSlot)];
+    assert!(wrong.validate().is_err());
+    // A restore into another tenant keeps the rule.
+    let moved = retenant_value(b"split/5", &b, T, T + 1).unwrap();
+    let st2 = SourceState::decode(&moved).unwrap();
+    assert_eq!(st2.spec.tenant, T + 1);
+    assert_eq!(st2.spec.dist, vec![(REDIS_DB0, Placement::RedisSlot)]);
+}
+
+/// A Redis database split by slot: each key's entries, and its collection's
+/// elements, land in the shard holding its slot; a collection's range reads
+/// from that shard alone; writes after the cutover follow the same rule.
+#[test]
+fn a_redis_database_splits_by_hash_slot() {
+    let dir = TempDir::new("shards-redis");
+    let e = Engine::open(cfg(dir.path())).unwrap();
+    let tu = UnitId(T);
+    let names: Vec<Vec<u8>> = (0..64).map(|i| format!("k{i}").into_bytes()).collect();
+    for (i, n) in names.iter().enumerate() {
+        put(&e, rmeta(n), "m").unwrap();
+        let uid = rules::slotted_uid(i as u64 + 1, redis_slot(n));
+        for f in 0..3 {
+            put(&e, relem(uid, format!("f{f}").as_bytes()), "v").unwrap();
+        }
+    }
+    let spec = redis_spec(31);
+    step(&e, tu, &SplitCmd::Build(spec.clone()));
+    put(&e, rmeta(b"{k1}.during"), "d").unwrap();
+    copy_all(&e, tu, 31, 2_000);
+    cutover(&e, tu, 31);
+    let map = e.object_map(T, REDIS_DB0).unwrap();
+    assert_eq!(map.rule, Some(Placement::RedisSlot));
+    put(&e, rmeta(b"{k2}.after"), "a").unwrap();
+    let shard_of_slot = |s: u16| if s < 8_192 { 2 } else { 3 };
+    let in_shard = |k: &[u8], s: u32| {
+        let st = e.store();
+        let p = with_shard(k, s);
+        let mut it = st.iter(Cf::Data, IterOpts::default());
+        it.seek(&p);
+        it.valid() && it.key().starts_with(&p)
+    };
+    let mut both = [0u32; 2];
+    for (i, n) in names.iter().enumerate() {
+        let s = shard_of_slot(redis_slot(n));
+        both[usize::try_from(s - 2).unwrap()] += 1;
+        assert!(in_shard(&rmeta(n), s), "meta of {n:?}");
+        assert!(!in_shard(&rmeta(n), 5 - s));
+        let uid = rules::slotted_uid(i as u64 + 1, redis_slot(n));
+        assert!(in_shard(&relem(uid, b"f0"), s));
+        assert_eq!(get(&e, &relem(uid, b"f2")).as_deref(), Some("v"));
+        // One collection's elements: one shard's range, every element.
+        let (lo, hi) = (
+            rkey(b'E', 0, &uid.to_be_bytes()),
+            rkey(b'E', 0, &(uid + 1).to_be_bytes()),
+        );
+        let r = KeyRange::new(lo, hi);
+        assert_eq!(e.shards().place_range(&r).unwrap().len(), 1);
+        let mut t = e.begin(TxnOptions::default()).unwrap();
+        let got = t
+            .scan(&r, crate::txn::Dir::Forward, 10, ReadMode::Snapshot)
+            .unwrap();
+        assert_eq!(got.len(), 3);
+    }
+    assert!(
+        both[0] > 0 && both[1] > 0,
+        "both shards hold keys: {both:?}"
+    );
+    for k in [&b"{k1}.during"[..], b"{k2}.after"] {
+        assert!(in_shard(&rmeta(k), shard_of_slot(redis_slot(k))));
+        assert!(get(&e, &rmeta(k)).is_some());
+    }
+    // A scan of every key's metadata reads every shard, in key order.
+    let all = KeyRange::new(rkey(b'M', 0, &[]), rkey(b'M', 1, &[]));
+    let mut t = e.begin(TxnOptions::default()).unwrap();
+    let got = t
+        .scan(&all, crate::txn::Dir::Forward, 1_000, ReadMode::Snapshot)
+        .unwrap();
+    assert_eq!(got.len(), names.len() + 2);
+    assert!(got.windows(2).all(|w| w[0].0 < w[1].0));
 }

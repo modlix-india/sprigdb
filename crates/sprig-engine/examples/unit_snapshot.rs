@@ -15,10 +15,18 @@ use sprig_engine::log::SyncMode;
 use sprig_engine::txn::TxnOptions;
 use sprig_engine::{Engine, EngineConfig, UnitId};
 
+static RING: std::sync::OnceLock<Option<std::sync::Arc<sprig_engine::crypt::Keyring>>> =
+    std::sync::OnceLock::new();
+
 fn open(dir: &std::path::Path) -> Engine {
     let mut c = EngineConfig::new(dir);
     c.budget.engine_mb = 1024;
     c.log.sync = SyncMode::Off;
+    // Both engines seal with one keyring (the node's, in a real move), so
+    // the SST files one exports ingest in the other (SE2023).
+    if let Some(k) = RING.get_or_init(sprig_engine::crypt::ephemeral_keyring) {
+        c.encryption = sprig_engine::crypt::Choice::With(k.clone());
+    }
     Engine::open(c).unwrap()
 }
 

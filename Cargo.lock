@@ -5883,15 +5883,20 @@ dependencies = [
 name = "sprig-engine"
 version = "0.0.1"
 dependencies = [
+ "aes",
  "bytes",
+ "cc",
  "flate2",
  "proptest",
  "protobuf",
  "raft-engine",
+ "ring",
+ "rust-librocksdb-sys",
  "rust-rocksdb",
  "sprig-common",
  "tokio",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]

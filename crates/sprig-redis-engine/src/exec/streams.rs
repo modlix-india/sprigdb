@@ -1182,7 +1182,7 @@ fn xadd<B: Batch>(cx: &mut Cx<'_, B>, a: &[Bytes]) -> Out {
     let mut s = match existing {
         Some(s) => s,
         None => StreamMeta {
-            uid: cx.take_uid()?,
+            uid: cx.take_uid(&a[1])?,
             ..StreamMeta::default()
         },
     };
@@ -1862,7 +1862,7 @@ fn xgroup<B: Batch>(cx: &mut Cx<'_, B>, a: &[Bytes]) -> Out {
                 return Ok(Frame::error("BUSYGROUP Consumer Group name already exists"));
             }
             if existing.is_none() {
-                s.uid = cx.take_uid()?;
+                s.uid = cx.take_uid(key)?;
             }
             let rec = Group {
                 last: id,

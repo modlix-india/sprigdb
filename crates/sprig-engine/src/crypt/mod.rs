@@ -1,0 +1,303 @@
+//! Encryption at rest (HR-11; SE2020–SE2028).
+//!
+//! ```text
+//! KeyProvider (the KEK: wraps and unwraps data keys only; a file or an
+//!   environment variable now, a key service later)
+//!   └─ Keyring  <engine dir>/keyring: random 32-byte data keys, each kept
+//!        wrapped by the KEK
+//!        ├─ node keys:    files every tenant shares (RocksDB, the raft-engine
+//!        │                log, note blobs)
+//!        └─ tenant keys:  one tenant's files on this node (snapshot files,
+//!                         change log and stream segments, index files)
+//!      plus one temporary key per process, never stored (spill, staging)
+//! ```
+//!
+//! A file is sealed as a 64-byte [`Header`] (magic, key id, purpose, a
+//! random salt) and a body that is AES-256-CTR at plaintext offsets under
+//! the file's own key, HKDF-SHA256(data key, salt) ([`FileCipher`]), so
+//! readers and writers keep their offsets ([`SealedFile`]). A file without
+//! the header reads as plaintext: data directories from before encryption
+//! keep working (SE2024).
+//!
+//! Module map: [`provider`] (the KEK), [`keyring`] (data keys),
+//! [`ctr`] (the cipher), [`file`] (headers and sealed files).
+
+pub mod ctr;
+pub mod file;
+pub mod keyring;
+pub mod provider;
+
+pub use ctr::Ctr;
+pub use file::{
+    Cursor, FileCipher, HEADER_LEN, Header, SealedFile, cut_short_header, read_holes_at,
+};
+pub use keyring::{DataKey, Keyring, Purpose};
+pub use provider::{KeyProvider, LocalKek};
+
+use zeroize::Zeroize;
+
+/// `SPRIGDB_ENCRYPTION`: `off` turns encryption off for the process (an
+/// operator's switch for benchmarks; SE2024). Anything else, or unset: on.
+pub const ENCRYPTION_VAR: &str = "SPRIGDB_ENCRYPTION";
+
+/// Whether the process encrypts what it creates ([`ENCRYPTION_VAR`]).
+#[must_use]
+pub fn enabled_by_env() -> bool {
+    !matches!(
+        std::env::var(ENCRYPTION_VAR).ok().as_deref().map(str::trim),
+        Some(v) if v.eq_ignore_ascii_case("off") || v == "0" || v.eq_ignore_ascii_case("false")
+    )
+}
+
+/// The marker that records, in a data directory, whether it is encrypted
+/// (SE2024).
+pub const MARKER_NAME: &str = "ENCRYPTION";
+const MARKER_ON: &str = "sprigdb encryption v1 on\n";
+const MARKER_PLAIN: &str = "sprigdb encryption v1 plain\n";
+
+/// How an engine's data directory is encrypted.
+#[derive(Debug, Clone, Default)]
+pub enum Choice {
+    /// As the directory's marker says; a new directory follows
+    /// [`ENCRYPTION_VAR`] (on unless `off`), with the KEK from
+    /// [`LocalKek::from_env`].
+    #[default]
+    Env,
+    /// Plaintext (a new directory is created plain; an encrypted one is
+    /// refused).
+    Off,
+    /// Encrypted with this keyring (tests, the simulator, a scratch engine
+    /// sharing its node's keys).
+    With(std::sync::Arc<Keyring>),
+}
+
+impl Choice {
+    /// The keyring, when encrypted.
+    #[must_use]
+    pub fn keyring(&self) -> Option<&std::sync::Arc<Keyring>> {
+        match self {
+            Choice::With(k) => Some(k),
+            _ => None,
+        }
+    }
+}
+
+/// Whether `dir` already holds engine data (a RocksDB store or log files):
+/// a directory made before encryption, kept plain (SE2024).
+fn holds_data(dir: &std::path::Path) -> bool {
+    if dir.join("rocksdb").join("CURRENT").exists() {
+        return true;
+    }
+    ["raft", "raft-repl"].iter().any(|d| {
+        std::fs::read_dir(dir.join(d)).is_ok_and(|mut it| {
+            it.any(|e| e.is_ok_and(|e| e.file_name().to_string_lossy().ends_with(".raftlog")))
+        })
+    })
+}
+
+/// The keyring for the engine data directory `dir`, or `None` when it is
+/// plaintext (SE2024):
+/// - a directory marked encrypted opens its keyring, and is refused with
+///   [`Choice::Off`] or `SPRIGDB_ENCRYPTION=off`;
+/// - a directory marked plain, or one holding data from before
+///   encryption (marked plain now), stays plain, with a warning;
+/// - a new directory is marked and encrypted unless encryption is off.
+///
+/// # Errors
+/// The marker can't be read or written, the KEK can't be had, or an
+/// encrypted directory is opened with encryption off.
+pub fn open_dir(
+    dir: &std::path::Path,
+    choice: &Choice,
+) -> sprig_common::Result<Option<std::sync::Arc<Keyring>>> {
+    let want = match choice {
+        Choice::Env => enabled_by_env(),
+        Choice::Off => false,
+        Choice::With(_) => true,
+    };
+    let marker = dir.join(MARKER_NAME);
+    let state = match std::fs::read_to_string(&marker) {
+        Ok(s) if s == MARKER_ON => Some(true),
+        Ok(s) if s == MARKER_PLAIN => Some(false),
+        Ok(_) => return Err(err(format!("{} is damaged", marker.display()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(err(format!("read {}: {e}", marker.display()))),
+    };
+    let on = match state {
+        Some(true) if !want => {
+            return Err(err(format!(
+                "the data directory {} is encrypted; it can't be opened with encryption off \
+                 ({ENCRYPTION_VAR}=off)",
+                dir.display()
+            )));
+        }
+        Some(on) => on,
+        None => {
+            let on = want && !holds_data(dir);
+            keyring::write_atomically(
+                &marker,
+                if on { MARKER_ON } else { MARKER_PLAIN }.as_bytes(),
+            )?;
+            on
+        }
+    };
+    if !on {
+        if want {
+            tracing::warn!(
+                dir = %dir.display(),
+                "this data directory is not encrypted (made before encryption at rest, or with \
+                 encryption off); replace the replica or restore to encrypt it"
+            );
+        }
+        return Ok(None);
+    }
+    if let Choice::With(k) = choice {
+        return Ok(Some(k.clone()));
+    }
+    let kek = LocalKek::from_env(dir)?;
+    Keyring::open(dir, std::sync::Arc::new(kek)).map(Some)
+}
+
+/// The purpose of a unit's own files (SE2022): its tenant's key; the node
+/// key for the node's own unit and the reserved tenant.
+#[must_use]
+pub fn purpose_of_unit(unit: crate::UnitId) -> Purpose {
+    let t = crate::shards::unit_tenant(unit);
+    if unit == crate::NODE_UNIT || t == crate::keys::META_TENANT || t == crate::NODE_UNIT.0 {
+        Purpose::Node
+    } else {
+        Purpose::Tenant(t)
+    }
+}
+
+/// The process's temporary key (SE2028): random, held in memory only, so
+/// what it seals can't be read once the process ends. `None` when
+/// encryption is off ([`ENCRYPTION_VAR`]).
+#[must_use]
+pub fn temp_key() -> Option<std::sync::Arc<DataKey>> {
+    static TEMP: std::sync::OnceLock<Option<std::sync::Arc<DataKey>>> = std::sync::OnceLock::new();
+    TEMP.get_or_init(|| {
+        if !enabled_by_env() {
+            return None;
+        }
+        let mut id = [0u8; 8];
+        fill_random(&mut id).ok()?;
+        let secret = Secret::random().ok()?;
+        Some(std::sync::Arc::new(DataKey::detached(
+            u64::from_be_bytes(id) | 1,
+            Purpose::Temp,
+            secret,
+        )))
+    })
+    .clone()
+}
+
+/// Starts a temporary file (spill, staging) on the new, empty `file`,
+/// sealed with the process's temporary key unless encryption is off.
+///
+/// # Errors
+/// The header can't be written.
+pub fn create_temp(file: std::fs::File) -> std::io::Result<SealedFile> {
+    SealedFile::init(file, temp_key().as_deref())
+}
+
+/// Opens the temporary file at `path` for reading.
+///
+/// # Errors
+/// It can't be opened, or it was sealed by another process.
+pub fn open_temp(path: &std::path::Path) -> std::io::Result<SealedFile> {
+    let f = std::fs::File::open(path)?;
+    match temp_key() {
+        Some(k) => SealedFile::attach_with_key(f, &k),
+        None => SealedFile::attach(f, None),
+    }
+}
+
+/// A keyring that lives only in memory, under a random KEK (scratch
+/// engines, SE2028); `None` when encryption is off.
+#[must_use]
+pub fn ephemeral_keyring() -> Option<std::sync::Arc<Keyring>> {
+    if !enabled_by_env() {
+        return None;
+    }
+    let kek = LocalKek::from_secret(&Secret::random().ok()?, "ephemeral").ok()?;
+    Keyring::in_memory(std::sync::Arc::new(kek)).ok()
+}
+
+/// A 32-byte key, wiped from memory when dropped. Its `Debug` shows nothing.
+#[derive(Clone)]
+pub struct Secret([u8; 32]);
+
+impl Secret {
+    /// The key `b`.
+    #[must_use]
+    pub fn new(b: [u8; 32]) -> Self {
+        Self(b)
+    }
+
+    /// 32 random bytes.
+    ///
+    /// # Errors
+    /// The system has no randomness.
+    pub fn random() -> sprig_common::Result<Self> {
+        let mut b = [0u8; 32];
+        fill_random(&mut b)?;
+        Ok(Self(b))
+    }
+
+    /// The bytes.
+    #[must_use]
+    pub fn bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Secret(..)")
+    }
+}
+
+/// Fills `b` from the system's random source.
+///
+/// # Errors
+/// The system has no randomness.
+pub fn fill_random(b: &mut [u8]) -> sprig_common::Result<()> {
+    use ring::rand::SecureRandom as _;
+    ring::rand::SystemRandom::new()
+        .fill(b)
+        .map_err(|_| err("no randomness"))
+}
+
+pub(crate) fn err(m: impl Into<String>) -> sprig_common::SprigError {
+    sprig_common::SprigError::internal(format!("encryption: {}", m.into()))
+}
+
+pub(crate) fn hex(b: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::with_capacity(b.len() * 2);
+    for x in b {
+        let _ = write!(s, "{x:02x}");
+    }
+    s
+}
+
+pub(crate) fn unhex(s: &str) -> Option<Vec<u8>> {
+    let s = s.trim();
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests;

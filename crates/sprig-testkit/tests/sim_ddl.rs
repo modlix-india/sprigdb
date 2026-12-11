@@ -2,8 +2,10 @@
 //! ways, with its shards led on different nodes (`sprig_testkit::sim::ddl`).
 //!
 //! `online_index_changes_on_a_split_table`: per seed an `ADD INDEX`, an
-//! `ADD UNIQUE` (over duplicate values on some seeds: it must roll back)
-//! and a `DROP INDEX`, each moving through F1's states one catalog version
+//! `ADD UNIQUE` (over duplicate values on some seeds: it must roll back),
+//! a `DROP INDEX` and a rewriting column change (SE1665: the next row
+//! generation built through the same states, rolled back on seeds where a
+//! value doesn't convert), each moving through F1's states one catalog version
 //! at a time behind the two-version barrier, while clients write through
 //! two coordinators and the fault plan kills, partitions, slows and pauses
 //! the three nodes; the job driver crashes at random mid-backfill, and a
@@ -73,4 +75,9 @@ fn online_index_changes_on_a_split_table() {
         t.0
     );
     assert!(t.1.batches > 0 && t.1.statements > 0, "{:?}", t.1);
+    assert!(
+        t.1.rewritten + t.1.rewrites_rolled_back > 0,
+        "no rewrite ended: {:?}",
+        t.1
+    );
 }

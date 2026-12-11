@@ -170,7 +170,7 @@ impl<B: Batch> Cx<'_, B> {
                 } else {
                     // Too big to stay inline: the items become elements at
                     // positions 0..len.
-                    let uid = self.take_uid()?;
+                    let uid = self.take_uid(key)?;
                     for (i, e) in cur.iter().enumerate() {
                         self.b.put(self.space.item(uid, i as i64), e.clone())?;
                     }
@@ -387,7 +387,7 @@ fn lset<B: Batch>(cx: &mut Cx<'_, B>, a: &[Bytes]) -> Out {
             if fits_inline(items.len(), items.iter()) {
                 cx.list_store(&a[1], &l, Some(ListBody::Inline(items)))?;
             } else {
-                let uid = cx.take_uid()?;
+                let uid = cx.take_uid(&a[1])?;
                 for (j, e) in items.iter().enumerate() {
                     cx.b.put(cx.space.item(uid, j as i64), e.clone())?;
                 }

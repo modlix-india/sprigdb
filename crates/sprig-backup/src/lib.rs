@@ -46,7 +46,7 @@ pub mod unfinished;
 pub mod units;
 
 pub use backup::{BackupManifest, BackupReport};
-pub use crypt::{DataKey, KeyFile, KeyProvider};
+pub use crypt::{DataKey, KeyFile, KeyProvider, TenantKeys};
 pub use restore::RestoreReport;
 pub use service::{BackupService, ServiceConfig};
 pub use target::{BackupTarget, LocalDir, open_location};

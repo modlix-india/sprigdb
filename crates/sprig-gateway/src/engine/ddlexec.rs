@@ -954,6 +954,10 @@ impl EngineDdl<'_> {
                     .or(copied);
             }
         }
+        // An online rewrite (SE1665) records the new definition's text.
+        let _ = super::ddl::REWRITE.try_with(|rw| {
+            rw.lock().unwrap_or_else(PoisonError::into_inner).text = Some(new_text.clone());
+        });
         let mut s = self
             .hook
             .eng

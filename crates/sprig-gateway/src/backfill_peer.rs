@@ -311,6 +311,22 @@ pub(crate) async fn confirm_leading(eng: &sprig_engine::Engine, unit: u64) -> Re
     Ok(())
 }
 
+/// How long a backfill waits for the pending versions it read to become
+/// durable ([`crate::engine::Engine::backfill_chunk`]).
+pub(crate) const GATE_WAIT: Duration = Duration::from_secs(5);
+
+/// 39110 (retryable) for a backfill batch that read a version which didn't
+/// become durable: the owner calls again, and a new view reads the
+/// outcome.
+pub(crate) fn not_durable(why: &str) -> SprigError {
+    SprigError::new(
+        SprigCode::ShardMoved,
+        format!(
+            "ER_SPRIG_SHARD_MOVED: a row the backfill read at its snapshot isn't durable ({why}); retry"
+        ),
+    )
+}
+
 /// Lets shard `shard`'s snapshot go (its backfill is done).
 pub(crate) fn unpin(tenant: u64, job: u64, shard: u32) {
     pins()
@@ -537,11 +553,15 @@ pub(crate) async fn serve_backfill(r: UnitBackfillRequest) -> Result<UnitBackfil
         .and_then(|(db, table)| crate::autoindex::ddl::table_def(svc, &cat, &db, &table))
         .filter(|d| d.version == r.table_version)
         .ok_or_else(crate::engine::ddl::definition_changed)?;
-    let ix = def
-        .indexes
-        .iter()
-        .position(|x| x.name.eq_ignore_ascii_case(&r.index))
-        .ok_or_else(crate::engine::ddl::definition_changed)?;
+    // An online rewrite's rows (SE1665) are no index's.
+    let ix = if crate::engine::nextgen::rows_kind(&r.index).is_some() {
+        usize::MAX
+    } else {
+        def.indexes
+            .iter()
+            .position(|x| x.name.eq_ignore_ascii_case(&r.index))
+            .ok_or_else(crate::engine::ddl::definition_changed)?
+    };
     crate::engine::engine()?
         .backfill_chunk(r.tenant, &def, ix, &r)
         .await

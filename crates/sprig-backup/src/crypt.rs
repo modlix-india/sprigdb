@@ -1,10 +1,14 @@
 //! Encryption of everything a backup writes, and the names of its chunks.
 //!
-//! [`KeyProvider`] hands out one data key per tenant. [`KeyFile`] is the
-//! provider for now: a per-installation 32-byte key in a file (created
-//! with mode 0600 on first use), from which each tenant's key is derived
-//! with HKDF-SHA256. A key service with per-tenant keys wrapped by a data
-//! centre key can replace it behind the same trait.
+//! [`KeyProvider`] hands out one data key per tenant. [`TenantKeys`] is
+//! the provider (SE2026, SE2027): each tenant has random keys of its own,
+//! stored in the backup target beside its backups
+//! (`keys/<tenant>/<created ms>-<id>.key`), each wrapped by the key in the
+//! installation's key file ([`KeyFile`], the data centre's backup KEK until
+//! a key service replaces it). Destroying a tenant's key objects makes
+//! every copy of its backups unreadable (crypto-shredding). Backups sealed
+//! before (keys derived from the key file with HKDF-SHA256 per tenant)
+//! still open: the derived key is kept as an older key.
 //!
 //! A sealed object is `magic "SPRBKE1\0" | key id (8) | nonce (12) |
 //! AES-256-GCM ciphertext and tag`, with the object's name as the
@@ -19,14 +23,18 @@ use ring::hmac;
 use ring::rand::{SecureRandom, SystemRandom};
 use sprig_common::{Result, SprigError};
 
+use crate::target::BackupTarget;
+
 const MAGIC: &[u8; 8] = b"SPRBKE1\0";
 const HEAD: usize = 8 + 8 + 12;
 
-/// One tenant's keys: one for sealing, one for chunk names.
+/// One tenant's keys: one for sealing, one for chunk names; and the
+/// tenant's older keys, which still open what they sealed.
 pub struct DataKey {
     seal: LessSafeKey,
     name: hmac::Key,
     id: [u8; 8],
+    older: Vec<DataKey>,
 }
 
 impl std::fmt::Debug for DataKey {
@@ -44,6 +52,177 @@ pub trait KeyProvider: Send + Sync {
     /// # Errors
     /// The key can't be read.
     fn key_for(&self, tenant: u64) -> Result<DataKey>;
+
+    /// The keys of `tenant` for its objects in `target`. By default
+    /// [`KeyProvider::key_for`].
+    ///
+    /// # Errors
+    /// The key can't be read or made.
+    fn key_in(&self, target: &dyn BackupTarget, tenant: u64) -> Result<DataKey> {
+        let _ = target;
+        self.key_for(tenant)
+    }
+
+    /// Destroys every key of `tenant` in `target`, so none of its backups
+    /// there can be read again (SE2026); returns how many went. By default
+    /// refused: a derived key can't be destroyed.
+    ///
+    /// # Errors
+    /// The provider can't destroy keys, or the storage failed.
+    fn destroy(&self, target: &dyn BackupTarget, tenant: u64) -> Result<usize> {
+        let _ = (target, tenant);
+        Err(err(
+            "this key provider derives keys; they can't be destroyed",
+        ))
+    }
+}
+
+/// A tenant's random backup keys kept in the backup target, wrapped by the
+/// key file's key (module docs).
+pub struct TenantKeys {
+    file: KeyFile,
+    kek: sprig_engine::crypt::LocalKek,
+    /// By target and tenant: when read, and the key objects' names and
+    /// keys, oldest first.
+    cache: std::sync::Mutex<std::collections::HashMap<(String, u64), (std::time::Instant, Keys)>>,
+}
+
+type Keys = Vec<(String, sprig_engine::crypt::Secret)>;
+
+/// How long a tenant's keys are used before they are read from the target
+/// again, so keys destroyed through another node stop being used within
+/// this (SE2026).
+const KEYS_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+impl std::fmt::Debug for TenantKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TenantKeys")
+            .field("file", &self.file)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Whether `name` is a key object (`<created ms>-<id>.key`).
+fn is_key_object(name: &str) -> bool {
+    std::path::Path::new(name)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("key"))
+}
+
+/// Where a tenant's key objects are.
+#[must_use]
+pub fn keys_prefix(tenant: u64) -> String {
+    format!("keys/{tenant}/")
+}
+
+impl TenantKeys {
+    /// Keys wrapped by `file`'s key.
+    ///
+    /// # Errors
+    /// Never in practice.
+    pub fn new(file: KeyFile) -> Result<Self> {
+        let kek = sprig_engine::crypt::LocalKek::from_secret(
+            &sprig_engine::crypt::Secret::new(file.master),
+            file.path.display().to_string(),
+        )?;
+        Ok(Self {
+            file,
+            kek,
+            cache: std::sync::Mutex::default(),
+        })
+    }
+
+    fn lock(
+        &self,
+    ) -> std::sync::MutexGuard<
+        '_,
+        std::collections::HashMap<(String, u64), (std::time::Instant, Keys)>,
+    > {
+        self.cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The tenant's key objects in `target`, read (or the first one made).
+    fn secrets(&self, target: &dyn BackupTarget, tenant: u64) -> Result<Keys> {
+        use sprig_engine::crypt::KeyProvider as _;
+        let at = (target.describe(), tenant);
+        if let Some((when, v)) = self.lock().get(&at)
+            && when.elapsed() < KEYS_TTL
+        {
+            return Ok(v.clone());
+        }
+        let mut out = Vec::new();
+        for name in target.list(&keys_prefix(tenant))? {
+            if !is_key_object(&name) {
+                continue;
+            }
+            let Some(w) = target.get(&name)? else {
+                continue;
+            };
+            let k = self.kek.unwrap(name.as_bytes(), &w).map_err(|e| {
+                err(format!(
+                    "{name} doesn't open with the backup key file {}: {e}",
+                    self.file.path.display()
+                ))
+            })?;
+            out.push((name, k));
+        }
+        if out.is_empty() {
+            let mut id = [0u8; 8];
+            SystemRandom::new()
+                .fill(&mut id)
+                .map_err(|_| err("no randomness"))?;
+            let name = format!(
+                "{}{:020}-{}.key",
+                keys_prefix(tenant),
+                crate::now_ms(),
+                hex(&id)
+            );
+            let k = sprig_engine::crypt::Secret::random()?;
+            target.put(&name, &self.kek.wrap(name.as_bytes(), &k)?)?;
+            tracing::info!(tenant, key = %name, "made the tenant's backup key");
+            out.push((name, k));
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        self.lock()
+            .insert(at, (std::time::Instant::now(), out.clone()));
+        Ok(out)
+    }
+}
+
+impl KeyProvider for TenantKeys {
+    fn key_for(&self, tenant: u64) -> Result<DataKey> {
+        derive(&self.file.master, tenant)
+    }
+
+    fn key_in(&self, target: &dyn BackupTarget, tenant: u64) -> Result<DataKey> {
+        let mut keys = self.secrets(target, tenant)?;
+        let Some((_, newest)) = keys.pop() else {
+            return Err(err("no tenant key"));
+        };
+        let mut key = derive(newest.bytes(), tenant)?;
+        for (_, k) in keys.iter().rev() {
+            key.older.push(derive(k.bytes(), tenant)?);
+        }
+        // Backups sealed before tenant keys.
+        key.older.push(derive(&self.file.master, tenant)?);
+        Ok(key)
+    }
+
+    fn destroy(&self, target: &dyn BackupTarget, tenant: u64) -> Result<usize> {
+        let names: Vec<String> = target
+            .list(&keys_prefix(tenant))?
+            .into_iter()
+            .filter(|n| is_key_object(n))
+            .collect();
+        for n in &names {
+            target.delete(n)?;
+        }
+        self.lock().retain(|(_, t), _| *t != tenant);
+        tracing::warn!(tenant, keys = names.len(), target = %target.describe(), "destroyed the tenant's backup keys");
+        Ok(names.len())
+    }
 }
 
 /// A per-installation key in a file.
@@ -187,6 +366,7 @@ pub fn derive(master: &[u8; 32], tenant: u64) -> Result<DataKey> {
         seal: LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &seal).map_err(|_| err("key"))?),
         name: hmac::Key::new(hmac::HMAC_SHA256, &name),
         id,
+        older: Vec::new(),
     })
 }
 
@@ -244,8 +424,12 @@ impl DataKey {
             return Err(err(format!("{name} is not a sealed backup object")));
         }
         if sealed[8..16] != self.id {
+            if let Some(k) = self.older.iter().find(|k| sealed[8..16] == k.id) {
+                return k.open(name, sealed);
+            }
             return Err(err(format!(
-                "{name} was sealed with another key (key id {}, this installation's {})",
+                "{name} was sealed with another key (key id {}, this installation's {}): \
+                 another installation's, or the tenant's keys were destroyed",
                 hex(&sealed[8..16]),
                 hex(&self.id)
             )));
@@ -317,6 +501,64 @@ mod tests {
         let got = decode_segment(3, &body).unwrap();
         let idx: Vec<(u64, usize)> = got.iter().map(|a| (a.index, a.data.len())).collect();
         assert_eq!(idx, vec![(4, 4), (6, 300_000), (7, 0)]);
+    }
+
+    /// Tenant keys live wrapped in the target; backups sealed with the
+    /// derived key still open; destroying the keys makes the tenant's
+    /// objects unreadable (SE2026, SE2027).
+    #[test]
+    fn tenant_keys_are_kept_in_the_target_and_can_be_destroyed() {
+        let d = std::env::temp_dir().join(format!("sprig-bk-tk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let file = KeyFile::open_or_create(d.join("backup.key")).unwrap();
+        let legacy = derive(&file.master, 9).unwrap();
+        let old = legacy.seal("t/old", b"before tenant keys").unwrap();
+        let target = crate::target::LocalDir::new(d.join("store"));
+        let keys = TenantKeys::new(file).unwrap();
+        let k = keys.key_in(&target, 9).unwrap();
+        assert_ne!(k.id, legacy.id);
+        let names = target.list(&keys_prefix(9)).unwrap();
+        assert_eq!(names.len(), 1);
+        // Wrapped: the object isn't the key.
+        let raw = target.get(&names[0]).unwrap().unwrap();
+        assert_eq!(raw.len(), sprig_engine::crypt::provider::WRAPPED_LEN);
+        let new = k.seal("t/new", b"after").unwrap();
+        assert_eq!(k.open("t/old", &old).unwrap(), b"before tenant keys");
+        assert_eq!(k.open("t/new", &new).unwrap(), b"after");
+        // Another process reads the same key from the target.
+        let keys2 =
+            TenantKeys::new(KeyFile::open_or_create(d.join("backup.key")).unwrap()).unwrap();
+        assert_eq!(
+            keys2
+                .key_in(&target, 9)
+                .unwrap()
+                .open("t/new", &new)
+                .unwrap(),
+            b"after"
+        );
+        // Another tenant's key doesn't open it.
+        assert!(
+            keys.key_in(&target, 10)
+                .unwrap()
+                .open("t/new", &new)
+                .is_err()
+        );
+        // Shredded: gone for every reader.
+        assert_eq!(keys.destroy(&target, 9).unwrap(), 1);
+        let after = keys2.key_in(&target, 9);
+        // keys2's cache still holds it until it reads again; a fresh reader
+        // makes a new key, which can't open the old objects.
+        drop(after);
+        let keys3 =
+            TenantKeys::new(KeyFile::open_or_create(d.join("backup.key")).unwrap()).unwrap();
+        let e = keys3
+            .key_in(&target, 9)
+            .unwrap()
+            .open("t/new", &new)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("destroyed"), "{e}");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

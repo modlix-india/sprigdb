@@ -52,6 +52,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use raft::prelude::Message;
+use sprig_engine::crypt::{FileCipher, Keyring};
 
 use crate::wire::{HaveKind, Item, SnapId};
 use crate::{GroupId, NodeId};
@@ -160,10 +161,15 @@ impl Fingerprint {
 }
 
 /// A file written in order, synced every [`SYNC_EVERY`] bytes, and
-/// optionally hashed as it is written.
+/// optionally hashed as it is written. A sealed one (SE2027) encrypts what
+/// it writes after its header; hashes and lengths count the plaintext.
 #[derive(Debug)]
 pub(crate) struct SyncedFile {
     file: File,
+    /// The file's cipher, when sealed ([`Snaps::create_file`]).
+    cipher: Option<Arc<FileCipher>>,
+    /// Plaintext bytes written.
+    pos: u64,
     unsynced: u64,
     /// Syncs so far.
     syncs: u64,
@@ -177,10 +183,28 @@ impl SyncedFile {
     pub(crate) fn new(file: File) -> Self {
         Self {
             file,
+            cipher: None,
+            pos: 0,
             unsynced: 0,
             syncs: 0,
             fp: None,
             every: SYNC_EVERY,
+        }
+    }
+
+    /// Encrypts what it writes with `cipher`, whose header is already at
+    /// the file's start ([`Snaps::create_file`]).
+    pub(crate) fn sealed(mut self, cipher: Option<Arc<FileCipher>>) -> Self {
+        self.cipher = cipher;
+        self
+    }
+
+    /// The plaintext bytes in the file.
+    pub(crate) fn plain_len(&self) -> std::io::Result<u64> {
+        if self.cipher.is_some() {
+            Ok(self.pos)
+        } else {
+            Ok(self.file.metadata()?.len())
         }
     }
 
@@ -214,6 +238,7 @@ impl SyncedFile {
     }
 
     /// The file.
+    #[cfg(test)]
     pub(crate) fn get_ref(&self) -> &File {
         &self.file
     }
@@ -221,7 +246,18 @@ impl SyncedFile {
 
 impl std::io::Write for SyncedFile {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let n = self.file.write(buf)?;
+        let n = match &self.cipher {
+            None => self.file.write(buf)?,
+            Some(c) => {
+                use std::os::unix::fs::FileExt as _;
+                let mut b = buf.to_vec();
+                c.apply(self.pos, &mut b);
+                self.file
+                    .write_all_at(&b, self.pos + sprig_engine::crypt::HEADER_LEN)?;
+                buf.len()
+            }
+        };
+        self.pos += n as u64;
         if let Some(fp) = &mut self.fp {
             fp.update(&buf[..n]);
         }
@@ -481,7 +517,7 @@ pub(crate) struct Chunk {
 /// where it is, and what it waits for.
 pub(crate) struct Sending {
     pub(crate) t: Transfer,
-    pub(crate) file: Option<File>,
+    pub(crate) file: Option<sprig_engine::crypt::Cursor>,
     /// The next byte to send.
     pub(crate) off: u64,
     pub(crate) phase: Phase,
@@ -668,6 +704,9 @@ pub(crate) struct Snaps {
     /// Tests: the receive thread waits this long before writing each chunk
     /// (ms), as a slow disk would.
     pub(crate) write_delay_ms: AtomicU64,
+    /// Seals the files with each unit's tenant key (SE2027; the node's
+    /// keyring, [`crate::RaftConfig::snapshot_keyring`]); `None`: plaintext.
+    pub(crate) keyring: Option<Arc<Keyring>>,
 }
 
 impl Snaps {
@@ -688,6 +727,38 @@ impl Snaps {
             dir,
             ..Self::default()
         }
+    }
+
+    /// Seals the files it creates with `keyring` (SE2027).
+    pub(crate) fn with_keyring(mut self, keyring: Option<Arc<Keyring>>) -> Self {
+        self.keyring = keyring;
+        self
+    }
+
+    /// Creates (or truncates) the snapshot file `path` of `group`: sealed
+    /// with the group's tenant key, its header written, when the node
+    /// encrypts.
+    pub(crate) fn create_file(
+        &self,
+        path: &Path,
+        group: GroupId,
+    ) -> std::io::Result<(File, Option<Arc<FileCipher>>)> {
+        use std::os::unix::fs::FileExt as _;
+        let f = File::create(path)?;
+        let Some(k) = &self.keyring else {
+            return Ok((f, None));
+        };
+        let purpose = sprig_engine::crypt::purpose_of_unit(sprig_engine::UnitId(group));
+        let key = k.writer_key(purpose).map_err(std::io::Error::other)?;
+        let c = FileCipher::new(&key).map_err(std::io::Error::other)?;
+        f.write_all_at(&c.header().encode(), 0)?;
+        Ok((f, Some(Arc::new(c))))
+    }
+
+    /// Opens the snapshot file `path` to read its plaintext.
+    pub(crate) fn open_file(&self, path: &Path) -> std::io::Result<sprig_engine::crypt::Cursor> {
+        sprig_engine::crypt::SealedFile::open(path, self.keyring.as_deref())
+            .map(|f| f.into_cursor(0))
     }
 
     pub(crate) fn out_path(&self, group: GroupId, id: u64) -> PathBuf {
@@ -726,7 +797,10 @@ impl Snaps {
                     retire(gone);
                 }
                 let path = self.in_path(group, from, id);
-                let file = File::create(&path).ok().map(SyncedFile::new);
+                let file = self
+                    .create_file(&path, group)
+                    .ok()
+                    .map(|(f, c)| SyncedFile::new(f).sealed(c));
                 let broken = file.is_none();
                 inc.insert(
                     (group, id),
@@ -893,7 +967,10 @@ impl Snaps {
             retire(gone);
         }
         let path = self.in_path(group, from, snap.id);
-        let file = File::create(&path).ok().map(SyncedFile::hashed);
+        let file = self
+            .create_file(&path, group)
+            .ok()
+            .map(|(f, c)| SyncedFile::hashed(f).sealed(c));
         let broken = file.is_none();
         inc.insert(
             (group, snap.id),
@@ -1383,6 +1460,38 @@ mod tests {
         f.update(&data);
         f.update(&[0]);
         assert_ne!(f.finish(), whole.finish());
+    }
+
+    /// A sealed snapshot file holds no plaintext, reads back whole, and
+    /// counts its plaintext length and hash (SE2027).
+    #[test]
+    fn a_sealed_snapshot_file_holds_no_plaintext() {
+        use sprig_engine::crypt::{KeyProvider, Keyring, LocalKek, Secret};
+        use std::io::Read as _;
+        let kek: Arc<dyn KeyProvider> =
+            Arc::new(LocalKek::from_secret(&Secret::new([5; 32]), "test").unwrap());
+        let s = snaps("sealed").with_keyring(Some(Keyring::in_memory(kek).unwrap()));
+        let path = s.out_path(42, 1);
+        let mut data = Vec::new();
+        for i in 0..3000u32 {
+            data.extend_from_slice(format!("ENCREST-SNAP-{i:08}|").as_bytes());
+        }
+        let (f, c) = s.create_file(&path, 42).unwrap();
+        assert!(c.is_some());
+        let mut w = SyncedFile::hashed(f).sealed(c);
+        w.write_all(&data[..1000]).unwrap();
+        w.write_all(&data[1000..]).unwrap();
+        w.sync_now().unwrap();
+        assert_eq!(w.plain_len().unwrap(), data.len() as u64);
+        let mut plain = SyncedFile::hashed(File::create(s.out_path(42, 2)).unwrap());
+        plain.write_all(&data).unwrap();
+        assert_eq!(w.fingerprint(), plain.fingerprint());
+        let raw = std::fs::read(&path).unwrap();
+        assert!(!raw.windows(13).any(|x| x == b"ENCREST-SNAP-"));
+        let mut back = Vec::new();
+        s.open_file(&path).unwrap().read_to_end(&mut back).unwrap();
+        assert_eq!(back, data);
+        let _ = std::fs::remove_dir_all(&s.dir);
     }
 
     fn snaps(name: &str) -> Snaps {

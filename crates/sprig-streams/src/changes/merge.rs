@@ -7,12 +7,20 @@
 //!   unit, its shard units: partition groups carry stream appends only),
 //!   picked up as splits give birth to new ones
 //! each input's frontier: no change at or below it will still come from it
-//!   - at the end of its log: the unit's resolved timestamp, raised to the
-//!     node's visible timestamp (taken before the read) when this node leads
-//!     the unit, or doesn't replicate it, and the unit's log has seen every
-//!     entry proposed when that was taken (a commit is visible from the
-//!     overlay before its entry reaches the change log: SE1948): a later
-//!     commit takes a higher timestamp
+//!   - at the end of its log: the unit's resolved timestamp, which counts
+//!     the closed timestamps its leaders wrote in its log (SE2006): every
+//!     commit at or below one is in an earlier entry, whoever leads the
+//!     unit later. A unit this node doesn't replicate is raised to the
+//!     node's visible timestamp (taken before the read) once its log has
+//!     seen every entry proposed when that was taken (a commit is visible
+//!     from the overlay before its entry reaches the change log: SE1948)
+//!   - while changes wait, each replicated input behind the newest of them
+//!     is asked to close at or above it ([`Engine::want_closed`]: its
+//!     leader writes a closed timestamp; a replica that doesn't lead it
+//!     asks the leader), so an idle unit holds the feed back for about one
+//!     round of its log, on any replica. Raising a led unit to the node's
+//!     visible timestamp instead (SE1680) was unsound once the leadership
+//!     moved to a node whose clock was behind it (SE1950)
 //!   - while the unit holds a prepare record (its part of a commit across
 //!     units, not yet resolved there, which lands later with the
 //!     transaction's timestamp): held at what it was when the record
@@ -41,8 +49,8 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use sprig_common::Result;
-use sprig_engine::UnitId;
 use sprig_engine::keys::KeyRange;
+use sprig_engine::{Engine, UnitId};
 
 use super::record::{Change, Pos};
 use super::{ChangeLog, Reader};
@@ -153,6 +161,8 @@ struct Input {
     hold: Option<u64>,
     /// Spans the unit gave up at splits: (cut timestamp, ranges).
     retired: Vec<(u64, Vec<KeyRange>)>,
+    /// The units those splits gave birth to.
+    born: Vec<Vec<u64>>,
     shard_unit: bool,
     /// A shard unit whose whole span retired, seen so on an earlier poll.
     gone: bool,
@@ -264,6 +274,7 @@ impl Merge {
                     frontier: 0,
                     hold: None,
                     retired: Vec::new(),
+                    born: Vec::new(),
                     shard_unit: sprig_engine::shards::shard_of_unit(UnitId(u)).is_some(),
                     gone: false,
                 },
@@ -306,12 +317,22 @@ impl Merge {
             // Read after it: every commit at or below `visible` has an
             // index at or below this (SE1948).
             let proposed = engine.consensus().proposed_index(UnitId(u));
-            let leads = !engine.is_replicated_unit(UnitId(u)) || engine.leader_epoch(UnitId(u)) > 0;
-            let retired: Vec<(u64, Vec<KeyRange>)> = engine
+            // A replicated unit's frontier comes from its log alone (its
+            // closed timestamps, SE2006); only a unit no other node can
+            // lead takes this node's visible timestamp.
+            let raises = !engine.is_replicated_unit(UnitId(u));
+            let states: Vec<_> = engine
                 .split_states(UnitId(u))
                 .into_iter()
                 .filter(|s| s.phase == sprig_engine::shards::Phase::Retired)
+                .collect();
+            let retired: Vec<(u64, Vec<KeyRange>)> = states
+                .iter()
                 .map(|s| (s.cut_ts, s.spec.span_ranges(s.shard)))
+                .collect();
+            let born: Vec<Vec<u64>> = states
+                .iter()
+                .map(|s| s.spec.target_units().iter().map(|t| t.0).collect())
                 .collect();
             let held = sprig_engine::txn::has_prepare_records(engine.store().as_ref(), u)?;
             // Read after the split states: the apply step publishes the
@@ -324,6 +345,7 @@ impl Merge {
                     continue;
                 };
                 inp.retired = retired;
+                inp.born = born;
                 loop {
                     let p = inp.reader.read(self.cfg.page_bytes)?;
                     page_changes.extend(p.changes);
@@ -370,7 +392,7 @@ impl Merge {
                 // its entry is applied and handed to the change log: the
                 // visible timestamp counts only once the log has seen
                 // every entry proposed when it was read (SE1948).
-                if leads && log_top >= proposed {
+                if raises && log_top >= proposed {
                     end_cts.max(visible)
                 } else {
                     end_cts
@@ -388,12 +410,8 @@ impl Merge {
             inp.frontier = f;
             inp.gone = whole;
         }
-        let (bound, holder) = self
-            .inputs
-            .iter()
-            .map(|(u, i)| (i.frontier, *u))
-            .min()
-            .unwrap_or((0, 0));
+        self.want_closed(&engine);
+        let (bound, holder) = self.bound();
         let mut out = Vec::new();
         while out.len() < max {
             let Some((k, _)) = self.buffer.first_key_value() else {
@@ -409,6 +427,62 @@ impl Merge {
             out.push(Merged { key: k, change: c });
         }
         Ok(self.finish(out, bound, holder))
+    }
+
+    /// The lowest frontier and the unit holding it; no further than the
+    /// last bound while a unit a split gave birth to isn't read here yet.
+    fn bound(&self) -> (u64, u64) {
+        let low = self
+            .inputs
+            .iter()
+            .map(|(u, i)| (i.frontier, *u))
+            .min()
+            .unwrap_or((0, 0));
+        match self.missing_birth() {
+            Some(unit) if self.resolved < low.0 => (self.resolved, unit),
+            _ => low,
+        }
+    }
+
+    /// A unit a split cut over on an input gave birth to, which this node
+    /// doesn't hold yet (it took the source from a snapshot, or its group of
+    /// the new unit hasn't started). Its changes take timestamps above the
+    /// split's cut, but the cut a replica records is its own highest
+    /// timestamp when it applied the cutover, which can be later than the
+    /// unit's first changes (a replica rebuilt from its log), so nothing
+    /// goes out until the unit's leader brings it here (SE2006: closed
+    /// timestamps keep the other inputs moving, so the bound would
+    /// otherwise pass its changes). A merge's target counts from the first
+    /// source's cutover: the feed waits for the last one.
+    fn missing_birth(&self) -> Option<u64> {
+        let mut out = None;
+        for inp in self.inputs.values() {
+            for units in &inp.born {
+                for t in units {
+                    if !self.inputs.contains_key(t) {
+                        out.get_or_insert(*t);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Asks every replicated input whose frontier is below the newest
+    /// change waiting to close at or above it (SE2006). An input held by a
+    /// prepare record or done is left alone.
+    fn want_closed(&self, engine: &Engine) {
+        let Some((newest, _)) = self.buffer.last_key_value() else {
+            return;
+        };
+        for (u, inp) in &self.inputs {
+            if inp.frontier < newest.cts
+                && inp.hold.is_none()
+                && engine.is_replicated_unit(UnitId(*u))
+            {
+                engine.want_closed(UnitId(*u), newest.cts);
+            }
+        }
     }
 
     /// The batch of `out`, with the lowest frontier `bound` held by unit

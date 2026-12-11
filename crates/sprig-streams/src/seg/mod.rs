@@ -60,7 +60,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use sprig_common::{Result, SprigError};
+use sprig_common::{Result, SprigCode, SprigError};
 use sprig_engine::log::blobs::{BlobHolder, NoteBlobs};
 use sprig_engine::log::{LogEntry, Payload};
 use sprig_engine::{ApplyObserver, Durability, Engine};
@@ -682,10 +682,22 @@ impl Inner {
 
     /// Writes `unit`'s partitions as of its index `index` or later.
     fn export_unit(&self, unit: u64, index: u64, out: &mut dyn Write) -> Result<()> {
+        self.export_unit_within(unit, index, out, EXPORT_WAIT)
+    }
+
+    /// [`Inner::export_unit`], waiting up to `wait` for the log to catch up.
+    fn export_unit_within(
+        &self,
+        unit: u64,
+        index: u64,
+        out: &mut dyn Write,
+        wait: Duration,
+    ) -> Result<()> {
         // The stream log applies after the store: wait until it has
         // applied through the snapshot's index (a unit that never had an
-        // append here has nothing to wait for).
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        // append here has nothing to wait for). Past the wait the export is
+        // refused as retryable (a backup or restore asked again goes on).
+        let deadline = std::time::Instant::now() + wait;
         loop {
             let a = lock(&self.apply);
             if !a.floored.contains(&unit) || a.applied.get(&unit).is_some_and(|x| *x >= index) {
@@ -693,8 +705,18 @@ impl Inner {
             }
             drop(a);
             if std::time::Instant::now() >= deadline {
-                return Err(SprigError::internal(
-                    "stream log: not caught up with the unit's snapshot index",
+                let a = lock(&self.apply);
+                let msg = format!(
+                    "stream log: not caught up with unit {unit}'s snapshot index {index} (applied here: {:?}, ingested: {:?}, the store's: {})",
+                    a.applied.get(&unit),
+                    a.ingested.get(&unit),
+                    self.engine.last_applied_of(sprig_engine::UnitId(unit)),
+                );
+                drop(a);
+                tracing::warn!("{msg}");
+                return Err(SprigError::new(
+                    SprigCode::ShardBusy,
+                    format!("{msg}; retry"),
                 ));
             }
             std::thread::sleep(Duration::from_millis(1));
@@ -766,6 +788,10 @@ impl Inner {
         Ok(())
     }
 }
+
+/// How long a unit's export waits for the stream log to apply through the
+/// snapshot's index.
+const EXPORT_WAIT: Duration = Duration::from_secs(30);
 
 /// The most bytes of restored batches one log entry carries.
 const CARRY_ENTRY_BYTES: usize = 4 << 20;

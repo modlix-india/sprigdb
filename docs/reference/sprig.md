@@ -38,7 +38,7 @@ Options:
   -e, --execute <execute>    Statements to run, then exit
   -f, --file <file>          A script to run (- for stdin)
   -l, --lang <lang>          Language of -e, -f and stdin [default: sql, or the protocol's] [possible values: sql, mongo, redis, cypher]
-      --protocol <protocol>  Transport: the gateway's REST API, or a native protocol [default: http] [possible values: http, mysql, mongo, redis, bolt]
+      --protocol <protocol>  Transport: the gateway's REST API, or a native protocol [default: http] [possible values: http, mysql, mongo, redis, bolt, native]
   -o, --format <format>      Output [default: table on a terminal, else tsv] [possible values: table, json, ndjson, csv, tsv]
   -y, --yes                  Run destructive statements without asking
       --fail-fast            Stop at the first error

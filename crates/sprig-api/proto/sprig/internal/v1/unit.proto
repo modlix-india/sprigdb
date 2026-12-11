@@ -9,7 +9,7 @@
 // knows (`UnitNotLed`), and the caller re-routes.
 //
 // Built in steps: Get and Scan (n2-m12, seam S3: reads at a timestamp);
-// Lock, Intent, Prepare and Resolve (n2-m13, seam S2: the remote
+// Lock, Prepare, Release, Resolve and Outcome (n2-m13, seam S2: the remote
 // participant); Ingest and Backfill (n2-m16: backfill entries proposed as
 // one log entry; one source shard's rows read on its leader). Messages only
 // grow: new fields take new numbers, none is reused.
@@ -24,9 +24,30 @@ service UnitPeer {
   // order (or reverse). A page ends early at `limit` rows or the serving
   // node's byte budget; `resume` in the reply continues it.
   rpc Scan(UnitScanRequest) returns (UnitReadReply);
-  // Reserved for n2-m13 (S2): rpc Lock, rpc Intent, rpc Prepare,
-  // rpc Resolve, rpc Outcome (a participant whose leader holds no copy of
-  // the anchor asks the anchor's leader for the commit's outcome).
+  // The remote participant (n2-m13, seam S2; SE1621 to SE1626). A
+  // transaction coordinated on another node locks rows of `unit` through a
+  // proxy transaction here (one per transaction and unit, made by the first
+  // Lock), prepares its share, and is resolved; its writes stay in the
+  // coordinator's write set until Prepare carries them. Lock, Prepare and
+  // Release go to the node holding the proxy; Resolve to the unit's leader;
+  // Outcome to the anchor's leader. Not leader: FAILED_PRECONDITION with
+  // `UnitNotLed`, as for reads.
+  //
+  // One locking request on the proxy: it waits here as long as the
+  // session's lock wait allows.
+  rpc Lock(UnitLockRequest) returns (UnitLockReply);
+  // The share's prepare record in the unit's log, durable before the
+  // answer (the prepare timestamp); or, with `one_phase`, the share
+  // committed alone (the commit timestamp).
+  rpc Prepare(UnitPrepareRequest) returns (UnitPrepareReply);
+  // Rolls the proxy back, or only ends its lock wait.
+  rpc Release(UnitReleaseRequest) returns (UnitReleaseReply);
+  // Finishes the unit's part of a commit across units with its outcome.
+  rpc Resolve(UnitResolveRequest) returns (UnitResolveReply);
+  // What the anchor's log says of a commit across units (a participant
+  // whose node holds no copy of the anchor asks; the anchor's leader aborts
+  // a transaction nobody there still coordinates).
+  rpc Outcome(UnitOutcomeRequest) returns (UnitOutcomeReply);
   // Backfill entries for an online DDL job (n2-m16, N2P-8): the target
   // unit's leader proposes the batch as one log entry, applied like a
   // split's chunk (versions at `at_ts` under any newer version, idempotent
@@ -226,4 +247,146 @@ message UnitBackfillReply {
   // The pace after this call.
   uint64 bytes_per_second = 7;
   uint64 base_latency_us = 8;
+}
+
+// ----- the remote participant (S2) -------------------------------------------
+
+// A transaction's part on one unit, as its proxy must follow it.
+message UnitPartRef {
+  // unit, tenant, coord_node, coord_txn, coord_epoch; `start_ts` is the
+  // transaction's start across the cluster (GlobalTxn.start); `isolation`.
+  UnitTxnRef txn = 1;
+  // 0 MariaDB, 1 MySQL.
+  uint32 persona = 2;
+  bool snapshot_isolation = 3;
+  // innodb_lock_wait_timeout in milliseconds; `wait_forever` overrides.
+  uint64 lock_wait_ms = 4;
+  bool wait_forever = 5;
+  bool rollback_on_timeout = 6;
+  bool deadlock_detect = 7;
+  bool read_only = 8;
+  // 0 the engine's default, 1 strict, 2 replicated, 3 local, 4 relaxed.
+  uint32 durability = 9;
+  // The coordinator's read view; 0: none open.
+  uint64 view_ts = 10;
+  // The coordinator's statement number.
+  uint32 stmt = 11;
+  // An earlier request of the transaction reached this unit's proxy: a
+  // proxy that is gone now (rolled back by the stale sweep or a leader
+  // change) ends the transaction instead of being made again.
+  bool opened = 12;
+}
+
+// A record lock's mode and wait.
+message UnitLockSpec {
+  // 0 shared, 1 exclusive.
+  uint32 mode = 1;
+  // 0 block, 1 NOWAIT, 2 SKIP LOCKED, 3 WAIT `wait_seconds`.
+  uint32 wait = 2;
+  uint32 wait_seconds = 3;
+  bool check_snapshot = 4;
+}
+
+message UnitLockRequest {
+  UnitPartRef part = 1;
+  // 0 lock, 1 locking read, 2 insert's lock, 3 write's lock, 4 gap,
+  // 5 locking scan page, 6 unlock (READ COMMITTED), 7 current read,
+  // 8 statement rollback.
+  uint32 op = 2;
+  bytes key = 3;
+  // Lock, locking read, scan; the insert's duplicate-check lock.
+  UnitLockSpec lock = 4;
+  // Write: a put (else a delete), and whether the coordinator already
+  // wrote the key.
+  bool put = 5;
+  bool written = 6;
+  // Gap and scan: [start, end); `end` empty means none.
+  bytes start = 7;
+  bytes end = 8;
+  bool reverse = 9;
+  uint32 limit = 10;
+}
+
+// An error as the session must see it.
+message UnitError {
+  // 0 SprigDB code, 1 server error passed through, 2 standard error.
+  uint32 kind = 1;
+  uint32 number = 2;
+  string sqlstate = 3;
+  string message = 4;
+  bool retryable = 5;
+  // The transaction ended on the participant (its proxy rolled back).
+  bool ends_txn = 6;
+}
+
+message UnitLockReply {
+  // Set: refused.
+  UnitError error = 1;
+  // Lock: granted (false: skipped). Unlock: given back.
+  bool granted = 2;
+  // Locking read: SKIP LOCKED skipped the row.
+  bool skipped = 3;
+  // Locking read, current read: the row was found; insert: it exists.
+  bool found = 4;
+  bytes value = 5;
+  // Scan page.
+  repeated UnitRow rows = 6;
+}
+
+message UnitWrite {
+  bytes key = 1;
+  bool delete = 2;
+  bytes value = 3;
+}
+
+message UnitPrepareRequest {
+  UnitPartRef part = 1;
+  // The anchor unit and the transaction record's id there.
+  uint64 anchor = 2;
+  uint64 txid = 3;
+  // Every unit of the commit.
+  repeated uint64 units = 4;
+  // The unit's writes, in key order.
+  repeated UnitWrite writes = 5;
+  bool one_phase = 6;
+}
+
+message UnitPrepareReply {
+  UnitError error = 1;
+  // The prepare timestamp (one phase: the commit timestamp).
+  uint64 ts = 2;
+}
+
+message UnitReleaseRequest {
+  UnitPartRef part = 1;
+  bool interrupt_only = 2;
+}
+
+message UnitReleaseReply {}
+
+message UnitResolveRequest {
+  uint64 tenant = 1;
+  uint64 unit = 2;
+  uint64 anchor = 3;
+  uint64 txid = 4;
+  // Committed at `cts`; else aborted.
+  bool committed = 5;
+  uint64 cts = 6;
+}
+
+message UnitResolveReply {
+  // The unit holds no prepare record of it any more.
+  bool finished = 1;
+}
+
+message UnitOutcomeRequest {
+  uint64 tenant = 1;
+  uint64 anchor = 2;
+  uint64 txid = 3;
+}
+
+message UnitOutcomeReply {
+  // 0 pending, 1 committed, 2 aborted.
+  uint32 outcome = 1;
+  uint64 cts = 2;
 }

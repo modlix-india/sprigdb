@@ -61,6 +61,17 @@
 //!    write order, across restarts and clock steps (the clock starts above
 //!    every stored version), and once healed nothing is left prepared.
 //!
+//! **S2 (`remote_participant`, N2 M13 step 3).** With spread owners and the
+//! global snapshot, transfers between shards owned by different nodes run
+//! on the home as coordinator: rows of shards owned elsewhere are locked
+//! through a proxy on their owner (`Engine::part_lock`), each owner prepares
+//! its share in its own log (`Engine::part_prepare`), the commit point is
+//! the home's (the tenant's unit anchors), and the owners are resolved by
+//! pushes or ask the home for the outcome (`Engine::part_resolve`,
+//! `Engine::anchor_outcome`), through an in-process participant that
+//! refuses across partitions and to stopped nodes. Kills hit coordinators
+//! and participants alike; the invariants don't change.
+//!
 //! (When the clock stop exists, M12 step 8: a node beyond the clock bound
 //! stops serving and none of its reads are counted. `SnapshotRunStats`
 //! already counts reads served by a node a clock probe would find beyond
@@ -78,10 +89,12 @@ use sprig_engine::keys::{KeyPrefix, KeyRange, kind};
 use sprig_engine::log::{Durability, SimDisk, SyncMode};
 use sprig_engine::shards::{self, SplitCmd, SplitSpec, Target};
 use sprig_engine::txn::hlc::CommonClock;
+use sprig_engine::txn::participant::{Done, PartFuture};
 use sprig_engine::txn::remote::uncertain_of;
 use sprig_engine::txn::{
-    CommitPath, Dir, DurableTicket, LockRequest, Locked, ReadAt, ReadMode, RemoteRead, ScanPage,
-    ScanReq, Txn, TxnOptions, UnitReader,
+    CommitPath, Dir, DurableTicket, LockOp, LockReply, LockRequest, Locked, OutcomeReq, PartRef,
+    PartResult, PrepareReq, ReadAt, ReadMode, RemoteOutcome, RemoteRead, ResolveReq, ScanPage,
+    ScanReq, Txn, TxnOptions, UnitParticipant, UnitReader,
 };
 use sprig_engine::{Engine, EngineClock, EngineConfig, StoreKind, UnitId, WeakEngine};
 
@@ -104,6 +117,7 @@ const JOB: u64 = 1;
 
 /// The simulated cluster's shape, clocks and workload.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct SnapshotSimConfig {
     /// Nodes, `n1`..`nN`; `n1` is the tenant's home.
     pub nodes: u64,
@@ -141,6 +155,9 @@ pub struct SnapshotSimConfig {
     /// Reads of shards owned elsewhere at one timestamp, with uncertainty
     /// restarts (seam S3, M12 steps 3–5).
     pub global_snapshot: bool,
+    /// Transfers across shards owned by different nodes through the remote
+    /// participant (seam S2); needs `spread` and `global_snapshot`.
+    pub remote_participant: bool,
     /// For the checker's own test: point reads each in a transaction of
     /// their own (no common view), which the invariants must catch.
     pub torn_reads: bool,
@@ -163,6 +180,7 @@ impl Default for SnapshotSimConfig {
             cross_shard: 0.75,
             spread: false,
             global_snapshot: false,
+            remote_participant: false,
             torn_reads: false,
         }
     }
@@ -210,6 +228,9 @@ pub struct SnapshotRunStats {
     /// Reads served by a node a clock probe would find beyond 80% of the
     /// bound against a majority (to be refused once the clock stop exists).
     pub reads_beyond_bound: u64,
+    /// Acknowledged transfers between shards owned by different nodes
+    /// (seam S2: a participant on another node).
+    pub acked_remote: u64,
 }
 
 impl SnapshotRunStats {
@@ -233,6 +254,7 @@ impl SnapshotRunStats {
         self.restarts += o.restarts;
         self.max_pair_offset_ms = self.max_pair_offset_ms.max(o.max_pair_offset_ms);
         self.reads_beyond_bound += o.reads_beyond_bound;
+        self.acked_remote += o.acked_remote;
     }
 }
 
@@ -380,6 +402,9 @@ struct HaltOnDrop(Engine, Arc<Member>);
 
 impl Drop for HaltOnDrop {
     fn drop(&mut self) {
+        // S2: proxies here for other nodes' transactions hold the engine
+        // (their transactions' commit path); a killed process has none.
+        self.0.drop_proxies();
         self.0.log().halt();
         *lock(&self.1.current) = None;
     }
@@ -511,6 +536,9 @@ impl SnapshotCluster {
     /// # Errors
     /// A mode that isn't available yet, or an engine failed at setup.
     pub fn start(world: &World, cfg: SnapshotSimConfig) -> Result<Arc<Self>, String> {
+        if cfg.remote_participant && !cfg.spread {
+            return Err("sim::snapshot: the remote participant needs spread shard owners".into());
+        }
         if cfg.spread && !cfg.global_snapshot {
             return Err(
                 "sim::snapshot: spread shard owners need reads at one timestamp across nodes \
@@ -679,9 +707,14 @@ impl SnapshotCluster {
         let m = Arc::clone(m);
         let skew = self.cfg.skew_ms;
         let stats = Arc::clone(&self.stats);
+        let s2 = self
+            .cfg
+            .remote_participant
+            .then(|| (self.members.clone(), self.owners.clone()));
         self.world.spawn_node(&m.node.clone(), move |ctx| {
             let m = Arc::clone(&m);
             let stats = Arc::clone(&stats);
+            let s2 = s2.clone();
             async move {
                 // The last incarnation's engine must be gone before its
                 // files are crashed and reopened: its clients fail at their
@@ -726,6 +759,16 @@ impl SnapshotCluster {
                         return;
                     }
                 };
+                // S2: before any transaction (recovery included) runs.
+                if let Some((members, owners)) = s2 {
+                    e.set_unit_participant(Some(Arc::new(SimParticipant {
+                        world: ctx.world.clone(),
+                        from: m.idx,
+                        members,
+                        owners,
+                    })));
+                    e.set_remote_participant(true);
+                }
                 *lock(&m.current) = Some(e.clone());
                 *lock(&m.last) = Some(e.downgrade());
                 let _halt = HaltOnDrop(e.clone(), Arc::clone(&m));
@@ -742,7 +785,9 @@ impl SnapshotCluster {
                     if i.is_multiple_of(8) {
                         e.log().sync_now();
                     }
-                    if i.is_multiple_of(16) && e.txn_shared().cross_unit_open() > 0 {
+                    if i.is_multiple_of(16)
+                        && (e.txn_shared().cross_unit_open() > 0 || e.proxies_open() > 0)
+                    {
                         e.resolve_cross_unit();
                     }
                 }
@@ -891,7 +936,9 @@ impl SnapshotCluster {
         let a = rng.below(n);
         let want_cross = rng.chance(self.cfg.cross_shard);
         let one_owner = |a: u64, b: u64| {
-            !self.cfg.spread || self.coordinator(&[self.shard(a), self.shard(b)]).is_some()
+            !self.cfg.spread
+                || self.cfg.remote_participant
+                || self.coordinator(&[self.shard(a), self.shard(b)]).is_some()
         };
         for _ in 0..32 {
             let b = rng.below(n);
@@ -914,7 +961,10 @@ impl SnapshotCluster {
         let client = self.client_node(w);
         let (a, b) = self.pick_pair(rng);
         let shards = [self.shard(a), self.shard(b)];
-        let Some(coord) = self.coordinator(&shards) else {
+        // S2: shards owned by different nodes are coordinated on the home
+        // (the tenant's sessions run there, M7), locked on their owners.
+        let remote = self.cfg.remote_participant && self.coordinator(&shards).is_none();
+        let Some(coord) = self.coordinator(&shards).or_else(|| remote.then_some(0)) else {
             return;
         };
         let amount = i64::try_from(rng.range(1..200)).unwrap_or(1);
@@ -955,6 +1005,9 @@ impl SnapshotCluster {
                         s.acked += 1;
                         if cross {
                             s.acked_cross += 1;
+                        }
+                        if remote {
+                            s.acked_remote += 1;
                         }
                     }
                     self.world.record(format!("transfer {id} acked at {at:.3}"));
@@ -1393,10 +1446,20 @@ impl SnapshotCluster {
         for e in &engines {
             e.txn_shared().set_cross_unit_stale_ms(0);
         }
-        for _ in 0..8 {
+        // With S2 a participant may have to ask the anchor's leader (after
+        // half a second of silence) and proxies go at the next sweep.
+        let rounds = if self.cfg.remote_participant { 800 } else { 8 };
+        for _ in 0..rounds {
             for e in &engines {
                 Self::drain(e);
                 e.resolve_cross_unit();
+            }
+            if self.cfg.remote_participant
+                && engines
+                    .iter()
+                    .all(|e| e.txn_shared().cross_unit_open() == 0 && e.proxies_open() == 0)
+            {
+                break;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -1408,6 +1471,12 @@ impl SnapshotCluster {
                 return Err(format!(
                     "{} commits across units still open after healing",
                     e.txn_shared().cross_unit_open()
+                ));
+            }
+            if e.proxies_open() != 0 {
+                return Err(format!(
+                    "{} remote transactions' proxies still open after healing",
+                    e.proxies_open()
                 ));
             }
         }
@@ -1611,7 +1680,182 @@ impl SimReader {
         if sh.visible_ts() < at.rts {
             return Err(refuse("a commit at or below the read timestamp is open"));
         }
+        // S2: a commit across nodes prepared here at or below the read has
+        // no outcome here yet (the leader would wait, in real time).
+        e.resolve_cross_unit();
+        if sh.prepared_below(at.unit, at.read_ts()) {
+            return Err(refuse(
+                "a commit across nodes prepared below the read is open",
+            ));
+        }
         Ok(e)
+    }
+}
+
+/// S2's participant between the simulated nodes, in process: the owner's
+/// engine serves each call at once, when the owner runs and the network
+/// lets `from` reach it (else 39110, and a request on a proxy there ends
+/// the transaction). A lock wait polls (`NOWAIT`, then a short sleep in
+/// simulated time) until the transaction's lock wait is over, so the
+/// simulator's one thread never blocks.
+struct SimParticipant {
+    world: World,
+    from: usize,
+    members: Vec<Arc<Member>>,
+    owners: Vec<usize>,
+}
+
+impl SimParticipant {
+    /// The node owning `unit`: the tenant's unit is the home's.
+    fn owner_of(&self, unit: u64) -> Option<usize> {
+        if unit == Engine::unit_of_tenant(TENANT).0 {
+            return Some(0);
+        }
+        let (t, shard) = shards::shard_of_unit(UnitId(unit))?;
+        if t != TENANT {
+            return None;
+        }
+        SHARDS
+            .iter()
+            .position(|s| *s == shard)
+            .map(|i| self.owners[i])
+    }
+
+    fn target(&self, unit: u64) -> sprig_common::Result<Engine> {
+        let refuse = |why: &str| {
+            SprigError::new(
+                sprig_common::SprigCode::ShardMoved,
+                format!("ER_SPRIG_SHARD_MOVED: unit {unit}'s owner: {why}"),
+            )
+        };
+        let to = self
+            .owner_of(unit)
+            .and_then(|o| self.members.get(o))
+            .ok_or_else(|| refuse("no owner"))?;
+        let net = self.world.net();
+        if net.state(&to.node) != super::NodeState::Running
+            || !net.reachable(&self.members[self.from].node, &to.node)
+        {
+            return Err(refuse("not reachable"));
+        }
+        lock(&to.current)
+            .clone()
+            .ok_or_else(|| refuse("not running"))
+    }
+}
+
+/// The request with `NOWAIT` in place of a blocking wait, and whether it
+/// had one.
+fn no_wait(op: &LockOp) -> (LockOp, bool) {
+    let nw = |r: &LockRequest| LockRequest {
+        wait: sprig_engine::txn::Wait::NoWait,
+        ..*r
+    };
+    let blocks = |r: &LockRequest| {
+        matches!(
+            r.wait,
+            sprig_engine::txn::Wait::Block | sprig_engine::txn::Wait::Seconds(_)
+        )
+    };
+    match op {
+        LockOp::Lock { key, req } => (
+            LockOp::Lock {
+                key: key.clone(),
+                req: nw(req),
+            },
+            blocks(req),
+        ),
+        LockOp::Get { key, req } => (
+            LockOp::Get {
+                key: key.clone(),
+                req: nw(req),
+            },
+            blocks(req),
+        ),
+        other => (other.clone(), false),
+    }
+}
+
+impl UnitParticipant for SimParticipant {
+    fn lock(
+        &self,
+        at: &PartRef,
+        op: LockOp,
+        _interrupted: &(dyn Fn() -> bool + Sync),
+    ) -> PartResult<LockReply> {
+        let e = self
+            .target(at.unit)
+            .map_err(sprig_engine::txn::PartError::ends)?;
+        e.part_lock(at, no_wait(&op).0)
+    }
+
+    fn lock_async<'a>(
+        &'a self,
+        at: &'a PartRef,
+        op: LockOp,
+        _interrupted: &'a (dyn Fn() -> bool + Sync),
+    ) -> PartFuture<'a, LockReply> {
+        Box::pin(async move {
+            let (try_op, blocks) = no_wait(&op);
+            let limit = at.opts.lock_wait_timeout.unwrap_or(Duration::from_secs(50));
+            let deadline = tokio::time::Instant::now() + limit;
+            loop {
+                let e = self
+                    .target(at.unit)
+                    .map_err(sprig_engine::txn::PartError::ends)?;
+                let r = e.part_lock(at, try_op.clone());
+                drop(e);
+                match r {
+                    Err(x)
+                        if blocks
+                            && !x.ends_txn
+                            && matches!(code_of(&x.error), 1205 | 3572)
+                            && tokio::time::Instant::now() < deadline =>
+                    {
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                    Err(x) if blocks && !x.ends_txn && matches!(code_of(&x.error), 1205 | 3572) => {
+                        return Err(sprig_engine::txn::PartError::statement(
+                            sprig_engine::txn::errors::lock_wait_timeout(),
+                        ));
+                    }
+                    other => return other,
+                }
+            }
+        })
+    }
+
+    fn prepare(&self, at: &PartRef, req: &PrepareReq) -> PartResult<sprig_engine::Ts> {
+        let e = self
+            .target(at.unit)
+            .map_err(sprig_engine::txn::PartError::ends)?;
+        e.part_prepare(at, req)
+    }
+
+    fn release(&self, at: &PartRef, interrupt_only: bool) {
+        if let Ok(e) = self.target(at.unit) {
+            e.part_release(at, interrupt_only);
+        }
+    }
+
+    fn resolve(&self, req: ResolveReq, done: Done<bool>) {
+        if let Ok(e) = self.target(req.unit) {
+            let finished = e.part_resolve(&req).unwrap_or(false);
+            drop(e);
+            done(finished);
+        }
+    }
+
+    fn outcome(&self, req: OutcomeReq, done: Done<Option<RemoteOutcome>>) {
+        if let Ok(e) = self.target(req.anchor) {
+            let o = e.anchor_outcome(&req).ok();
+            drop(e);
+            done(o);
+        }
+    }
+
+    fn serves(&self, unit: u64) -> Option<bool> {
+        Some(self.owner_of(unit).is_some_and(|o| o != self.from))
     }
 }
 

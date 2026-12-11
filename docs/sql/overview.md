@@ -39,7 +39,7 @@ Within one tenant, these behave as on a single MySQL or MariaDB server:
 - `GET_LOCK()` and the other user-level locks, scoped to your tenant (`LOCK TABLES` on a table isn't: it fails with 39960; use a transaction);
 - `FLUSH TABLES` and `FLUSH PRIVILEGES` (accepted; there is nothing to flush).
 
-A statement the storage engine can't run yet fails with 39960 `ER_SPRIG_NOT_ON_ENGINE`; the message names what it can't run, and nothing ran (an open transaction stays open). A statement no part of SprigDB can parse gets the server's own syntax error, 1064.
+A statement the storage engine can't run yet fails with 39960 `ER_SPRIG_NOT_ON_ENGINE`; the message names what it can't run, and nothing ran (an open transaction stays open). That includes SQL the port's server takes that the engine doesn't run, such as `HELP`, `HANDLER`, `SIGNAL` or `SELECT ... INTO OUTFILE`. Text that isn't SQL gets the server's own syntax error, 1064 (SQLSTATE `42000`), quoting the text from where it stops: `near 'FROM nowhere' at line 1`, or `near ''` when the statement ends too soon.
 
 ## What differs
 

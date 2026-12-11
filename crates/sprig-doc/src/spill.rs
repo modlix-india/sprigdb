@@ -554,7 +554,10 @@ impl SpillFile {
     /// # Errors
     /// The file can't be opened.
     pub fn reader(self: &Arc<Self>) -> Result<DocIter, MongoError> {
-        let f = File::open(&self.path).map_err(|e| io_error(&e))?;
+        // Sealed with the process's temporary key (SE2028).
+        let f = sprig_engine::crypt::open_temp(&self.path)
+            .map_err(|e| io_error(&e))?
+            .into_cursor(0);
         Ok(Box::new(FileIter {
             r: BufReader::with_capacity(256 * 1024, f),
             left: self.count,
@@ -575,7 +578,7 @@ impl Drop for SpillFile {
 
 /// Writes one spill file.
 pub struct SpillWriter {
-    w: BufWriter<File>,
+    w: BufWriter<sprig_engine::crypt::Cursor>,
     /// Dropped (deleted) with the writer unless [`Self::finish`] ran.
     file: Option<SpillFile>,
     raw: Vec<u8>,
@@ -596,6 +599,10 @@ impl SpillWriter {
             .write(true)
             .open(&path)
             .map_err(|e| io_error(&e))?;
+        // Sealed with the process's temporary key (SE2028).
+        let f = sprig_engine::crypt::create_temp(f)
+            .map_err(|e| io_error(&e))?
+            .into_cursor(0);
         global().files.fetch_add(1, AO::Relaxed);
         Ok(Self {
             w: BufWriter::with_capacity(256 * 1024, f),
@@ -641,7 +648,7 @@ impl SpillWriter {
 }
 
 struct FileIter {
-    r: BufReader<File>,
+    r: BufReader<sprig_engine::crypt::Cursor>,
     left: u64,
     _file: Arc<SpillFile>,
 }

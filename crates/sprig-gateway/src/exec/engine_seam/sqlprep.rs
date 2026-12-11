@@ -555,7 +555,10 @@ impl PassSession {
         if let Some(e) = self.no_database(current, &reading) {
             return Err(e);
         }
-        let bound = match self.engine_bind(cat, current, &reading) {
+        let bound = match self
+            .engine_bind(cat, current, &reading)
+            .map_err(|e| super::unparsed::or_unparsed(e, text, self.persona))
+        {
             // A publish into a stream or a queue (`INSERT INTO <stream>`):
             // the stream layer's, as the client's statement is at `EXECUTE`
             // (SE1768).

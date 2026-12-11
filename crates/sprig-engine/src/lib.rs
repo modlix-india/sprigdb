@@ -17,11 +17,15 @@
 //!   step and the payload format;
 //! - [`row`]: typed SQL values, column types and the row record;
 //! - [`budget`]: the engine's memory budgets;
+//! - [`crypt`]: encryption at rest: the key-encryption key, the node's
+//!   data keys and sealed files;
 //! - [`txn`] and [`locks`]: transactions, MVCC reads and record locks;
 //! - [`Engine`]: the handle that ties them together.
 
 pub mod budget;
+pub mod closed;
 pub mod config;
+pub mod crypt;
 mod engine;
 pub mod keys;
 pub mod leader;

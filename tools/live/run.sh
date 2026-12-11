@@ -230,7 +230,7 @@ kafka_fixtures() { # the users, grants, streams and records of tests/live.rs, in
 # ---- gateway, gateway3, soak: sprig-gateway's ported live tests (SE1501) ----
 GW_PW=sprig-dev-app
 # Binaries whose every ignored test passes on the engine stack.
-GATEWAY_TESTS=(wireup_live mongo_point_live feed_cancel_live set_password_live syntax_error_live trace_live
+GATEWAY_TESTS=(wireup_live mongo_point_live feed_cancel_live set_password_live syntax_error_live sql_errors_live trace_live
     search_sql_paths_live logic_follow_live logic_live inherit_change_streams_live inherit_dropdb_live
     inherit_newshare_live http_live m03_live
     logic_lua_live logic_js_features_live logic_trigger_rollback_live trigger_toggle_live
@@ -307,6 +307,7 @@ gw_env() { # the variables of the ported tests, on gateway 1 (gateway 2 where tw
     export SPRIG_TEST_SET_PASSWORD=${sql#*:},${mdb#*:} SPRIG_TEST_SET_PASSWORD_LOGIN=acme.app:$GW_PW
     export SPRIG_TEST_FX_URL=mysql://acme.app:$GW_PW@$sql
     export SPRIG_TEST_SYNTAX=$sql,$http,acme.app,$GW_PW
+    export SPRIG_TEST_SQLERR=$sql,$mdb,acme.app,$GW_PW
     export SPRIG_TEST_OPS_TRACE=$sql,$tele,acme.app,$GW_PW
     export SPRIG_TEST_SQLS_SQL=$sql SPRIG_TEST_SQLS_TENANT=acme SPRIG_TEST_SQLS_SETTING=$GW_DIR/setdc.sh SPRIG_TEST_SQLS_BACKEND=engine
     export SPRIG_TEST_LOGIC_GATEWAY=$sql,$http SPRIG_TEST_LOGIC_USER=acme.app SPRIG_TEST_LOGIC_PASSWORD=$GW_PW

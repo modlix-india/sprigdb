@@ -165,6 +165,14 @@ pub trait ReplicatedLog: Consensus {
         let _ = unit;
     }
 
+    /// A reader here waits on `unit`, which another node leads: asks the
+    /// unit's leader to close the unit's timestamp at or above `ts`
+    /// ([`crate::Engine::want_closed`], SE2006). Returns at once; nothing
+    /// by default.
+    fn want_closed(&self, unit: UnitId, ts: u64) {
+        let _ = (unit, ts);
+    }
+
     /// A write found `unit` not led here: a log that creates units on
     /// first use starts it here if it doesn't hold it yet (the caller
     /// retries once a leader is elected). Nothing by default.

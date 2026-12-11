@@ -24,6 +24,10 @@
 //! Bodies longer than these fields are read up to them (later builds may
 //! add fields at the end).
 //!
+//! Kind 5 (SE2006) asks the group's leader to close the group's timestamp
+//! at or above `ts u64` (a reader on the sender waits on the unit). It too
+//! travels in frames of its own: a build before it drops such a frame.
+//!
 //! The applied index lets a replica that was removed (and left a
 //! tombstone) tell a leader that re-added it, having applied past the
 //! removal, from one that hasn't applied the removal yet.
@@ -98,6 +102,9 @@ pub(crate) enum Item {
         offset: u64,
         kind: HaveKind,
     },
+    /// A reader on the sender waits on `group`, which the receiver leads:
+    /// close its timestamp at or above `ts` (SE2006).
+    CloseWant { group: GroupId, ts: u64 },
 }
 
 /// What a [`Item::SnapHave`] tells its leader (SE1528).
@@ -404,6 +411,12 @@ impl Frame {
                     put_u64(b, *offset);
                     b.push(kind.byte());
                 }
+                Item::CloseWant { group, ts } => {
+                    b.push(5);
+                    put_u64(b, *group);
+                    b.extend_from_slice(&8u32.to_le_bytes());
+                    put_u64(b, *ts);
+                }
             }
         }
         out.frame.put(out.cur);
@@ -505,6 +518,13 @@ impl Frame {
                         snap: SnapId::read(&mut br)?,
                         offset: br.u64()?,
                         kind: HaveKind::from_byte(br.u8()),
+                    });
+                }
+                5 => {
+                    let mut br = Reader { b: body, at: 0 };
+                    f.items.push(Item::CloseWant {
+                        group,
+                        ts: br.u64()?,
                     });
                 }
                 _ => return None,
@@ -799,6 +819,26 @@ mod tests {
             ] => {
                 assert_eq!((*s1, *s2, *offset, *w), (snap, snap, 3 << 20, 8 << 20));
             }
+            other => panic!("{other:?}"),
+        }
+        // A close request round-trips (SE2006).
+        let want = Frame {
+            from: 3,
+            to: 1,
+            items: vec![
+                Item::CloseWant { group: 44, ts: 9 },
+                Item::CloseWant {
+                    group: 45,
+                    ts: u64::MAX - 1,
+                },
+            ],
+            ..Frame::default()
+        };
+        match &Frame::decode(&want.encode()).expect("decodes").items[..] {
+            [
+                Item::CloseWant { group: 44, ts: 9 },
+                Item::CloseWant { group: 45, ts },
+            ] => assert_eq!(*ts, u64::MAX - 1),
             other => panic!("{other:?}"),
         }
         // An older build's offer and answer (no window, no kind): no

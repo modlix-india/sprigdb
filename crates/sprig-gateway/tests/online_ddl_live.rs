@@ -20,6 +20,11 @@
 //!   first try may be refused with 39110 (the table's META keys sit in a
 //!   shard led elsewhere, SE1672) and is retried, as clients do (SE1600).
 //!
+//! - A rewriting column change (`MODIFY pad CHAR(40)`, a narrowing) is built online
+//!   as the table's next row generation (SE1665) while another gateway
+//!   writes: no client write fails or is told 1412; a change whose rows
+//!   don't fit answers 1265 and leaves nothing behind.
+//!
 //! Runs on the stack of `tools/live/stack.sh` (one gateway is enough for
 //! the drops; three exercise the barrier across nodes, and the split
 //! table's build):
@@ -456,6 +461,169 @@ async fn an_index_on_a_split_table_is_built_on_each_shards_leader() {
         .await
         .unwrap_or_else(|e| panic!("ADD INDEX kb2: {e}"));
     must_retrying(&mut c, &format!("DROP DATABASE {SPLIT_DB}"))
+        .await
+        .unwrap_or_else(|e| panic!("DROP DATABASE: {e}"));
+}
+
+const REWRITE_DB: &str = "online_ddl_rewrite";
+
+/// A rewriting column change built online as the table's next row
+/// generation (N2 M16 step 5b, SE1665) while another gateway writes (one
+/// gateway: the same one): no client write fails, none is told 1412, the
+/// rows and an index answer as before, under the new type. A change whose
+/// rows don't fit fails with the copy's error (1265) and leaves nothing
+/// behind: the table takes the next change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "live: needs SPRIG_LIVE_GW1_MARIADB, SPRIG_LIVE_USER, SPRIG_LIVE_PASSWORD; tools/live/README.md"]
+async fn a_rewrite_builds_the_next_generation_while_clients_write() {
+    let rows: u64 = opt("SPRIG_ONLINE_REWRITE_ROWS")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(6_000);
+    let mut c = connect("SPRIG_LIVE_GW1_MARIADB").await;
+    must(&mut c, &format!("DROP DATABASE IF EXISTS {REWRITE_DB}")).await;
+    must(&mut c, &format!("CREATE DATABASE {REWRITE_DB}")).await;
+    must(&mut c, &format!("USE {REWRITE_DB}")).await;
+    must(
+        &mut c,
+        "CREATE TABLE rw (id INT PRIMARY KEY, a INT, pad CHAR(60) NOT NULL DEFAULT '', KEY ka (a))",
+    )
+    .await;
+    let mut id = 0u64;
+    while id < rows {
+        let mut q = String::from("INSERT INTO rw VALUES ");
+        for i in id..(id + 200).min(rows) {
+            if i > id {
+                q.push(',');
+            }
+            q.push_str(&format!("({i}, {}, 'p{i}')", i % 97));
+        }
+        must(&mut c, &q).await;
+        id += 200;
+    }
+    let other = if opt("SPRIG_LIVE_GW2_MARIADB").is_some() {
+        "SPRIG_LIVE_GW2_MARIADB"
+    } else {
+        "SPRIG_LIVE_GW1_MARIADB"
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let (done, failed, changed) = (
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicU64::new(0)),
+    );
+    let writer = {
+        let (stop, done, failed, changed) = (
+            Arc::clone(&stop),
+            Arc::clone(&done),
+            Arc::clone(&failed),
+            Arc::clone(&changed),
+        );
+        tokio::spawn(async move {
+            let mut w = connect(other).await;
+            w.query_drop(format!("USE {REWRITE_DB}")).await.unwrap();
+            let mut n = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                let q = match n % 3 {
+                    0 => format!(
+                        "INSERT INTO rw VALUES ({}, {}, 'w{n}')",
+                        1_000_000 + n,
+                        n % 97
+                    ),
+                    1 => format!(
+                        "UPDATE rw SET pad = 'u{n}', a = {} WHERE id = {}",
+                        n % 89,
+                        n * 13 % rows
+                    ),
+                    _ => format!("DELETE FROM rw WHERE id = {}", 1_000_000 + n - 2),
+                };
+                match w.query_drop(&q).await {
+                    Ok(()) => done.fetch_add(1, Ordering::Relaxed),
+                    Err(mysql_async::Error::Server(s)) if s.code == 1412 => {
+                        println!("client write told 1412: {q}");
+                        changed.fetch_add(1, Ordering::Relaxed)
+                    }
+                    Err(e) if retryable(&e) => {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        continue;
+                    }
+                    Err(e) => {
+                        println!("client write failed: {q}: {e}");
+                        failed.fetch_add(1, Ordering::Relaxed)
+                    }
+                };
+                n += 1;
+            }
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let t = Instant::now();
+    // A narrowing: every row is rewritten (CHAR(60) to VARCHAR reads
+    // through, so it would rewrite nothing).
+    must_retrying(
+        &mut c,
+        "ALTER TABLE rw MODIFY pad CHAR(40) NOT NULL DEFAULT ''",
+    )
+    .await
+    .unwrap_or_else(|e| panic!("MODIFY pad CHAR(40): {e}"));
+    println!("MODIFY pad CHAR(40): {:?}", t.elapsed());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    stop.store(true, Ordering::Relaxed);
+    writer.await.unwrap();
+    println!(
+        "client writes during the rewrite: {} done, {} failed, {} told 1412",
+        done.load(Ordering::Relaxed),
+        failed.load(Ordering::Relaxed),
+        changed.load(Ordering::Relaxed)
+    );
+    assert_eq!(failed.load(Ordering::Relaxed), 0, "client writes failed");
+    assert_eq!(
+        changed.load(Ordering::Relaxed),
+        0,
+        "client writes told 1412"
+    );
+    let text = create_text(&mut c, "rw").await;
+    assert!(text.contains("char(40)"), "{text}");
+    assert!(!text.contains("sprig_state"), "{text}");
+    // The rows and the index answer alike.
+    let by_scan: (u64, u64) = c
+        .query_first(
+            "SELECT COUNT(*), SUM(CRC32(CONCAT(id, ':', a, ':', pad))) FROM rw IGNORE INDEX (ka)",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let by_index: (u64, u64) = c
+        .query_first("SELECT COUNT(*), SUM(CRC32(CONCAT(id, ':', a, ':', pad))) FROM rw FORCE INDEX (ka) WHERE a >= 0")
+        .await
+        .unwrap()
+        .unwrap();
+    println!("rows {by_scan:?} by a scan, {by_index:?} through ka");
+    assert_eq!(by_scan, by_index);
+    assert!(by_scan.0 >= rows);
+    // Rows that don't fit: the copy's error, and nothing behind.
+    let err = must_retrying(
+        &mut c,
+        "ALTER TABLE rw MODIFY pad CHAR(3) NOT NULL DEFAULT ''",
+    )
+    .await
+    .expect_err("pads longer than three characters");
+    let code = match &err {
+        mysql_async::Error::Server(s) => s.code,
+        _ => 0,
+    };
+    assert_eq!(code, 1265, "{err}");
+    let text = create_text(&mut c, "rw").await;
+    assert!(text.contains("char(40)"), "{text}");
+    let again: (u64, u64) = c
+        .query_first("SELECT COUNT(*), SUM(CRC32(CONCAT(id, ':', a, ':', pad))) FROM rw")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(again, by_scan);
+    must_retrying(&mut c, "ALTER TABLE rw ADD INDEX kp (pad)")
+        .await
+        .unwrap_or_else(|e| panic!("ADD INDEX kp after the failed rewrite: {e}"));
+    must_retrying(&mut c, &format!("DROP DATABASE {REWRITE_DB}"))
         .await
         .unwrap_or_else(|e| panic!("DROP DATABASE: {e}"));
 }

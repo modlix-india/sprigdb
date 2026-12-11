@@ -157,7 +157,7 @@ impl<B: Batch> Cx<'_, B> {
                     Some(SetBody::Inline { ints, members })
                 } else {
                     // Too big to stay inline: the members become elements.
-                    let uid = self.take_uid()?;
+                    let uid = self.take_uid(key)?;
                     for m in &members {
                         self.b.put(self.space.field(uid, m), Bytes::new())?;
                     }

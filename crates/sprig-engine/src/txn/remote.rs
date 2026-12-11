@@ -603,6 +603,24 @@ impl crate::Engine {
             READ_AT_WAIT.saturating_sub(started.elapsed()),
             &format!("unit {}'s leader", at.unit),
         )?;
+        // S2: a commit across nodes prepared here at or below the read
+        // stays invisible until its outcome is known (SE1608).
+        while self.txn_shared().prepared_below(at.unit, at.read_ts()) {
+            self.resolve_cross_unit();
+            if !self.txn_shared().prepared_below(at.unit, at.read_ts()) {
+                break;
+            }
+            if started.elapsed() >= READ_AT_WAIT {
+                return Err(SprigError::new(
+                    SprigCode::ShardMoved,
+                    format!(
+                        "ER_SPRIG_SHARD_MOVED: a commit across nodes is prepared on unit {} and has no outcome here yet; retry",
+                        at.unit
+                    ),
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
         Ok((t, started.elapsed()))
     }
 

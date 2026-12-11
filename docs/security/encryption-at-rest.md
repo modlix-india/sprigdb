@@ -1,0 +1,66 @@
+---
+title: Encryption at rest
+audience: [operator]
+sidebar:
+  order: 10
+---
+
+# Encryption at rest
+
+A SprigDB node encrypts the files it writes. A copy of a node's disk, or of a file from it, can't be read without the node's key-encryption key (KEK). Backups are encrypted too, with keys of each tenant's own.
+
+This page covers what is encrypted, the keys, how to keep them, and how to rotate them.
+
+## What is encrypted
+
+| Files | Where | Key |
+|---|---|---|
+| The commit logs | `raft/`, `raft-repl/` in the engine directory | the node key |
+| The store (RocksDB: SST files, WAL, MANIFEST, its own log) | `rocksdb/` | the node key |
+| Raft snapshot files of units moving between nodes | `raft-snapshots/` | the key of the unit's tenant on this node |
+| MongoDB `allowDiskUse` spill files | `doc.spill_dir` | a key that lives only in the process's memory |
+| Backups (manifests, chunks, archived logs) | the backup location | the tenant's backup keys |
+
+Not encrypted yet: stream and change-log segments, the note blobs of stream appends (`raft-notes/`), and vector and full-text index files. They are next on the [roadmap](../roadmap.md). Until then, keep the engine directory on an encrypted volume as well.
+
+Every encrypted file starts with a 64-byte header that names its key. The rest is AES-256-CTR under a key made for that file alone. The store compresses its blocks before they are encrypted, so compression works as before. The measured cost of encrypting the commit log is within the noise of a write benchmark.
+
+## The keys
+
+- **The key-encryption key (KEK)** never encrypts data. It only wraps the data keys below. Every node of a data centre should have the same KEK.
+  - Give it as `SPRIGDB_KEK` (64 hexadecimal characters), or as a file named by `SPRIGDB_KEK_FILE` holding the same.
+  - With neither set, a node makes `<engine dir>/kek.key` and logs a warning. That is for development only: a key beside the data protects nothing if the disk leaks.
+- **Data keys** are random 32-byte keys, kept in `<engine dir>/keyring`, each wrapped by the KEK. There are node keys for files every tenant shares, and keys per tenant for one tenant's files on that node.
+- **Backup keys** are random keys per tenant, kept in the backup location under `keys/<tenant>/`, each wrapped by the key in `SPRIGDB_BACKUP_KEY_FILE`. Every node that takes or restores backups needs the same backup key file.
+
+**Losing the KEK loses the data.** Without it, the keyring doesn't open, and neither does any file of the node. Losing the backup key file loses every backup. Keep both outside the node, for example in your secret manager, with a copy kept apart from the backups themselves.
+
+## Turning it on
+
+New engine directories are encrypted. The node writes `<engine dir>/ENCRYPTION` when it creates the directory.
+
+A directory made before encryption stays plaintext and logs a warning at start. To encrypt it, replace the replica: add a new node and move the units to it, or restore the tenants from backups onto an encrypted node.
+
+`SPRIGDB_ENCRYPTION=off` makes new directories plaintext, for benchmarks only. An encrypted directory refuses to open with it.
+
+## Kubernetes and VMs
+
+Keep the KEK in a Secret (Kubernetes) or a file only root can read, outside the data volume. Point `SPRIGDB_KEK_FILE` at it. Do the same for `SPRIGDB_BACKUP_KEY_FILE`. Give every node the same two files.
+
+## Rotation
+
+- **The KEK:** wrapping the data keys again with a new KEK rewrites only the keyring, never the data. The command for it is still to come; until then, keep the KEK.
+- **Data keys:** a new data key seals new files. Older files keep their key until compaction, log trimming or a segment roll rewrites them, and the older key stays in the keyring until no file names it.
+- **Backup keys:** a new backup key per tenant seals new backups. Older backups keep opening with the older keys.
+
+## Shredding a dropped tenant
+
+Destroying a tenant's backup keys makes every copy of every backup of that tenant unreadable, wherever the copies are. The node's Admin API does it, on a node that takes backups (a `sprigctl` command for it is still to come):
+
+```sh
+curl -X POST "$NODE_ADMIN/admin/v1/engine/backups:shred" \
+  -H "authorization: Bearer $ADMIN_TOKEN" \
+  -d '{"tenant": 42, "acknowledge_unreadable": true}'
+```
+
+This can't be undone. Do it only after the tenant's backups are no longer needed.

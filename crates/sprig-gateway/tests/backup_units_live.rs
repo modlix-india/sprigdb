@@ -954,14 +954,16 @@ struct Stream {
 }
 
 /// Reads `nbk_db.acct`'s change stream (Server-Sent Events) from now until
-/// `stop` on the gateway leading `tenant`, resuming after the last token
-/// whenever the stream ends (a gateway killed, a stalled feed: 39803). On
-/// the leader: a node that doesn't lead every unit of the tenant waits on
-/// its idle units until M12's closed timestamps (SE1950).
+/// `stop` on the gateway leading `tenant` (`on_follower`: on another one,
+/// which leads none of the tenant's units, when there are several),
+/// resuming after the last token whenever the stream ends (a gateway
+/// killed, a stalled feed: 39803). A follower's merged feed waited on idle
+/// units it didn't lead until closed timestamps per unit (SE1950, SE2006).
 async fn bank_stream(
     h: Http,
     tenant: u64,
     user: String,
+    on_follower: bool,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     out: std::sync::Arc<std::sync::Mutex<Stream>>,
 ) {
@@ -972,7 +974,12 @@ async fn bank_stream(
     );
     let mut last = String::new();
     while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-        let n = leader_of(&h, tenant).await;
+        let lead = leader_of(&h, tenant).await;
+        let n = if on_follower && gateways() > 1 {
+            lead % gateways() + 1
+        } else {
+            lead
+        };
         let q = if last.is_empty() {
             "?objects=acct".to_owned()
         } else {
@@ -1032,7 +1039,7 @@ async fn bank_stream(
                 }
             }
         }
-        println!("stream: ended on gw{n}; resuming on the tenant's leader");
+        println!("stream: ended on gw{n}; resuming");
     }
 }
 
@@ -1058,6 +1065,87 @@ fn event_hlc(ev: &Value) -> u64 {
         .as_u64()
         .or_else(|| ev["commit_hlc"].as_str().and_then(|s| s.parse().ok()))
         .unwrap_or(0)
+}
+
+/// Waits (up to 120 s) for a bank stream to reach the table's final state
+/// `fin`, then checks it: every commit whole (the total is 64,000 before
+/// each new commit timestamp), in commit order, at least one commit for
+/// every two of the `ok` transfers.
+async fn check_bank_stream(
+    stream: &std::sync::Mutex<Stream>,
+    fin: &BTreeMap<i64, i64>,
+    ok: u64,
+    on: &str,
+) {
+    const ACCOUNTS: i64 = 64;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let (events, opens) = loop {
+        let (events, opens) = {
+            let s = stream.lock().unwrap();
+            (s.events.clone(), s.opens)
+        };
+        let mut state: BTreeMap<i64, i64> = (0..ACCOUNTS).map(|i| (i, 1000)).collect();
+        for ev in &events {
+            if let Some((id, bal)) = event_row(ev) {
+                state.insert(id, bal);
+            }
+        }
+        if state == *fin || Instant::now() >= deadline {
+            if state != *fin {
+                let off: Vec<String> = fin
+                    .iter()
+                    .filter(|(k, v)| state.get(*k) != Some(*v))
+                    .map(|(k, v)| format!("{k}: {:?} want {v}", state.get(k)))
+                    .collect();
+                println!(
+                    "stream on {on}: {} events, {opens} opens, not at the final state after 120 s: total {}, accounts off {off:?}",
+                    events.len(),
+                    state.values().sum::<i64>()
+                );
+            }
+            break (events, opens);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    let mut state: BTreeMap<i64, i64> = (0..ACCOUNTS).map(|i| (i, 1000)).collect();
+    let (mut commits, mut prev) = (0u64, 0u64);
+    for (i, ev) in events.iter().enumerate() {
+        let hlc = event_hlc(ev);
+        assert!(
+            hlc >= prev,
+            "stream on {on}: event {i} goes back in commit order: {prev} then {ev}"
+        );
+        if hlc != prev {
+            let sum: i64 = state.values().sum();
+            if sum != ACCOUNTS * 1000 {
+                for (j, e) in events.iter().enumerate().skip(i.saturating_sub(8)).take(12) {
+                    println!("stream on {on}: around: event {j}: {e}");
+                }
+            }
+            assert_eq!(
+                sum,
+                ACCOUNTS * 1000,
+                "stream on {on}: before event {i} (commit {hlc}) the state totals {sum}: a transfer came half"
+            );
+            commits += 1;
+            prev = hlc;
+        }
+        let (id, bal) =
+            event_row(ev).unwrap_or_else(|| panic!("stream on {on}: event {i} has no row: {ev}"));
+        if ev["op"] != "update" {
+            println!("stream on {on}: event {i} is a {}: {ev}", ev["op"]);
+        }
+        state.insert(id, bal);
+    }
+    assert_eq!(state, *fin, "the stream's final state on {on}");
+    println!(
+        "stream on {on}: {} events, {commits} commits, {opens} opens: every commit whole",
+        events.len()
+    );
+    assert!(
+        commits * 2 >= ok,
+        "the stream on {on} holds {commits} commits for {ok} transfers"
+    );
 }
 
 /// N2 M17's live gate (step 8, SE1946): a bank over a table split four
@@ -1110,21 +1198,29 @@ async fn the_m17_gate_a_bank_stays_whole_in_its_feed_and_restores() {
     )
     .await;
     assert_eq!(st, 200, "backup: {v}");
-    // The stream, open before the first transfer.
+    // The streams, open before the first transfer: one on the tenant's
+    // leader, one on a gateway that leads none of its units (SE2006).
     let stop_stream = Arc::new(AtomicBool::new(false));
-    let stream = Arc::new(Mutex::new(Stream::default()));
-    let reader = tokio::spawn(bank_stream(
-        h.clone(),
-        tenant,
-        user.clone(),
-        stop_stream.clone(),
-        stream.clone(),
-    ));
+    let streams = [false, true].map(|_| Arc::new(Mutex::new(Stream::default())));
+    let readers: Vec<_> = [false, true]
+        .into_iter()
+        .zip(&streams)
+        .map(|(on_follower, stream)| {
+            tokio::spawn(bank_stream(
+                h.clone(),
+                tenant,
+                user.clone(),
+                on_follower,
+                stop_stream.clone(),
+                stream.clone(),
+            ))
+        })
+        .collect();
     let t0 = Instant::now();
-    while stream.lock().unwrap().opens == 0 {
+    while streams.iter().any(|s| s.lock().unwrap().opens == 0) {
         assert!(
             t0.elapsed() < Duration::from_secs(60),
-            "the stream never opened"
+            "a stream never opened"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -1271,72 +1367,15 @@ async fn the_m17_gate_a_bank_stays_whole_in_its_feed_and_restores() {
         (ACCOUNTS * 1000, usize::try_from(ACCOUNTS).unwrap()),
         "the source after the bank"
     );
-    // The stream: every transfer whole, in commit order, up to the final
+    // The streams: every transfer whole, in commit order, up to the final
     // state.
-    let deadline = Instant::now() + Duration::from_secs(120);
-    let (events, opens) = loop {
-        let (events, opens) = {
-            let s = stream.lock().unwrap();
-            (s.events.clone(), s.opens)
-        };
-        let mut state: BTreeMap<i64, i64> = (0..ACCOUNTS).map(|i| (i, 1000)).collect();
-        for ev in &events {
-            if let Some((id, bal)) = event_row(ev) {
-                state.insert(id, bal);
-            }
-        }
-        if state == fin || Instant::now() >= deadline {
-            if state != fin {
-                let off: Vec<String> = fin
-                    .iter()
-                    .filter(|(k, v)| state.get(*k) != Some(*v))
-                    .map(|(k, v)| format!("{k}: {:?} want {v}", state.get(k)))
-                    .collect();
-                println!(
-                    "stream: {} events, {opens} opens, not at the final state after 120 s: total {}, accounts off {off:?}",
-                    events.len(),
-                    state.values().sum::<i64>()
-                );
-            }
-            break (events, opens);
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    };
-    stop_stream.store(true, Ordering::Relaxed);
-    let _ = reader.await;
-    let mut state: BTreeMap<i64, i64> = (0..ACCOUNTS).map(|i| (i, 1000)).collect();
-    let (mut commits, mut prev) = (0u64, 0u64);
-    for (i, ev) in events.iter().enumerate() {
-        let hlc = event_hlc(ev);
-        assert!(
-            hlc >= prev,
-            "event {i} goes back in commit order: {prev} then {ev}"
-        );
-        if hlc != prev {
-            let sum: i64 = state.values().sum();
-            assert_eq!(
-                sum,
-                ACCOUNTS * 1000,
-                "before event {i} (commit {hlc}) the stream's state totals {sum}: a transfer came half"
-            );
-            commits += 1;
-            prev = hlc;
-        }
-        let (id, bal) = event_row(ev).unwrap_or_else(|| panic!("event {i} has no row: {ev}"));
-        if ev["op"] != "update" {
-            println!("stream: event {i} is a {}: {ev}", ev["op"]);
-        }
-        state.insert(id, bal);
+    for (stream, on) in streams.iter().zip(["the leader", "a follower"]) {
+        check_bank_stream(stream, &fin, ok, on).await;
     }
-    assert_eq!(state, fin, "the stream's final state");
-    println!(
-        "stream: {} events, {commits} commits, {opens} opens: every commit whole",
-        events.len()
-    );
-    assert!(
-        commits * 2 >= ok,
-        "the stream holds {commits} commits for {ok} transfers"
-    );
+    stop_stream.store(true, Ordering::Relaxed);
+    for r in readers {
+        let _ = r.await;
+    }
     assert!(
         archive_failures(&h).await.is_empty(),
         "archive passes failed"

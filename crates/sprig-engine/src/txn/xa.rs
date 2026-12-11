@@ -188,6 +188,14 @@ impl Txn {
                  published or acknowledged queue messages",
             ));
         }
+        if self.has_remote_parts() {
+            return Err(SprigError::standard(
+                1235,
+                *b"42000",
+                "This version of SprigDB doesn't yet support XA PREPARE of a transaction that \
+                 locked rows of a shard led by another node",
+            ));
+        }
         let path = self.path.clone();
         let shared = path.shared();
         shared.recover_once(&*path);

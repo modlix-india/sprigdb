@@ -118,6 +118,11 @@ impl PassSession {
         if let Some(r) = Box::pin(self.engine_online_index(cx, target, text, status, out)).await {
             return Some(r);
         }
+        // A column change that rewrites the rows: built online across
+        // nodes and shards (SE1665).
+        if let Some(r) = Box::pin(self.engine_online_rewrite(cx, target, text, status, out)).await {
+            return Some(r);
+        }
         let ours = match target {
             DdlTarget::CreateObject {
                 kind: DdlKind::Table,

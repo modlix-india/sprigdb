@@ -19,6 +19,10 @@ use std::time::Duration;
 use sprig_testkit::sim::Sim;
 use sprig_testkit::sim::feed::{FeedCluster, FeedRunStats, FeedSimConfig};
 
+/// The suites run one at a time: a process's seed base is the same for
+/// both, and a run's node directories are named by process and seed.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
 /// One run of the suite's body: the cluster, the workload under the plan,
 /// then the checks; its numbers go into `totals`.
 async fn run(
@@ -38,27 +42,38 @@ async fn run(
     Ok(())
 }
 
-/// SE1950 (finding 4): a tailer misses one change after a shard unit's
-/// leadership moves to a node whose clock is behind the frontier the
-/// previous leader's merge raised it to. Fails until M12's closed
-/// timestamps per unit; the cases are in `tests/regressions/feed-m12/`.
+/// SE1950 (finding 4): a tailer missed one change after a shard unit's
+/// leadership moved to a node whose clock was behind the frontier the
+/// previous leader's merge had raised it to. Fixed by closed timestamps
+/// per unit (SE2006). This suite (`FeedSimConfig::leader_moves`) adds clock
+/// offsets of 50 to 400 ms to the plans and runs SE1950's probe after the
+/// workload; its stored cases, in `tests/regressions/feed-m12/`, failed so
+/// before the fix.
 #[test]
-#[ignore = "SE1950: fails until M12's closed timestamps per unit"]
 fn a_leadership_move_never_hides_a_change_from_a_tailer() {
+    let _one = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let totals = Arc::new(Mutex::new((0u64, FeedRunStats::default())));
-    let cfg = FeedSimConfig::default();
+    let cfg = FeedSimConfig::leader_moves();
     let plan_cfg = cfg.clone();
+    let t = Arc::clone(&totals);
     Sim::new("feed-m12")
-        .seeds(0)
+        .seeds(5)
         .max_time(Duration::from_secs(900))
         .run_with_faults(
             move |rng| FeedCluster::plan(rng, &plan_cfg),
-            move |world, plan| run(world, plan, cfg.clone(), Arc::clone(&totals)),
+            move |world, plan| run(world, plan, cfg.clone(), Arc::clone(&t)),
         );
+    let t = totals.lock().unwrap();
+    eprintln!("sim feed-m12: {} runs, totals {:?}", t.0, t.1);
 }
 
 #[test]
 fn the_merged_feed_equals_the_history_across_splits_and_merges() {
+    let _one = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let totals = Arc::new(Mutex::new((0u64, FeedRunStats::default())));
     let cfg = FeedSimConfig::default();
     let plan_cfg = cfg.clone();

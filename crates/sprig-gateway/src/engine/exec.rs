@@ -1568,6 +1568,11 @@ async fn insert_row(sp: &Space, def: &TableDef, tx: &mut Tx, row: &[Datum]) -> R
     for ix in 0..def.indexes.len() {
         put_index_entry(sp, def, tx, ix, row).await?;
     }
+    // The next generation an online rewrite builds (SE1665).
+    if let Some(g) = &sp.layout.next {
+        // Boxed: a write's future stays the size it was without a rewrite.
+        Box::pin(g.written(tx, def, row)).await?;
+    }
     Ok(())
 }
 
@@ -1614,6 +1619,10 @@ pub(crate) async fn delete_row(
             tx.delete(Bytes::from(k)).await?;
         }
     }
+    // The next generation an online rewrite builds (SE1665).
+    if let Some(g) = &sp.layout.next {
+        Box::pin(g.removed(tx, def, old)).await?;
+    }
     Ok(())
 }
 
@@ -1656,6 +1665,12 @@ pub(crate) async fn replace_row(
     }
     for ix in changed {
         put_index_entry(sp, def, tx, ix, new).await?;
+    }
+    // The next generation an online rewrite builds (SE1665): the old
+    // copy goes, the new one comes.
+    if let Some(g) = &sp.layout.next {
+        Box::pin(g.removed(tx, def, old)).await?;
+        Box::pin(g.written(tx, def, new)).await?;
     }
     Ok(())
 }

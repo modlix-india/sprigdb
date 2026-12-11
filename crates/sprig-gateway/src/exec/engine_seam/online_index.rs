@@ -838,6 +838,7 @@ const RESUME_EVERY: Duration = Duration::from_secs(30);
 /// of this node, or a node that no longer leads the tenant: SE1660) are
 /// taken over and finished in the background (their indexes' entries
 /// written, then made public), and records naming no unfinished index go.
+#[allow(clippy::too_many_lines)] // each kind of job taken over in turn
 pub(in crate::exec) fn resume_once(svc: &Arc<TenantServices>, cat: &TenantCatalog) {
     static SEEN: OnceLock<Mutex<std::collections::HashMap<u64, std::time::Instant>>> =
         OnceLock::new();
@@ -896,6 +897,11 @@ pub(in crate::exec) fn resume_once(svc: &Arc<TenantServices>, cat: &TenantCatalo
                     tracing::warn!(%tenant, object, error = %e, "an online schema change job wasn't taken over");
                     continue;
                 }
+            }
+            // A rewrite rolls back (SE1665): nothing of it was visible.
+            if job.kind == crate::engine::ddljob::JobKind::Rewrite {
+                super::online_rewrite::roll_back_taken(&svc, tenant, object, place.as_ref()).await;
+                continue;
             }
             // A drop rolls forward (SE1664): what it still names goes.
             if !job.kind.adds() {

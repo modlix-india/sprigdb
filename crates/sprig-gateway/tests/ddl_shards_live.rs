@@ -12,11 +12,12 @@
 //! 1. `ADD INDEX kp (pad)` (built online, shard by shard: SE1666);
 //! 2. `ADD UNIQUE INDEX uc (c, id)`;
 //! 3. `DROP COLUMN extra` (a version-only change);
-//! 4. `MODIFY pad VARCHAR(70)`, a type change that rewrites every row,
-//!    only with `SPRIG_DDL_LIVE_REWRITE=1`: until step 5b (SE1665) a
-//!    rewrite copies the table on one node, which this gate's bounds don't
-//!    hold for yet (seen: 16 minutes for 500,000 rows under load, and
-//!    1412 for transactions that began before it switched); 5b's gate.
+//! 4. `MODIFY pad CHAR(59)`, a narrowing that rewrites every row,
+//!    only with `SPRIG_DDL_LIVE_REWRITE=1`: step 5b (SE1665) builds the
+//!    table's next row generation online, per shard on each shard's
+//!    leader (before it the rewrite copied the table on one node: 16
+//!    minutes for 500,000 rows under load, and 1412 for transactions that
+//!    began before it switched).
 //!
 //! `SPRIG_DDL_LIVE_WAYS` (default 8) shards; 1 leaves the table whole (the
 //! bar the split runs compare with).
@@ -401,13 +402,19 @@ async fn four_changes_of_a_split_table_under_sysbench() {
     // sysbench runs back to back through the load gateways while the
     // changes go on.
     let stop = Arc::new(AtomicBool::new(false));
+    let t_load = Instant::now();
     let mut loaders = Vec::new();
     for g in &load {
         let (g, stop) = (g.clone(), Arc::clone(&stop));
         loaders.push(tokio::task::spawn_blocking(move || {
             let mut runs = Vec::new();
             while !stop.load(Ordering::Relaxed) {
-                runs.push(sysbench(&g, "run", rows, threads, 20));
+                let at = t_load.elapsed().as_secs();
+                let b = sysbench(&g, "run", rows, threads, 20);
+                // Each run's place in time, to tell which change a slow one
+                // overlapped.
+                println!("run at {at} s through {g}: {b:?}");
+                runs.push(b);
             }
             runs
         }));
@@ -445,10 +452,14 @@ async fn four_changes_of_a_split_table_under_sysbench() {
         "ALTER TABLE sbtest1 DROP COLUMN extra",
     ];
     if opt("SPRIG_DDL_LIVE_REWRITE").as_deref() == Some("1") {
-        changes.push("ALTER TABLE sbtest1 MODIFY COLUMN pad VARCHAR(70) NOT NULL DEFAULT ''");
+        // A narrowing (sysbench's pads are 59 characters): every row is
+        // rewritten, `kp` with it. (`VARCHAR(70)` reads through instead, and
+        // rebuilds `kp` holding the table.)
+        changes.push("ALTER TABLE sbtest1 MODIFY COLUMN pad CHAR(59) NOT NULL DEFAULT ''");
     }
     for q in changes {
         let t = Instant::now();
+        println!("{q}: starts at {} s", t_load.elapsed().as_secs());
         must(&mut c, q).await;
         println!("{q}: {:?}", t.elapsed());
         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -498,7 +509,7 @@ async fn four_changes_of_a_split_table_under_sysbench() {
     let text: String = shown.get(1).unwrap();
     assert!(!text.contains("`extra`"), "{text}");
     if opt("SPRIG_DDL_LIVE_REWRITE").as_deref() == Some("1") {
-        assert!(text.contains("varchar(70)"), "{text}");
+        assert!(text.contains("char(59)"), "{text}");
     }
     assert!(
         p99 <= base_p99 * ratio,

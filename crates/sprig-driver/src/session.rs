@@ -372,6 +372,9 @@ impl Session {
         let mut cur = ResultSet::default();
         let mut types: Vec<WireType> = Vec::new();
         let mut header = ResultHeader::default();
+        let window = usize::try_from(self.shared.info.initial_window_bytes).unwrap_or(1 << 20);
+        let credit_at = (window / 2).max(1);
+        let mut unread = 0usize;
         loop {
             let f = rx
                 .recv()
@@ -392,13 +395,20 @@ impl Session {
                 Kind::RowBatch => {
                     cur.rows.extend(decode_batch(&types, &f.body)?);
                     // The rows are read: the server may send that much more.
-                    let bytes = u32::try_from(f.body.len()).unwrap_or(u32::MAX);
-                    let _ = self.shared.send(Frame::message(
-                        Kind::Credit,
-                        self.channel,
-                        id,
-                        &Credit { bytes },
-                    ));
+                    // Credit goes out once half the window is read, so a
+                    // small result costs no extra frame and a large one
+                    // never waits for the window.
+                    unread = unread.saturating_add(f.body.len());
+                    if unread >= credit_at {
+                        let bytes = u32::try_from(unread).unwrap_or(u32::MAX);
+                        unread = 0;
+                        let _ = self.shared.send(Frame::message(
+                            Kind::Credit,
+                            self.channel,
+                            id,
+                            &Credit { bytes },
+                        ));
+                    }
                 }
                 Kind::Done => {
                     let d: Done = f.decode()?;

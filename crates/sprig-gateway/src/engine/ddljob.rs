@@ -146,6 +146,10 @@ pub(crate) struct DdlJob {
     /// When it started (ms since the epoch; 0: unknown).
     #[serde(default)]
     pub started_ms: u64,
+    /// An online rewrite a writer's value failed (SE1665): the error
+    /// (errno, SQLSTATE, message) the change rolls back with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<(u16, String, String)>,
 }
 
 /// Milliseconds since the epoch.
@@ -177,6 +181,7 @@ impl DdlJob {
             owner: super::temp::owner(),
             beat_ms: now,
             started_ms: now,
+            failed: None,
         }
     }
 
@@ -192,6 +197,15 @@ impl DdlJob {
         };
         j.state = JobState::WriteOnly;
         j.indexes = indexes.to_vec();
+        j
+    }
+
+    /// A new online rewrite of table `object` (SE1665): nothing published
+    /// yet.
+    pub(crate) fn rewrite(object: u32) -> Self {
+        let mut j = Self::add_indexes(object, &[], false);
+        j.kind = JobKind::Rewrite;
+        j.state = JobState::Absent;
         j
     }
 
@@ -227,6 +241,7 @@ impl DdlJob {
             owner,
             beat_ms: 0,
             started_ms: 0,
+            failed: None,
         })
     }
 

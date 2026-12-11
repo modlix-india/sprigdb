@@ -42,6 +42,8 @@ pub(crate) struct Leaders {
     changed: RwLock<HashMap<UnitId, u64>>,
     next: AtomicU64,
     listeners: RwLock<Vec<Arc<dyn LeaderListener>>>,
+    /// Closed timestamps proposed for units led here (SE2006).
+    pub(crate) closings: crate::closed::Closings,
 }
 
 impl Leaders {
@@ -52,6 +54,7 @@ impl Leaders {
             changed: RwLock::default(),
             next: AtomicU64::new(base + 1),
             listeners: RwLock::default(),
+            closings: crate::closed::Closings::default(),
         }
     }
 

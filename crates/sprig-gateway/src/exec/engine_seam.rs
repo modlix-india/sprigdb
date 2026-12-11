@@ -85,6 +85,7 @@ mod bulk;
 /// `LOAD DATA LOCAL INFILE` into engine tables.
 mod loaddata;
 mod online_index;
+mod online_rewrite;
 mod partition;
 // What a statement reads, from the engine's own parse and bind.
 mod relations;
@@ -120,6 +121,9 @@ mod kv_call;
 mod valuesubq;
 // `INSERT INTO GRAPH` and the other graph writes in SQL (SE1930).
 mod graph_dml;
+// What text nothing reads answers: 1064, or 39960 for SQL the engine
+// doesn't run yet (SE2010).
+pub(crate) mod unparsed;
 
 /// What the session's variables say, as the engine path needs it. Worked
 /// out once and kept while only prepared engine statements run (they
@@ -1599,7 +1603,7 @@ impl PassSession {
             // Unparsed: a statement that may touch rows of an engine
             // database is refused, never sent to its empty MariaDB copy.
             return if row_statement(text) && mentions() {
-                Err(not_on_engine("a statement the engine can't parse"))
+                Err(not_on_engine(unparsed::UNPARSED))
             } else {
                 Ok(Bound::Elsewhere {
                     tables: row_statement(text),
@@ -3358,6 +3362,13 @@ impl PassSession {
             }
             b
         };
+        // Text no binder could read: the server's syntax error, or 39960
+        // for SQL the engine doesn't run yet, judged on the client's text
+        // (SE2010).
+        let bound = bound.map_err(|e| {
+            let client = self.eng.entry.as_deref().unwrap_or(sql);
+            unparsed::or_unparsed(e, client, self.persona)
+        });
         // `sql_safe_updates` (SE1563); `RETURNING` is MariaDB's (SE1564).
         if let Ok(b) = &bound
             && let Err(e) = self
@@ -3698,7 +3709,10 @@ impl PassSession {
             let marked = self.engine_call_mark_outs(client);
             return Ok(Some(self.write_prepare(&marked, results, &[])));
         }
-        let plan = match self.engine_bind(&cat, current, rewritten)? {
+        let plan = match self
+            .engine_bind(&cat, current, rewritten)
+            .map_err(|e| unparsed::or_unparsed(e, client, self.persona))?
+        {
             Bound::Engine(plan) => plan,
             Bound::General(g) => {
                 return Box::pin(
@@ -4698,7 +4712,9 @@ mod analyze_tests {
 /// The server's syntax error (1064) for `text` when the gateway's SQL parser
 /// can't read it, or `None` when it can: "... the right syntax to use near
 /// '<text from where the parser stopped, at most 80 characters>' at line
-/// <n>", as MariaDB (or MySQL, on the MySQL port) words it.
+/// <n>", as MariaDB (or MySQL, on the MySQL port) words it. Stopped at the
+/// end of the text, it is `near ''` on the last line, as both servers
+/// answer (SE2010).
 pub(crate) fn syntax_error(text: &[u8], mysql: bool) -> Option<SprigError> {
     let t = String::from_utf8_lossy(text);
     let t = t.trim().trim_end_matches(';').trim_end();
@@ -4706,7 +4722,8 @@ pub(crate) fn syntax_error(text: &[u8], mysql: bool) -> Option<SprigError> {
         Ok(_) => return None,
         Err(e) => e.to_string(),
     };
-    // sqlparser names the place it stopped: "... at Line: L, Column: C".
+    // sqlparser names the place it stopped: "... at Line: L, Column: C",
+    // or "found: EOF" at the end.
     let num = |key: &str| -> Option<usize> {
         let at = err.rfind(key)? + key.len();
         err[at..]
@@ -4716,33 +4733,23 @@ pub(crate) fn syntax_error(text: &[u8], mysql: bool) -> Option<SprigError> {
             .parse()
             .ok()
     };
-    let (line, col) = match (num("Line:"), num("Column:")) {
-        (Some(l), Some(c)) if l >= 1 && c >= 1 => (l, c),
-        _ => (1, 1),
+    let at = match (num("Line:"), num("Column:")) {
+        _ if err.contains("found: EOF") => None,
+        (Some(l), Some(c)) if l >= 1 && c >= 1 => {
+            // The byte where line `l`, character `c` starts.
+            let line_start: usize = t.split_inclusive('\n').take(l - 1).map(str::len).sum();
+            let col: usize = t
+                .get(line_start..)
+                .unwrap_or("")
+                .chars()
+                .take(c - 1)
+                .map(char::len_utf8)
+                .sum();
+            unparsed::server_stop(t.as_bytes(), line_start + col)
+        }
+        _ => Some(0),
     };
-    let rest: String = t
-        .lines()
-        .skip(line - 1)
-        .collect::<Vec<_>>()
-        .join("\n")
-        .chars()
-        .skip(col - 1)
-        .collect();
-    let rest = if rest.trim().is_empty() {
-        t.to_owned()
-    } else {
-        rest
-    };
-    let shown: String = rest.chars().take(80).collect();
-    Some(SprigError::standard(
-        1064,
-        *b"42000",
-        format!(
-            "You have an error in your SQL syntax; check the manual that corresponds to your {} \
-             server version for the right syntax to use near '{shown}' at line {line}",
-            if mysql { "MySQL" } else { "MariaDB" }
-        ),
-    ))
+    Some(unparsed::near_error(t.as_bytes(), at, mysql))
 }
 
 #[cfg(test)]

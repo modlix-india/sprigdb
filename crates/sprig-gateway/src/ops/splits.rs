@@ -161,6 +161,8 @@ fn model_of_id(object: u32) -> Option<&'static str> {
         Some("graph")
     } else if object == sprig_streams::seg::records::OBJECT {
         Some("stream")
+    } else if keys::REDIS_OBJECTS.contains(&object) {
+        Some("redis")
     } else {
         None
     }
@@ -172,7 +174,8 @@ fn model_of_id(object: u32) -> Option<&'static str> {
 fn not_a_table(object: u32, catalog: Option<&str>) -> Option<SprigError> {
     let model = model_of_id(object).or(catalog);
     let what = match model {
-        Some("table") => return None,
+        // A Redis database splits by hash slot (SE1646).
+        Some("table" | "redis") => return None,
         Some("collection") => "a MongoDB collection's data (the document model)".to_owned(),
         Some("graph") => "a graph's data (the graph model)".to_owned(),
         Some("stream") => "the tenant's streams (Kafka topics and offsets)".to_owned(),
@@ -183,8 +186,9 @@ fn not_a_table(object: u32, catalog: Option<&str>) -> Option<SprigError> {
     Some(SprigError::new(
         SprigCode::SplitNotAllowed,
         format!(
-            "object {object} is {what}: only SQL tables split into shard units; documents, \
-             graphs and streams stay in the tenant's unit until N2 M15 shards them"
+            "object {object} is {what}: only SQL tables and Redis databases split into shard \
+             units; documents, graphs and streams stay in the tenant's unit until N2 M15 shards \
+             them"
         ),
     ))
 }
@@ -542,6 +546,35 @@ fn points(lo: u64, hi: Option<u64>, n: u64) -> Vec<u64> {
         .collect()
 }
 
+/// The split points of `[lo, hi)` for `object`: `n` equal ranges, on slot
+/// boundaries for a Redis database (SE1646), so every slot stays in one
+/// shard and `CLUSTER SLOTS` lists whole slots.
+fn points_for(object: u32, lo: u64, hi: Option<u64>, n: u64) -> Result<Vec<u64>> {
+    let p = points(lo, hi, n);
+    if !keys::REDIS_OBJECTS.contains(&object) {
+        return Ok(p);
+    }
+    let first = shards::rules::slot_of_hash(lo);
+    let mut out: Vec<u64> = p
+        .into_iter()
+        .map(|h| shards::rules::slot_hash(shards::rules::slot_of_hash(h)))
+        .collect();
+    out[0] = lo;
+    out.dedup();
+    if u64::try_from(out.len()).ok() != Some(n) || out.windows(2).any(|w| w[0] >= w[1]) {
+        return Err(bad(format!(
+            "this shard's slots (from {first}) are too few to split {n} ways"
+        )));
+    }
+    Ok(out)
+}
+
+/// The objects of the tenant's Redis databases that a split may have
+/// sharded (databases 0 to 255; Redis's default is 16).
+fn redis_databases() -> impl Iterator<Item = u32> {
+    (0..256).map(|n| keys::REDIS_OBJECTS.start + n)
+}
+
 /// The node must lead `shard` of `tenant` (a shard placed on its own may be
 /// led away from the tenant's home).
 fn leads_shard(e: &Engine, tenant: u64, shard: u32) -> Result<()> {
@@ -660,6 +693,23 @@ fn list(e: &Engine, tenant: u64) -> Value {
             })).collect::<Vec<_>>()),
         }));
     }
+    // Sharded Redis databases (SE1646), with each shard's slots.
+    for o in redis_databases() {
+        let Some(m) = e.object_map(tenant, o) else {
+            continue;
+        };
+        let ends = m.ranges.iter().skip(1).map(|r| Some(r.0)).chain([None]);
+        maps.push(json!({
+            "object": o,
+            "redis_db": o - keys::REDIS_OBJECTS.start,
+            "map": m.ranges.iter().zip(ends).map(|((lo, s), hi)| json!({
+                "lo": format!("{lo:#018x}"),
+                "slots": [shards::rules::slot_of_hash(*lo), hi.map_or(16_383, |h| shards::rules::slot_of_hash(h) - 1)],
+                "shard": s,
+                "unit": shards::shard_unit(tenant, *s).map(|u| u.0),
+            })).collect::<Vec<_>>(),
+        }));
+    }
     json!({"tenant": tenant, "jobs": jobs, "objects": maps})
 }
 
@@ -770,7 +820,9 @@ fn split(e: &Engine, tenant: u64, body: &Value, cat: &SplitCatalog) -> Result<Va
         let shard = u32::try_from(shard).map_err(|_| bad("'shard' is too large"))?;
         let (object, lo, hi) = shard0_objects(e, tenant)
             .into_iter()
-            .filter_map(|(o, _)| Some((o, e.object_map(tenant, o)?)))
+            .map(|(o, _)| o)
+            .chain(redis_databases())
+            .filter_map(|o| Some((o, e.object_map(tenant, o)?)))
             .find_map(|(o, m)| {
                 let i = m.ranges.iter().position(|(_, s)| *s == shard)?;
                 Some((o, m.ranges[i].0, m.ranges.get(i + 1).map(|r| r.0)))
@@ -778,12 +830,13 @@ fn split(e: &Engine, tenant: u64, body: &Value, cat: &SplitCatalog) -> Result<Va
             .ok_or_else(|| bad(format!("shard {shard} serves no table here")))?;
         tables = vec![object];
         let ids = fresh_shards(e, tenant, ways);
+        let pts = points_for(object, lo, hi, ways)?;
         SplitSpec {
             job,
             tenant,
             sources: vec![shard],
             objects: Vec::new(),
-            targets: points(lo, hi, ways)
+            targets: pts
                 .into_iter()
                 .zip(ids)
                 .map(|(lo, shard)| Target { lo, shard })
@@ -794,6 +847,12 @@ fn split(e: &Engine, tenant: u64, body: &Value, cat: &SplitCatalog) -> Result<Va
     } else {
         // A table leaves the tenant's unit.
         let object = match body.get("object") {
+            Some(Value::String(s)) if s.starts_with("redis:") => s["redis:".len()..]
+                .parse::<u32>()
+                .ok()
+                .and_then(|db| keys::REDIS_OBJECTS.start.checked_add(db))
+                .filter(|o| keys::REDIS_OBJECTS.contains(o))
+                .ok_or_else(|| bad("'redis:<n>' names a Redis database by its number"))?,
             Some(Value::String(s)) if s == "largest" => shard0_objects(e, tenant)
                 .into_iter()
                 .filter(|(o, _)| {
@@ -828,7 +887,10 @@ fn split(e: &Engine, tenant: u64, body: &Value, cat: &SplitCatalog) -> Result<Va
             objects.push(o);
         }
         for &object in &objects {
-            if object == 0 || object >= keys::UNVERSIONED_OBJECT_MIN {
+            if object == 0
+                || (object >= keys::UNVERSIONED_OBJECT_MIN
+                    && !keys::REDIS_OBJECTS.contains(&object))
+            {
                 return Err(SprigError::new(
                     SprigCode::SplitNotAllowed,
                     "only tables split into shards",
@@ -844,15 +906,31 @@ fn split(e: &Engine, tenant: u64, body: &Value, cat: &SplitCatalog) -> Result<Va
                 ));
             }
         }
-        let dist = dist_keys(body.get("by"), &objects, &cat.keys)?;
+        // Placement rules (SE1645): the distribution keys 'by' names, and
+        // each model's own rule from the engine's registry.
+        let dist = dist_keys(body.get("by"), &objects, &cat.keys)?
+            .into_iter()
+            .map(|(o, d)| (o, shards::Placement::Dist(d)))
+            .chain(
+                objects
+                    .iter()
+                    .filter_map(|o| Some((*o, shards::rules::default_rule(*o)?))),
+            )
+            .collect();
+        if objects.len() > 1 && objects.iter().any(|o| keys::REDIS_OBJECTS.contains(o)) {
+            return Err(bad(
+                "a Redis database splits on its own, not in a table group",
+            ));
+        }
         tables = objects.clone();
         let ids = fresh_shards(e, tenant, ways);
+        let pts = points_for(objects[0], 0, None, ways)?;
         SplitSpec {
             job,
             tenant,
             sources: vec![0],
             objects,
-            targets: points(0, None, ways)
+            targets: pts
                 .into_iter()
                 .zip(ids)
                 .map(|(lo, shard)| Target { lo, shard })
@@ -1198,6 +1276,9 @@ mod tests {
     #[test]
     fn only_tables_split() {
         assert!(not_a_table(7, Some("table")).is_none());
+        // Redis databases split by hash slot (SE1646).
+        assert!(not_a_table(keys::REDIS_OBJECTS.start, None).is_none());
+        assert!(not_a_table(keys::REDIS_OBJECTS.start + 15, None).is_none());
         for (object, model, says) in [
             (7, Some("collection"), "MongoDB collection"),
             (7, Some("graph"), "graph model"),
@@ -1218,6 +1299,25 @@ mod tests {
                 "{m}"
             );
         }
+    }
+
+    #[test]
+    fn redis_points_fall_on_slot_boundaries() {
+        use shards::rules::{slot_hash, slot_of_hash};
+        let db = keys::REDIS_OBJECTS.start;
+        let p = points_for(db, 0, None, 4).unwrap();
+        assert_eq!(
+            p,
+            vec![0, slot_hash(4_096), slot_hash(8_192), slot_hash(12_288)]
+        );
+        let p = points_for(db, 0, None, 3).unwrap();
+        assert!(p.iter().all(|h| slot_hash(slot_of_hash(*h)) == *h), "{p:?}");
+        // A shard of slots 100..=101 splits two ways, not three.
+        let (lo, hi) = (slot_hash(100), Some(slot_hash(102)));
+        assert_eq!(points_for(db, lo, hi, 2).unwrap(), vec![lo, slot_hash(101)]);
+        assert!(points_for(db, lo, hi, 3).is_err());
+        // A table's points are unchanged.
+        assert_eq!(points_for(7, 0, None, 3).unwrap(), points(0, None, 3));
     }
 
     #[test]

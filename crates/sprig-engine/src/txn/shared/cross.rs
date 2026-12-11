@@ -90,6 +90,10 @@ use crate::txn::CommitPath;
 use crate::txn::durable::DurableTicket;
 use crate::txn::hlc::Ts;
 use crate::txn::mvcc::encode_value_into;
+use crate::txn::participant::{
+    ASK_OUTCOME_MS, OutcomeReq, PartRef, PrepareReq, REPUSH_MS, RemoteOutcome, ResolveReq,
+    UnitParticipant,
+};
 use crate::txn::transaction::Extra;
 
 /// How long a `PENDING` transaction may go without reaching its commit
@@ -237,8 +241,50 @@ struct Cross {
     loaded: bool,
     /// Units with leaders only. The outcome is final and known here.
     sure: bool,
-    /// When this node last asked for the anchor's leadership to decide it.
+    /// When this node last asked for the anchor's leadership to decide it
+    /// (or, with S2, the anchor's leader for the outcome).
     asked_ms: u64,
+    /// S2: participant units led by other nodes. Their resolution is
+    /// pushed to their leaders (`UnitPeer.Resolve`), never proposed here;
+    /// each stays in `unresolved` until its leader says it is finished.
+    remote: std::collections::BTreeSet<u64>,
+    /// When a resolution was last pushed to each remote unit (physical ms).
+    pushed: BTreeMap<u64, u64>,
+    /// S2: this node's part of a transaction coordinated on another node
+    /// (a participant entry): finished once the coordinator's resolution
+    /// or the anchor's outcome arrives.
+    part: bool,
+    /// S2, a participant entry: its prepare timestamp. Reads of its unit
+    /// at or above it wait for its outcome; reads below don't (SE1608).
+    prepared_at: Ts,
+}
+
+/// The participant units led elsewhere of a commit across units (S2):
+/// each with the participant that reaches its leader and the transaction's
+/// part there.
+pub(crate) type Remotes = BTreeMap<u64, (Arc<dyn UnitParticipant>, PartRef)>;
+
+/// What a participant's background call reported (S2), applied by the next
+/// resolver pass.
+enum Note {
+    /// A remote unit's leader finished its part (or didn't yet).
+    Resolved {
+        key: (u64, u64),
+        unit: u64,
+        finished: bool,
+    },
+    /// The anchor's leader told the outcome.
+    Outcome {
+        key: (u64, u64),
+        outcome: RemoteOutcome,
+    },
+}
+
+/// A participant call a resolver pass decided on, made once it has let go
+/// of the table's lock (an in-process participant answers at once).
+enum Call {
+    Resolve(ResolveReq),
+    Ask(OutcomeReq),
 }
 
 /// The node's commits across units in progress, and the test switches.
@@ -254,6 +300,8 @@ pub(crate) struct CrossTable {
     /// prepare records are read back, and they count as led here for the
     /// resolver, before the unit's leader epoch is set.
     taking: Mutex<Vec<u64>>,
+    /// S2: what participants' background calls reported.
+    inbox: Arc<Mutex<Vec<Note>>>,
 }
 
 impl Default for CrossTable {
@@ -265,6 +313,7 @@ impl Default for CrossTable {
             stale_ms: AtomicU64::new(STALE_MS),
             faults: Mutex::new(None),
             taking: Mutex::new(Vec::new()),
+            inbox: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -684,10 +733,16 @@ fn decode_prepare(raw: &[u8]) -> Result<Share> {
 
 /// The anchor: the unit with the most writes (the lowest on a tie), so the
 /// fewest writes go into prepare records.
+#[cfg(test)]
 fn anchor_of(shares: &BTreeMap<u64, Share>) -> u64 {
+    anchor_where(shares, |_| true)
+}
+
+/// [`anchor_of`] among the units `ok` accepts.
+fn anchor_where(shares: &BTreeMap<u64, Share>, ok: impl Fn(u64) -> bool) -> u64 {
     let mut best: Option<(usize, u64)> = None;
     for (u, s) in shares {
-        if best.is_none_or(|(n, _)| s.writes.len() > n) {
+        if ok(*u) && best.is_none_or(|(n, _)| s.writes.len() > n) {
             best = Some((s.writes.len(), *u));
         }
     }
@@ -752,6 +807,35 @@ fn delete_entry(key: &[u8]) -> Vec<u8> {
     let mut p = Payload::with_capacity(key.len() + 16);
     p.delete(Cf::Data, key);
     p.into_bytes()
+}
+
+/// Queues a resolution push to remote unit `u` (S2) unless one went out in
+/// the last [`REPUSH_MS`].
+fn push_remote(
+    c: &mut Cross,
+    key: (u64, u64),
+    u: u64,
+    outcome: Outcome,
+    now: u64,
+    calls: &mut Vec<Call>,
+) {
+    let outcome = match outcome {
+        Outcome::Committed(cts) => RemoteOutcome::Committed(cts),
+        Outcome::Aborted => RemoteOutcome::Aborted,
+        Outcome::Pending => return,
+    };
+    let last = c.pushed.get(&u).copied().unwrap_or(0);
+    if last != 0 && now.saturating_sub(last) < REPUSH_MS {
+        return;
+    }
+    c.pushed.insert(u, now.max(1));
+    calls.push(Call::Resolve(ResolveReq {
+        unit: u,
+        tenant: crate::shards::unit_tenant(crate::log::UnitId(u)),
+        anchor: key.0,
+        txid: key.1,
+        outcome,
+    }));
 }
 
 /// Records `ABORTED` in the anchor's record, if it has one.
@@ -824,6 +908,7 @@ impl TxnShared {
     // ----- the coordinator ------------------------------------------------------
 
     /// Commits `shares` (one per unit, two or more) atomically.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn commit_across(
         &self,
         path: &dyn CommitPath,
@@ -832,16 +917,18 @@ impl TxnShared {
         durability: Option<Durability>,
         first: Option<u64>,
         dep: &DurableTicket,
+        remote: &Remotes,
     ) -> Result<Committed> {
         // Locks and commit points live on each unit's leader, so every unit
         // must be led where the transaction runs. Units led by other nodes
         // are asked to move their leadership here, and the commit fails as
         // retryable meanwhile; a node that leads none of them only refuses
-        // (its client belongs on another node).
+        // (its client belongs on another node). With S2 a unit served by a
+        // participant on its leader stays where it is (SE142 off for it).
         let away: Vec<u64> = shares
             .keys()
             .copied()
-            .filter(|u| path.leader_epoch_of(*u) == 0)
+            .filter(|u| path.leader_epoch_of(*u) == 0 && !remote.contains_key(u))
             .collect();
         if !away.is_empty() {
             if away.len() < shares.len() {
@@ -857,14 +944,16 @@ impl TxnShared {
                 ),
             ));
         }
-        let ordered = self.ordered(path);
+        // Participants on other nodes need the protocol's waits.
+        let ordered = self.ordered(path) && remote.is_empty();
         // A reserved key the commit deletes (an XA transaction's record)
         // goes with the commit point, so a crash can't leave it behind a
-        // commit: its unit anchors. Otherwise the unit with most writes.
-        let mut anchor = shares
-            .iter()
-            .find(|(_, s)| s.delete.is_some())
-            .map_or_else(|| anchor_of(&shares), |(u, _)| *u);
+        // commit: its unit anchors. Otherwise the unit with most writes,
+        // among the units led here (the commit point is this node's entry).
+        let mut anchor = shares.iter().find(|(_, s)| s.delete.is_some()).map_or_else(
+            || anchor_where(&shares, |u| !remote.contains_key(&u)),
+            |(u, _)| *u,
+        );
         // The outcome must be readable by whichever node leads a
         // participant next: when some units have leaders and others are
         // this node's own, a unit with a leader anchors.
@@ -876,18 +965,16 @@ impl TxnShared {
                      writes to replicated units; retry",
                 ));
             }
-            let led: BTreeMap<u64, Share> = shares
-                .iter()
-                .filter(|(u, _)| has_leaders(path, **u))
-                .map(|(u, s)| (*u, s.clone()))
-                .collect();
-            anchor = anchor_of(&led);
+            anchor = anchor_where(&shares, |u| {
+                has_leaders(path, u) && !remote.contains_key(&u)
+            });
         }
         let units: Vec<u64> = shares.keys().copied().collect();
         // The epochs the commit starts under: it reaches its commit point
         // only if this node led every unit without a break until then.
         let epochs: Vec<(u64, u64)> = units
             .iter()
+            .filter(|u| !remote.contains_key(u))
             .map(|u| (*u, path.leader_epoch_of(*u)))
             .collect();
         // Every other key the transaction holds exclusively goes into its
@@ -930,6 +1017,10 @@ impl TxnShared {
                 loaded: false,
                 sure: false,
                 asked_ms: 0,
+                remote: remote.keys().copied().collect(),
+                pushed: BTreeMap::new(),
+                part: false,
+                prepared_at: Ts(0),
             },
         );
         self.cross.open.fetch_add(1, Ordering::AcqRel);
@@ -937,7 +1028,7 @@ impl TxnShared {
         let done = if ordered {
             self.across_ordered(path, key, &mine, &others, durability, first)
         } else {
-            self.across_waiting(path, key, &mine, &others, durability, dep, &epochs)
+            self.across_waiting(path, key, &mine, &others, durability, dep, &epochs, remote)
         }?;
         // Waiters for its locks must open views that see it.
         self.wait_visible(done.cts);
@@ -982,7 +1073,7 @@ impl TxnShared {
             drop(held);
             return Err(self.lose(key));
         }
-        let (cts, point) = match self.commit_point(path, key, mine, others, durability, None) {
+        let (cts, point) = match self.commit_point(path, key, mine, others, durability, None, &[]) {
             Ok(x) => x,
             Err(e) => {
                 drop(held);
@@ -1000,6 +1091,7 @@ impl TxnShared {
                 others,
                 durability,
                 &mut tickets,
+                &[],
                 &[],
             );
         }
@@ -1026,7 +1118,7 @@ impl TxnShared {
     /// The steps with waits (a log whose units become durable
     /// independently). `epochs`: the leader epochs of the transaction's
     /// units when the commit began.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn across_waiting(
         &self,
         path: &dyn CommitPath,
@@ -1036,9 +1128,11 @@ impl TxnShared {
         durability: Option<Durability>,
         dep: &DurableTicket,
         epochs: &[(u64, u64)],
+        remote: &Remotes,
     ) -> Result<Committed> {
         let (anchor, txid) = key;
         let units = self.cross_units(key);
+        let far: Vec<u64> = remote.keys().copied().collect();
         let epoch_of = |u: u64| epochs.iter().find(|(x, _)| *x == u).map_or(0, |(_, e)| *e);
         let mut waits = match propose_led(
             path,
@@ -1054,6 +1148,9 @@ impl TxnShared {
             Err(e) => return Err(self.abort_own(path, key, e)),
         };
         for (u, s) in others {
+            if remote.contains_key(u) {
+                continue;
+            }
             match propose_led(
                 path,
                 *u,
@@ -1065,6 +1162,25 @@ impl TxnShared {
                 Err(e) => return Err(self.abort_own(path, key, e)),
             }
         }
+        // S2: each participant on another node prepares on its leader,
+        // durable there before it answers with its prepare timestamp; the
+        // commit timestamp goes above every one (SE1608).
+        let mut prepared_at = Ts(0);
+        for (u, (h, at)) in remote {
+            let Some(s) = others.get(u) else { continue };
+            let req = PrepareReq {
+                anchor,
+                txid,
+                units: units.clone(),
+                writes: s.writes.clone(),
+                one_phase: false,
+                durability,
+            };
+            match h.prepare(at, &req) {
+                Ok(ts) => prepared_at = prepared_at.max(ts),
+                Err(e) => return Err(self.abort_own(path, key, e.error)),
+            }
+        }
         // Whatever the transaction read on other units must be durable
         // before its commit point is.
         waits = waits.max(dep.clone());
@@ -1073,6 +1189,9 @@ impl TxnShared {
         }
         if self.fault(CrossStage::Prepared) == CrossFault::CoordinatorLost {
             return Err(self.lose(key));
+        }
+        if prepared_at > Ts(0) {
+            self.observe(prepared_at);
         }
         let (cts, point) = {
             let latch = self.latch(anchor);
@@ -1099,6 +1218,7 @@ impl TxnShared {
                 others,
                 durability,
                 Some(epoch_of(anchor)),
+                &far,
             ) {
                 Ok(x) => x,
                 Err(e) => return Err(self.abort_own(path, key, e)),
@@ -1125,8 +1245,28 @@ impl TxnShared {
             durability,
             &mut tickets,
             epochs,
+            &far,
         ) {
             return Err(self.lose(key));
+        }
+        // Participants on other nodes: their resolutions go out now, in
+        // the background (confirmed ones leave `unresolved`).
+        if !far.is_empty() {
+            let now = self.hlc.physical_ms();
+            let mut calls = Vec::new();
+            if let Some(c) = lock_or_recover(&self.cross.map).get_mut(&key) {
+                for u in &far {
+                    c.pushed.insert(*u, now);
+                    calls.push(Call::Resolve(ResolveReq {
+                        unit: *u,
+                        tenant: crate::shards::unit_tenant(crate::log::UnitId(*u)),
+                        anchor,
+                        txid,
+                        outcome: RemoteOutcome::Committed(cts),
+                    }));
+                }
+            }
+            self.run_calls(path, calls);
         }
         Ok(Committed {
             cts,
@@ -1139,6 +1279,7 @@ impl TxnShared {
     /// timestamp and the record `COMMITTED(cts)`. Its versions, and the
     /// participants' (tied to this entry until they are resolved), enter
     /// the overlay. The caller holds the anchor's latch and publishes `cts`.
+    #[allow(clippy::too_many_arguments)]
     fn commit_point(
         &self,
         path: &dyn CommitPath,
@@ -1147,6 +1288,7 @@ impl TxnShared {
         others: &BTreeMap<u64, Share>,
         durability: Option<Durability>,
         epoch: Option<u64>,
+        far: &[u64],
     ) -> Result<(Ts, DurableTicket)> {
         let (anchor, txid) = key;
         let units = self.cross_units(key);
@@ -1174,8 +1316,9 @@ impl TxnShared {
             c.has_record = true;
         }
         self.pend(anchor, &mine.writes, cts, &point);
-        for s in others.values() {
-            if !s.writes.is_empty() {
+        // A participant on another node: its versions are its leader's.
+        for (u, s) in others {
+            if !s.writes.is_empty() && !far.contains(u) {
                 self.overlay
                     .insert(cts, &point, s.writes.iter().map(|(k, v)| (k, v)));
             }
@@ -1197,8 +1340,12 @@ impl TxnShared {
         durability: Option<Durability>,
         tickets: &mut Vec<(u64, DurableTicket)>,
         epochs: &[(u64, u64)],
+        far: &[u64],
     ) -> bool {
         for (u, s) in others {
+            if far.contains(u) {
+                continue;
+            }
             match self.fault(CrossStage::Resolve(*u)) {
                 CrossFault::CoordinatorLost => return true,
                 CrossFault::Drop => continue,
@@ -1323,7 +1470,8 @@ impl TxnShared {
             let mut m = lock_or_recover(&self.cross.map);
             let Some(c) = m.get_mut(&key) else { return };
             c.coordinated = false;
-            let all = c.unresolved.is_empty();
+            // Participants on other nodes hold no lock here.
+            let all = c.unresolved.keys().all(|u| c.remote.contains(u));
             if all {
                 c.released = true;
             }
@@ -1353,6 +1501,7 @@ impl TxnShared {
         if self.cross.open.load(Ordering::Acquire) == 0 {
             return;
         }
+        self.apply_notes();
         let keys: Vec<(u64, u64)> = lock_or_recover(&self.cross.map).keys().copied().collect();
         for k in keys {
             self.drive_entry(path, k);
@@ -1360,10 +1509,24 @@ impl TxnShared {
     }
 
     fn drive_entry(&self, path: &dyn CommitPath, key: (u64, u64)) {
-        if has_leaders(path, key.0) {
-            self.drive_entry_led(path, key);
-            return;
+        let mut calls = Vec::new();
+        let part = lock_or_recover(&self.cross.map)
+            .get(&key)
+            .is_some_and(|c| c.part);
+        if part {
+            self.drive_part(path, key, &mut calls);
+        } else if has_leaders(path, key.0) {
+            self.drive_entry_led(path, key, &mut calls);
+        } else {
+            self.drive_entry_one(path, key, &mut calls);
         }
+        self.run_calls(path, calls);
+    }
+
+    /// [`TxnShared::drive_entry`] for a transaction anchored in a unit no
+    /// other node holds.
+    #[allow(clippy::too_many_lines)]
+    fn drive_entry_one(&self, path: &dyn CommitPath, key: (u64, u64), calls: &mut Vec<Call>) {
         let ordered = self.ordered(path);
         let now = self.hlc.physical_ms();
         let stale_ms = self.cross.stale_ms.load(Ordering::Relaxed);
@@ -1393,11 +1556,17 @@ impl TxnShared {
         if c.coordinated {
             return;
         }
+        let now_ms = now;
         match c.outcome {
             Outcome::Pending => return,
             Outcome::Committed(cts) => {
                 if !c.unresolved.is_empty() && (ordered || c.point.is_durable()) {
                     for (u, s) in std::mem::take(&mut c.unresolved) {
+                        if c.remote.contains(&u) {
+                            push_remote(c, key, u, Outcome::Committed(cts), now_ms, calls);
+                            c.unresolved.insert(u, s);
+                            continue;
+                        }
                         match self.resolve_share(
                             path,
                             key,
@@ -1421,6 +1590,11 @@ impl TxnShared {
                 // coordinator that took over can't still commit.
                 if !c.unresolved.is_empty() && (ordered || !c.has_record || c.abort.is_durable()) {
                     for (u, s) in std::mem::take(&mut c.unresolved) {
+                        if c.remote.contains(&u) {
+                            push_remote(c, key, u, Outcome::Aborted, now_ms, calls);
+                            c.unresolved.insert(u, s);
+                            continue;
+                        }
                         match propose_one(
                             path,
                             u,
@@ -1437,7 +1611,8 @@ impl TxnShared {
             }
         }
         let aborted = c.outcome == Outcome::Aborted;
-        if c.unresolved.is_empty() || aborted {
+        let local_done = c.unresolved.keys().all(|u| c.remote.contains(u));
+        if local_done || aborted {
             // Aborted: nothing of it is visible; committed: every
             // participant's versions are in the overlay.
             if !c.released {
@@ -1470,7 +1645,7 @@ impl TxnShared {
     /// [`TxnShared::drive_entry`] for a transaction anchored in a unit with
     /// a leader (see the module docs). Never blocks on the log.
     #[allow(clippy::too_many_lines)]
-    fn drive_entry_led(&self, path: &dyn CommitPath, key: (u64, u64)) {
+    fn drive_entry_led(&self, path: &dyn CommitPath, key: (u64, u64), calls: &mut Vec<Call>) {
         let (anchor, txid) = key;
         let now = self.hlc.physical_ms();
         let stale_ms = self.cross.stale_ms.load(Ordering::Relaxed);
@@ -1603,7 +1778,15 @@ impl TxnShared {
                             // elsewhere (its record was lost with a leader,
                             // or its leader holds no prepare record of it):
                             // decide it here.
-                            if c.asked_ms != 0 {
+                            if path.unit_participant(anchor).is_some() {
+                                // S2: the anchor's leader decides it there
+                                // and tells; its leadership stays.
+                                calls.push(Call::Ask(OutcomeReq {
+                                    tenant: crate::shards::unit_tenant(crate::log::UnitId(anchor)),
+                                    anchor,
+                                    txid,
+                                }));
+                            } else if c.asked_ms != 0 {
                                 tracing::warn!(
                                     anchor,
                                     txid,
@@ -1683,6 +1866,34 @@ impl TxnShared {
             }
         }
 
+        // 3b. S2: participants on other nodes, pushed by the anchor's
+        // leader once the outcome is final (also those a record read back
+        // here names: a coordinator that stopped leaves them to it).
+        let far = if c.sure && anchor_epoch > 0 {
+            let mut far: Vec<u64> = c.remote.iter().copied().collect();
+            for u in &c.units {
+                if *u != anchor
+                    && !c.done.contains(u)
+                    && !far.contains(u)
+                    && path.leader_epoch_of(*u) == 0
+                    && path.unit_participant(*u).is_some()
+                {
+                    far.push(*u);
+                }
+            }
+            far.retain(|u| !c.done.contains(u));
+            for u in &far {
+                push_remote(c, key, *u, c.outcome, now, calls);
+            }
+            far
+        } else {
+            c.remote
+                .iter()
+                .copied()
+                .filter(|u| !c.done.contains(u))
+                .collect()
+        };
+
         // 4. Locks: kept while a participant led here still waits to be
         // finished (its keys must stay blocked) or the outcome isn't known.
         // Locks on keys of units led elsewhere mean nothing.
@@ -1733,7 +1944,10 @@ impl TxnShared {
         // leader looks at it again.
         let in_flight = !c.sure && !c.loaded;
         let deciding = anchor_epoch > 0 && !c.sure;
-        if !led_waiting && c.resolving.is_empty() && !in_flight && !deciding {
+        // S2: the anchor's leader keeps it until its remote participants
+        // are finished, so the record goes.
+        let far_waiting = anchor_epoch > 0 && !far.is_empty();
+        if !led_waiting && c.resolving.is_empty() && !in_flight && !deciding && !far_waiting {
             if !c.released {
                 self.locks.release_all(c.txn);
             }
@@ -1814,6 +2028,10 @@ impl TxnShared {
             loaded: true,
             sure: false,
             asked_ms: 0,
+            remote: std::collections::BTreeSet::new(),
+            pushed: BTreeMap::new(),
+            part: false,
+            prepared_at: Ts(0),
         };
         {
             let mut m = lock_or_recover(&self.cross.map);
@@ -1852,6 +2070,452 @@ impl TxnShared {
             && lock_or_recover(&self.cross.map)
                 .values()
                 .any(|c| c.loaded && c.unresolved.contains_key(&unit))
+    }
+
+    // ----- S2: the remote participant -----------------------------------------
+
+    /// The stale time (`set_cross_unit_stale_ms`): a remote transaction's
+    /// proxy whose coordinator has been silent this long is rolled back.
+    pub(crate) fn cross_stale_ms(&self) -> u64 {
+        self.cross.stale_ms.load(Ordering::Relaxed)
+    }
+
+    /// Applies what participants' background calls reported.
+    fn apply_notes(&self) {
+        let notes = std::mem::take(&mut *lock_or_recover(&self.cross.inbox));
+        if notes.is_empty() {
+            return;
+        }
+        let mut m = lock_or_recover(&self.cross.map);
+        for n in notes {
+            match n {
+                Note::Resolved {
+                    key,
+                    unit,
+                    finished,
+                } => {
+                    if let Some(c) = m.get_mut(&key)
+                        && finished
+                    {
+                        c.unresolved.remove(&unit);
+                        c.done.insert(unit);
+                    }
+                }
+                Note::Outcome { key, outcome } => {
+                    if let Some(c) = m.get_mut(&key)
+                        && !c.sure
+                        && !c.coordinated
+                    {
+                        match outcome {
+                            RemoteOutcome::Committed(cts) => {
+                                c.outcome = Outcome::Committed(cts);
+                                c.sure = true;
+                            }
+                            RemoteOutcome::Aborted => {
+                                c.outcome = Outcome::Aborted;
+                                c.sure = true;
+                            }
+                            RemoteOutcome::Pending => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Makes the participant calls a resolver pass decided on; their
+    /// answers come back through the inbox.
+    fn run_calls(&self, path: &dyn CommitPath, calls: Vec<Call>) {
+        for call in calls {
+            match call {
+                Call::Resolve(req) => {
+                    let Some(h) = path.unit_participant(req.unit) else {
+                        continue;
+                    };
+                    let inbox = Arc::clone(&self.cross.inbox);
+                    let (key, unit) = ((req.anchor, req.txid), req.unit);
+                    h.resolve(
+                        req,
+                        Box::new(move |finished| {
+                            lock_or_recover(&inbox).push(Note::Resolved {
+                                key,
+                                unit,
+                                finished,
+                            });
+                        }),
+                    );
+                }
+                Call::Ask(req) => {
+                    let Some(h) = path.unit_participant(req.anchor) else {
+                        continue;
+                    };
+                    let inbox = Arc::clone(&self.cross.inbox);
+                    let key = (req.anchor, req.txid);
+                    h.outcome(
+                        req,
+                        Box::new(move |o| {
+                            if let Some(outcome) = o {
+                                lock_or_recover(&inbox).push(Note::Outcome { key, outcome });
+                            }
+                        }),
+                    );
+                }
+            }
+        }
+    }
+
+    /// The participant's side of a prepare (S2, `Engine::part_prepare`):
+    /// the share's prepare record in `unit`'s log under `epoch`, durable
+    /// before it returns, and a participant entry that owns `owner`'s
+    /// locks of the unit from then on. The share's other exclusive keys of
+    /// the unit go into the record too, as the coordinator's own prepares
+    /// do.
+    ///
+    /// # Errors
+    /// The log refused or lost the entry (the entry is gone again).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn part_prepare(
+        &self,
+        path: &dyn CommitPath,
+        key: (u64, u64),
+        owner: TxnId,
+        unit: u64,
+        epoch: u64,
+        writes: Vec<(Bytes, Option<Bytes>)>,
+        units: Vec<u64>,
+        durability: Option<Durability>,
+    ) -> Result<Ts> {
+        let mut share = Share {
+            writes,
+            ..Share::default()
+        };
+        for k in self.locks.exclusive_keys(owner) {
+            if path.unit_of(&k) == unit
+                && share
+                    .writes
+                    .binary_search_by(|(w, _)| w.as_ref().cmp(k.as_ref()))
+                    .is_err()
+            {
+                share.locks.push(k);
+            }
+        }
+        let record = encode_prepare(&share);
+        {
+            let mut m = lock_or_recover(&self.cross.map);
+            if m.contains_key(&key) {
+                return Err(SprigError::internal(
+                    "a remote participant's prepare met a transaction record it doesn't own",
+                ));
+            }
+            let mut unresolved = BTreeMap::new();
+            unresolved.insert(unit, share);
+            m.insert(
+                key,
+                Cross {
+                    txn: owner,
+                    outcome: Outcome::Pending,
+                    units,
+                    unresolved,
+                    point: DurableTicket::Ready,
+                    abort: DurableTicket::Ready,
+                    finished: Vec::new(),
+                    coordinated: false,
+                    started_ms: self.hlc.physical_ms(),
+                    has_record: false,
+                    released: false,
+                    durability,
+                    resolving: BTreeMap::new(),
+                    done: std::collections::BTreeSet::new(),
+                    loaded: true,
+                    sure: false,
+                    asked_ms: 0,
+                    remote: std::collections::BTreeSet::new(),
+                    pushed: BTreeMap::new(),
+                    part: true,
+                    prepared_at: Ts(0),
+                },
+            );
+            self.cross.open.fetch_add(1, Ordering::AcqRel);
+        }
+        let landed = propose_led(
+            path,
+            unit,
+            epoch,
+            put_entry(&prepare_key(unit, key.0, key.1), &record),
+            durability,
+        )
+        .and_then(|t| path.settle(&t));
+        if let Err(e) = landed {
+            let mut m = lock_or_recover(&self.cross.map);
+            if m.remove(&key).is_some() {
+                self.cross.open.fetch_sub(1, Ordering::AcqRel);
+            }
+            return Err(e);
+        }
+        // The prepare timestamp: above every read this node served of the
+        // unit (each moved its clock), below the commit's (SE1608).
+        let ts = self.hlc.now();
+        if let Some(c) = lock_or_recover(&self.cross.map).get_mut(&key) {
+            c.prepared_at = ts;
+        }
+        Ok(ts)
+    }
+
+    /// Whether a read of `unit` at `ts` must wait for a commit across
+    /// units prepared here (S2): one whose prepare timestamp is at or below
+    /// `ts`, or whose prepare timestamp isn't known (read back after a
+    /// restart or a leadership change), and that isn't finished here yet.
+    #[must_use]
+    pub fn prepared_below(&self, unit: u64, ts: Ts) -> bool {
+        self.cross.open.load(Ordering::Acquire) > 0
+            && lock_or_recover(&self.cross.map).values().any(|c| {
+                c.loaded
+                    && c.unresolved.contains_key(&unit)
+                    && (c.prepared_at == Ts(0) || c.prepared_at <= ts)
+            })
+    }
+
+    /// Whether this node has an entry for `key` (S2's resolution looks).
+    pub(crate) fn part_known(&self, key: (u64, u64)) -> bool {
+        lock_or_recover(&self.cross.map).contains_key(&key)
+    }
+
+    /// Whether `unit` holds `key`'s prepare record in this node's store.
+    ///
+    /// # Errors
+    /// The store failed.
+    #[allow(clippy::unused_self)]
+    pub(crate) fn part_has_prepare(
+        &self,
+        path: &dyn CommitPath,
+        unit: u64,
+        key: (u64, u64),
+    ) -> Result<bool> {
+        has_prepare(path, unit, key)
+    }
+
+    /// The entry finishing `unit`'s part of `key` here, once proposed.
+    pub(crate) fn part_finishing(&self, key: (u64, u64), unit: u64) -> Option<DurableTicket> {
+        lock_or_recover(&self.cross.map)
+            .get(&key)
+            .and_then(|c| c.resolving.get(&unit).map(|(_, t)| t.clone()))
+    }
+
+    /// A final outcome for `key` from its coordinator or the anchor's
+    /// leader (S2): this node finishes its part accordingly.
+    pub(crate) fn part_outcome(&self, key: (u64, u64), outcome: RemoteOutcome) {
+        let mut m = lock_or_recover(&self.cross.map);
+        let Some(c) = m.get_mut(&key) else { return };
+        if c.sure || c.coordinated {
+            return;
+        }
+        match outcome {
+            RemoteOutcome::Committed(cts) => c.outcome = Outcome::Committed(cts),
+            RemoteOutcome::Aborted => c.outcome = Outcome::Aborted,
+            RemoteOutcome::Pending => return,
+        }
+        c.sure = true;
+    }
+
+    /// A participant entry (S2): this node's part of a transaction another
+    /// node coordinates. It is finished once its outcome is known: the
+    /// coordinator's resolution, this node's copy of the anchor's record,
+    /// or the anchor's leader's answer, asked after [`ASK_OUTCOME_MS`].
+    /// Never blocks on the log.
+    #[allow(clippy::too_many_lines)]
+    fn drive_part(&self, path: &dyn CommitPath, key: (u64, u64), calls: &mut Vec<Call>) {
+        let (anchor, txid) = key;
+        let now = self.hlc.physical_ms();
+        let mut m = lock_or_recover(&self.cross.map);
+        let Some(c) = m.get_mut(&key) else { return };
+        // 1. Finishing entries proposed earlier: applied, or lost.
+        for (u, (share, t)) in std::mem::take(&mut c.resolving) {
+            if t.is_durable() {
+                c.done.insert(u);
+            } else if t.is_lost() {
+                c.unresolved.insert(u, share);
+            } else {
+                c.resolving.insert(u, (share, t));
+            }
+        }
+        // 2. The outcome: a final record in this node's copy of the anchor,
+        // else the anchor's leader's answer.
+        if !c.sure {
+            match read_record(path, key) {
+                Ok(Some((Outcome::Committed(cts), _))) => {
+                    c.outcome = Outcome::Committed(cts);
+                    c.sure = true;
+                }
+                Ok(Some((Outcome::Aborted, _))) => {
+                    c.outcome = Outcome::Aborted;
+                    c.sure = true;
+                }
+                _ => {
+                    if now.saturating_sub(c.started_ms) >= ASK_OUTCOME_MS
+                        && now.saturating_sub(c.asked_ms) >= ASK_OUTCOME_MS
+                    {
+                        c.asked_ms = now;
+                        calls.push(Call::Ask(OutcomeReq {
+                            tenant: crate::shards::unit_tenant(crate::log::UnitId(anchor)),
+                            anchor,
+                            txid,
+                        }));
+                    }
+                }
+            }
+        }
+        let led = |u: u64| !has_leaders(path, u) || path.leader_epoch_of(u) > 0;
+        // 3. The part, once the outcome is final: finished while its
+        // prepare record is still there, in the term that read it.
+        if c.sure {
+            let waiting: Vec<u64> = c.unresolved.keys().copied().collect();
+            for u in waiting {
+                if !led(u) {
+                    continue;
+                }
+                match has_prepare(path, u, key) {
+                    Err(_) => continue,
+                    Ok(false) if c.outcome != Outcome::Aborted => {
+                        c.unresolved.remove(&u);
+                        c.done.insert(u);
+                        continue;
+                    }
+                    Ok(_) => {}
+                }
+                let Some(share) = c.unresolved.get(&u).cloned() else {
+                    continue;
+                };
+                let epoch = has_leaders(path, u).then(|| path.leader_epoch_of(u));
+                let proposed = match c.outcome {
+                    Outcome::Committed(cts) => {
+                        self.resolve_share(path, key, cts, &c.point, u, &share, c.durability, epoch)
+                    }
+                    Outcome::Aborted => {
+                        let p = delete_entry(&prepare_key(u, anchor, txid));
+                        match epoch {
+                            Some(e) => propose_led(path, u, e, p, c.durability),
+                            None => propose_one(path, u, p, c.durability),
+                        }
+                    }
+                    Outcome::Pending => continue,
+                };
+                if let Ok(t) = proposed {
+                    c.unresolved.remove(&u);
+                    c.finished.push(t.clone());
+                    c.resolving.insert(u, (share, t));
+                    // Its versions are in the overlay: this node's clock
+                    // and read views move past the commit (SE1608).
+                    if let Outcome::Committed(cts) = c.outcome {
+                        self.observe(cts);
+                    }
+                }
+            }
+        }
+        // 4. Locks: kept while the part waits here to be finished.
+        let taking = lock_or_recover(&self.cross.taking).clone();
+        let led_waiting = c.unresolved.keys().any(|u| led(*u) || taking.contains(u));
+        if !c.released && !led_waiting {
+            c.released = true;
+            if matches!(c.outcome, Outcome::Committed(_)) && !self.early_lock_release() {
+                let waits: Vec<DurableTicket> =
+                    c.resolving.values().map(|(_, t)| t.clone()).collect();
+                self.hold_until_durable(DurableTicket::all(waits), c.txn);
+            } else {
+                self.locks.release_all(c.txn);
+            }
+        }
+        // 5. Nothing left here: the entry goes (a unit's next leader reads
+        // its prepare record back).
+        if !led_waiting && c.resolving.is_empty() {
+            if !c.released {
+                self.locks.release_all(c.txn);
+            }
+            m.remove(&key);
+            self.cross.open.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    /// The outcome of `key` on the anchor's leader (S2's `Outcome`): this
+    /// node's entry if it has one; else the anchor's record; a transaction
+    /// with neither a coordinator here nor a final record is aborted
+    /// through the anchor's log first (SE402: only the anchor's leader
+    /// decides, and nobody here can still commit it).
+    ///
+    /// # Errors
+    /// The store or the log failed.
+    pub(crate) fn anchor_outcome(
+        &self,
+        path: &dyn CommitPath,
+        key: (u64, u64),
+    ) -> Result<RemoteOutcome> {
+        let answer = |c: &Cross| match c.outcome {
+            Outcome::Committed(cts) if c.sure || c.point.is_durable() => {
+                RemoteOutcome::Committed(cts)
+            }
+            Outcome::Aborted if c.sure || !c.has_record || c.abort.is_durable() => {
+                RemoteOutcome::Aborted
+            }
+            _ => RemoteOutcome::Pending,
+        };
+        if let Some(c) = lock_or_recover(&self.cross.map).get(&key) {
+            return Ok(answer(c));
+        }
+        let (anchor, txid) = key;
+        let latch = self.latch(anchor);
+        let g = lock_or_recover(&latch);
+        // Again under the latch, where a coordinator's commit point checks.
+        if let Some(c) = lock_or_recover(&self.cross.map).get(&key) {
+            return Ok(answer(c));
+        }
+        let rec = read_record(path, key)?;
+        let units = match rec {
+            Some((Outcome::Committed(cts), _)) => return Ok(RemoteOutcome::Committed(cts)),
+            Some((Outcome::Aborted, _)) => return Ok(RemoteOutcome::Aborted),
+            Some((Outcome::Pending, units)) => units,
+            None => vec![anchor],
+        };
+        let epoch = path.leader_epoch_of(anchor);
+        let payload = put_entry(
+            &record_key(anchor, txid),
+            &encode_record(Outcome::Aborted, &units),
+        );
+        let t = if has_leaders(path, anchor) {
+            propose_led(path, anchor, epoch, payload, None)?
+        } else {
+            propose_one(path, anchor, payload, None)?
+        };
+        drop(g);
+        path.settle(&t)?;
+        // The record goes once its participants are finished (the
+        // resolver pushes to them).
+        let mut m = lock_or_recover(&self.cross.map);
+        if let std::collections::btree_map::Entry::Vacant(v) = m.entry(key) {
+            v.insert(Cross {
+                txn: self.fresh_txn_id(),
+                outcome: Outcome::Aborted,
+                units,
+                unresolved: BTreeMap::new(),
+                point: DurableTicket::Ready,
+                abort: t,
+                finished: Vec::new(),
+                coordinated: false,
+                started_ms: self.hlc.physical_ms(),
+                has_record: true,
+                released: true,
+                durability: None,
+                resolving: BTreeMap::new(),
+                done: std::collections::BTreeSet::new(),
+                loaded: true,
+                sure: true,
+                asked_ms: 0,
+                remote: std::collections::BTreeSet::new(),
+                pushed: BTreeMap::new(),
+                part: false,
+                prepared_at: Ts(0),
+            });
+            self.cross.open.fetch_add(1, Ordering::AcqRel);
+        }
+        Ok(RemoteOutcome::Aborted)
     }
 
     // ----- recovery -------------------------------------------------------------
@@ -1937,6 +2601,10 @@ impl TxnShared {
             loaded: true,
             sure: false,
             asked_ms: 0,
+            remote: std::collections::BTreeSet::new(),
+            pushed: BTreeMap::new(),
+            part: false,
+            prepared_at: Ts(0),
         };
         // A transaction with an unreadable record is left alone (its
         // participants stay prepared, holding nothing in memory) rather
@@ -1949,7 +2617,18 @@ impl TxnShared {
                     if let Outcome::Committed(ts) = outcome {
                         committed_ts.push(ts);
                     }
-                    found.insert(key, fresh(self, outcome, units, true));
+                    let mut c = fresh(self, outcome, units, true);
+                    // S2: participants on other nodes (an anchor no other
+                    // node holds keeps its record until they finish).
+                    if !has_leaders(path, key.0) {
+                        for u in c.units.clone() {
+                            if u != key.0 && path.unit_participant(u).is_some() {
+                                c.remote.insert(u);
+                                c.unresolved.insert(u, Share::default());
+                            }
+                        }
+                    }
+                    found.insert(key, c);
                 }
                 Err(e) => {
                     tracing::error!(anchor = key.0, txid = key.1, error = %e, "a cross-unit transaction record can't be read; its participants are left prepared");
@@ -1963,16 +2642,19 @@ impl TxnShared {
                     // No record: the commit point was never written, so it
                     // aborts. Not so when the anchor has a leader: its
                     // record is in the anchor's log, which decides.
-                    let outcome = if has_leaders(path, key.0) {
+                    // Nor when the anchor is another node's (S2): its
+                    // leader says.
+                    let far = !has_leaders(path, key.0) && path.unit_participant(key.0).is_some();
+                    let outcome = if has_leaders(path, key.0) || far {
                         Outcome::Pending
                     } else {
                         Outcome::Aborted
                     };
-                    found
+                    let c = found
                         .entry(key)
-                        .or_insert_with(|| fresh(self, outcome, Vec::new(), false))
-                        .unresolved
-                        .insert(unit, share);
+                        .or_insert_with(|| fresh(self, outcome, Vec::new(), false));
+                    c.part |= far;
+                    c.unresolved.insert(unit, share);
                 }
                 Ok(_) => {}
                 Err(e) => {
@@ -2183,9 +2865,15 @@ mod tests {
             },
         );
         let txn = path.shared.fresh_txn_id();
-        let r = path
-            .shared
-            .commit_across(&path, txn, shares, None, None, &DurableTicket::Ready);
+        let r = path.shared.commit_across(
+            &path,
+            txn,
+            shares,
+            None,
+            None,
+            &DurableTicket::Ready,
+            &Remotes::new(),
+        );
         assert!(r.is_err(), "the anchor's entries were lost: aborted");
         // The participant's log goes on: its prepare entry lands, then
         // whatever the resolver proposed behind it.

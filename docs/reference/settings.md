@@ -9,7 +9,7 @@ source: the settings registry (sprig-settings)
 
 Every setting SprigDB declares, with its default, the scopes that may set it, hard bounds and when a change applies. Settings resolve from the most specific scope: object, database, tenant and its ancestors, cluster, data center, global, then the built-in default. Read them with `SHOW SPRIG SETTINGS`, change them with `ALTER TENANT|DATABASE|TABLE … SPRIG SET (key = value)` or `sprigctl settings`.
 
-583 settings in 57 groups.
+584 settings in 57 groups.
 
 ## `advisor`
 
@@ -674,6 +674,7 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 | `replication.lease_ms_uncounted` | int | `0` | dc, global (operator only) | 0 to 800 | live | Milliseconds a unit leader answers reads under its lease after a majority last accepted its message, on a node whose clock no counting second clock watches (no steady x86 cycle counter: arm64 hosts, for one); 0: the whole usable lease (800 ms). A VM its host stops and resumes, that no other node's message reaches, may answer from a lapsed lease for this long at most; reads past it confirm leadership with a quorum (ReadIndex) |
 | `replication.lease_reads` | bool | `true` | dc, global (operator only) | - | live | Unit leaders answer reads under their lease, without asking the other replicas; off: every read confirms leadership with a quorum first (ReadIndex, about one network round trip). Turn off on hosts that stop or live-migrate VMs: a resumed guest's clock doesn't count the stop, and until a peer's message reaches it a resumed leader may answer from a lease that ran out |
 | `replication.max_offset_ms` | int | `250` | dc, global (operator only) | 10 to 10000 | live | Largest clock offset between nodes; above half a node warns, above 80% it leads nothing (and, with replication.global_snapshot on, serves nothing: 38702) until back under half |
+| `replication.remote_participant` | bool | `false` | dc, global (operator only) | - | live | Locks and writes of a shard led on another node go to that node's remote participant, and commits across such shards keep their leaderships where they are (off: the shard's leadership moves to the writing node) |
 | `replication.snapshot_mb_per_second` | int | `160` | dc, global (operator only) | 0 to 100000 | live | MB per second a node sends unit snapshots at, over all its transfers (0: no limit) |
 
 ## `residency`

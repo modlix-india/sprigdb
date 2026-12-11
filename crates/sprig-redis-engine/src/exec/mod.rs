@@ -30,6 +30,8 @@ use sprig_proto_redis::Frame;
 use sprig_proto_redis::num::{parse_f64, parse_i64};
 use sprig_redis::reply;
 
+use sprig_engine::shards::rules;
+
 use crate::layout::{Body, KIND_ELEM, KIND_ZSCORE, Meta, Space, Type};
 use crate::store::{Batch, StoreError};
 
@@ -462,11 +464,16 @@ pub(crate) fn index_range(len: i64, mut start: i64, mut end: i64) -> Option<(i64
 }
 
 impl<B: Batch> Cx<'_, B> {
-    /// A fresh collection uid, from those reserved for the batch.
-    pub(crate) fn take_uid(&mut self) -> Result<u64, StoreError> {
-        self.uids
+    /// A fresh collection uid for `key`'s value, from those reserved for
+    /// the batch: it carries `key`'s hash slot, so the collection's
+    /// elements are placed with its metadata when the database is split by
+    /// slot (SE1646).
+    pub(crate) fn take_uid(&mut self, key: &[u8]) -> Result<u64, StoreError> {
+        let n = self
+            .uids
             .pop()
-            .ok_or_else(|| StoreError::fatal("no collection uid reserved for the command"))
+            .ok_or_else(|| StoreError::fatal("no collection uid reserved for the command"))?;
+        Ok(rules::slotted_uid(n, rules::redis_slot(key)))
     }
 
     /// The index of the selected database.
@@ -678,7 +685,7 @@ impl<B: Batch> Cx<'_, B> {
         let Some(old) = m.uid() else {
             return Ok(m.clone());
         };
-        let uid = self.take_uid()?;
+        let uid = self.take_uid(key)?;
         let mut kinds = vec![KIND_ELEM];
         if m.kind() == Type::ZSet {
             kinds.push(KIND_ZSCORE);

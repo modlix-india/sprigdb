@@ -289,10 +289,14 @@ impl BackupService {
                 continue;
             }
             let r = self.enabled_target(t).and_then(|target| match target {
-                Some(target) => {
-                    crate::units::mark(target.as_ref(), &i.keys.key_for(t)?, t, u.0, now_ms())
-                        .map(|()| true)
-                }
+                Some(target) => crate::units::mark(
+                    target.as_ref(),
+                    &i.keys.key_in(target.as_ref(), t)?,
+                    t,
+                    u.0,
+                    now_ms(),
+                )
+                .map(|()| true),
                 None => Ok(false),
             });
             match r {
@@ -364,7 +368,7 @@ impl BackupService {
             let unit = Engine::unit_of_tenant(tenant);
             i.archiver.hold(&i.engine, &|u| u == unit, &|_| false)?;
         }
-        let key = i.keys.key_for(tenant)?;
+        let key = i.keys.key_in(target.as_ref(), tenant)?;
         let rate = (i.cfg.rate_mb_per_sec)().saturating_mul(1 << 20);
         let r = backup::take(
             &i.engine,
@@ -465,7 +469,11 @@ impl BackupService {
     /// The storage failed.
     pub fn list(&self, tenant: u64) -> Result<Vec<BackupManifest>> {
         let target = self.target(tenant)?;
-        backup::list(target.as_ref(), &self.inner.keys.key_for(tenant)?, tenant)
+        backup::list(
+            target.as_ref(),
+            &self.inner.keys.key_in(target.as_ref(), tenant)?,
+            tenant,
+        )
     }
 
     /// Restores `tenant` as of `to_ms` (newest archived state when `None`)
@@ -491,7 +499,7 @@ impl BackupService {
         let _running = crate::unfinished::start_running(&self.inner.engine, into)?;
         let i = &self.inner;
         let target = self.target(tenant)?;
-        let key = i.keys.key_for(tenant)?;
+        let key = i.keys.key_in(target.as_ref(), tenant)?;
         let r = restore::restore_into(
             &i.engine,
             target.as_ref(),
@@ -559,8 +567,21 @@ impl BackupService {
         let _g = lock(&self.inner.ops);
         let i = &self.inner;
         let target = self.target(tenant)?;
-        let key = i.keys.key_for(tenant)?;
+        let key = i.keys.key_in(target.as_ref(), tenant)?;
         restore::verify(target.as_ref(), &key, tenant, to_ms, &i.cfg.work_dir)
+    }
+
+    /// Destroys `tenant`'s backup keys in its backup location, so none of
+    /// its backups there can be read again (crypto-shredding, SE2026);
+    /// returns how many keys went.
+    ///
+    /// # Errors
+    /// The key provider derives keys (they can't be destroyed), or the
+    /// storage failed.
+    pub fn shred_keys(&self, tenant: u64) -> Result<usize> {
+        let _g = lock(&self.inner.ops);
+        let target = self.target(tenant)?;
+        self.inner.keys.destroy(target.as_ref(), tenant)
     }
 
     /// Applies retention to `tenant` now.
@@ -575,7 +596,7 @@ impl BackupService {
     fn retention_locked(&self, tenant: u64, now: u64) -> Result<RetentionReport> {
         let p = self.policy(tenant)?;
         let target = self.target(tenant)?;
-        let key = self.inner.keys.key_for(tenant)?;
+        let key = self.inner.keys.key_in(target.as_ref(), tenant)?;
         retention::apply(
             target.as_ref(),
             &key,

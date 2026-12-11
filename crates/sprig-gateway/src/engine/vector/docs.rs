@@ -63,6 +63,7 @@ pub(super) fn empty_layout() -> Result<Layout> {
         older: Vec::new(),
         row_gen: 0,
         restart_counter: false,
+        next: None,
     })
 }
 

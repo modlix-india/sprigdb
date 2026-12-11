@@ -30,7 +30,9 @@
 //! Routes (POST, JSON bodies, the Admin API's authorization):
 //! `:take {tenant}`, `:list {tenant}`, `:restore {tenant, into, to_ms?,
 //! replace?}`, `:verify {tenant, to_ms?}`, `:archive {}`,
-//! `:retention {tenant}`, and for unfinished restores (SE1960):
+//! `:retention {tenant}`, `:shred {tenant, acknowledge_unreadable: true}`
+//! (destroys the tenant's backup keys: crypto-shredding, SE2026), and for
+//! unfinished restores (SE1960):
 //! `:status {tenant}` (the tenant's mark, and whether a restore into it
 //! runs here), `:unfinished {}` (every mark this node's replicas hold) and
 //! `:cancel {tenant, reason, acknowledge_empty: true}` (an operator's
@@ -268,6 +270,15 @@ pub(crate) fn open_on(e: &Engine) {
             // node's own directory (SE1536).
             default_is_local: !shared_location,
         };
+        // Random keys per tenant, kept in the backup location wrapped by
+        // the key file's key (SE2026, SE2027).
+        let keys = match sprig_backup::crypt::TenantKeys::new(keys) {
+            Ok(k) => k,
+            Err(err) => {
+                tracing::error!(error = %err, "backups not started");
+                return None;
+            }
+        };
         match BackupService::open(e.clone(), cfg, Arc::new(keys)) {
             Ok(s) => {
                 // One voter leads every unit: only a cluster of several
@@ -479,6 +490,18 @@ pub fn handle(path: &str, body: &[u8], caller: &str) -> Result<Value> {
             json!({"segments": p.segments, "entries": p.entries, "bytes": p.bytes, "failed": p.failed})
         }
         ":retention" => to_json(&svc.retention_now(tenant()?, sprig_backup::now_ms())?),
+        ":shred" => {
+            // Crypto-shredding (SE2026): every backup of the tenant becomes
+            // unreadable, so the caller says it knows.
+            if body.get("acknowledge_unreadable").and_then(Value::as_bool) != Some(true) {
+                return Err(bad(
+                    "':shred' makes every backup of the tenant unreadable; send \
+                     \"acknowledge_unreadable\": true"
+                        .into(),
+                ));
+            }
+            json!({ "keys_destroyed": svc.shred_keys(tenant()?)? })
+        }
         ":status" => {
             let t = tenant()?;
             json!({

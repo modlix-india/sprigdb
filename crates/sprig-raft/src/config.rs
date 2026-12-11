@@ -109,6 +109,9 @@ pub struct RaftConfig {
     /// received (cleared when the node opens). `None`: a folder of its own
     /// under the system's temporary directory.
     pub snapshot_dir: Option<PathBuf>,
+    /// Seals those files with each unit's tenant key (SE2027): the node's
+    /// keyring ([`sprig_engine::Engine::keyring`]). `None`: plaintext.
+    pub snapshot_keyring: Option<std::sync::Arc<sprig_engine::crypt::Keyring>>,
     /// The most snapshot bytes per second this node sends, over all its
     /// transfers together (0: no limit). [`crate::Node::set_snapshot_rate`]
     /// changes it while the node runs.
@@ -264,6 +267,7 @@ impl Default for RaftConfig {
             log_writer_thread: false,
             snapshot_off_driver: true,
             snapshot_dir: None,
+            snapshot_keyring: None,
             snapshot_bytes_per_second: 0,
             restore_off_driver: true,
             whole_snapshot_peers: Vec::new(),

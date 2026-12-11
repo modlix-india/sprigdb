@@ -42,6 +42,14 @@
 //! purge thread writes them, so the slower rewrite delays nothing but the
 //! next purge.
 //!
+//! **Encryption** (SE2021, SE2022): with a keyring ([`LogFs::with_keyring`])
+//! every file it creates is sealed with the node key: a 64-byte header,
+//! then raft-engine's bytes as AES-256-CTR at their own offsets, so
+//! raft-engine sees the plain file. Room prefilled with zeros stays zeros
+//! on disk and reads as zeros ([`crate::crypt::read_holes_at`]). A file
+//! without the header (written before encryption) is read and written
+//! plain.
+//!
 //! **Simulated syncs** ([`simulate_syncs`], benchmarks only): every sync of
 //! a log in the process sleeps instead of reaching the disk, either all
 //! side by side (a device that runs syncs in parallel) or one after
@@ -58,6 +66,8 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use raft_engine::env::{FileSystem, Handle, Permission, WriteExt};
+
+use crate::crypt::{FileCipher, HEADER_LEN, Keyring, Purpose};
 
 /// How syncs reach the disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -388,6 +398,8 @@ pub struct LogFs {
     /// raft-engine's append files opened for writing, for
     /// [`LogFs::sync_written`].
     append: Arc<Mutex<Vec<Weak<FileCore>>>>,
+    /// Seals new files with the node key.
+    keyring: Option<Arc<Keyring>>,
 }
 
 impl LogFs {
@@ -399,7 +411,22 @@ impl LogFs {
             mode,
             sim,
             append: Arc::default(),
+            keyring: None,
         }
+    }
+
+    /// Seals the files it creates with `keyring`'s node key, and reads
+    /// sealed files with it (`None`: plaintext only).
+    #[must_use]
+    pub fn with_keyring(mut self, keyring: Option<Arc<Keyring>>) -> Self {
+        self.keyring = keyring;
+        self
+    }
+
+    /// Whether it seals the files it creates.
+    #[must_use]
+    pub fn sealed(&self) -> bool {
+        self.keyring.is_some()
     }
 
     /// Makes every append file's writes durable: everything written to the
@@ -434,6 +461,20 @@ struct FileCore {
     gate: SyncGate,
     /// A rewrite file whose writes are paced ([`RewritePace`]).
     paced: bool,
+    /// The file's cipher when sealed; its body starts at [`HEADER_LEN`].
+    cipher: Option<Arc<FileCipher>>,
+}
+
+impl FileCore {
+    /// Where raft-engine's offset 0 is in the file.
+    fn base(&self) -> u64 {
+        if self.cipher.is_some() { HEADER_LEN } else { 0 }
+    }
+
+    /// raft-engine's length of the file.
+    fn plain_len(&self) -> IoResult<u64> {
+        Ok(self.file.metadata()?.len().saturating_sub(self.base()))
+    }
 }
 
 impl FileCore {
@@ -480,13 +521,13 @@ pub struct LogHandle {
 
 impl Handle for LogHandle {
     fn truncate(&self, offset: usize) -> IoResult<()> {
-        self.core.file.set_len(offset as u64)?;
+        self.core.file.set_len(offset as u64 + self.core.base())?;
         self.core.gate.note_write();
         Ok(())
     }
 
     fn file_size(&self) -> IoResult<usize> {
-        usize::try_from(self.core.file.metadata()?.len()).map_err(std::io::Error::other)
+        usize::try_from(self.core.plain_len()?).map_err(std::io::Error::other)
     }
 
     fn sync(&self) -> IoResult<()> {
@@ -509,7 +550,11 @@ pub struct LogIo {
 
 impl Read for LogIo {
     fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
-        let n = self.h.core.file.read_at(buf, self.offset)?;
+        let core = &self.h.core;
+        let n = match &core.cipher {
+            None => core.file.read_at(buf, self.offset)?,
+            Some(c) => crate::crypt::read_holes_at(&core.file, c, buf, self.offset)?,
+        };
         self.offset += n as u64;
         Ok(n)
     }
@@ -520,7 +565,16 @@ impl Write for LogIo {
         if self.h.core.paced {
             rewrite_pace().before(buf.len());
         }
-        let n = self.h.core.file.write_at(buf, self.offset)?;
+        let core = &self.h.core;
+        let n = match &core.cipher {
+            None => core.file.write_at(buf, self.offset)?,
+            Some(c) => {
+                let mut b = buf.to_vec();
+                c.apply(self.offset, &mut b);
+                core.file.write_all_at(&b, self.offset + HEADER_LEN)?;
+                buf.len()
+            }
+        };
         self.offset += n as u64;
         self.h.core.gate.note_write();
         note_write();
@@ -537,7 +591,7 @@ impl Seek for LogIo {
         let to = match pos {
             SeekFrom::Start(o) => Some(o),
             SeekFrom::Current(d) => self.offset.checked_add_signed(d),
-            SeekFrom::End(d) => self.h.core.file.metadata()?.len().checked_add_signed(d),
+            SeekFrom::End(d) => self.h.core.plain_len()?.checked_add_signed(d),
         };
         self.offset = to.ok_or_else(|| std::io::Error::other("seek out of range"))?;
         Ok(self.offset)
@@ -546,7 +600,10 @@ impl Seek for LogIo {
 
 impl WriteExt for LogIo {
     fn truncate(&mut self, offset: usize) -> IoResult<()> {
-        self.h.core.file.set_len(offset as u64)?;
+        self.h
+            .core
+            .file
+            .set_len(offset as u64 + self.h.core.base())?;
         self.h.core.gate.note_write();
         self.offset = offset as u64;
         Ok(())
@@ -569,13 +626,16 @@ impl WriteExt for LogIo {
             return Ok(());
         }
         let end = (offset + size) as u64;
-        let mut at = core.file.metadata()?.len().max(offset as u64);
+        let mut at = core.plain_len()?.max(offset as u64);
         if at >= end {
             return Ok(());
         }
+        // Sealed or not, the room is zeros on disk (a sealed file reads
+        // whole zero blocks as zeros).
+        let base = core.base();
         while at < end {
             let n = usize::try_from(end - at).map_or(ZEROS.len(), |left| left.min(ZEROS.len()));
-            core.file.write_all_at(&ZEROS[..n], at)?;
+            core.file.write_all_at(&ZEROS[..n], at + base)?;
             at += n as u64;
         }
         core.gate.note_write();
@@ -677,7 +737,13 @@ impl RewritePace {
 }
 
 impl LogFs {
-    fn handle(&self, file: File, path: &Path, writable: bool) -> LogHandle {
+    fn handle(
+        &self,
+        file: File,
+        path: &Path,
+        writable: bool,
+        cipher: Option<Arc<FileCipher>>,
+    ) -> LogHandle {
         let paced = writable
             && path.to_string_lossy().ends_with(REWRITE_SUFFIX)
             && self.sim.is_none()
@@ -691,6 +757,7 @@ impl LogFs {
             sim: self.sim.clone(),
             gate: SyncGate::default(),
             paced,
+            cipher,
         });
         if writable && path.to_string_lossy().ends_with(APPEND_SUFFIX) {
             self.append
@@ -699,6 +766,53 @@ impl LogFs {
                 .push(Arc::downgrade(&core));
         }
         LogHandle { core }
+    }
+}
+
+impl LogFs {
+    /// Seals the new, empty file `f` (writes its header) when there is a
+    /// keyring.
+    fn new_cipher(&self, f: &File) -> IoResult<Option<Arc<FileCipher>>> {
+        let Some(k) = &self.keyring else {
+            return Ok(None);
+        };
+        let key = k.writer_key(Purpose::Node).map_err(std::io::Error::other)?;
+        let c = FileCipher::new(&key).map_err(std::io::Error::other)?;
+        f.write_all_at(&c.header().encode(), 0)?;
+        Ok(Some(Arc::new(c)))
+    }
+
+    /// The cipher of the existing file `f`: from its header, or none for a
+    /// plaintext file. A file opened for writing that is empty or holds
+    /// only part of a header (a creation a crash cut short) is sealed
+    /// afresh.
+    fn cipher_of(&self, f: &File, writable: bool) -> IoResult<Option<Arc<FileCipher>>> {
+        let mut head = [0u8; crate::crypt::file::HEADER_BYTES];
+        let mut n = 0;
+        while n < head.len() {
+            match f.read_at(&mut head[n..], n as u64)? {
+                0 => break,
+                k => n += k,
+            }
+        }
+        if writable && self.keyring.is_some() && crate::crypt::cut_short_header(&head[..n]) {
+            f.set_len(0)?;
+            return self.new_cipher(f);
+        }
+        match crate::crypt::Header::decode(&head[..n]).map_err(std::io::Error::other)? {
+            None => Ok(None),
+            Some(h) => {
+                let Some(k) = &self.keyring else {
+                    return Err(std::io::Error::other(
+                        "encryption: a sealed log file, but encryption is off in this process",
+                    ));
+                };
+                let key = k.by_id(h.key_id).map_err(std::io::Error::other)?;
+                FileCipher::with_header(&key, h)
+                    .map(|c| Some(Arc::new(c)))
+                    .map_err(std::io::Error::other)
+            }
+        }
     }
 }
 
@@ -715,7 +829,8 @@ impl FileSystem for LogFs {
             .create(true)
             .truncate(true)
             .open(p)?;
-        Ok(self.handle(f, p, true))
+        let cipher = self.new_cipher(&f)?;
+        Ok(self.handle(f, p, true, cipher))
     }
 
     fn open<P: AsRef<Path>>(&self, path: P, perm: Permission) -> IoResult<LogHandle> {
@@ -724,7 +839,9 @@ impl FileSystem for LogFs {
             .read(true)
             .write(perm == Permission::ReadWrite)
             .open(p)?;
-        Ok(self.handle(f, p, perm == Permission::ReadWrite))
+        let rw = perm == Permission::ReadWrite;
+        let cipher = self.cipher_of(&f, rw)?;
+        Ok(self.handle(f, p, rw, cipher))
     }
 
     fn delete<P: AsRef<Path>>(&self, path: P) -> IoResult<()> {

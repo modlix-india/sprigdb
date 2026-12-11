@@ -114,6 +114,17 @@ pub struct EngineBatch {
     latest: bool,
 }
 
+impl EngineUnit {
+    /// The unit `key` is placed in: its shard's when the database is split
+    /// by hash slot (SE1646).
+    fn unit_of(&self, key: &[u8]) -> u64 {
+        match &self.engine {
+            Some(e) => e.placed_unit(key).0,
+            None => self.path.unit_of(key),
+        }
+    }
+}
+
 impl Unit for EngineUnit {
     type Batch = EngineBatch;
 
@@ -132,13 +143,13 @@ impl Unit for EngineUnit {
     }
 
     fn leader_epoch(&self, key: &[u8]) -> u64 {
-        self.path.leader_epoch_of(self.path.unit_of(key))
+        self.path.leader_epoch_of(self.unit_of(key))
     }
 
     fn led_elsewhere(&self, key: &[u8]) -> bool {
         self.elsewhere
             .as_ref()
-            .is_some_and(|f| f(self.path.unit_of(key)))
+            .is_some_and(|f| f(self.unit_of(key)))
     }
 
     fn now_ms(&self) -> i64 {

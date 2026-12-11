@@ -320,10 +320,21 @@ pub fn set_before_write(f: Box<dyn Fn() + Send + Sync>) {
     let _ = BEFORE_WRITE.set(f);
 }
 
-/// The scratch engine's settings.
-fn scratch_cfg(dir: &Path, store: StoreKind) -> EngineConfig {
+/// The scratch engine's settings. Its files are sealed with `keyring`
+/// (the live engine's, so the SST files it exports ingest there, SE2023), or
+/// with a keyring that lives only in memory (SE2028); plaintext only when
+/// encryption is off.
+fn scratch_cfg(
+    dir: &Path,
+    store: StoreKind,
+    keyring: Option<std::sync::Arc<sprig_engine::crypt::Keyring>>,
+) -> EngineConfig {
     let mut c = EngineConfig::new(dir);
     c.store = store;
+    c.encryption = match keyring.or_else(sprig_engine::crypt::ephemeral_keyring) {
+        Some(k) => sprig_engine::crypt::Choice::With(k),
+        None => sprig_engine::crypt::Choice::Off,
+    };
     c.checkpoint_interval = std::time::Duration::ZERO;
     c.log.sync = SyncMode::Off;
     c.budget.engine_mb = 256;
@@ -350,6 +361,7 @@ pub fn ts_of_ms(ms: u64) -> u64 {
 /// # Errors
 /// No backup qualifies, the storage failed, a chunk or segment is damaged,
 /// or the archive skips entries.
+#[allow(clippy::too_many_arguments)] // the source, the moment, the scratch place and its keys
 pub fn rebuild(
     target: &dyn BackupTarget,
     key: &DataKey,
@@ -358,6 +370,7 @@ pub fn rebuild(
     to_ms: Option<u64>,
     store: StoreKind,
     dir: &Path,
+    keyring: Option<std::sync::Arc<sprig_engine::crypt::Keyring>>,
 ) -> Result<Rebuilt> {
     let started = Instant::now();
     let bound = to_ms.map_or(u64::MAX, ts_of_ms);
@@ -376,7 +389,7 @@ pub fn rebuild(
     order.sort_unstable();
     let _ = std::fs::remove_dir_all(dir);
     std::fs::create_dir_all(dir).map_err(|e| err(format!("create {}: {e}", dir.display())))?;
-    let engine = Engine::open(scratch_cfg(dir, store))?;
+    let engine = Engine::open(scratch_cfg(dir, store, keyring))?;
     let keep = SCRATCH_SETUP.get().map(|f| f(&engine, dir)).transpose()?;
     let moved = engine.has_snapshot_parts();
     let mut units = Vec::with_capacity(order.len());
@@ -734,7 +747,17 @@ pub fn verify(
     work: &Path,
 ) -> Result<RestoreReport> {
     let dir = work.join(format!("verify-t{tenant}-{}", now_ms()));
-    let r = rebuild(target, key, tenant, tenant, to_ms, StoreKind::Rocks, &dir).and_then(|b| {
+    let r = rebuild(
+        target,
+        key,
+        tenant,
+        tenant,
+        to_ms,
+        StoreKind::Rocks,
+        &dir,
+        None,
+    )
+    .and_then(|b| {
         check_covered(target, key, tenant, tenant, to_ms, &b)?;
         Ok(b.report)
     });
@@ -827,6 +850,10 @@ pub fn restore_into(
         to_ms,
         engine.config().store,
         &scratch,
+        // The live engine's keys: the scratch engine's export ingests here.
+        (engine.config().store == StoreKind::Rocks)
+            .then(|| engine.keyring().cloned())
+            .flatten(),
     )
     .and_then(|b| {
         check_covered(target, key, tenant, into, to_ms, &b)?;

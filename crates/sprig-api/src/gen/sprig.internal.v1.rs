@@ -4735,6 +4735,223 @@ pub struct UnitBackfillReply {
     #[prost(uint64, tag = "8")]
     pub base_latency_us: u64,
 }
+/// A transaction's part on one unit, as its proxy must follow it.
+#[allow(clippy::all)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct UnitPartRef {
+    /// unit, tenant, coord_node, coord_txn, coord_epoch; `start_ts` is the
+    /// transaction's start across the cluster (GlobalTxn.start); `isolation`.
+    #[prost(message, optional, tag = "1")]
+    pub txn: ::core::option::Option<UnitTxnRef>,
+    /// 0 MariaDB, 1 MySQL.
+    #[prost(uint32, tag = "2")]
+    pub persona: u32,
+    #[prost(bool, tag = "3")]
+    pub snapshot_isolation: bool,
+    /// innodb_lock_wait_timeout in milliseconds; `wait_forever` overrides.
+    #[prost(uint64, tag = "4")]
+    pub lock_wait_ms: u64,
+    #[prost(bool, tag = "5")]
+    pub wait_forever: bool,
+    #[prost(bool, tag = "6")]
+    pub rollback_on_timeout: bool,
+    #[prost(bool, tag = "7")]
+    pub deadlock_detect: bool,
+    #[prost(bool, tag = "8")]
+    pub read_only: bool,
+    /// 0 the engine's default, 1 strict, 2 replicated, 3 local, 4 relaxed.
+    #[prost(uint32, tag = "9")]
+    pub durability: u32,
+    /// The coordinator's read view; 0: none open.
+    #[prost(uint64, tag = "10")]
+    pub view_ts: u64,
+    /// The coordinator's statement number.
+    #[prost(uint32, tag = "11")]
+    pub stmt: u32,
+    /// An earlier request of the transaction reached this unit's proxy: a
+    /// proxy that is gone now (rolled back by the stale sweep or a leader
+    /// change) ends the transaction instead of being made again.
+    #[prost(bool, tag = "12")]
+    pub opened: bool,
+}
+/// A record lock's mode and wait.
+#[allow(clippy::all)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct UnitLockSpec {
+    /// 0 shared, 1 exclusive.
+    #[prost(uint32, tag = "1")]
+    pub mode: u32,
+    /// 0 block, 1 NOWAIT, 2 SKIP LOCKED, 3 WAIT `wait_seconds`.
+    #[prost(uint32, tag = "2")]
+    pub wait: u32,
+    #[prost(uint32, tag = "3")]
+    pub wait_seconds: u32,
+    #[prost(bool, tag = "4")]
+    pub check_snapshot: bool,
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct UnitLockRequest {
+    #[prost(message, optional, tag = "1")]
+    pub part: ::core::option::Option<UnitPartRef>,
+    /// 0 lock, 1 locking read, 2 insert's lock, 3 write's lock, 4 gap,
+    /// 5 locking scan page, 6 unlock (READ COMMITTED), 7 current read,
+    /// 8 statement rollback.
+    #[prost(uint32, tag = "2")]
+    pub op: u32,
+    #[prost(bytes = "vec", tag = "3")]
+    pub key: ::prost::alloc::vec::Vec<u8>,
+    /// Lock, locking read, scan; the insert's duplicate-check lock.
+    #[prost(message, optional, tag = "4")]
+    pub lock: ::core::option::Option<UnitLockSpec>,
+    /// Write: a put (else a delete), and whether the coordinator already
+    /// wrote the key.
+    #[prost(bool, tag = "5")]
+    pub put: bool,
+    #[prost(bool, tag = "6")]
+    pub written: bool,
+    /// Gap and scan: \[start, end); `end` empty means none.
+    #[prost(bytes = "vec", tag = "7")]
+    pub start: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bytes = "vec", tag = "8")]
+    pub end: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bool, tag = "9")]
+    pub reverse: bool,
+    #[prost(uint32, tag = "10")]
+    pub limit: u32,
+}
+/// An error as the session must see it.
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct UnitError {
+    /// 0 SprigDB code, 1 server error passed through, 2 standard error.
+    #[prost(uint32, tag = "1")]
+    pub kind: u32,
+    #[prost(uint32, tag = "2")]
+    pub number: u32,
+    #[prost(string, tag = "3")]
+    pub sqlstate: ::prost::alloc::string::String,
+    #[prost(string, tag = "4")]
+    pub message: ::prost::alloc::string::String,
+    #[prost(bool, tag = "5")]
+    pub retryable: bool,
+    /// The transaction ended on the participant (its proxy rolled back).
+    #[prost(bool, tag = "6")]
+    pub ends_txn: bool,
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct UnitLockReply {
+    /// Set: refused.
+    #[prost(message, optional, tag = "1")]
+    pub error: ::core::option::Option<UnitError>,
+    /// Lock: granted (false: skipped). Unlock: given back.
+    #[prost(bool, tag = "2")]
+    pub granted: bool,
+    /// Locking read: SKIP LOCKED skipped the row.
+    #[prost(bool, tag = "3")]
+    pub skipped: bool,
+    /// Locking read, current read: the row was found; insert: it exists.
+    #[prost(bool, tag = "4")]
+    pub found: bool,
+    #[prost(bytes = "vec", tag = "5")]
+    pub value: ::prost::alloc::vec::Vec<u8>,
+    /// Scan page.
+    #[prost(message, repeated, tag = "6")]
+    pub rows: ::prost::alloc::vec::Vec<UnitRow>,
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct UnitWrite {
+    #[prost(bytes = "vec", tag = "1")]
+    pub key: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bool, tag = "2")]
+    pub delete: bool,
+    #[prost(bytes = "vec", tag = "3")]
+    pub value: ::prost::alloc::vec::Vec<u8>,
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct UnitPrepareRequest {
+    #[prost(message, optional, tag = "1")]
+    pub part: ::core::option::Option<UnitPartRef>,
+    /// The anchor unit and the transaction record's id there.
+    #[prost(uint64, tag = "2")]
+    pub anchor: u64,
+    #[prost(uint64, tag = "3")]
+    pub txid: u64,
+    /// Every unit of the commit.
+    #[prost(uint64, repeated, tag = "4")]
+    pub units: ::prost::alloc::vec::Vec<u64>,
+    /// The unit's writes, in key order.
+    #[prost(message, repeated, tag = "5")]
+    pub writes: ::prost::alloc::vec::Vec<UnitWrite>,
+    #[prost(bool, tag = "6")]
+    pub one_phase: bool,
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct UnitPrepareReply {
+    #[prost(message, optional, tag = "1")]
+    pub error: ::core::option::Option<UnitError>,
+    /// The prepare timestamp (one phase: the commit timestamp).
+    #[prost(uint64, tag = "2")]
+    pub ts: u64,
+}
+#[allow(clippy::all)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct UnitReleaseRequest {
+    #[prost(message, optional, tag = "1")]
+    pub part: ::core::option::Option<UnitPartRef>,
+    #[prost(bool, tag = "2")]
+    pub interrupt_only: bool,
+}
+#[allow(clippy::all)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct UnitReleaseReply {}
+#[allow(clippy::all)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct UnitResolveRequest {
+    #[prost(uint64, tag = "1")]
+    pub tenant: u64,
+    #[prost(uint64, tag = "2")]
+    pub unit: u64,
+    #[prost(uint64, tag = "3")]
+    pub anchor: u64,
+    #[prost(uint64, tag = "4")]
+    pub txid: u64,
+    /// Committed at `cts`; else aborted.
+    #[prost(bool, tag = "5")]
+    pub committed: bool,
+    #[prost(uint64, tag = "6")]
+    pub cts: u64,
+}
+#[allow(clippy::all)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct UnitResolveReply {
+    /// The unit holds no prepare record of it any more.
+    #[prost(bool, tag = "1")]
+    pub finished: bool,
+}
+#[allow(clippy::all)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct UnitOutcomeRequest {
+    #[prost(uint64, tag = "1")]
+    pub tenant: u64,
+    #[prost(uint64, tag = "2")]
+    pub anchor: u64,
+    #[prost(uint64, tag = "3")]
+    pub txid: u64,
+}
+#[allow(clippy::all)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct UnitOutcomeReply {
+    /// 0 pending, 1 committed, 2 aborted.
+    #[prost(uint32, tag = "1")]
+    pub outcome: u32,
+    #[prost(uint64, tag = "2")]
+    pub cts: u64,
+}
 /// Generated client implementations.
 pub mod unit_peer_client {
     #![allow(
@@ -4861,9 +5078,142 @@ pub mod unit_peer_client {
                 .insert(GrpcMethod::new("sprig.internal.v1.UnitPeer", "Scan"));
             self.inner.unary(req, path, codec).await
         }
-        /// Reserved for n2-m13 (S2): rpc Lock, rpc Intent, rpc Prepare,
-        /// rpc Resolve, rpc Outcome (a participant whose leader holds no copy of
-        /// the anchor asks the anchor's leader for the commit's outcome).
+        /// The remote participant (n2-m13, seam S2; SE1621 to SE1626). A
+        /// transaction coordinated on another node locks rows of `unit` through a
+        /// proxy transaction here (one per transaction and unit, made by the first
+        /// Lock), prepares its share, and is resolved; its writes stay in the
+        /// coordinator's write set until Prepare carries them. Lock, Prepare and
+        /// Release go to the node holding the proxy; Resolve to the unit's leader;
+        /// Outcome to the anchor's leader. Not leader: FAILED_PRECONDITION with
+        /// `UnitNotLed`, as for reads.
+        ///
+        /// One locking request on the proxy: it waits here as long as the
+        /// session's lock wait allows.
+        pub async fn lock(
+            &mut self,
+            request: impl tonic::IntoRequest<super::UnitLockRequest>,
+        ) -> std::result::Result<tonic::Response<super::UnitLockReply>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/sprig.internal.v1.UnitPeer/Lock",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("sprig.internal.v1.UnitPeer", "Lock"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// The share's prepare record in the unit's log, durable before the
+        /// answer (the prepare timestamp); or, with `one_phase`, the share
+        /// committed alone (the commit timestamp).
+        pub async fn prepare(
+            &mut self,
+            request: impl tonic::IntoRequest<super::UnitPrepareRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::UnitPrepareReply>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/sprig.internal.v1.UnitPeer/Prepare",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("sprig.internal.v1.UnitPeer", "Prepare"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Rolls the proxy back, or only ends its lock wait.
+        pub async fn release(
+            &mut self,
+            request: impl tonic::IntoRequest<super::UnitReleaseRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::UnitReleaseReply>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/sprig.internal.v1.UnitPeer/Release",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("sprig.internal.v1.UnitPeer", "Release"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Finishes the unit's part of a commit across units with its outcome.
+        pub async fn resolve(
+            &mut self,
+            request: impl tonic::IntoRequest<super::UnitResolveRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::UnitResolveReply>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/sprig.internal.v1.UnitPeer/Resolve",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("sprig.internal.v1.UnitPeer", "Resolve"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// What the anchor's log says of a commit across units (a participant
+        /// whose node holds no copy of the anchor asks; the anchor's leader aborts
+        /// a transaction nobody there still coordinates).
+        pub async fn outcome(
+            &mut self,
+            request: impl tonic::IntoRequest<super::UnitOutcomeRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::UnitOutcomeReply>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/sprig.internal.v1.UnitPeer/Outcome",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("sprig.internal.v1.UnitPeer", "Outcome"));
+            self.inner.unary(req, path, codec).await
+        }
         /// Backfill entries for an online DDL job (n2-m16, N2P-8): the target
         /// unit's leader proposes the batch as one log entry, applied like a
         /// split's chunk (versions at `at_ts` under any newer version, idempotent
@@ -4948,9 +5298,57 @@ pub mod unit_peer_server {
             &self,
             request: tonic::Request<super::UnitScanRequest>,
         ) -> std::result::Result<tonic::Response<super::UnitReadReply>, tonic::Status>;
-        /// Reserved for n2-m13 (S2): rpc Lock, rpc Intent, rpc Prepare,
-        /// rpc Resolve, rpc Outcome (a participant whose leader holds no copy of
-        /// the anchor asks the anchor's leader for the commit's outcome).
+        /// The remote participant (n2-m13, seam S2; SE1621 to SE1626). A
+        /// transaction coordinated on another node locks rows of `unit` through a
+        /// proxy transaction here (one per transaction and unit, made by the first
+        /// Lock), prepares its share, and is resolved; its writes stay in the
+        /// coordinator's write set until Prepare carries them. Lock, Prepare and
+        /// Release go to the node holding the proxy; Resolve to the unit's leader;
+        /// Outcome to the anchor's leader. Not leader: FAILED_PRECONDITION with
+        /// `UnitNotLed`, as for reads.
+        ///
+        /// One locking request on the proxy: it waits here as long as the
+        /// session's lock wait allows.
+        async fn lock(
+            &self,
+            request: tonic::Request<super::UnitLockRequest>,
+        ) -> std::result::Result<tonic::Response<super::UnitLockReply>, tonic::Status>;
+        /// The share's prepare record in the unit's log, durable before the
+        /// answer (the prepare timestamp); or, with `one_phase`, the share
+        /// committed alone (the commit timestamp).
+        async fn prepare(
+            &self,
+            request: tonic::Request<super::UnitPrepareRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::UnitPrepareReply>,
+            tonic::Status,
+        >;
+        /// Rolls the proxy back, or only ends its lock wait.
+        async fn release(
+            &self,
+            request: tonic::Request<super::UnitReleaseRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::UnitReleaseReply>,
+            tonic::Status,
+        >;
+        /// Finishes the unit's part of a commit across units with its outcome.
+        async fn resolve(
+            &self,
+            request: tonic::Request<super::UnitResolveRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::UnitResolveReply>,
+            tonic::Status,
+        >;
+        /// What the anchor's log says of a commit across units (a participant
+        /// whose node holds no copy of the anchor asks; the anchor's leader aborts
+        /// a transaction nobody there still coordinates).
+        async fn outcome(
+            &self,
+            request: tonic::Request<super::UnitOutcomeRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::UnitOutcomeReply>,
+            tonic::Status,
+        >;
         /// Backfill entries for an online DDL job (n2-m16, N2P-8): the target
         /// unit's leader proposes the batch as one log entry, applied like a
         /// split's chunk (versions at `at_ts` under any newer version, idempotent
@@ -5119,6 +5517,229 @@ pub mod unit_peer_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = ScanSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/sprig.internal.v1.UnitPeer/Lock" => {
+                    #[allow(non_camel_case_types)]
+                    struct LockSvc<T: UnitPeer>(pub Arc<T>);
+                    impl<T: UnitPeer> tonic::server::UnaryService<super::UnitLockRequest>
+                    for LockSvc<T> {
+                        type Response = super::UnitLockReply;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::UnitLockRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as UnitPeer>::lock(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = LockSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/sprig.internal.v1.UnitPeer/Prepare" => {
+                    #[allow(non_camel_case_types)]
+                    struct PrepareSvc<T: UnitPeer>(pub Arc<T>);
+                    impl<
+                        T: UnitPeer,
+                    > tonic::server::UnaryService<super::UnitPrepareRequest>
+                    for PrepareSvc<T> {
+                        type Response = super::UnitPrepareReply;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::UnitPrepareRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as UnitPeer>::prepare(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = PrepareSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/sprig.internal.v1.UnitPeer/Release" => {
+                    #[allow(non_camel_case_types)]
+                    struct ReleaseSvc<T: UnitPeer>(pub Arc<T>);
+                    impl<
+                        T: UnitPeer,
+                    > tonic::server::UnaryService<super::UnitReleaseRequest>
+                    for ReleaseSvc<T> {
+                        type Response = super::UnitReleaseReply;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::UnitReleaseRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as UnitPeer>::release(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = ReleaseSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/sprig.internal.v1.UnitPeer/Resolve" => {
+                    #[allow(non_camel_case_types)]
+                    struct ResolveSvc<T: UnitPeer>(pub Arc<T>);
+                    impl<
+                        T: UnitPeer,
+                    > tonic::server::UnaryService<super::UnitResolveRequest>
+                    for ResolveSvc<T> {
+                        type Response = super::UnitResolveReply;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::UnitResolveRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as UnitPeer>::resolve(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = ResolveSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/sprig.internal.v1.UnitPeer/Outcome" => {
+                    #[allow(non_camel_case_types)]
+                    struct OutcomeSvc<T: UnitPeer>(pub Arc<T>);
+                    impl<
+                        T: UnitPeer,
+                    > tonic::server::UnaryService<super::UnitOutcomeRequest>
+                    for OutcomeSvc<T> {
+                        type Response = super::UnitOutcomeReply;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::UnitOutcomeRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as UnitPeer>::outcome(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = OutcomeSvc(inner);
                         let codec = tonic_prost::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(

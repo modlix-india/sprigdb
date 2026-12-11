@@ -570,6 +570,12 @@ pub(super) fn parse(sql: &[u8], opts: LexOptions) -> Option<Vec<Assign>> {
             return None;
         }
         let value = t.get(i + 1)?;
+        // A variable's value (`= @@session.x`, `= @v`) is an expression:
+        // computed first (`items`), then read as the literal it gives, as
+        // both servers take it (SE2013).
+        if matches!(value.kind, TokenKind::SysVar | TokenKind::UserVar) {
+            return None;
+        }
         // `-n` for a variable that keeps its nearest value (SE1561).
         let minus = value.kind == TokenKind::Op
             && value.bytes(sql) == b"-"
@@ -2322,6 +2328,18 @@ mod tests {
             p("SET max_execution_time = 1.5"),
             Some(vec![Assign::BadType("max_execution_time")])
         );
+        // A variable's value is computed first (`items`), not refused as
+        // a word (SE2013: both servers take `= @@session.x` and `= @v`).
+        for set in [
+            "SET sql_select_limit = @@session.sql_select_limit",
+            "SET max_execution_time = @@max_execution_time",
+            "SET auto_increment_increment = @@session.auto_increment_increment",
+            "SET auto_increment_offset = @v",
+        ] {
+            assert_eq!(p(set), None, "{set}");
+            let list = items(set.as_bytes(), LexOptions::mariadb()).expect(set);
+            assert!(matches!(list.as_slice(), [Item::Expr { .. }]), "{set}");
+        }
         assert_eq!(
             p("SET auto_increment_increment = 70000"),
             Some(vec![Assign::Truncated {

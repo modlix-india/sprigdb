@@ -36,7 +36,9 @@
 //! commit timestamp its change log holds; it never goes back (it is kept in
 //! the manifest). On one node a unit's commits reach its log in timestamp
 //! order, except a commit across units, whose part lands when it is
-//! resolved.
+//! resolved. A closed-timestamp entry of the unit's leader (SE2006) raises
+//! it too, in memory: every commit at or below it is in an earlier entry,
+//! whoever leads the unit later.
 //!
 //! **Retention** drops whole segments older than `retention_ms`, and the
 //! oldest ones while a unit holds more than `retention_bytes`; a reader
@@ -305,6 +307,10 @@ struct UnitState {
     applied: u64,
     /// The highest commit timestamp held (the resolved timestamp).
     max_cts: u64,
+    /// The highest closed timestamp of the entries seen since the log
+    /// opened (SE2006): no commit of the unit at or below it comes after
+    /// them. Not kept across restarts (the next closing entry brings it).
+    closed: u64,
     /// Readers asking for places below this get "history lost".
     lost_before: u64,
     dirty: bool,
@@ -323,6 +329,7 @@ impl UnitState {
             segs: Vec::new(),
             applied: 0,
             max_cts: 0,
+            closed: 0,
             lost_before: 0,
             dirty: true,
             failed: false,
@@ -732,6 +739,9 @@ impl Inner {
                             }
                         }
                     }
+                }
+                if let Some(ts) = sprig_engine::closed::closed_of(UnitId(unit), &e.data) {
+                    st.closed = st.closed.max(ts);
                 }
                 if let Err(err) = self.append(&mut st, e, &mut buf) {
                     tracing::error!(unit, index = e.index, error = %err,
@@ -1251,7 +1261,7 @@ impl ChangeLog {
         match self.inner.existing(unit) {
             Some(st) => {
                 let s = lock(&st);
-                (Pos::after_entry(s.applied), s.max_cts)
+                (Pos::after_entry(s.applied), s.max_cts.max(s.closed))
             }
             None => (
                 Pos::after_entry(self.inner.engine.last_applied_of(UnitId(unit))),
@@ -1527,7 +1537,7 @@ impl Reader {
                     }
                 }
             }
-            (out, s.applied, s.max_cts)
+            (out, s.applied, s.max_cts.max(s.closed))
         };
         let mut page = Page::default();
         let mut bytes = 0usize;

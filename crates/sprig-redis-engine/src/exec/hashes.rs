@@ -227,7 +227,7 @@ impl<B: Batch> Cx<'_, B> {
                     Some(HashBody::Inline(fields))
                 } else {
                     // Too big to stay inline: the fields become elements.
-                    let uid = self.take_uid()?;
+                    let uid = self.take_uid(key)?;
                     for (f, v) in &fields {
                         self.b.put(self.space.field(uid, f), field_value(v))?;
                     }
@@ -883,7 +883,7 @@ impl<B: Batch> Cx<'_, B> {
                 ttl: true,
             },
             Some(HashBody::Inline(fields)) => {
-                let uid = self.take_uid()?;
+                let uid = self.take_uid(key)?;
                 for (f, v) in &fields {
                     self.b.put(self.space.field(uid, f), field_value(v))?;
                 }
