@@ -176,7 +176,17 @@ fn not_a_table(object: u32, catalog: Option<&str>) -> Option<SprigError> {
     let what = match model {
         // A Redis database splits by hash slot (SE1646).
         Some("table" | "redis") => return None,
-        Some("collection") => "a MongoDB collection's data (the document model)".to_owned(),
+        // A collection splits through MongoDB's `shardCollection`, which
+        // sees its indexes (SE1649).
+        Some("collection") => {
+            return Some(SprigError::new(
+                SprigCode::SplitNotAllowed,
+                format!(
+                    "object {object} is a MongoDB collection: shard it with MongoDB's \
+                     shardCollection (key {{_id: \"hashed\"}}), which checks its indexes"
+                ),
+            ));
+        }
         Some("graph") => "a graph's data (the graph model)".to_owned(),
         Some("stream") => "the tenant's streams (Kafka topics and offsets)".to_owned(),
         Some("kv_namespace") => "a key-value namespace".to_owned(),
@@ -186,9 +196,9 @@ fn not_a_table(object: u32, catalog: Option<&str>) -> Option<SprigError> {
     Some(SprigError::new(
         SprigCode::SplitNotAllowed,
         format!(
-            "object {object} is {what}: only SQL tables and Redis databases split into shard \
-             units; documents, graphs and streams stay in the tenant's unit until N2 M15 shards \
-             them"
+            "object {object} is {what}: only SQL tables, Redis databases and MongoDB \
+             collections (through shardCollection) split into shard units; graphs and streams \
+             stay in the tenant's unit until N2 M15 shards them"
         ),
     ))
 }
@@ -750,12 +760,24 @@ pub(crate) async fn presplit_ways(tenant: u64, option: Option<u64>) -> u64 {
 /// key (N2P-12's presplit), and waits up to [`PRESPLIT_WAIT`] for the
 /// cutover. Fewer than 2 ways: nothing. More than [`MAX_WAYS`]: that many.
 pub(crate) async fn presplit(tenant: u64, object: u32, ways: u64) -> Result<()> {
+    if presplit_start(tenant, object, ways).await? {
+        cutover_wait(tenant, object, ways).await?;
+    }
+    Ok(())
+}
+
+/// Starts splitting `object` of `tenant` into `ways` shards by its whole
+/// key (at most [`MAX_WAYS`]): `false` when there is nothing to do (fewer
+/// than 2 ways, or the object is sharded already). The object may hold
+/// data: the job copies it, as any split's does. The node must lead the
+/// tenant's unit.
+pub(crate) async fn presplit_start(tenant: u64, object: u32, ways: u64) -> Result<bool> {
     if ways < 2 {
-        return Ok(());
+        return Ok(false);
     }
     let e = node_engine::engine()?;
     if e.object_map(tenant, object).is_some() {
-        return Ok(());
+        return Ok(false);
     }
     let ways = ways.min(MAX_WAYS);
     leads_tenant(&e, tenant)?;
@@ -775,6 +797,14 @@ pub(crate) async fn presplit(tenant: u64, object: u32, ways: u64) -> Result<()> 
     tokio::task::spawn_blocking(move || start_job(&job, &spec, &[object]).map(drop))
         .await
         .map_err(|j| SprigError::internal(format!("presplit: {j}")))??;
+    Ok(true)
+}
+
+/// Waits up to [`PRESPLIT_WAIT`] for a split of `object` started by
+/// [`presplit_start`] to cut over; past it the object is served meanwhile
+/// and the split goes on.
+pub(crate) async fn cutover_wait(tenant: u64, object: u32, ways: u64) -> Result<()> {
+    let e = node_engine::engine()?;
     let t0 = Instant::now();
     while e.object_map(tenant, object).is_none() {
         if t0.elapsed() > PRESPLIT_WAIT {
@@ -782,7 +812,7 @@ pub(crate) async fn presplit(tenant: u64, object: u32, ways: u64) -> Result<()> 
                 tenant,
                 object,
                 ways,
-                "presplit: not cut over yet; the table is served meanwhile and the split goes on"
+                "presplit: not cut over yet; the object is served meanwhile and the split goes on"
             );
             return Ok(());
         }
@@ -793,9 +823,21 @@ pub(crate) async fn presplit(tenant: u64, object: u32, ways: u64) -> Result<()> 
         object,
         ways,
         elapsed_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
-        "presplit: a new table split into shards"
+        "presplit: an object split into shards"
     );
     Ok(())
+}
+
+/// Whether `object` of `tenant` is split into shard units, or a split of it
+/// out of the tenant's unit is being built here.
+#[must_use]
+pub(crate) fn sharded_or_splitting(e: &Engine, tenant: u64, object: u32) -> bool {
+    e.object_map(tenant, object).is_some()
+        || e.split_sources().into_iter().any(|(_, s)| {
+            s.spec.tenant == tenant
+                && s.phase == Phase::Building
+                && s.spec.objects.contains(&object)
+        })
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1287,15 +1329,28 @@ mod tests {
         // Redis databases split by hash slot (SE1646).
         assert!(not_a_table(keys::REDIS_OBJECTS.start, None).is_none());
         assert!(not_a_table(keys::REDIS_OBJECTS.start + 15, None).is_none());
+        // A collection: through MongoDB's shardCollection only (SE1649).
+        for (object, model) in [
+            (7, Some("collection")),
+            (0x4D00_0000, None),
+            (0x4D00_0001, Some("table")),
+        ] {
+            let e = not_a_table(object, model).expect("refused");
+            assert_eq!(e.code(), Some(SprigCode::SplitNotAllowed), "{model:?}");
+            let m = e.to_string();
+            assert!(
+                m.contains("MongoDB collection")
+                    && m.contains("shardCollection")
+                    && m.contains(&format!("object {object}")),
+                "{m}"
+            );
+        }
         for (object, model, says) in [
-            (7, Some("collection"), "MongoDB collection"),
             (7, Some("graph"), "graph model"),
             (7, Some("kv_namespace"), "key-value namespace"),
             (7, Some("view"), "a view, not a table"),
             (7, None, "not a SQL table"),
             // By id, whatever the catalog says (the ids live runs saw).
-            (0x4D00_0000, None, "MongoDB collection"),
-            (0x4D00_0001, Some("table"), "MongoDB collection"),
             (0x4752_0001, None, "graph model"),
             (0x4B00_0000, None, "streams"),
         ] {

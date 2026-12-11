@@ -363,19 +363,15 @@ async fn run_inner(c: &mut Conn, name: &str, body: &Document) -> Result<Document
             }
             return Ok(doc! {"ok": 1.0});
         }
-        "mapReduce" | "eval" | "$eval" | "geoNear" | "shardCollection" | "enableSharding" => {
-            // Acknowledged so setup scripts carry on, and said plainly: on
-            // the storage engine a collection stays in its tenant's unit
-            // (one replicated group); only SQL tables split into shards
-            // (SE585), so nothing is recorded (SE769).
-            if name == "shardCollection" {
-                return Ok(
-                    doc! {"ok": 1.0, "note": "nothing recorded: SprigDB keeps a MongoDB collection in its tenant's unit (one replicated group) and doesn't split collections into shards yet; the shard key isn't used"},
-                );
-            }
+        // A collection splits into shard units by a hash of `_id`
+        // (SE1649).
+        "shardCollection" => return super::sharding::shard_collection(c, body, &db).await,
+        "mapReduce" | "eval" | "$eval" | "geoNear" | "enableSharding" => {
+            // Acknowledged so setup scripts carry on: every database can
+            // hold sharded collections (SE769, SE1649).
             if name == "enableSharding" {
                 return Ok(
-                    doc! {"ok": 1.0, "note": "nothing to enable: SprigDB places each database itself and doesn't split MongoDB collections into shards yet"},
+                    doc! {"ok": 1.0, "note": "nothing to enable: every SprigDB database can hold sharded collections (shardCollection with the key {_id: \"hashed\"})"},
                 );
             }
             return Err(MongoError::new(

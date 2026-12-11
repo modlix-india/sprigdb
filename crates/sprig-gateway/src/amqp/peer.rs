@@ -1358,6 +1358,7 @@ mod tests {
                 kafka_host: None,
                 degraded: std::collections::BTreeMap::new(),
                 raft_node: None,
+                incarnation: 0,
             };
             let slot = registry::SlotRecord {
                 gateway_id: id.clone(),

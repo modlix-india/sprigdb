@@ -473,6 +473,7 @@ impl DocStore {
                 format!("Namespace {name} is a view, not a collection"),
             ));
         }
+        self.index_files_allowed(tenant, &c)?;
         let before = c.meta.index_specs().len();
         let mut meta = c.meta.clone();
         let ix = TextIndexMeta::parse(spec, meta.next_text)?;
@@ -581,6 +582,7 @@ impl DocStore {
                 format!("Collection '{name}' does not exist."),
             ));
         };
+        self.index_files_allowed(tenant, &c)?;
         let mut meta = c.meta.clone();
         let mut out = Vec::new();
         for (n, def) in wanted {

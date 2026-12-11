@@ -515,7 +515,17 @@ pub struct DocStore {
     texts: std::sync::OnceLock<Arc<dyn text::TextHost>>,
     /// The node's write hook ([`hook::WriteHook`]).
     hook: std::sync::OnceLock<Arc<dyn hook::WriteHook>>,
+    /// The node's check before a collection gets index files
+    /// ([`IndexFilesCheck`]).
+    index_files: std::sync::OnceLock<IndexFilesCheck>,
 }
+
+/// Whether collection object `object` of `tenant` may get an index kept in
+/// files beside its unit (a text index, an Atlas search or vector search
+/// index), asked under the store's DDL lock before one is added: the front
+/// end refuses one for a collection split into shard units, since those
+/// files don't follow their shards yet (SE1649).
+pub type IndexFilesCheck = Arc<dyn Fn(u64, u32) -> Result<(), MongoError> + Send + Sync>;
 
 impl std::fmt::Debug for DocStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -547,6 +557,22 @@ impl DocStore {
             vectors: std::sync::OnceLock::new(),
             texts: std::sync::OnceLock::new(),
             hook: std::sync::OnceLock::new(),
+            index_files: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Installs the node's check before a collection gets index files
+    /// (once; later calls are ignored).
+    pub fn set_index_files_check(&self, check: IndexFilesCheck) {
+        let _ = self.index_files.set(check);
+    }
+
+    /// The node's check before collection `c` gets index files (none
+    /// installed: allowed). Called with the DDL lock held.
+    pub(super) fn index_files_allowed(&self, tenant: u64, c: &Coll) -> Result<(), MongoError> {
+        match self.index_files.get() {
+            Some(check) => check(tenant, c.space.object),
+            None => Ok(()),
         }
     }
 

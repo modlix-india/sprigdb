@@ -685,6 +685,15 @@ impl Peers {
         registry::get(self.store.as_ref(), id).await
     }
 
+    /// Drops the cached channel to the peer address `addr` (`host:port`),
+    /// whose node restarted (SE2044): the next call opens a new one.
+    pub(crate) fn forget_channel(&self, addr: &str) {
+        self.channels
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|k, _| k.split_once("://").is_none_or(|(_, a)| a != addr));
+    }
+
     fn client(&self, rec: &GatewayRecord) -> Result<GatewayPeerClient<Channel>> {
         let port = rec.listeners.get("peer").ok_or_else(|| {
             unavailable(
@@ -1120,6 +1129,7 @@ mod tests {
             kafka_host: None,
             degraded: std::collections::BTreeMap::new(),
             raft_node: None,
+            incarnation: 0,
         });
         r.set_degraded("peer", Some(text.clone()));
         assert_eq!(r.record().degraded.get("peer"), Some(&text));
@@ -1318,6 +1328,7 @@ mod tests {
             kafka_host: None,
             degraded: std::collections::BTreeMap::new(),
             raft_node: None,
+            incarnation: 0,
         };
         let put = |r: &GatewayRecord| {
             let fra1 = Arc::clone(&fra1);
@@ -1416,6 +1427,7 @@ mod tests {
             kafka_host: None,
             degraded: std::collections::BTreeMap::new(),
             raft_node: None,
+            incarnation: 0,
         };
         let peers = Peers::new(Arc::clone(&mem), None);
         let req = |db: &str| WatchChangesRequest {

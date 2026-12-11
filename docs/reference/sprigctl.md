@@ -1602,7 +1602,7 @@ Arguments:
 
 Options:
       --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
-      --object <object>            The table's object id, `largest` (the largest SQL table not split yet), or `redis:<n>` (Redis database n, split by hash slot). MongoDB collections, graphs and streams stay in the tenant's unit until N2 M15 shards them (39471)
+      --object <object>            The table's object id, `largest` (the largest SQL table not split yet), or `redis:<n>` (Redis database n, split by hash slot). A MongoDB collection splits through MongoDB's shardCollection instead; graphs and streams stay in the tenant's unit until N2 M15 shards them (39471)
       --shard <shard>              A shard of a sharded table, to split again
       --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
       --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]

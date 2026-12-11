@@ -264,6 +264,7 @@ pub async fn run(ctx: RoleContext) -> Result<()> {
         kafka_host: ctx.config.gateway.kafka_advertise_host.clone(),
         degraded: std::collections::BTreeMap::new(),
         raft_node: node_engine::raft_id_from_env(),
+        incarnation: registry::incarnation(),
     });
     // One replica of several: the node registry, and the unit
     // descriptors when units are placed per tenant.

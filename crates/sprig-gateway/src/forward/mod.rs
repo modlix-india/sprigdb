@@ -21,6 +21,9 @@ pub mod io;
 pub mod service;
 pub mod watch;
 
+#[cfg(test)]
+mod chan_tests;
+
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -40,6 +43,7 @@ use crate::frontend::{Protocol, TlsInfo};
 use crate::listener::ListenerManager;
 use crate::node_engine::{self, UnitLeader};
 use crate::peer::{PeerTls, Peers};
+use crate::registry::GatewayRecord;
 
 /// How many times a connection may be sent on to another node before the
 /// node it reaches serves it whatever it knows.
@@ -424,6 +428,9 @@ fn failed(msg: impl Into<String>) -> SprigError {
 /// as long as its connection), one HTTP/2 connection per node.
 struct Channels {
     addrs: Mutex<(Option<Instant>, HashMap<u64, String>)>,
+    /// Per node: the peer address and incarnation its record named when
+    /// last read (SE2044), kept while the record is gone (the node down).
+    seen: Mutex<HashMap<u64, (String, u64)>>,
     /// The shared RPC channels (remote reads, appends, probes).
     rpc: Mutex<HashMap<String, Channel>>,
     /// The splices' own channels, with tighter pings (SE1841).
@@ -435,6 +442,7 @@ static CHANNELS: OnceLock<Channels> = OnceLock::new();
 fn channels() -> &'static Channels {
     CHANNELS.get_or_init(|| Channels {
         addrs: Mutex::new((None, HashMap::new())),
+        seen: Mutex::new(HashMap::new()),
         rpc: Mutex::new(HashMap::new()),
         splices: Mutex::new(HashMap::new()),
     })
@@ -452,37 +460,128 @@ pub(crate) async fn peer_addr(host: &Host, node: u64) -> Result<String> {
         }
     }
     let recs = host.peers.gateways().await?;
-    let map: HashMap<u64, String> = recs
-        .iter()
-        .filter_map(|r| {
-            let port = r.listeners.get("peer")?;
-            Some((r.raft_node?, format!("{}:{port}", r.addr)))
-        })
-        .collect();
+    let (map, restarted) = learn(&recs);
+    for a in &restarted {
+        host.peers.forget_channel(a);
+    }
     let found = map.get(&node).cloned();
     *c.addrs.lock().unwrap_or_else(PoisonError::into_inner) = (Some(Instant::now()), map);
     found.ok_or_else(|| failed(format!("node {node} has no peer listener registered")))
 }
 
+/// The peer addresses by Raft id in `recs`, the gateways' records. A node
+/// whose record names another incarnation (it restarted) or another
+/// address than when last read has its channels dropped here, before its
+/// address is handed out (SE2044): the first call to the new process dials
+/// it, instead of queueing on a channel to the old one. Returns the map and
+/// the addresses whose channels were dropped.
+fn learn(recs: &[GatewayRecord]) -> (HashMap<u64, String>, Vec<String>) {
+    let mut map = HashMap::new();
+    let mut restarted = Vec::new();
+    let mut seen = channels()
+        .seen
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    for r in recs {
+        let (Some(node), Some(port)) = (r.raft_node, r.listeners.get("peer")) else {
+            continue;
+        };
+        let addr = format!("{}:{port}", r.addr);
+        // Incarnation 0: a build that doesn't say; not a restart.
+        if let Some((old, inc)) = seen.insert(node, (addr.clone(), r.incarnation))
+            && (old != addr || (r.incarnation != 0 && inc != r.incarnation))
+        {
+            forget_node(&old);
+            restarted.push(old);
+        }
+        map.insert(node, addr);
+    }
+    (map, restarted)
+}
+
 /// The shared peer channel to `addr` for RPCs (remote reads, stream
-/// appends, triggers, deadlock probes).
+/// appends, triggers, deadlock probes, `UnitPeer`).
 pub(crate) fn channel(host: &Host, addr: &str) -> Result<Channel> {
-    open_channel(host, addr, &channels().rpc, RPC_PINGS)
+    rpc_channel(host.tls.as_ref(), addr)
+}
+
+fn rpc_channel(tls: Option<&PeerTls>, addr: &str) -> Result<Channel> {
+    open_channel(tls, addr, &channels().rpc, RPC_PINGS, true)
 }
 
 /// The peer channel to `addr` for splices: pings that notice a stopped
 /// node in about 3 s (SE1841).
 fn splice_channel(host: &Host, addr: &str) -> Result<Channel> {
-    open_channel(host, addr, &channels().splices, SPLICE_PINGS)
+    open_channel(
+        host.tls.as_ref(),
+        addr,
+        &channels().splices,
+        SPLICE_PINGS,
+        false,
+    )
 }
 
+/// The runtime the shared RPC channels' own tasks run on (SE2044): each
+/// channel's request queue (tower's buffer worker) and its HTTP/2
+/// connection. By default tonic spawns them on the runtime of whoever opens
+/// the channel first, and the cache shares that channel with every caller.
+/// When that was a runtime driven only now and then (the deadlock
+/// detector's, run inside `block_on` once a period, not at all while
+/// idle), every later call on the channel queued in front of a worker that
+/// didn't run, for good: the request never reached the peer, and its
+/// `grpc-timeout` never started. This runtime always runs and runs nothing
+/// else.
+fn peer_runtime() -> Option<&'static tokio::runtime::Runtime> {
+    static RT: OnceLock<Option<tokio::runtime::Runtime>> = OnceLock::new();
+    RT.get_or_init(|| {
+        let threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
+        match tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(threads)
+            .thread_name("sprig-peer-io")
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => Some(rt),
+            Err(e) => {
+                tracing::error!(error = %e, "the peer channel runtime didn't start; peer channels run on their callers' runtimes");
+                None
+            }
+        }
+    })
+    .as_ref()
+}
+
+/// Spawns a peer channel's tasks on [`peer_runtime`].
+#[derive(Clone, Copy)]
+struct PeerExec;
+
+impl<F> hyper::rt::Executor<F> for PeerExec
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    fn execute(&self, fut: F) {
+        match peer_runtime() {
+            Some(rt) => {
+                rt.spawn(fut);
+            }
+            None => {
+                tokio::spawn(fut);
+            }
+        }
+    }
+}
+
+/// `own_runtime`: the channel's tasks run on [`peer_runtime`] (the shared
+/// RPC channels); otherwise on the caller's runtime (splices, opened only
+/// from client connections' tasks on the main runtime).
 fn open_channel(
-    host: &Host,
+    tls: Option<&PeerTls>,
     addr: &str,
     cache: &Mutex<HashMap<String, Channel>>,
     (every, timeout): (Duration, Duration),
+    own_runtime: bool,
 ) -> Result<Channel> {
-    let scheme = if host.tls.is_some() { "https" } else { "http" };
+    let scheme = if tls.is_some() { "https" } else { "http" };
     let uri = format!("{scheme}://{addr}");
     let mut chans = cache.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(ch) = chans.get(&uri) {
@@ -495,7 +594,10 @@ fn open_channel(
         .http2_keep_alive_interval(every)
         .keep_alive_timeout(timeout)
         .keep_alive_while_idle(true);
-    if let Some(t) = &host.tls {
+    if own_runtime {
+        ep = ep.executor(PeerExec);
+    }
+    if let Some(t) = tls {
         let domain = addr.rsplit_once(':').map_or(addr, |(h, _)| h).to_owned();
         let cfg = ClientTlsConfig::new()
             .ca_certificate(Certificate::from_pem(&t.ca_pem))
@@ -511,14 +613,35 @@ fn open_channel(
 }
 
 pub(crate) fn forget_channel(addr: &str) {
+    forget_node(addr);
+    channels()
+        .addrs
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .0 = None;
+}
+
+/// Drops every cached channel (RPC and splice) to the peer address `addr`:
+/// the next call opens a new one.
+fn forget_node(addr: &str) {
     let c = channels();
     for cache in [&c.rpc, &c.splices] {
         cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .retain(|k, _| !k.ends_with(addr));
+            .retain(|k, _| k.split_once("://").is_none_or(|(_, a)| a != addr));
     }
-    c.addrs.lock().unwrap_or_else(PoisonError::into_inner).0 = None;
+}
+
+/// Whether an RPC channel to `addr` is cached (tests).
+#[cfg(test)]
+fn cached(addr: &str) -> bool {
+    channels()
+        .rpc
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .keys()
+        .any(|k| k.split_once("://").is_some_and(|(_, a)| a == addr))
 }
 
 fn splice_tls(t: &TlsInfo) -> SpliceTls {

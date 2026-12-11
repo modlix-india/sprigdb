@@ -45,6 +45,7 @@ pub mod rls;
 pub mod search;
 /// Server-side JavaScript.
 pub mod serverjs;
+pub(crate) mod sharding;
 pub mod snapshot;
 /// Spilling's settings and `allowDiskUse`.
 pub mod spill;

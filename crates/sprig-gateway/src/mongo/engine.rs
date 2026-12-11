@@ -37,6 +37,8 @@ pub(crate) fn store() -> Option<Arc<DocStore>> {
             s.set_text_host(Arc::new(crate::engine::fulltext::docs::DocTexts));
             // SprigDB's validations of collections (`CREATE VALIDATION`).
             s.set_write_hook(Arc::new(crate::exec::engine_seam::DocHook));
+            // No index files for sharded collections (SE1649).
+            s.set_index_files_check(Arc::new(super::sharding::index_files_check));
             // Graphs whose index another node dropped or redefined go.
             crate::engine::vector::docs::spawn_sweep(&s);
             drop(s.spawn_ttl(Duration::from_secs(60)));

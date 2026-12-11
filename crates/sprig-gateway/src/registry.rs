@@ -152,6 +152,30 @@ pub struct GatewayRecord {
     /// that leads a tenant's unit. Unset: a one-node engine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raft_node: Option<u64>,
+    /// This process's incarnation: new at each start ([`incarnation`]).
+    /// Another gateway that sees it change drops its peer channels to this
+    /// one before calling it again (SE2044). 0: not given (an older build).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub incarnation: u64,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if signature
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// This process's incarnation for [`GatewayRecord::incarnation`]: the time
+/// it first asked, in nanoseconds since the Unix epoch (never 0), the same
+/// for the whole process.
+#[must_use]
+pub fn incarnation() -> u64 {
+    static I: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *I.get_or_init(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+            .max(1)
+    })
 }
 
 impl Versioned for GatewayRecord {
