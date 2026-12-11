@@ -530,7 +530,7 @@ async fn lock_on(
     let (mut c, addr) = client(node).await?;
     let mut req = tonic::Request::new(op_msg(part_msg(&at), &op));
     req.set_timeout(limit);
-    c.lock(req)
+    super::within(&addr, limit, c.lock(req))
         .await
         .map(tonic::Response::into_inner)
         .map_err(|s| super::call_failed(&addr, &s))
@@ -743,7 +743,7 @@ impl UnitParticipant for PeerParticipant {
                 };
                 let mut r = tonic::Request::new(msg);
                 r.set_timeout(CALL_EXTRA * 3);
-                match c.prepare(r).await {
+                match super::within(&addr, CALL_EXTRA * 3, c.prepare(r)).await {
                     Ok(reply) => {
                         let reply = reply.into_inner();
                         match reply.error {
@@ -783,13 +783,13 @@ impl UnitParticipant for PeerParticipant {
                 }
                 return;
             }
-            if let Ok((mut c, _)) = client(node).await {
+            if let Ok((mut c, addr)) = client(node).await {
                 let mut r = tonic::Request::new(UnitReleaseRequest {
                     part: Some(part_msg(&at)),
                     interrupt_only,
                 });
                 r.set_timeout(CALL_EXTRA);
-                let _ = c.release(r).await;
+                let _ = super::within(&addr, CALL_EXTRA, c.release(r)).await;
             }
         });
     }
@@ -853,7 +853,7 @@ async fn resolve_on_leader(req: &ResolveReq) -> Option<bool> {
             .ok()?
             .ok();
     }
-    let (mut c, _) = client(node).await.ok()?;
+    let (mut c, addr) = client(node).await.ok()?;
     let (committed, cts) = match req.outcome {
         RemoteOutcome::Committed(ts) => (true, ts.0),
         _ => (false, 0),
@@ -867,7 +867,10 @@ async fn resolve_on_leader(req: &ResolveReq) -> Option<bool> {
         cts,
     });
     r.set_timeout(CALL_EXTRA);
-    c.resolve(r).await.ok().map(|x| x.into_inner().finished)
+    super::within(&addr, CALL_EXTRA, c.resolve(r))
+        .await
+        .ok()
+        .map(|x| x.into_inner().finished)
 }
 
 async fn outcome_on_leader(req: &OutcomeReq) -> Option<RemoteOutcome> {
@@ -880,14 +883,17 @@ async fn outcome_on_leader(req: &OutcomeReq) -> Option<RemoteOutcome> {
             .ok()?
             .ok();
     }
-    let (mut c, _) = client(node).await.ok()?;
+    let (mut c, addr) = client(node).await.ok()?;
     let mut r = tonic::Request::new(UnitOutcomeRequest {
         tenant: req.tenant,
         anchor: req.anchor,
         txid: req.txid,
     });
     r.set_timeout(CALL_EXTRA);
-    let m = c.outcome(r).await.ok()?.into_inner();
+    let m = super::within(&addr, CALL_EXTRA, c.outcome(r))
+        .await
+        .ok()?
+        .into_inner();
     Some(match m.outcome {
         1 => RemoteOutcome::Committed(Ts(m.cts)),
         2 => RemoteOutcome::Aborted,

@@ -55,6 +55,7 @@
 
 pub mod authz;
 pub mod batch;
+pub mod cluster;
 pub mod cmd;
 pub mod conn;
 pub mod ctx;

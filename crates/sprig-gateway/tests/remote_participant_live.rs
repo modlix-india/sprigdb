@@ -602,6 +602,10 @@ async fn transfers_through_kills_of_shard_leaders_stay_whole() {
     // (the coordinator) itself, while transfers run on every gateway:
     // proxies lose their locks (1213), prepared shares follow the anchor,
     // and once healed the bank's total holds on every gateway.
+    // Every wait is bounded: a transfer without an answer in STUCK is a
+    // finding (named here), not a hang of the test.
+    const STUCK: Duration = Duration::from_secs(60);
+    const LONG: Duration = Duration::from_secs(600);
     let rows = num("SPRIG_S2_ROWS", 400);
     let b = bank("ns2_kill", rows).await;
     let away = *b
@@ -612,18 +616,25 @@ async fn transfers_through_kills_of_shard_leaders_stay_whole() {
     let stop = Arc::new(AtomicBool::new(false));
     let done = Arc::new(AtomicU64::new(0));
     let failed = Arc::new(AtomicU64::new(0));
+    let stuck = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let t0 = Instant::now();
     let mut tasks = Vec::new();
     for n in 1..=3u64 {
         for w in 0..3u64 {
             let env = Arc::clone(&b.env);
             let (stop, done, failed) = (Arc::clone(&stop), Arc::clone(&done), Arc::clone(&failed));
+            let stuck = Arc::clone(&stuck);
             tasks.push(tokio::spawn(async move {
                 let opts = env.opts(n, Some("ns2_kill"));
                 let mut c: Option<Conn> = None;
                 let mut x: u64 = 0x2545_F491_4F6C_DD1D ^ (n << 32) ^ w;
+                let phase = std::sync::atomic::AtomicU8::new(0);
                 while !stop.load(Ordering::Relaxed) {
                     let Some(conn) = c.as_mut() else {
-                        c = Conn::new(opts.clone()).await.ok();
+                        c = tokio::time::timeout(Duration::from_secs(10), Conn::new(opts.clone()))
+                            .await
+                            .ok()
+                            .and_then(Result::ok);
                         if c.is_none() {
                             tokio::time::sleep(Duration::from_millis(200)).await;
                         }
@@ -634,16 +645,54 @@ async fn transfers_through_kills_of_shard_leaders_stay_whole() {
                     x ^= x << 17;
                     let a = x % rows;
                     let bb = (a + 1 + (x >> 20) % (rows - 1)) % rows;
-                    match transfer(conn, a, bb, 1).await {
-                        Ok(()) => {
+                    let at = t0.elapsed();
+                    let answer = {
+                    let fut = transfer_in(conn, a, bb, 1, &phase);
+                    tokio::pin!(fut);
+                    let mut answer = tokio::time::timeout(STUCK, &mut fut).await;
+                    if answer.is_err() {
+                        // No answer in STUCK: say what the gateways' sessions
+                        // are doing, then wait up to LONG in all for the
+                        // answer (a lock wait can be 50 s plus the call's 10).
+                        let p = ["BEGIN", "SELECT FOR UPDATE", "UPDATE a", "UPDATE b", "COMMIT"]
+                            [usize::from(phase.load(Ordering::Relaxed)).min(4)];
+                        println!(
+                            "SLOW: gw{n} writer {w}: transfer {a} -> {bb} started at {at:?}: no answer to {p} in {STUCK:?}"
+                        );
+                        for g in 1..=3u64 {
+                            println!("SLOW: gw{g} sessions: {}", sessions(&env, g).await);
+                        }
+                        answer = tokio::time::timeout(LONG.saturating_sub(STUCK), &mut fut).await;
+                        let m = match &answer {
+                            Ok(r) => format!(
+                                "SLOW: gw{n} writer {w}: transfer {a} -> {bb} started at {at:?} answered {r:?} after {:?}",
+                                t0.elapsed().saturating_sub(at)
+                            ),
+                            Err(_) => format!(
+                                "STUCK: gw{n} writer {w}: transfer {a} -> {bb} started at {at:?} got no answer to {p} in {LONG:?}"
+                            ),
+                        };
+                        println!("{m}");
+                        if answer.is_err() || t0.elapsed().saturating_sub(at) > STUCK * 2 {
+                            stuck.lock().unwrap().push(m);
+                        }
+                    }
+                    answer
+                    };
+                    match answer {
+                        Ok(Ok(())) => {
                             done.fetch_add(1, Ordering::Relaxed);
                         }
-                        Err(e) => {
+                        Ok(Err(e)) => {
                             failed.fetch_add(1, Ordering::Relaxed);
                             if code(&e).is_none() || code(&e) == Some(39502) {
                                 c = None;
                             }
                             tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                        Err(_) => {
+                            failed.fetch_add(1, Ordering::Relaxed);
+                            c = None;
                         }
                     }
                 }
@@ -669,7 +718,11 @@ async fn transfers_through_kills_of_shard_leaders_stay_whole() {
     tokio::time::sleep(Duration::from_secs(15)).await;
     stop.store(true, Ordering::Relaxed);
     for t in tasks {
-        let _ = t.await;
+        assert!(
+            tokio::time::timeout(LONG + STUCK, t).await.is_ok(),
+            "a writer didn't stop in {:?}",
+            LONG + STUCK
+        );
     }
     println!(
         "{} transfers committed, {} refused or lost",
@@ -679,10 +732,86 @@ async fn transfers_through_kills_of_shard_leaders_stay_whole() {
     assert!(done.load(Ordering::Relaxed) > 0);
     // Every commit is whole: the total holds on every gateway once the
     // prepared shares left by the kills are finished.
+    let mut sums = Vec::new();
     for n in 1..=3u64 {
-        let (sum, k) = sum_of(&b.env, n, "ns2_kill").await;
-        assert_eq!((sum, k), (b.total, rows), "gateway {n} after the kills");
+        let got = tokio::time::timeout(Duration::from_secs(180), sum_of(&b.env, n, "ns2_kill"))
+            .await
+            .unwrap_or_else(|_| panic!("gateway {n}: no total in 180 s"));
+        println!(
+            "gateway {n} after the kills: total {}, rows {}",
+            got.0, got.1
+        );
+        sums.push((n, got));
     }
+    let stuck = stuck.lock().unwrap().clone();
+    for (n, got) in sums {
+        assert_eq!(got, (b.total, rows), "gateway {n} after the kills");
+    }
+    assert!(stuck.is_empty(), "transfers without an answer: {stuck:#?}");
+}
+
+/// Gateway `n`'s sessions (`SHOW FULL PROCESSLIST`), for a report.
+async fn sessions(env: &Env, n: u64) -> String {
+    let r = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut c = Conn::new(env.opts(n, None)).await?;
+        c.query::<mysql_async::Row, _>("SHOW FULL PROCESSLIST")
+            .await
+    })
+    .await;
+    match r {
+        Ok(Ok(rows)) => rows
+            .into_iter()
+            .map(|r| {
+                (0..r.len())
+                    .map(|i| format!("{:?}", r.as_ref(i)))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .filter(|l| !l.contains("PROCESSLIST"))
+            .collect::<Vec<_>>()
+            .join(" | "),
+        Ok(Err(e)) => format!("error {e}"),
+        Err(_) => "no answer in 10 s".into(),
+    }
+}
+
+/// [`transfer`], noting in `phase` the statement it waits on (0 BEGIN,
+/// 1 SELECT FOR UPDATE, 2 and 3 the updates, 4 COMMIT).
+async fn transfer_in(
+    c: &mut Conn,
+    a: u64,
+    b: u64,
+    amount: i64,
+    phase: &std::sync::atomic::AtomicU8,
+) -> mysql_async::Result<()> {
+    phase.store(0, Ordering::Relaxed);
+    c.query_drop("BEGIN").await?;
+    let r: mysql_async::Result<()> = async {
+        phase.store(1, Ordering::Relaxed);
+        let rows: Vec<(u64, i64)> = c
+            .query(format!(
+                "SELECT id, bal FROM acct WHERE id IN ({a}, {b}) ORDER BY id FOR UPDATE"
+            ))
+            .await?;
+        assert_eq!(rows.len(), 2, "both accounts are there: {rows:?}");
+        phase.store(2, Ordering::Relaxed);
+        c.query_drop(format!(
+            "UPDATE acct SET bal = bal - {amount} WHERE id = {a}"
+        ))
+        .await?;
+        phase.store(3, Ordering::Relaxed);
+        c.query_drop(format!(
+            "UPDATE acct SET bal = bal + {amount} WHERE id = {b}"
+        ))
+        .await?;
+        phase.store(4, Ordering::Relaxed);
+        c.query_drop("COMMIT").await
+    }
+    .await;
+    if r.is_err() {
+        let _ = c.query_drop("ROLLBACK").await;
+    }
+    r
 }
 
 #[tokio::test]

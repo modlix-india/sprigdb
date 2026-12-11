@@ -379,6 +379,14 @@ impl Session {
             }
             return vec![f];
         }
+        // A tenant presented as Redis Cluster: a key whose slot another
+        // node serves goes there (SE1647).
+        if let Some(f) = self.cluster_moved(&name, spec, &c.args) {
+            if self.multi.is_some() {
+                self.multi_err = true;
+            }
+            return vec![f];
+        }
         // A database on the storage engine: the engine runs its data
         // commands, the session only connection, server and pub/sub ones.
         if let Some(e) = self.engine.clone() {
@@ -488,6 +496,26 @@ impl Session {
         !rights.is_empty() && l.sql.holds_on_database(rights, database) == Some(false)
     }
 
+    /// The `-MOVED` reply for engine command `name` when the tenant is
+    /// presented as Redis Cluster (`redis.cluster_mode`) and its first
+    /// key's slot is served by another node (SE1647). A reader connection
+    /// and an API namespace are served here.
+    fn cluster_moved(&self, name: &str, spec: &spec::Spec, args: &[Bytes]) -> Option<Frame> {
+        let (Some(e), Some(l), Some(view)) = (&self.engine, &self.login, self.env.cluster()) else {
+            return None;
+        };
+        if self.reader || self.ns_override.is_some() || !e.runs(name) {
+            return None;
+        }
+        let key = args.get(*spec.key_indexes(args.len()).first()?)?;
+        if !view.cluster_mode(&l.scope) {
+            return None;
+        }
+        let slot = sprig_kv::layout::key_slot(key);
+        view.moved(&l.scope, self.db, slot)
+            .map(|to| crate::cluster::moved(slot, &to))
+    }
+
     /// The `-NOPERM` reply when the user may not run command `name`.
     fn noperm(&self, name: &str, spec: &spec::Spec, args: &[Bytes]) -> Option<Frame> {
         if !self.lacks(name, spec, args) {
@@ -538,13 +566,16 @@ impl Session {
                 .map(|_| vec![Frame::err("no engine database")])
                 .collect();
         };
-        // The commands the user may not run answer NOPERM; the rest run as
-        // the batch.
+        // The commands the user may not run answer NOPERM, and in cluster
+        // mode those another node serves MOVED; the rest run as the batch.
         let refused: Vec<Option<Frame>> = cmds
             .iter()
             .map(|c| {
                 let name = String::from_utf8_lossy(&c.args[0]).to_ascii_lowercase();
-                crate::engine::lookup(&name).and_then(|s| self.noperm(&name, s, &c.args))
+                crate::engine::lookup(&name).and_then(|s| {
+                    self.noperm(&name, s, &c.args)
+                        .or_else(|| self.cluster_moved(&name, s, &c.args))
+                })
             })
             .collect();
         let args: Vec<&[Bytes]> = cmds
@@ -1027,7 +1058,7 @@ impl Session {
                 one(server::config(a, self.env.config().databases, &flags))
             }
             "command" => one(server::command(a)),
-            "cluster" => one(server::cluster(a, "127.0.0.1:6379", &self.env.gateway_id)),
+            "cluster" => one(self.cluster(a)),
             "acl" => {
                 let user = self
                     .login
@@ -1046,6 +1077,20 @@ impl Session {
             _ if spec.has('x') => one(cmd::unsupported(name)),
             _ => self.data(name, spec, a, in_txn).await.map(|f| vec![f]),
         }
+    }
+
+    /// `CLUSTER ...`: in cluster mode the selected database's slot ranges
+    /// and the nodes serving them ([`crate::cluster`]); else one node
+    /// holding every slot.
+    fn cluster(&self, a: &[Bytes]) -> Frame {
+        if let (Some(view), Some(l)) = (self.env.cluster(), &self.login)
+            && view.cluster_mode(&l.scope)
+            && let Some(f) =
+                crate::cluster::answer(a, &view.slots(&l.scope, self.db), &view.nodes())
+        {
+            return f;
+        }
+        server::cluster(a, "127.0.0.1:6379", &self.env.gateway_id)
     }
 
     /// Creates database `db`'s tables if this gateway hasn't yet.

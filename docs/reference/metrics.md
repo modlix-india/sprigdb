@@ -9,7 +9,7 @@ source: the metric macros in the source tree, and docs/metrics-help.toml
 
 Every metric SprigDB records, as exported on each process's telemetry port (`/metrics`, Prometheus text) and through OTLP. Counters end in `_total`; durations are histograms in seconds.
 
-451 metrics in 54 groups.
+452 metrics in 54 groups.
 
 ## `sprig_advisor_*`
 
@@ -692,6 +692,7 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_unit_follower_reads_total` | counter | `served` | sprig-gateway | Reads served on this node's copies of tenant units (reader sessions), by how they were let through: `served` is `local` (at once: the copy held the session's token and was fresh within the bound), `waited` (after a short wait for the copy to catch up) or `barrier` (after the leader confirmed its commits). Unit: count. |
 | `sprig_unit_move_seconds` | histogram | - | sprig-gateway | Time from a replica move being asked for to its descriptor written as done, on the unit's leader. Unit: seconds. |
 | `sprig_unit_moves_total` | counter | `result` | sprig-gateway | Planned replica moves of engine units this node finished as the unit's leader; `result` is `done` or `abandoned`. Unit: count. |
+| `sprig_unit_peer_calls_timed_out_total` | counter | - | sprig-gateway | UnitPeer calls (remote-participant locks, prepares, releases, resolutions and outcomes, reads at a timestamp, ingests, backfills) that had no answer within their own limit, counted from when the call was made; each dropped its cached channel to that node, so later calls connect again (SE2043). Unit: calls. |
 | `sprig_unit_peer_participant_seconds` | histogram | `call` | sprig-gateway | Time a coordinator's remote-participant call took (`UnitPeer`, seam S2), by `call`: `lock` (lock waits on the shard's leader included) or `prepare`. Unit: seconds. |
 | `sprig_unit_peer_participant_total` | counter | `call`, `outcome` | sprig-gateway | Remote-participant calls this node made as a transaction's coordinator to the leaders of shards led elsewhere (`UnitPeer`, seam S2, with `replication.remote_participant` on), by `call` (`lock`, `prepare`, `release`, `resolve`, `outcome`) and `outcome`: `ok`, `refused` (the participant's own error, such as a lock wait timeout or a deadlock), `gone` (the node holding the transaction's locks stopped leading the shard: 1213), `sent`, `finished` or `pending` (a resolution not yet applied there), `committed`, `aborted`, `pending` or `failed` (an outcome asked of the anchor's leader). Unit: calls. |
 | `sprig_unit_peer_reads_total` | counter | `outcome` | sprig-gateway | Reads at a timestamp this node served or refused for transactions coordinated on other nodes (`UnitPeer`), by `outcome`: `rows`, `uncertain` (a version inside the read's uncertainty window), `not_led` (this node doesn't lead the unit), `denied` (outside the tenant's scope) or `refused` (another error, such as commits at or below the timestamp not finished within 5 s). Unit: calls. |

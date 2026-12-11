@@ -9,7 +9,7 @@ source: the settings registry (sprig-settings)
 
 Every setting SprigDB declares, with its default, the scopes that may set it, hard bounds and when a change applies. Settings resolve from the most specific scope: object, database, tenant and its ancestors, cluster, data center, global, then the built-in default. Read them with `SHOW SPRIG SETTINGS`, change them with `ALTER TENANT|DATABASE|TABLE … SPRIG SET (key = value)` or `sprigctl settings`.
 
-584 settings in 57 groups.
+585 settings in 57 groups.
 
 ## `advisor`
 
@@ -647,6 +647,7 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 | Key | Type | Default | Scopes | Bounds | Applies | Description |
 |---|---|---|---|---|---|---|
 | `redis.block_poll_ms` | int | `1000` | dc, global | 10 to 60000 | live | Safety poll for blocked clients |
+| `redis.cluster_mode` | bool | `false` | tenant, global | - | live | Present Redis databases as Redis Cluster (MOVED, CLUSTER SLOTS), per tenant |
 | `redis.databases` | int | `16` | dc, global | 1 to 1024 | live | Highest SELECT index + 1 |
 | `redis.default_user` | text | `` | dc, global | - | live | User for one-argument AUTH; empty refuses it |
 | `redis.guarded_batches` | bool | `true` | dc, global | - | live | Run SET, INCR, HSET, pushes, pops and ZADD as one guarded batch |

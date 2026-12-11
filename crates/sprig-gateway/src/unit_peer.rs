@@ -30,8 +30,9 @@
 //! `SPRIGDB_ENGINE_GLOBAL_SNAPSHOT=on|off` overrides the setting (tests,
 //! benchmarks).
 
+use std::collections::HashMap;
 use std::future::Future;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -373,12 +374,12 @@ fn call_node(node: u64, call: Call) -> std::result::Result<UnitReadReply, CallEr
             Call::Get(g) => {
                 let mut req = tonic::Request::new(g);
                 req.set_timeout(CALL_TIMEOUT);
-                c.get(req).await
+                within(&addr, CALL_TIMEOUT, c.get(req)).await
             }
             Call::Scan(s) => {
                 let mut req = tonic::Request::new(s);
                 req.set_timeout(CALL_TIMEOUT);
-                c.scan(req).await
+                within(&addr, CALL_TIMEOUT, c.scan(req)).await
             }
         };
         reply.map(tonic::Response::into_inner).map_err(|s| {
@@ -394,6 +395,81 @@ fn call_node(node: u64, call: Call) -> std::result::Result<UnitReadReply, CallEr
         Err(e) => Err(CallErr::Retry(e)),
     }
 }
+
+/// A call's answer within `limit` from now (SE2043). The request's
+/// `grpc-timeout` counts only once the channel takes the request: one
+/// queued behind a channel that takes nothing (its connection to a node
+/// that was killed and started again, at its stream limit) waited for good
+/// and held its statement (and the readers of what it locked) with it. Past
+/// the limit the channel is dropped (the next call opens another) and the
+/// call fails as UNAVAILABLE (retryable).
+pub(super) async fn within<T>(
+    addr: &str,
+    limit: Duration,
+    call: impl std::future::Future<Output = std::result::Result<T, tonic::Status>>,
+) -> std::result::Result<T, tonic::Status> {
+    let _in = InFlight::start(addr);
+    if let Ok(r) = tokio::time::timeout(limit + CALL_MARGIN, call).await {
+        r
+    } else {
+        crate::forward::forget_channel(addr);
+        metrics::counter!("sprig_unit_peer_calls_timed_out_total").increment(1);
+        tracing::warn!(
+            addr,
+            limit_ms = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX),
+            in_flight = InFlight::count(addr),
+            "UnitPeer: a call had no answer within its limit; its channel is dropped"
+        );
+        Err(tonic::Status::unavailable(format!(
+            "UnitPeer: no answer from {addr} within {limit:?}"
+        )))
+    }
+}
+
+/// `UnitPeer` calls on their way to each peer address, for [`within`]'s
+/// report (a channel that stops taking requests while many are in flight
+/// points at its connection's stream limit).
+static IN_FLIGHT: std::sync::LazyLock<Mutex<HashMap<String, usize>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// One call counted in [`IN_FLIGHT`] until dropped.
+struct InFlight(String);
+
+impl InFlight {
+    fn start(addr: &str) -> InFlight {
+        *IN_FLIGHT
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(addr.to_owned())
+            .or_default() += 1;
+        InFlight(addr.to_owned())
+    }
+
+    fn count(addr: &str) -> usize {
+        IN_FLIGHT
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(addr)
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        if let Some(n) = IN_FLIGHT
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_mut(&self.0)
+        {
+            *n = n.saturating_sub(1);
+        }
+    }
+}
+
+/// What [`within`] allows past a call's own limit (the server's answer to
+/// a call it ended at its limit is on its way).
+const CALL_MARGIN: Duration = Duration::from_secs(5);
 
 /// A client of node `node`'s `UnitPeer`, and its peer address.
 async fn client(
@@ -434,7 +510,7 @@ pub(crate) async fn call_ingest(
     let (mut c, addr) = client(node).await?;
     let mut req = tonic::Request::new(req);
     req.set_timeout(timeout);
-    c.ingest(req)
+    within(&addr, timeout, c.ingest(req))
         .await
         .map(tonic::Response::into_inner)
         .map_err(|s| call_failed(&addr, &s))
@@ -450,7 +526,7 @@ pub(crate) async fn call_backfill(
     let (mut c, addr) = client(node).await?;
     let mut req = tonic::Request::new(req);
     req.set_timeout(timeout);
-    c.backfill(req)
+    within(&addr, timeout, c.backfill(req))
         .await
         .map(tonic::Response::into_inner)
         .map_err(|s| call_failed(&addr, &s))

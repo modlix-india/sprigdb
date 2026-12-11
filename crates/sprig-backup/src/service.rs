@@ -23,7 +23,7 @@ use std::time::Duration;
 use sprig_common::{Result, SprigError};
 use sprig_engine::{Engine, UnitId};
 
-use crate::archive::{ArchiveConfig, Archiver, PassReport, is_tenant_unit};
+use crate::archive::{ArchiveConfig, Archiver, PassReport, is_tenant_unit, tenant_of};
 use crate::backup::{self, BackupManifest, BackupReport};
 use crate::crypt::KeyProvider;
 use crate::now_ms;
@@ -176,6 +176,21 @@ impl BackupService {
         if !undone.is_empty() {
             tracing::warn!(?undone, "restores that stopped half-way were undone");
         }
+        // A split's target is held from its birth (SE2042): until the
+        // archive's next pass held it, a checkpoint could trim entries a
+        // restore needs (after a backup that holds the unit, or because the
+        // unit was born after it).
+        let weak = engine.downgrade();
+        let born: sprig_engine::shards::BornListener = Arc::new(move |b| {
+            if let Some(e) = weak.upgrade()
+                && is_tenant_unit(b.unit)
+                && let Err(err) = Archiver::hold_born(&e, b.unit)
+            {
+                tracing::warn!(unit = b.unit.0, error = %err,
+                    "archive: holding a new unit's log from its birth failed; the archive's next pass holds it");
+            }
+        });
+        engine.on_unit_born(&born);
         Ok(BackupService {
             inner: Arc::new(Inner {
                 archiver: Archiver::new(cfg.archive.clone()),
@@ -363,10 +378,18 @@ impl BackupService {
         let target = self.target(tenant)?;
         // Hold the log from here on before the export, so the archive
         // continues from the backup's index without a gap (any replica
-        // holds its log until the archive's head passes it).
+        // holds its log until the archive's head passes it): every unit
+        // of the tenant's, its shard units and partition groups too. Only
+        // its own unit was held: a shard unit born just before the backup,
+        // not held by an archive pass yet, could have its log trimmed by a
+        // checkpoint before the next pass, past the backup's index
+        // (SE2042: 39999 "a gap at log entry 6").
         if self.policy(tenant)?.enabled {
-            let unit = Engine::unit_of_tenant(tenant);
-            i.archiver.hold(&i.engine, &|u| u == unit, &|_| false)?;
+            i.archiver.hold(
+                &i.engine,
+                &|u| is_tenant_unit(u) && tenant_of(u) == tenant,
+                &|_| false,
+            )?;
         }
         let key = i.keys.key_in(target.as_ref(), tenant)?;
         let rate = (i.cfg.rate_mb_per_sec)().saturating_mul(1 << 20);

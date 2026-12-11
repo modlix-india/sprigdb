@@ -398,3 +398,153 @@ fn a_restored_replica_keeps_the_change_history_through_a_crash() {
     let after = c.same_logs(unit, 60);
     assert_eq!(&after[..50], &before[..]);
 }
+
+/// One voter, crashed (its store loses what it held only in memory) and
+/// opened again: its change log cuts its records back to the store and
+/// the Raft log gives them again. A reader at the end of the unit's log
+/// before that replay must not be told a resolved timestamp the replayed
+/// records come below: a merged feed takes it as "nothing at or below
+/// it will still come" and leaves the replayed changes out (tornfix,
+/// SE2041: a transfer came half in a stream right after a `kill -9`).
+#[test]
+fn a_restarted_voters_resolved_timestamp_waits_for_its_replay() {
+    let dir = std::env::temp_dir().join(format!("sprig-chg-resolved-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let unit = Engine::unit_of_tenant(TENANT);
+    let open = |crash: bool| {
+        let mut cfg = EngineConfig::new(dir.join("engine"));
+        cfg.store = StoreKind::Rocks;
+        cfg.checkpoint_interval = Duration::ZERO;
+        cfg.log.sync = SyncMode::Off;
+        cfg.replicated = true;
+        cfg.rocks.avoid_flush_on_close = crash;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match Engine::open(cfg.clone()) {
+                Ok(e) => break e,
+                Err(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => panic!("engine: {e}"),
+            }
+        }
+    };
+    let node_of = |engine: &Engine, net: &Arc<MemNetwork>| {
+        let store = EngineLogStore::open(dir.join("raft"), SyncMode::Off, None).unwrap();
+        EngineNode::open(
+            engine,
+            EngineNodeOptions {
+                id: 1,
+                config: RaftConfig {
+                    static_voters: vec![1],
+                    ..fast()
+                },
+                store,
+                transport: net.transport(1),
+                clock: Arc::new(SystemClock),
+                seed: 1,
+                observer: None,
+                inline_roles: false,
+            },
+        )
+        .unwrap()
+    };
+    let net = MemNetwork::new();
+    let engine = open(true);
+    let node = node_of(&engine, &net);
+    let changes = ChangeLog::open(&engine, dir.join("changes"), ChangeConfig::default()).unwrap();
+    net.register(node.node());
+    let thread = node.spawn().unwrap();
+    node.start_unit(unit, &[1]).unwrap();
+    let put = |e: &Engine, i: u64| {
+        until("an acknowledged commit", || {
+            if e.leader_epoch(unit) == 0 {
+                return None;
+            }
+            let mut t = e.begin(TxnOptions::default()).ok()?;
+            t.put(key(i), b"v".to_vec()).ok()?;
+            let c = t.commit().ok()?;
+            c.wait().ok()?;
+            Some(())
+        });
+    };
+    for i in 0..40 {
+        put(&engine, i);
+    }
+    until("every record", || {
+        (Cluster::records_in(&changes, unit).len() == 40).then_some(())
+    });
+    // The change log's manifest is ahead of the store, which holds nothing
+    // durable of the applies since it opened.
+    changes.flush().unwrap();
+    let before = Cluster::records_in(&changes, unit);
+    let top = engine.last_applied_of(unit);
+    net.unregister(1);
+    node.close();
+    thread.join().unwrap();
+    drop(changes);
+    drop(node);
+    drop(engine);
+    // Opened again as a gateway does: the change log before the Raft node
+    // runs. Its files are cut back to the store's applied index.
+    let engine = open(true);
+    let node = node_of(&engine, &net);
+    let changes = ChangeLog::open(&engine, dir.join("changes"), ChangeConfig::default()).unwrap();
+    assert!(
+        engine.last_applied_of(unit) < top,
+        "the store came back behind its log (else this tests nothing)"
+    );
+    let mut rd = changes.reader(unit.0, Pos::default(), None).unwrap();
+    let mut first = Vec::new();
+    let resolved = loop {
+        let p = rd.read(1 << 20).unwrap();
+        first.extend(p.changes.iter().map(|c| c.cts));
+        if p.at_end {
+            break p.cts;
+        }
+    };
+    net.register(node.node());
+    let thread = node.spawn().unwrap();
+    let after = until("the replay", || {
+        let all = Cluster::records_in(&changes, unit);
+        (all.len() == before.len()).then_some(all)
+    });
+    assert_eq!(after, before, "the same records after the replay");
+    let late: Vec<u64> = after
+        .iter()
+        .skip(first.len())
+        .map(|r| r.2)
+        .filter(|c| *c <= resolved)
+        .collect();
+    assert!(
+        late.is_empty(),
+        "a reader at the end before the replay was told {resolved} was resolved; {} replayed records came at or below it",
+        late.len()
+    );
+    net.unregister(1);
+    node.close();
+    thread.join().unwrap();
+    drop(changes);
+    drop(node);
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+impl Cluster {
+    /// Every record of `unit` in a change log.
+    fn records_in(changes: &ChangeLog, unit: UnitId) -> Vec<Record> {
+        let mut rd = changes.reader(unit.0, Pos::default(), None).unwrap();
+        let mut out = Vec::new();
+        loop {
+            let p = rd.read(1 << 20).unwrap();
+            out.extend(
+                p.changes
+                    .into_iter()
+                    .map(|c| (c.index, c.seq, c.cts, c.key, c.value)),
+            );
+            if p.at_end {
+                return out;
+            }
+        }
+    }
+}

@@ -663,7 +663,9 @@ pub async fn run(ctx: RoleContext) -> Result<()> {
         live: live.clone(),
         dc: dc.clone(),
         gateway_id: gateway_id.clone(),
-    });
+    })
+    // Tenants in `redis.cluster_mode` see Redis Cluster (SE1647).
+    .with_cluster(Arc::clone(&stores.dc), registrar.clone());
     // Keyspace notifications from the change feed.
     let redis_fe = Arc::new(match &tenants {
         Some(t) => redis_fe.with_feed(Arc::clone(t)),

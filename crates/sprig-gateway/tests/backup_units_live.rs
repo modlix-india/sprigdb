@@ -1068,16 +1068,18 @@ fn event_hlc(ev: &Value) -> u64 {
 }
 
 /// Waits (up to 120 s) for a bank stream to reach the table's final state
-/// `fin`, then checks it: every commit whole (the total is 64,000 before
-/// each new commit timestamp), in commit order, at least one commit for
-/// every two of the `ok` transfers.
+/// `fin`, then checks it: in commit order, at least one commit for every
+/// two of the `ok` transfers. Returns the commits that came half (the
+/// total isn't 64,000 once the commit's events are in): the caller checks
+/// the table at their moments, then fails.
 async fn check_bank_stream(
     stream: &std::sync::Mutex<Stream>,
     fin: &BTreeMap<i64, i64>,
     ok: u64,
     on: &str,
-) {
+) -> Vec<u64> {
     const ACCOUNTS: i64 = 64;
+    let mut halves = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(120);
     let (events, opens) = loop {
         let (events, opens) = {
@@ -1109,6 +1111,7 @@ async fn check_bank_stream(
     };
     let mut state: BTreeMap<i64, i64> = (0..ACCOUNTS).map(|i| (i, 1000)).collect();
     let (mut commits, mut prev) = (0u64, 0u64);
+    let mut was_whole = true;
     for (i, ev) in events.iter().enumerate() {
         let hlc = event_hlc(ev);
         assert!(
@@ -1117,16 +1120,19 @@ async fn check_bank_stream(
         );
         if hlc != prev {
             let sum: i64 = state.values().sum();
-            if sum != ACCOUNTS * 1000 {
+            // Reported once per break: a missing event keeps the total off
+            // until a later commit writes its account again.
+            let whole = sum == ACCOUNTS * 1000;
+            if !whole && was_whole {
                 for (j, e) in events.iter().enumerate().skip(i.saturating_sub(8)).take(12) {
                     println!("stream on {on}: around: event {j}: {e}");
                 }
+                println!(
+                    "HALF: stream on {on}: before event {i} (commit {hlc}) the state totals {sum}: a transfer came half (commit {prev})"
+                );
+                halves.push(prev);
             }
-            assert_eq!(
-                sum,
-                ACCOUNTS * 1000,
-                "stream on {on}: before event {i} (commit {hlc}) the state totals {sum}: a transfer came half"
-            );
+            was_whole = whole;
             commits += 1;
             prev = hlc;
         }
@@ -1139,13 +1145,124 @@ async fn check_bank_stream(
     }
     assert_eq!(state, *fin, "the stream's final state on {on}");
     println!(
-        "stream on {on}: {} events, {commits} commits, {opens} opens: every commit whole",
-        events.len()
+        "stream on {on}: {} events, {commits} commits, {opens} opens, {} half",
+        events.len(),
+        halves.len()
     );
     assert!(
         commits * 2 >= ok,
         "the stream on {on} holds {commits} commits for {ok} transfers"
     );
+    halves
+}
+
+/// A stream event's commit timestamp `hlc` as Unix milliseconds.
+fn hlc_ms(hlc: u64) -> u64 {
+    (hlc >> 32) * 1000 + ((hlc & 0xFFFF_FFFF) >> 16)
+}
+
+/// How one transfer attempt ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sent {
+    /// 200: committed.
+    Done,
+    /// The connection was refused: never ran.
+    Refused,
+    /// Anything else: it may or may not have committed.
+    Unknown,
+}
+
+/// One transfer attempt, never retried (a retry of a transfer whose answer
+/// was lost could apply it twice).
+async fn transfer_once(h: &Http, n: u64, user: &str, q: &str) -> Sent {
+    let p = var("SPRIG_LIVE_PASSWORD");
+    let req = hyper::Request::post(format!("{}/v1/databases/nbk_db/sql:execute", http_of(n)))
+        .header("content-type", "application/json")
+        .header(
+            "authorization",
+            format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode(format!("{user}:{p}"))
+            ),
+        )
+        .body(Full::new(Bytes::from(
+            json!({"sql": q, "max_rows": 10}).to_string(),
+        )))
+        .unwrap();
+    match tokio::time::timeout(Duration::from_secs(60), h.request(req)).await {
+        Ok(Ok(r)) => {
+            let st = r.status().as_u16();
+            let _ = r.into_body().collect().await;
+            if st == 200 { Sent::Done } else { Sent::Unknown }
+        }
+        Ok(Err(e)) if e.is_connect() => Sent::Refused,
+        _ => Sent::Unknown,
+    }
+}
+
+/// Checks the table's final state against the transfers' ledger: the
+/// committed ones applied once each, plus some subset of those whose
+/// answer was lost. Returns what doesn't add up (a committed transfer
+/// lost, or one applied that never was sent).
+fn check_ledger(fin: &BTreeMap<i64, i64>, ledger: &[(i64, i64, i64, Sent)]) -> Vec<String> {
+    let mut want: BTreeMap<i64, i64> = (0..64).map(|i| (i, 1000)).collect();
+    let mut unknown = Vec::new();
+    for &(a, b, amt, s) in ledger {
+        match s {
+            Sent::Done => {
+                *want.get_mut(&a).unwrap() -= amt;
+                *want.get_mut(&b).unwrap() += amt;
+            }
+            Sent::Unknown => unknown.push((a, b, amt)),
+            Sent::Refused => {}
+        }
+    }
+    let residual: BTreeMap<i64, i64> = fin
+        .iter()
+        .map(|(k, v)| (*k, v - want[k]))
+        .filter(|(_, r)| *r != 0)
+        .collect();
+    println!(
+        "ledger: {} committed, {} unknown, {} not sent; residual {residual:?}; unknown {unknown:?}",
+        ledger.iter().filter(|t| t.3 == Sent::Done).count(),
+        unknown.len(),
+        ledger.iter().filter(|t| t.3 == Sent::Refused).count()
+    );
+    if residual.is_empty() {
+        return Vec::new();
+    }
+    if unknown.len() <= 20 {
+        for mask in 0u32..(1 << unknown.len()) {
+            let mut r: BTreeMap<i64, i64> = BTreeMap::new();
+            for (i, &(a, b, amt)) in unknown.iter().enumerate() {
+                if mask & (1 << i) != 0 {
+                    *r.entry(a).or_default() -= amt;
+                    *r.entry(b).or_default() += amt;
+                }
+            }
+            r.retain(|_, v| *v != 0);
+            if r == residual {
+                println!(
+                    "ledger: the residual is {} of the unknown transfers",
+                    mask.count_ones()
+                );
+                return Vec::new();
+            }
+        }
+        return vec![format!(
+            "LEDGER: the final state differs from the committed transfers by {residual:?}, which no subset of the {} unknown ones explains",
+            unknown.len()
+        )];
+    }
+    let touched: BTreeSet<i64> = unknown.iter().flat_map(|t| [t.0, t.1]).collect();
+    let off: Vec<_> = residual.keys().filter(|k| !touched.contains(k)).collect();
+    if off.is_empty() {
+        Vec::new()
+    } else {
+        vec![format!(
+            "LEDGER: accounts {off:?} differ from the committed transfers and no unknown transfer touched them: residual {residual:?}"
+        )]
+    }
 }
 
 /// N2 M17's live gate (step 8, SE1946): a bank over a table split four
@@ -1234,6 +1351,7 @@ async fn the_m17_gate_a_bank_stays_whole_in_its_feed_and_restores() {
         let user = user.clone();
         writers.push(tokio::spawn(async move {
             let (mut ok, mut failed) = (0u64, 0u64);
+            let mut ledger = Vec::new();
             let mut x = w * 7919 + 1;
             while !stop.load(Ordering::Relaxed) {
                 x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
@@ -1241,12 +1359,55 @@ async fn the_m17_gate_a_bank_stays_whole_in_its_feed_and_restores() {
                 let b = (a + 1 + (x >> 40) % 63) % 64;
                 let amt = 1 + (x >> 50) % 50;
                 let q = format!("UPDATE acct SET bal = bal + CASE WHEN id = {a} THEN -{amt} ELSE {amt} END WHERE id IN ({a}, {b})");
-                let (st, _) = sql_as(&h, 1 + w % gateways(), &user, "nbk_db", &q).await;
-                if st == 200 { ok += 1 } else { failed += 1 }
+                let s = transfer_once(&h, 1 + w % gateways(), &user, &q).await;
+                ledger.push((a.cast_signed(), b.cast_signed(), amt.cast_signed(), s));
+                if s == Sent::Done {
+                    ok += 1;
+                } else {
+                    failed += 1;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
             }
-            (ok, failed)
+            (ok, failed, ledger)
         }));
     }
+    // A reader of the table's total all along (each read one snapshot):
+    // a total other than 64,000 is a half commit readers saw.
+    let sums = Arc::new(Mutex::new((0u64, Vec::<String>::new())));
+    let checker = {
+        let (h, stop, user, sums) = (h.clone(), stop.clone(), user.clone(), sums.clone());
+        tokio::spawn(async move {
+            while !stop.load(Ordering::Relaxed) {
+                let n = leader_of(&h, tenant).await;
+                let (st, v) = call(
+                    &h,
+                    "POST",
+                    &format!("{}/v1/databases/nbk_db/sql:execute", http_of(n)),
+                    Some((user.as_str(), var("SPRIG_LIVE_PASSWORD").as_str())),
+                    &json!({"sql": "SELECT CAST(SUM(bal) AS CHAR), COUNT(*) FROM acct", "max_rows": 10}),
+                )
+                .await;
+                if st == 200
+                    && let Some(r) = rows(&v).first()
+                {
+                    let sum: i64 = text(&r[0]).parse().unwrap_or(-1);
+                    let mut g = sums.lock().unwrap();
+                    g.0 += 1;
+                    if sum != ACCOUNTS * 1000 || num(&r[1]) != 64 {
+                        println!(
+                            "SUM: a read on gw{n} at {} saw total {sum}, {} rows",
+                            now_ms(),
+                            r[1]
+                        );
+                        g.1.push(format!("total {sum} at {}", now_ms()));
+                    }
+                } else {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+    };
     let moments = Arc::new(Mutex::new(Vec::new()));
     let stop_moments = Arc::new(AtomicBool::new(false));
     let clock = {
@@ -1336,13 +1497,22 @@ async fn the_m17_gate_a_bank_stays_whole_in_its_feed_and_restores() {
     tokio::time::sleep(Duration::from_secs(5)).await;
     stop.store(true, Ordering::Relaxed);
     let (mut ok, mut failed) = (0, 0);
+    let mut ledger = Vec::new();
     for w in writers {
-        let (o, f) = w.await.unwrap();
+        let (o, f, l) = w.await.unwrap();
         ok += o;
         failed += f;
+        ledger.extend(l);
     }
+    checker.await.unwrap();
     stop_moments.store(true, Ordering::Relaxed);
     clock.await.unwrap();
+    let mut failures: Vec<String> = Vec::new();
+    {
+        let g = sums.lock().unwrap();
+        println!("sum checker: {} reads, {} not 64,000", g.0, g.1.len());
+        failures.extend(g.1.iter().map(|s| format!("SUM: a read saw {s}")));
+    }
     println!(
         "writers: {ok} transfers, {failed} refused, in {:?}",
         started.elapsed()
@@ -1367,14 +1537,34 @@ async fn the_m17_gate_a_bank_stays_whole_in_its_feed_and_restores() {
         (ACCOUNTS * 1000, usize::try_from(ACCOUNTS).unwrap()),
         "the source after the bank"
     );
+    failures.extend(check_ledger(&fin, &ledger));
     // The streams: every transfer whole, in commit order, up to the final
     // state.
+    let mut halves = Vec::new();
     for (stream, on) in streams.iter().zip(["the leader", "a follower"]) {
-        check_bank_stream(stream, &fin, ok, on).await;
+        let hs = check_bank_stream(stream, &fin, ok, on).await;
+        failures.extend(
+            hs.iter()
+                .map(|c| format!("HALF in the stream on {on} at commit {c}")),
+        );
+        halves.extend(hs);
     }
     stop_stream.store(true, Ordering::Relaxed);
     for r in readers {
         let _ = r.await;
+    }
+    // The table at each half commit's moment (the archive's view: whole
+    // there means the stream alone came half).
+    let pid = std::process::id() % 10_000;
+    for (i, c) in halves.iter().enumerate() {
+        let m = hlc_ms(*c);
+        for (j, at) in [m.saturating_sub(1), m, m + 1].into_iter().enumerate() {
+            let (sum, n) =
+                restore_bank(&h, tenant, &format!("{name}h{pid}x{i}y{j}"), at, None).await;
+            println!(
+                "HALF-MOMENT: commit {c} (ms {m}): the table at {at} holds sum {sum}, accounts {n}"
+            );
+        }
     }
     assert!(
         archive_failures(&h).await.is_empty(),
@@ -1382,7 +1572,6 @@ async fn the_m17_gate_a_bank_stays_whole_in_its_feed_and_restores() {
     );
     // Restores to 20 moments across the run.
     let moments = moments.lock().unwrap().clone();
-    let pid = std::process::id() % 10_000;
     let mut x = u64::from(pid) | 1;
     let mut picked = BTreeSet::new();
     while picked.len() < 20.min(moments.len()) {
@@ -1394,10 +1583,11 @@ async fn the_m17_gate_a_bank_stays_whole_in_its_feed_and_restores() {
     for (i, m) in picked.iter().enumerate() {
         let (sum, n) = restore_bank(&h, tenant, &format!("{name}m8{pid}x{i}"), *m, None).await;
         println!("moment {i} ({m}): sum {sum}, accounts {n}");
-        assert_eq!(
-            (sum, n),
-            (ACCOUNTS * 1000, ACCOUNTS),
-            "moment {i} ({m}): a commit across shards came back half"
-        );
+        if (sum, n) != (ACCOUNTS * 1000, ACCOUNTS) {
+            failures.push(format!(
+                "moment {i} ({m}): a commit across shards came back half: {sum}, {n}"
+            ));
+        }
     }
+    assert!(failures.is_empty(), "the bank: {failures:#?}");
 }

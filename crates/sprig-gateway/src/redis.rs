@@ -13,6 +13,7 @@
 //!   in internal mode so the `__sprig_` element tables pass the
 //!   reserved-name check.
 
+mod cluster;
 pub mod engine;
 mod ftext;
 pub mod hub;
@@ -108,6 +109,23 @@ pub static NOTIFY_KEYSPACE_EVENTS: Setting<Text> = Setting {
     doc: "Keyspace notification classes (Redis's notify-keyspace-events), per tenant",
 };
 sprig_settings::register!(NOTIFY_KEYSPACE_EVENTS);
+/// `redis.cluster_mode`: present the tenant's Redis databases as Redis
+/// Cluster (SE1647): `CLUSTER SLOTS`, `SHARDS` and `NODES` name each slot
+/// range's leader, a key whose slot another node serves is answered
+/// `MOVED`, and connections stay on the node they reached. Off: every
+/// connection is served for any key, on the tenant's leader.
+pub static CLUSTER_MODE: Setting<bool> = Setting {
+    key: "redis.cluster_mode",
+    default: false,
+    // Tenant and global.
+    scopes: Scopes(0b10_0100),
+    hard: HardBounds::NONE,
+    apply: Apply::Live,
+    operator_only: false,
+    owner: 40,
+    doc: "Present Redis databases as Redis Cluster (MOVED, CLUSTER SLOTS), per tenant",
+};
+sprig_settings::register!(CLUSTER_MODE);
 key!(
     /// `redis.default_user`: the login of one-argument `AUTH`.
     DEFAULT_USER: Text = "redis.default_user", Cow::Borrowed(""), HardBounds::NONE,
@@ -302,6 +320,25 @@ impl RedisFrontend {
         self.node.install_keyspace(&self.env, svc);
         self
     }
+
+    /// Presents tenants in `redis.cluster_mode` as Redis Cluster (SE1647),
+    /// naming nodes from the gateway records in `store`.
+    #[must_use]
+    pub fn with_cluster(
+        mut self,
+        store: Arc<dyn sprig_meta::MetaStore>,
+        registrar: crate::registry::Registrar,
+    ) -> Self {
+        let view = Arc::new(cluster::GatewayClusterView::new(
+            store,
+            registrar,
+            Arc::clone(&self.node),
+        ));
+        self.env
+            .set_cluster(Arc::clone(&view) as Arc<dyn sprig_redis::cluster::ClusterView>);
+        self.cluster = Some(view);
+        self
+    }
 }
 
 /// The Redis front end.
@@ -309,6 +346,8 @@ pub struct RedisFrontend {
     d: Arc<RedisDeps>,
     env: Arc<sprig_redis::Env>,
     node: Arc<engine::NodeEngine>,
+    /// The Redis Cluster presentation (SE1647), once given the registry.
+    cluster: Option<Arc<cluster::GatewayClusterView>>,
 }
 
 impl std::fmt::Debug for RedisFrontend {
@@ -352,7 +391,12 @@ impl RedisFrontend {
         let d = Arc::new(d);
         // SQL's `CALL sprig.kv_*` opens its sessions with these (SE1920).
         sqlcall::register(&d);
-        Self { d, env, node }
+        Self {
+            d,
+            env,
+            node,
+            cluster: None,
+        }
     }
 
     /// The gateway's shared Redis state (the hubs join it).
@@ -380,6 +424,7 @@ impl Frontend for RedisFrontend {
         Protocol::Redis
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn serve(&self, conn: ClientConn, _ctx: Arc<GatewayContext>) -> Result<()> {
         let cfg = read_config(&self.d.live, &self.d.dc);
         let limits = sprig_proto_redis::Limits {
@@ -399,6 +444,7 @@ impl Frontend for RedisFrontend {
             done: done.clone(),
             reader: std::sync::atomic::AtomicBool::new(false),
             node: Arc::clone(&self.node),
+            cluster: self.cluster.clone(),
             guard: std::sync::Mutex::new(None),
             identity: std::sync::Mutex::new(None),
         });
@@ -605,6 +651,9 @@ struct GatewayAuth {
     reader: std::sync::atomic::AtomicBool,
     /// The node's Redis databases on the engine.
     node: Arc<engine::NodeEngine>,
+    /// The Redis Cluster presentation: a tenant in cluster mode stays on
+    /// the node its connection reached.
+    cluster: Option<Arc<cluster::GatewayClusterView>>,
     /// Row-level security per key for the last login ([`rls`], SE1191).
     guard: std::sync::Mutex<Option<Arc<rls::RedisRls>>>,
     /// The last login's identity as a login hand-off carries it (its
@@ -725,6 +774,14 @@ impl Auth for GatewayAuth {
             .login
             .tenant_of(&name, sni, sprig_auth::admin::MAX_NAME)
             .await?;
+        // A tenant presented as Redis Cluster is served where its client
+        // connected: keys another node serves are answered MOVED (SE1647).
+        if let Some(c) = &self.cluster
+            && c.prime(tenant.0).await
+        {
+            crate::forward::count_direct(Protocol::Redis);
+            return None;
+        }
         match crate::forward::route(tenant.0, Protocol::Redis).await {
             crate::forward::Route::Node(node) => Some(sprig_redis::HandOff {
                 node,
@@ -864,6 +921,9 @@ impl GatewayAuth {
         if let Some(t) = principal.tenant
             && crate::forward::enabled()
             && !self.reader.load(std::sync::atomic::Ordering::Relaxed)
+            && !self.cluster.as_ref().is_some_and(|c| {
+                sprig_redis::cluster::ClusterView::cluster_mode(c.as_ref(), &t.0.to_string())
+            })
         {
             let (moved, done) = (self.moved.clone(), self.done.clone());
             tokio::spawn(async move {

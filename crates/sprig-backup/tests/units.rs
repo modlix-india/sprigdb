@@ -103,6 +103,55 @@ fn a_tenant_with_a_shard_unit_is_backed_up_and_restored_whole() {
     assert!(done.contains(&T), "{done:?}");
 }
 
+/// A shard unit the archive hasn't held yet when a backup is taken (a
+/// split's target, born just before it, as the live bank test does): the
+/// backup holds the unit's log from its index on, so a checkpoint before
+/// the next archive pass trims nothing the archive needs and a moment
+/// after the backup restores (tornfix, SE2042: 39999 "the archive ... has
+/// a gap at log entry 6").
+#[test]
+fn a_shard_unit_born_before_a_backup_is_archived_from_the_backup_on() {
+    let d = Dir::new("units-born");
+    let e = open_engine(&d.0.join("engine"), StoreKind::Rocks);
+    for i in 0..20u32 {
+        commit(&e, &[(key(T, i), Some(format!("v{i}")))]);
+    }
+    settle(&e, T);
+    let svc = BackupService::open(e.clone(), backup_cfg(&d), Arc::new(TestKeys)).unwrap();
+    svc.archive_pass(true).unwrap();
+    // The shard unit appears after the archive's last pass, then the backup.
+    for i in 0..5u32 {
+        commit(&e, &[(shard_key(T, 3, i), Some(format!("s{i}")))]);
+    }
+    settle(&e, T);
+    let shard = sprig_engine::shards::shard_unit(T, 3).unwrap();
+    svc.backup_now(T).unwrap();
+    // Later rows, a checkpoint (it trims each log up to its floors) and only
+    // then the archive's next pass.
+    for i in 5..30u32 {
+        commit(&e, &[(shard_key(T, 3, i), Some(format!("s{i}")))]);
+    }
+    settle(&e, T);
+    e.checkpoint().unwrap();
+    let report = svc.archive_pass(true).unwrap();
+    assert!(
+        report.gaps.is_empty(),
+        "the archive found a gap: {report:?}"
+    );
+    let r = svc.restore(T, None, 9, false);
+    assert!(r.is_ok(), "restore after the backup: {r:?}");
+    let to = sprig_engine::shards::shard_unit(9, 3).unwrap();
+    assert!(r.unwrap().units.contains(&to.0));
+    for i in 0..30u32 {
+        assert_eq!(
+            common::get(&e, &shard_key(9, 3, i)).as_deref(),
+            Some(format!("s{i}").as_bytes()),
+            "row {i}"
+        );
+    }
+    let _ = shard;
+}
+
 #[test]
 fn a_partition_groups_marker_refuses_later_moments() {
     let d = Dir::new("units-marker");

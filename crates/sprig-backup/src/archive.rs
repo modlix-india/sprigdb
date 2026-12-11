@@ -517,6 +517,25 @@ impl Archiver {
         engine.set_log_floors(FLOOR, &set)
     }
 
+    /// Holds a unit a split gave birth to from its first entry (SE2042),
+    /// unless something holds it already: called as the cutover that
+    /// completes it is applied, before its log has any entry. Its log
+    /// starts after the unit's applied index then (the split's
+    /// `init_index`). A tenant whose backups are off has the floor moved
+    /// to its applied index at the next pass, as any of its units.
+    ///
+    /// # Errors
+    /// The engine failed to read the unit's applied index or to store the
+    /// floor.
+    pub fn hold_born(engine: &Engine, u: UnitId) -> Result<()> {
+        if engine.log_floor_of(u, FLOOR).is_some() {
+            return Ok(());
+        }
+        let applied = engine.state_machine().applied_index(u)?;
+        let first = engine.log_first_index_of(u).unwrap_or(applied + 1);
+        engine.set_log_floors(FLOOR, &[(u, first.saturating_sub(1).min(applied))])
+    }
+
     /// One pass: closes and uploads the segments that are due. With
     /// `force`, everything applied is uploaded now. `target_for` gives a
     /// tenant's storage, or `None` when its backups are off. `leads` says

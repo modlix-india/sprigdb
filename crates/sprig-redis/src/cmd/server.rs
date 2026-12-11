@@ -237,13 +237,7 @@ pub fn command(a: &[Bytes]) -> Frame {
 pub fn cluster(a: &[Bytes], addr: &str, id: &str) -> Frame {
     let (host, port) = addr.rsplit_once(':').unwrap_or((addr, "6379"));
     let port: i64 = port.parse().unwrap_or(6379);
-    let node_id = format!(
-        "{:0>40}",
-        id.chars()
-            .filter(char::is_ascii_alphanumeric)
-            .take(40)
-            .collect::<String>()
-    );
+    let node_id = crate::cluster::node_id(id);
     match upper(&a[1]).as_str() {
         "KEYSLOT" if a.len() == 3 => Frame::Integer(i64::from(key_slot(&a[2]))),
         "SLOTS" => Frame::Array(vec![Frame::Array(vec![

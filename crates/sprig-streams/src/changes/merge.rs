@@ -21,10 +21,15 @@
 //!     round of its log, on any replica. Raising a led unit to the node's
 //!     visible timestamp instead (SE1680) was unsound once the leadership
 //!     moved to a node whose clock was behind it (SE1950)
-//!   - while the unit holds a prepare record (its part of a commit across
-//!     units, not yet resolved there, which lands later with the
-//!     transaction's timestamp): held at what it was when the record
-//!     appeared
+//!   - never past a late record ahead of the unit's reader, nor past an
+//!     open prepare record's floor (SE2040): a participant's part of a
+//!     commit across units lands in its unit's log when it is resolved,
+//!     which can be after later commits there (a resolver's, or a
+//!     restart's recovery's). Both come from the change log, for the
+//!     reader's place: the store's prepare records say what is open now,
+//!     not where the reader is (a reader behind, or one between the
+//!     store's apply and the change log's, let the bound pass the part,
+//!     which was then left out: a transfer came half in a stream)
 //! merge key (cts, unit, txn, seq); a change is emitted once every input's
 //!   frontier is at or past its cts. A commit across units has one cts on
 //!   every unit, so its parts come out together
@@ -156,9 +161,9 @@ struct Input {
     reader: Reader,
     /// No change at or below this will still come from the unit.
     frontier: u64,
-    /// While the unit holds a prepare record: the frontier it had when the
-    /// record appeared.
-    hold: Option<u64>,
+    /// The unit's log held open prepare records at the last read: no
+    /// closed timestamp is asked of it (its leader writes none then).
+    held: bool,
     /// Spans the unit gave up at splits: (cut timestamp, ranges).
     retired: Vec<(u64, Vec<KeyRange>)>,
     /// The units those splits gave birth to.
@@ -272,7 +277,7 @@ impl Merge {
                 Input {
                     reader,
                     frontier: 0,
-                    hold: None,
+                    held: false,
                     retired: Vec::new(),
                     born: Vec::new(),
                     shard_unit: sprig_engine::shards::shard_of_unit(UnitId(u)).is_some(),
@@ -334,13 +339,12 @@ impl Merge {
                 .iter()
                 .map(|s| s.spec.target_units().iter().map(|t| t.0).collect())
                 .collect();
-            let held = sprig_engine::txn::has_prepare_records(engine.store().as_ref(), u)?;
             // Read after the split states: the apply step publishes the
             // applied index after the split states, then hands the entries
             // to the change log.
             let applied = engine.last_applied_of(UnitId(u));
             let mut page_changes = Vec::new();
-            let (end_cts, at_end) = {
+            let (end_cts, at_end, end_pos, cap, open) = {
                 let Some(inp) = self.inputs.get_mut(&u) else {
                     continue;
                 };
@@ -350,7 +354,7 @@ impl Merge {
                     let p = inp.reader.read(self.cfg.page_bytes)?;
                     page_changes.extend(p.changes);
                     if p.at_end || page_changes.len() + self.buffer.len() >= budget {
-                        break (p.cts, p.at_end);
+                        break (p.cts, p.at_end, p.pos.index, p.cap, p.open);
                     }
                 }
             };
@@ -384,15 +388,16 @@ impl Merge {
             // timestamp never moves again). Retired on an earlier poll: the
             // applied index read since covers the cutover.
             let whole = inp_whole(inp);
-            let done = whole && inp.gone && at_end && log_top >= applied;
+            let done = whole && inp.gone && at_end && !open && log_top >= applied;
             let mut f = if done {
                 u64::MAX
             } else if at_end {
                 // A commit is visible once it is in the overlay, before
                 // its entry is applied and handed to the change log: the
-                // visible timestamp counts only once the log has seen
-                // every entry proposed when it was read (SE1948).
-                if raises && log_top >= proposed {
+                // visible timestamp counts only once the page has seen
+                // every entry proposed when it was read (SE1948), and no
+                // prepare record is open there (SE2040).
+                if raises && !open && end_pos >= proposed {
                     end_cts.max(visible)
                 } else {
                     end_cts
@@ -400,13 +405,10 @@ impl Merge {
             } else {
                 last
             };
-            f = f.max(inp.frontier);
-            if held {
-                let h = *inp.hold.get_or_insert(inp.frontier);
-                f = f.min(h);
-            } else {
-                inp.hold = None;
-            }
+            // Never past a late record ahead of the reader's place or an
+            // open prepare record's floor (SE2040).
+            f = f.min(cap).max(inp.frontier);
+            inp.held = open;
             inp.frontier = f;
             inp.gone = whole;
         }
@@ -476,10 +478,7 @@ impl Merge {
             return;
         };
         for (u, inp) in &self.inputs {
-            if inp.frontier < newest.cts
-                && inp.hold.is_none()
-                && engine.is_replicated_unit(UnitId(*u))
-            {
+            if inp.frontier < newest.cts && !inp.held && engine.is_replicated_unit(UnitId(*u)) {
                 engine.want_closed(UnitId(*u), newest.cts);
             }
         }
@@ -640,6 +639,109 @@ mod tests {
         );
         assert_eq!(m.position(), Some(more[1].key));
         let _ = UnitId(T);
+    }
+
+    /// A participant's part of a commit across units that lands in its
+    /// unit's log after a later commit there (a lost resolution redone by
+    /// the resolver, as recovery does after a crash) comes out with the
+    /// rest of its transaction, whatever page the merge reads the unit's
+    /// log in (tornfix, SE2040).
+    #[test]
+    fn a_late_part_comes_out_with_its_transaction_at_any_page_size() {
+        use sprig_engine::txn::{CrossFault, CrossStage};
+        use std::sync::Arc;
+        for page_bytes in [1usize, 64, 200, 1 << 20] {
+            for max in [1usize, 2, 3, 7, 64] {
+                let d = TempDir::new("merge-late");
+                let e = crate::changes::tests::engine(d.path());
+                let log =
+                    ChangeLog::open(&e, d.path().join("changes"), ChangeConfig::default()).unwrap();
+                let shard = sprig_engine::shards::shard_unit(T, 3).unwrap();
+                commit(&e, &[(0, 1), (3, 2)]);
+                settle(&e);
+                // X: its commit point in the tenant's unit (two writes make it
+                // the anchor). Just before X's part on the shard is proposed,
+                // Y commits there (another thread, a later timestamp), so X's
+                // part lands after Y in the shard's log: a late part.
+                e.txn_shared().set_cross_unit_wait(true);
+                let s = shard.0;
+                let ey = e.clone();
+                let y_at = Arc::new(std::sync::Mutex::new(0u64));
+                let y_set = Arc::clone(&y_at);
+                e.txn_shared()
+                    .set_cross_unit_faults(Some(Arc::new(move |st| {
+                        if st == CrossStage::Resolve(s) && *y_set.lock().unwrap() == 0 {
+                            let ey = ey.clone();
+                            let y = std::thread::spawn(move || commit(&ey, &[(3, 12)]))
+                                .join()
+                                .unwrap();
+                            *y_set.lock().unwrap() = y;
+                        }
+                        CrossFault::Go
+                    })));
+                let x = commit(&e, &[(0, 10), (0, 14), (3, 11)]);
+                e.txn_shared().set_cross_unit_faults(None);
+                let y = *y_at.lock().unwrap();
+                let z = commit(&e, &[(0, 13)]);
+                assert!(x < y && y < z, "x {x} y {y} z {z}");
+                let until = std::time::Instant::now() + Duration::from_secs(10);
+                while e.txn_shared().cross_unit_open() > 0 {
+                    e.resolve_cross_unit();
+                    assert!(std::time::Instant::now() < until, "X never finished");
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                settle(&e);
+                // The shard's log holds X's part after Y's (else this tests
+                // nothing).
+                let mut rd = log.reader(shard.0, Pos::default(), None).unwrap();
+                let mut order = Vec::new();
+                loop {
+                    let p = rd.read(1 << 20).unwrap();
+                    order.extend(p.changes.iter().map(|c| c.cts));
+                    if p.at_end {
+                        break;
+                    }
+                }
+                let (iy, ix) = (
+                    order.iter().position(|c| *c == y).unwrap(),
+                    order.iter().position(|c| *c == x).unwrap(),
+                );
+                assert!(iy < ix, "X's part isn't late in the shard's log: {order:?}");
+                settle(&e);
+                let mut m = Merge::new(
+                    &log,
+                    T,
+                    MergeStart::At(0),
+                    MergeConfig {
+                        page_bytes,
+                        ..MergeConfig::default()
+                    },
+                )
+                .unwrap();
+                let mut all = Vec::new();
+                let until = std::time::Instant::now() + Duration::from_secs(10);
+                while all.len() < 7 && std::time::Instant::now() < until {
+                    all.extend(m.poll(max).unwrap().changes);
+                }
+                let at_x: Vec<u64> = all
+                    .iter()
+                    .filter(|c| c.key.cts == x)
+                    .map(|c| c.key.unit)
+                    .collect();
+                assert_eq!(
+                    at_x,
+                    vec![T, T, shard.0],
+                    "page {page_bytes}, max {max}: X's changes {at_x:?} in {:?}",
+                    all.iter()
+                        .map(|c| (c.key.cts, c.key.unit))
+                        .collect::<Vec<_>>()
+                );
+                assert_eq!(all.len(), 7, "page {page_bytes}, max {max}");
+                for w in all.windows(2) {
+                    assert!(w[0].key < w[1].key);
+                }
+            }
+        }
     }
 
     #[test]

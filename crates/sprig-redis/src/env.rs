@@ -120,6 +120,9 @@ pub struct Env {
     group_refused: Mutex<std::collections::HashMap<String, Instant>>,
     /// Which Redis databases live on the storage engine; unset, none.
     engine: OnceLock<Arc<dyn crate::engine::EngineBackend>>,
+    /// The Redis Cluster presentation of sharded databases
+    /// ([`crate::cluster`]); unset, `CLUSTER` answers one node.
+    cluster: OnceLock<Arc<dyn crate::cluster::ClusterView>>,
 }
 
 /// How long a database whose router refused a group of writes keeps its
@@ -153,7 +156,19 @@ impl Env {
             keyspace_feed: OnceLock::new(),
             group_refused: Mutex::new(std::collections::HashMap::new()),
             engine: OnceLock::new(),
+            cluster: OnceLock::new(),
         }
+    }
+
+    /// Presents tenants in cluster mode as Redis Cluster through `v`.
+    pub fn set_cluster(&self, v: Arc<dyn crate::cluster::ClusterView>) {
+        let _ = self.cluster.set(v);
+    }
+
+    /// The Redis Cluster view, when set.
+    #[must_use]
+    pub fn cluster(&self) -> Option<&Arc<dyn crate::cluster::ClusterView>> {
+        self.cluster.get()
     }
 
     /// Whether `ns`'s router refused a group of writes in the last

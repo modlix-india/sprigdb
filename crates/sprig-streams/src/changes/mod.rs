@@ -33,12 +33,26 @@
 //! ([`ChangeLog::before_image`]).
 //!
 //! **Resolved timestamps.** Each unit's resolved timestamp is the highest
-//! commit timestamp its change log holds; it never goes back (it is kept in
-//! the manifest). On one node a unit's commits reach its log in timestamp
-//! order, except a commit across units, whose part lands when it is
-//! resolved. A closed-timestamp entry of the unit's leader (SE2006) raises
-//! it too, in memory: every commit at or below it is in an earlier entry,
-//! whoever leads the unit later.
+//! commit timestamp its change log holds (kept in the manifest; after a
+//! restart that cut records back to the store, the highest of the records
+//! left: the cut ones come again from the Raft log, SE2041). On one node a
+//! unit's commits reach its log in timestamp order, except a commit across
+//! units, whose part lands when it is resolved. A closed-timestamp entry of
+//! the unit's leader (SE2006) raises it too, in memory: every commit at or
+//! below it is in an earlier entry, whoever leads the unit later.
+//!
+//! **Late parts (SE2040).** A participant's part of a commit across units
+//! can land in its unit's log after a later commit there (its finishing
+//! entry comes once the anchor's commit point is durable, or from a
+//! resolver or a restart's recovery much later). So the log keeps, per unit,
+//! the prepare records open in it (each with the highest timestamp the log
+//! held before its entry: the part comes above that) and its late records
+//! (an entry whose changes came below a timestamp the log already held).
+//! A reader's [`Page::frontier`] is the timestamp no change of the unit at or
+//! below will still come after the reader's place: below every late record
+//! ahead of it and every open prepare record's floor. The open records are
+//! kept in the manifest and a unit snapshot's trailer; late records are
+//! found again by the scan every segment gets when it is opened.
 //!
 //! **Retention** drops whole segments older than `retention_ms`, and the
 //! oldest ones while a unit holds more than `retention_bytes`; a reader
@@ -149,6 +163,62 @@ fn now_ms() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
+/// The most late records a unit keeps (SE2040); past it the two oldest
+/// become one (the later index, the lower timestamp): a reader before it is
+/// held a little longer, never less.
+const MAX_LATE: usize = 4096;
+
+/// The field of a unit's bookkeeping under which the engine keeps its
+/// prepare records (sprig-engine `txn::shared::cross::PREPARE`): `tp:`,
+/// then the anchor unit and the transaction id (u64 each, big-endian).
+const PREPARE_FIELD: &[u8] = b"tp:";
+
+/// What scanning a unit's records finds (SE2040): the highest commit
+/// timestamp at or below `top` and the late records there.
+#[derive(Debug, Default)]
+struct LateScan {
+    /// Records of entries above this are left out (they are cut).
+    top: u64,
+    /// The highest commit timestamp of the records seen so far.
+    max: u64,
+    /// The entry of the last record seen.
+    entry: u64,
+    late: Vec<(u64, u64)>,
+}
+
+impl LateScan {
+    fn new(top: u64) -> Self {
+        Self {
+            top,
+            ..Self::default()
+        }
+    }
+
+    /// One record, in log order.
+    fn record(&mut self, p: Pos, cts: u64) {
+        if p.index > self.top {
+            return;
+        }
+        if p.index != self.entry {
+            self.entry = p.index;
+            if cts < self.max {
+                push_late(&mut self.late, p.index, cts);
+            }
+        }
+        self.max = self.max.max(cts);
+    }
+}
+
+/// Adds a late record (index ascending), merging the two oldest past
+/// [`MAX_LATE`].
+fn push_late(late: &mut Vec<(u64, u64)>, index: u64, cts: u64) {
+    late.push((index, cts));
+    if late.len() > MAX_LATE {
+        let (_, a) = late.remove(0);
+        late[0].1 = late[0].1.min(a);
+    }
+}
+
 /// One segment file.
 #[derive(Debug)]
 struct Seg {
@@ -191,8 +261,16 @@ impl Seg {
     }
 
     /// Opens a listed segment, cut back to `len`, and rebuilds its index
-    /// (a torn record at the end is cut too).
-    fn open(path: &Path, base: u64, len: u64, created_ms: i64, interval: u64) -> io::Result<Seg> {
+    /// (a torn record at the end is cut too); its records go through
+    /// `seen` (SE2040).
+    fn open(
+        path: &Path,
+        base: u64,
+        len: u64,
+        created_ms: i64,
+        interval: u64,
+        seen: &mut LateScan,
+    ) -> io::Result<Seg> {
         let file = OpenOptions::new().read(true).write(true).open(path)?;
         let have = file.metadata()?.len();
         let len = len.min(have);
@@ -201,7 +279,8 @@ impl Seg {
         }
         let mut index = Vec::new();
         let mut since = u64::MAX;
-        let ok_to = scan(&file, 0, len, |p, at, n| {
+        let ok_to = scan(&file, 0, len, |p, cts, at, n| {
+            seen.record(p, cts);
             if since >= interval {
                 index.push((p, at));
                 since = 0;
@@ -230,7 +309,7 @@ impl Seg {
             0 => 0,
             i => self.index[i - 1].1,
         };
-        scan(&self.file, start, self.len, |p, _, _| p <= after)
+        scan(&self.file, start, self.len, |p, _, _, _| p <= after)
     }
 
     /// Cuts every record of an entry above `top`.
@@ -246,14 +325,14 @@ impl Seg {
     }
 }
 
-/// Reads records from `from` to `to`, calling `f(pos, file position,
-/// record bytes)` until it returns false. Returns where it stopped: at the
+/// Reads records from `from` to `to`, calling `f(pos, commit timestamp,
+/// file position, record bytes)` until it returns false. Returns where it stopped: at the
 /// record `f` refused, at a torn or damaged record, or at `to`.
 fn scan(
     file: &File,
     from: u64,
     to: u64,
-    mut f: impl FnMut(Pos, u64, u64) -> bool,
+    mut f: impl FnMut(Pos, u64, u64, u64) -> bool,
 ) -> io::Result<u64> {
     let mut at = from;
     let mut buf: Vec<u8> = Vec::new();
@@ -287,10 +366,10 @@ fn scan(
         if !record::crc_ok(body, crc) {
             return Ok(at);
         }
-        let Some((p, _)) = record::peek(body) else {
+        let Some((p, cts)) = record::peek(body) else {
             return Ok(at);
         };
-        if !f(p, at, n as u64) {
+        if !f(p, cts, at, n as u64) {
             return Ok(at);
         }
         at += n as u64;
@@ -320,6 +399,15 @@ struct UnitState {
     floored: bool,
     /// First seen since the log opened (not in the manifest).
     fresh: bool,
+    /// Prepare records of commits across units open in the log through
+    /// `applied` (SE2040): (anchor, transaction) to its floor, the highest
+    /// timestamp the log held before the record's entry (the transaction's
+    /// part here lands later, above it). 0: not known (taken from the store
+    /// at open), which holds readers until it is resolved.
+    open: BTreeMap<(u64, u64), u64>,
+    /// Late records through `applied` (SE2040): (entry, its commit
+    /// timestamp), by entry.
+    late: Vec<(u64, u64)>,
 }
 
 impl UnitState {
@@ -335,8 +423,74 @@ impl UnitState {
             failed: false,
             floored: false,
             fresh: true,
+            open: BTreeMap::new(),
+            late: Vec::new(),
         }
     }
+
+    /// The highest timestamp the log holds: its records' and closes'.
+    fn top_ts(&self) -> u64 {
+        self.max_cts.max(self.closed)
+    }
+
+    /// Folds what entry `e` of `unit` does to the unit's prepare records
+    /// in (before its changes are appended).
+    fn note_prepares(&mut self, unit: u64, e: &LogEntry) {
+        let tp = keys::unit_meta_key(unit, PREPARE_FIELD);
+        let id = |key: &[u8]| -> Option<(u64, u64)> {
+            let rest = key.strip_prefix(tp.as_slice())?;
+            if rest.len() != 16 {
+                return None;
+            }
+            let be = |b: &[u8]| u64::from_be_bytes(b.try_into().unwrap_or([0; 8]));
+            Some((be(&rest[..8]), be(&rest[8..])))
+        };
+        let floor = self.top_ts();
+        let data_cf = Cf::Data.code();
+        let open = &mut self.open;
+        walk_payload(&e.data, |op| match op {
+            PayloadOp::Put(cf, key, _) if cf == data_cf => {
+                if let Some(k) = id(key) {
+                    open.entry(k).or_insert(floor);
+                }
+            }
+            PayloadOp::Delete(cf, key) if cf == data_cf => {
+                if let Some(k) = id(key) {
+                    open.remove(&k);
+                }
+            }
+            PayloadOp::DeleteRange(cf, start, end) if cf == data_cf && !open.is_empty() => {
+                open.retain(|(a, t), _| {
+                    let mut k = tp.clone();
+                    k.extend_from_slice(&a.to_be_bytes());
+                    k.extend_from_slice(&t.to_be_bytes());
+                    k.as_slice() < start || k.as_slice() >= end
+                });
+            }
+            _ => {}
+        });
+    }
+}
+
+/// The prepare records of `unit` the engine's store holds now (SE2040).
+fn stored_prepares(engine: &Engine, unit: u64) -> Result<Vec<(u64, u64)>> {
+    let tp = keys::unit_meta_key(unit, PREPARE_FIELD);
+    let r = keys::KeyRange::prefix(&tp);
+    let store = engine.store();
+    let mut it = store.iter(Cf::Data, sprig_engine::store::IterOpts::range(&r));
+    it.seek(&r.start);
+    let mut out = Vec::new();
+    while it.valid() {
+        if let Some(rest) = it.key().strip_prefix(tp.as_slice())
+            && rest.len() == 16
+        {
+            let be = |b: &[u8]| u64::from_be_bytes(b.try_into().unwrap_or([0; 8]));
+            out.push((be(&rest[..8]), be(&rest[8..])));
+        }
+        it.next();
+    }
+    it.status()?.expect_ready()?;
+    Ok(out)
 }
 
 type Unit = Arc<Mutex<UnitState>>;
@@ -432,6 +586,10 @@ struct UnitMeta {
     #[serde(default)]
     lost_before: u64,
     segs: Vec<SegMeta>,
+    /// The prepare records open through `applied`: (anchor, transaction,
+    /// floor) (SE2040). `None`: a manifest written before they were kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    open: Option<Vec<(u64, u64, u64)>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -487,8 +645,9 @@ fn unit_dir(dir: &Path, unit: u64) -> PathBuf {
 /// format), borrowed.
 enum PayloadOp<'a> {
     Put(u8, &'a [u8], &'a [u8]),
+    Delete(u8, &'a [u8]),
+    DeleteRange(u8, &'a [u8], &'a [u8]),
     Note(&'a [u8]),
-    Other,
 }
 
 /// Walks a payload's operations without copying; false when malformed.
@@ -528,15 +687,15 @@ fn walk_payload<'a>(data: &'a [u8], mut f: impl FnMut(PayloadOp<'a>)) -> bool {
                     PayloadOp::Put(cf, k, v)
                 }
                 2 => {
+                    let cf = *data.get(at)?;
                     at += 1;
-                    slice(data, &mut at)?;
-                    PayloadOp::Other
+                    PayloadOp::Delete(cf, slice(data, &mut at)?)
                 }
                 3 => {
+                    let cf = *data.get(at)?;
                     at += 1;
-                    slice(data, &mut at)?;
-                    slice(data, &mut at)?;
-                    PayloadOp::Other
+                    let start = slice(data, &mut at)?;
+                    PayloadOp::DeleteRange(cf, start, slice(data, &mut at)?)
                 }
                 4 => PayloadOp::Note(slice(data, &mut at)?),
                 _ => return None,
@@ -743,11 +902,27 @@ impl Inner {
                 if let Some(ts) = sprig_engine::closed::closed_of(UnitId(unit), &e.data) {
                     st.closed = st.closed.max(ts);
                 }
-                if let Err(err) = self.append(&mut st, e, &mut buf) {
-                    tracing::error!(unit, index = e.index, error = %err,
-                        "change log: a write failed; the unit's change log stops until a restart");
-                    st.failed = true;
-                    return;
+                // Its prepare records, then its changes: one below what the
+                // log held already is a late record (SE2040).
+                st.note_prepares(unit, e);
+                let before = st.top_ts();
+                // An entry of event notes alone takes the log's highest
+                // commit timestamp (`append`'s fallback): not late.
+                let fallback = st.max_cts;
+                let low = match self.append(&mut st, e, &mut buf) {
+                    Ok(low) => low,
+                    Err(err) => {
+                        tracing::error!(unit, index = e.index, error = %err,
+                            "change log: a write failed; the unit's change log stops until a restart");
+                        st.failed = true;
+                        return;
+                    }
+                };
+                if let Some(low) = low
+                    && low < before
+                    && low != fallback
+                {
+                    push_late(&mut st.late, e.index, low);
                 }
                 st.applied = e.index;
                 st.dirty = true;
@@ -785,8 +960,14 @@ impl Inner {
         f.sync_data()
     }
 
-    /// Writes the changes of entry `e`, in 1 MiB writes.
-    fn append(&self, st: &mut UnitState, e: &LogEntry, buf: &mut Vec<u8>) -> io::Result<()> {
+    /// Writes the changes of entry `e`, in 1 MiB writes; returns the
+    /// lowest commit timestamp among them (`None`: it had none).
+    fn append(
+        &self,
+        st: &mut UnitState,
+        e: &LogEntry,
+        buf: &mut Vec<u8>,
+    ) -> io::Result<Option<u64>> {
         const WRITE: usize = 1 << 20;
         let interval = self.cfg.index_interval;
         let roll = st
@@ -796,6 +977,7 @@ impl Inner {
         let mut created = false;
         let mut res: io::Result<()> = Ok(());
         let mut cts = 0;
+        let mut low: Option<u64> = None;
         buf.clear();
         let dir = st.dir.clone();
         let fallback = Some(st.max_cts);
@@ -823,6 +1005,7 @@ impl Inner {
             r.encode_into(buf);
             seg.since += (buf.len() - before) as u64;
             cts = cts.max(r.cts);
+            low = Some(low.map_or(r.cts, |l| l.min(r.cts)));
             if buf.len() >= WRITE {
                 res = seg.file.write_all_at(buf, seg.len);
                 seg.len += buf.len() as u64;
@@ -841,7 +1024,7 @@ impl Inner {
             *buf = Vec::new();
         }
         st.max_cts = st.max_cts.max(cts);
-        Ok(())
+        Ok(low)
     }
 }
 
@@ -915,6 +1098,7 @@ impl ChangeLog {
                 max_cts: 0,
                 lost_before: lost,
                 segs: Vec::new(),
+                open: None,
             });
         }
         // Units the engine holds that the log never saw: from their
@@ -931,6 +1115,7 @@ impl ChangeLog {
                     max_cts: 0,
                     lost_before: lost,
                     segs: Vec::new(),
+                    open: None,
                 });
             }
         }
@@ -940,8 +1125,10 @@ impl ChangeLog {
         for (u, m) in &units {
             let mut st = UnitState::new(unit_dir(&dir, *u));
             st.fresh = false;
-            st.max_cts = m.max_cts;
             st.lost_before = m.lost_before;
+            // The store's applied index: records above it are cut (below).
+            let top = engine.last_applied_of(UnitId(*u));
+            let mut seen = LateScan::new(top);
             let listed: std::collections::BTreeSet<u64> = m.segs.iter().map(|s| s.base).collect();
             if let Ok(rd) = fs::read_dir(&st.dir) {
                 for d in rd.flatten() {
@@ -957,20 +1144,54 @@ impl ChangeLog {
             }
             for sm in &m.segs {
                 let p = st.dir.join(Seg::name(sm.base));
-                let s = Seg::open(&p, sm.base, sm.len, sm.created_ms, inner.cfg.index_interval)
-                    .map_err(|e| io_err("open segment", &e))?;
+                let s = Seg::open(
+                    &p,
+                    sm.base,
+                    sm.len,
+                    sm.created_ms,
+                    inner.cfg.index_interval,
+                    &mut seen,
+                )
+                .map_err(|e| io_err("open segment", &e))?;
                 st.segs.push(s);
             }
             // Records of entries the commit log lost (a relaxed commit's
             // tail) go: the log may give those indexes to other entries.
+            // So do those of entries the store hadn't made durable (it
+            // applies with its write-ahead log off): they come again from
+            // the Raft log. The resolved timestamp is then the highest of
+            // the records left, not the manifest's: a reader told the
+            // manifest's would take the records replayed below it as
+            // already past (a merged feed left them out: SE2041).
             let unit = UnitId(*u);
-            let top = engine.last_applied_of(unit);
             let mut applied = m.applied.min(top);
-            if top < m.applied {
+            let cut = top < m.applied;
+            if cut {
                 for s in &mut st.segs {
                     s.cut_above(top).map_err(|e| io_err("cut segment", &e))?;
                 }
+                st.max_cts = seen.max;
+            } else {
+                st.max_cts = m.max_cts.max(seen.max);
             }
+            st.late = seen.late;
+            // The prepare records open through `applied`: the manifest's;
+            // after a cut, or from a manifest that didn't keep them, the
+            // store's (its applied index is `top`), with the manifest's
+            // floors where it has them and none (0) otherwise.
+            let kept: HashMap<(u64, u64), u64> = m
+                .open
+                .iter()
+                .flatten()
+                .map(|(a, t, f)| ((*a, *t), *f))
+                .collect();
+            st.open = match &m.open {
+                Some(_) if !cut => kept.into_iter().collect(),
+                _ => stored_prepares(engine, *u)?
+                    .into_iter()
+                    .map(|k| (k, kept.get(&k).copied().unwrap_or(0)))
+                    .collect(),
+            };
             // The log was trimmed past what the files hold: a gap.
             if applied < top
                 && engine
@@ -1072,6 +1293,7 @@ impl ChangeLog {
                     applied: s.applied,
                     max_cts: s.max_cts,
                     lost_before: s.lost_before,
+                    open: Some(s.open.iter().map(|((a, t), f)| (*a, *t, *f)).collect()),
                     segs: s
                         .segs
                         .iter()
@@ -1210,6 +1432,8 @@ impl ChangeLog {
                 let g = s.segs.remove(0);
                 held = held.saturating_sub(g.len);
                 s.lost_before = s.lost_before.max(s.segs[0].base);
+                let first = s.segs[0].base;
+                s.late.retain(|(i, _)| *i >= first);
                 s.dirty = true;
                 gone.push(g.path);
             }
@@ -1463,6 +1687,14 @@ pub struct Page {
     pub cts: u64,
     /// It read to the end of what the log holds.
     pub at_end: bool,
+    /// The highest frontier the unit may take at the reader's place
+    /// (SE2040; `u64::MAX`: no bound): below every late record ahead of it
+    /// (at a late record it is in the middle of, that record's timestamp),
+    /// and at most every open prepare record's floor. A merged feed takes
+    /// the lower of this and what it read.
+    pub cap: u64,
+    /// The log held open prepare records when the page was read.
+    pub open: bool,
 }
 
 impl Reader {
@@ -1501,10 +1733,12 @@ impl Reader {
                 pos: self.after,
                 cts: 0,
                 at_end: true,
+                cap: u64::MAX,
+                open: false,
             });
         };
         // What is readable now, and where the reader is.
-        let (segs, applied, max_cts) = {
+        let (segs, applied, max_cts, floor, late) = {
             let s = lock(&st);
             if s.failed {
                 return Err(SprigError::internal(
@@ -1537,7 +1771,16 @@ impl Reader {
                     }
                 }
             }
-            (out, s.applied, s.max_cts.max(s.closed))
+            // Late records at or after the place and the open prepare
+            // records, as of the same `applied` (SE2040).
+            let from = s.late.partition_point(|(i, _)| *i < self.after.index);
+            (
+                out,
+                s.applied,
+                s.max_cts.max(s.closed),
+                s.open.values().copied().min(),
+                s.late[from..].to_vec(),
+            )
         };
         let mut page = Page::default();
         let mut bytes = 0usize;
@@ -1609,6 +1852,22 @@ impl Reader {
             page.cts = page.cts.max(max_cts);
         }
         page.pos = self.after;
+        let at = self.after;
+        page.cap = late
+            .iter()
+            .filter_map(|(i, cts)| {
+                if *i > at.index {
+                    Some(cts.saturating_sub(1))
+                } else if *i == at.index && at.seq != u32::MAX {
+                    Some(*cts)
+                } else {
+                    None
+                }
+            })
+            .chain(floor)
+            .min()
+            .unwrap_or(u64::MAX);
+        page.open = floor.is_some();
         Ok(page)
     }
 }
@@ -1636,14 +1895,16 @@ impl sprig_engine::snapshot::UnitSnapshotPart for SnapshotPart {
         // removes meanwhile stays readable through its open file. Holding
         // the lock for the copy held the unit's apply step, and with it the
         // Raft driver, for as long as gigabytes took to copy.
-        let (applied, max_cts, lost_before, segs) = {
+        let (applied, max_cts, lost_before, segs, open) = {
             let s = lock(&st);
             let segs: Vec<(u64, u64, i64, Arc<File>)> = s
                 .segs
                 .iter()
                 .map(|g| (g.base, g.len, g.created_ms, Arc::clone(&g.file)))
                 .collect();
-            (s.applied, s.max_cts, s.lost_before, segs)
+            let open: Vec<(u64, u64, u64)> =
+                s.open.iter().map(|((a, t), f)| (*a, *t, *f)).collect();
+            (s.applied, s.max_cts, s.lost_before, segs, open)
         };
         let w = |out: &mut dyn io::Write, b: &[u8]| {
             out.write_all(b).map_err(|e| io_err("snapshot", &e))
@@ -1665,6 +1926,14 @@ impl sprig_engine::snapshot::UnitSnapshotPart for SnapshotPart {
                 w(out, &buf[..n])?;
                 at += n as u64;
             }
+        }
+        // The trailer (SE2040; a reader from before it stops at the
+        // segments): the prepare records open through `applied`.
+        w(out, &(open.len() as u64).to_be_bytes())?;
+        for (a, t, f) in open {
+            w(out, &a.to_be_bytes())?;
+            w(out, &t.to_be_bytes())?;
+            w(out, &f.to_be_bytes())?;
         }
         Ok(())
     }
@@ -1716,15 +1985,21 @@ fn ingest_unit(inner: &Inner, unit: UnitId, index: u64, input: &mut dyn io::Read
     s.fresh = false;
     s.failed = false;
     s.dirty = true;
+    s.late.clear();
     if n == 0 {
         s.applied = index;
         s.lost_before = index + 1;
+        s.open = stored_prepares(&inner.engine, unit.0)?
+            .into_iter()
+            .map(|k| (k, 0))
+            .collect();
         return Ok(true);
     }
     let applied = u64_of(input)?;
     s.max_cts = s.max_cts.max(u64_of(input)?);
     s.lost_before = u64_of(input)?;
     fs::create_dir_all(&s.dir).map_err(|e| io_err("snapshot", &e))?;
+    let mut seen = LateScan::new(index.max(applied));
     for _ in 0..n {
         let base = u64_of(input)?;
         let len = u64_of(input)?;
@@ -1743,7 +2018,7 @@ fn ingest_unit(inner: &Inner, unit: UnitId, index: u64, input: &mut dyn io::Read
                 left -= k as u64;
             }
         }
-        let mut g = Seg::open(&p, base, len, created, inner.cfg.index_interval)
+        let mut g = Seg::open(&p, base, len, created, inner.cfg.index_interval, &mut seen)
             .map_err(|e| io_err("snapshot", &e))?;
         g.synced = 0;
         s.segs.push(g);
@@ -1758,6 +2033,44 @@ fn ingest_unit(inner: &Inner, unit: UnitId, index: u64, input: &mut dyn io::Read
     let top = s.applied;
     if let Some(g) = s.segs.last_mut() {
         g.cut_above(top).map_err(|e| io_err("snapshot", &e))?;
+    }
+    s.late = seen.late;
+    // The open prepare records: the trailer's, or (an exporter from before
+    // it) the store's, with no floor.
+    let mut first = [0u8; 8];
+    s.open = if read_full(input, &mut first)? {
+        let k = u64::from_be_bytes(first);
+        let mut open = BTreeMap::new();
+        for _ in 0..k {
+            let (a, t, f) = (u64_of(input)?, u64_of(input)?, u64_of(input)?);
+            open.insert((a, t), f);
+        }
+        open
+    } else {
+        stored_prepares(&inner.engine, unit.0)?
+            .into_iter()
+            .map(|k| (k, 0))
+            .collect()
+    };
+    Ok(true)
+}
+
+/// Fills `buf` from `input`; false at the input's end before the first
+/// byte.
+fn read_full(input: &mut dyn io::Read, buf: &mut [u8]) -> Result<bool> {
+    let mut got = 0;
+    while got < buf.len() {
+        match input.read(&mut buf[got..]) {
+            Ok(0) if got == 0 => return Ok(false),
+            Ok(0) => {
+                return Err(SprigError::internal(
+                    "change log: a snapshot's trailer is cut",
+                ));
+            }
+            Ok(n) => got += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(io_err("snapshot", &e)),
+        }
     }
     Ok(true)
 }
