@@ -338,7 +338,10 @@ impl RemoteRecords {
         let uri = format!("{scheme}://{}", t.addr);
         let mut ep = Endpoint::from_shared(uri.clone())
             .map_err(|e| unavailable(format!("peer address {uri}: {e}")))?
-            .connect_timeout(Duration::from_secs(5));
+            .connect_timeout(Duration::from_secs(5))
+            // The channel's tasks on the peer channel runtime, not its
+            // first caller's (SE2045).
+            .executor(sprig_common::peer_io::PeerExec);
         if let Some(p) = &self.tls {
             let cfg = ClientTlsConfig::new()
                 .ca_certificate(Certificate::from_pem(&p.ca))

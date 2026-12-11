@@ -48,6 +48,7 @@ pub mod mongo_score;
 pub mod query;
 pub mod rpc;
 pub mod schema;
+pub mod sealdir;
 pub mod settings;
 pub mod sqlscan;
 

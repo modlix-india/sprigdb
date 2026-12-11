@@ -14,7 +14,6 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io;
-use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 
 use sprig_proto_kafka::records::RecordBatch;
@@ -53,7 +52,7 @@ pub fn compact(
     // offset is taken over every segment (the active one up to what it
     // holds now; later records only make us keep more), read from copies
     // outside the lock.
-    let (rolled, cleaned_to, segs) = {
+    let (rolled, cleaned_to, segs, seal) = {
         let mut st = p.lock();
         if st.segments.len() < 2 {
             return Ok(false);
@@ -68,7 +67,7 @@ pub fn compact(
             return Ok(false);
         }
         let segs: Vec<Segment> = st.segments.iter().map(Segment::read_copy).collect();
-        (rolled, st.cleaned_to, segs)
+        (rolled, st.cleaned_to, segs, st.seal.clone())
     };
     let mut newest: HashMap<Vec<u8>, i64> = HashMap::new();
     for s in &segs {
@@ -115,7 +114,9 @@ pub fn compact(
         }
         if changed {
             let tmp = s.path.with_extension("cleaned");
-            let f = fs::File::create(&tmp)?;
+            // Sealed with the newest key: compaction moves old segments
+            // to a rotated key (SE2025).
+            let f = seal.create(&tmp)?;
             f.write_all_at(&out, 0)?;
             f.sync_all()?;
             let path = s.path.with_file_name(super::segment::file_name(s.base));
@@ -134,7 +135,7 @@ pub fn compact(
             gone.push(st.segments[i].path.clone());
         }
         let created = st.segments[i].created_ms;
-        let mut s = Segment::open(path, *base, None, created, interval)?;
+        let mut s = Segment::open(path, *base, None, created, interval, &seal)?;
         // A rewritten segment still spans the offsets it did.
         s.next = s.next.max(st.segments[i].next);
         s.max_ts = s.max_ts.max(st.segments[i].max_ts);

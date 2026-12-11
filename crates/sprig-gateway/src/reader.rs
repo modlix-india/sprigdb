@@ -107,12 +107,68 @@ pub(crate) fn set_tenant_settings(lookup: crate::limits::TenantSettingsLookup) {
     let _ = TENANTS.set(lookup);
 }
 
-static CACHE: OnceLock<sprig_catalog::TenantCache> = OnceLock::new();
+static CACHE: OnceLock<Loads> = OnceLock::new();
 
 /// Gives reads from copies the tenant catalog cache, for values that must
-/// not wait for a session to reload a tenant's catalog.
+/// not wait for a session to reload a tenant's catalog. Called at start-up
+/// on the main runtime: background loads run there (SE2045).
 pub(crate) fn set_tenant_cache(cache: sprig_catalog::TenantCache) {
-    let _ = CACHE.set(cache);
+    let _ = CACHE.set(Loads::new(cache));
+}
+
+/// The tenant catalog cache, and where its background loads run.
+struct Loads {
+    cache: sprig_catalog::TenantCache,
+    /// The runtime [`Loads::new`] ran on (the main one): a load started
+    /// from a runtime that stops running (a thread's own, driven only
+    /// inside `block_on`) still runs to the end, and clears its mark.
+    rt: Option<tokio::runtime::Handle>,
+    /// Tenants with a load running: one at a time per tenant.
+    loading: Mutex<std::collections::HashSet<u64>>,
+}
+
+impl Loads {
+    fn new(cache: sprig_catalog::TenantCache) -> Self {
+        Self {
+            cache,
+            rt: tokio::runtime::Handle::try_current().ok(),
+            loading: Mutex::new(std::collections::HashSet::new()),
+        }
+    }
+
+    /// Starts a load of `tenant`'s catalog in the background, once at a
+    /// time per tenant, on the kept runtime (else the caller's; else none
+    /// starts).
+    fn start(&'static self, tenant: u64) {
+        let Some(rt) = self
+            .rt
+            .clone()
+            .or_else(|| tokio::runtime::Handle::try_current().ok())
+        else {
+            return;
+        };
+        if !self
+            .loading
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(tenant)
+        {
+            return;
+        }
+        rt.spawn(async move {
+            if let Ok(cat) = self
+                .cache
+                .get(TenantId(tenant), sprig_catalog::Freshness::Latest)
+                .await
+            {
+                remember(tenant, &cat.settings);
+            }
+            self.loading
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&tenant);
+        });
+    }
 }
 
 /// Each tenant's settings snapshot last seen here (from the cache or a
@@ -146,33 +202,11 @@ fn tenant_settings(tenant: u64) -> Option<Arc<sprig_settings::TenantSettings>> {
 }
 
 /// Starts a load of `tenant`'s catalog in the background (once at a time
-/// per tenant) when this thread runs on a Tokio runtime.
+/// per tenant), on the runtime kept at start-up ([`Loads`]).
 fn load_in_background(tenant: u64) {
-    static LOADING: OnceLock<Mutex<std::collections::HashSet<u64>>> = OnceLock::new();
-    let (Some(cache), Ok(rt)) = (CACHE.get(), tokio::runtime::Handle::try_current()) else {
-        return;
-    };
-    let loading = LOADING.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
-    if !loading
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(tenant)
-    {
-        return;
+    if let Some(l) = CACHE.get() {
+        l.start(tenant);
     }
-    let cache = cache.clone();
-    rt.spawn(async move {
-        if let Ok(cat) = cache
-            .get(TenantId(tenant), sprig_catalog::Freshness::Latest)
-            .await
-        {
-            remember(tenant, &cat.settings);
-        }
-        loading
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&tenant);
-    });
 }
 
 /// `setting` in `ts` (the tenant's rows, its ancestors', dc and global).
@@ -199,7 +233,7 @@ pub(crate) async fn tenant_value_latest<T: SettingValue>(
     setting: &Setting<T>,
     tenant: u64,
 ) -> sprig_common::Result<T> {
-    let (Some(live), Some(cache)) = (LIVE.get(), CACHE.get()) else {
+    let (Some(live), Some(cache)) = (LIVE.get(), CACHE.get().map(|l| &l.cache)) else {
         return Ok(tenant_value(setting, tenant).unwrap_or_else(|| setting.default.clone()));
     };
     let cat = cache
@@ -637,6 +671,44 @@ mod tests {
         let strict = Knobs::strict();
         assert_eq!(strict.read_from, ReadFrom::Leader);
         assert_eq!(strict.nearest, Duration::ZERO);
+    }
+
+    /// SE2045: a load started from a runtime that stops running (a
+    /// thread's own current-thread runtime, dropped once its `block_on`
+    /// returns) runs on the runtime kept at start-up, and clears its mark;
+    /// on the caller's runtime it never ran, and the tenant stayed marked
+    /// loading for good.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_load_started_from_a_runtime_that_stops_still_finishes() {
+        let t = TenantId(4_245_001);
+        let c = crate::tenant::testcache::TestCache::start(t).await;
+        let loads: &'static Loads = Box::leak(Box::new(Loads::new(c.cache.clone())));
+        tokio::task::spawn_blocking(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async { loads.start(t.0) });
+        })
+        .await
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while loads
+            .loading
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&t.0)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the load never finished: the tenant stays marked loading"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            tenant_settings(t.0).is_some(),
+            "the load remembered the tenant's settings"
+        );
     }
 
     fn attrs(v: &[(&str, &str)]) -> Vec<(String, String)> {

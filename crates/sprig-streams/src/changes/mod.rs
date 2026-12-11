@@ -54,6 +54,12 @@
 //! kept in the manifest and a unit snapshot's trailer; late records are
 //! found again by the scan every segment gets when it is opened.
 //!
+//! **Encryption at rest** (SE2072). On an encrypted engine each segment
+//! file is sealed with its unit's tenant key (positions stay plaintext
+//! ones); the manifest and the units file hold no change bytes and stay
+//! plain. A unit snapshot carries the records in plaintext inside the
+//! process, and the receiving node seals them with its own key.
+//!
 //! **Retention** drops whole segments older than `retention_ms`, and the
 //! oldest ones while a unit holds more than `retention_bytes`; a reader
 //! whose position is below the oldest record kept gets "history lost".
@@ -65,13 +71,13 @@ pub mod record;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use sprig_common::{Result, SprigCode, SprigError};
+use sprig_engine::crypt::{SealedFile, Sealer};
 use sprig_engine::keys::{self, KeyPrefix};
 use sprig_engine::log::LogEntry;
 use sprig_engine::{ApplyObserver, Cf, Engine, Ts, UnitId};
@@ -225,7 +231,7 @@ struct Seg {
     /// The first entry it may hold (its name).
     base: u64,
     path: PathBuf,
-    file: Arc<File>,
+    file: Arc<SealedFile>,
     len: u64,
     synced: u64,
     created_ms: i64,
@@ -239,15 +245,10 @@ impl Seg {
         format!("{base:020}.{EXT}")
     }
 
-    fn create(dir: &Path, base: u64) -> io::Result<Seg> {
+    fn create(dir: &Path, base: u64, seal: &Sealer) -> io::Result<Seg> {
         fs::create_dir_all(dir)?;
         let path = dir.join(Self::name(base));
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .read(true)
-            .write(true)
-            .open(&path)?;
+        let file = seal.create(&path)?;
         Ok(Seg {
             base,
             path,
@@ -270,9 +271,10 @@ impl Seg {
         created_ms: i64,
         interval: u64,
         seen: &mut LateScan,
+        seal: &Sealer,
     ) -> io::Result<Seg> {
-        let file = OpenOptions::new().read(true).write(true).open(path)?;
-        let have = file.metadata()?.len();
+        let file = seal.open_rw(path)?;
+        let have = file.len()?;
         let len = len.min(have);
         if have != len {
             file.set_len(len)?;
@@ -329,7 +331,7 @@ impl Seg {
 /// file position, record bytes)` until it returns false. Returns where it stopped: at the
 /// record `f` refused, at a torn or damaged record, or at `to`.
 fn scan(
-    file: &File,
+    file: &SealedFile,
     from: u64,
     to: u64,
     mut f: impl FnMut(Pos, u64, u64, u64) -> bool,
@@ -381,6 +383,8 @@ fn scan(
 #[allow(clippy::struct_excessive_bools)] // independent flags of one unit
 struct UnitState {
     dir: PathBuf,
+    /// How its segment files are sealed (its tenant's key, SE2072).
+    seal: Sealer,
     segs: Vec<Seg>,
     /// The last entry seen (with or without records).
     applied: u64,
@@ -411,9 +415,10 @@ struct UnitState {
 }
 
 impl UnitState {
-    fn new(dir: PathBuf) -> Self {
+    fn new(dir: PathBuf, seal: Sealer) -> Self {
         Self {
             dir,
+            seal,
             segs: Vec::new(),
             applied: 0,
             max_cts: 0,
@@ -835,6 +840,11 @@ impl ApplyObserver for Applier {
 }
 
 impl Inner {
+    /// How `unit`'s segment files are sealed (SE2072).
+    fn seal(&self, unit: u64) -> Sealer {
+        sprig_engine::crypt::sealer_for_unit(self.engine.keyring(), UnitId(unit))
+    }
+
     fn unit(&self, unit: u64) -> Unit {
         if let Some(u) = self
             .units
@@ -845,10 +855,12 @@ impl Inner {
             return Arc::clone(u);
         }
         let mut w = self.units.write().unwrap_or_else(PoisonError::into_inner);
-        Arc::clone(
-            w.entry(unit)
-                .or_insert_with(|| Arc::new(Mutex::new(UnitState::new(unit_dir(&self.dir, unit))))),
-        )
+        Arc::clone(w.entry(unit).or_insert_with(|| {
+            Arc::new(Mutex::new(UnitState::new(
+                unit_dir(&self.dir, unit),
+                self.seal(unit),
+            )))
+        }))
     }
 
     fn existing(&self, unit: u64) -> Option<Unit> {
@@ -980,6 +992,7 @@ impl Inner {
         let mut low: Option<u64> = None;
         buf.clear();
         let dir = st.dir.clone();
+        let seal = st.seal.clone();
         let fallback = Some(st.max_cts);
         let segs = &mut st.segs;
         for_each_change_at(e, fallback, |r| {
@@ -987,7 +1000,7 @@ impl Inner {
                 return;
             }
             if roll && !created {
-                match Seg::create(&dir, e.index) {
+                match Seg::create(&dir, e.index, &seal) {
                     Ok(s) => segs.push(s),
                     Err(x) => {
                         res = Err(x);
@@ -1123,7 +1136,7 @@ impl ChangeLog {
             .note_units(&first_seen)
             .map_err(|e| io_err("record units", &e))?;
         for (u, m) in &units {
-            let mut st = UnitState::new(unit_dir(&dir, *u));
+            let mut st = UnitState::new(unit_dir(&dir, *u), inner.seal(*u));
             st.fresh = false;
             st.lost_before = m.lost_before;
             // The store's applied index: records above it are cut (below).
@@ -1151,6 +1164,7 @@ impl ChangeLog {
                     sm.created_ms,
                     inner.cfg.index_interval,
                     &mut seen,
+                    &st.seal,
                 )
                 .map_err(|e| io_err("open segment", &e))?;
                 st.segs.push(s);
@@ -1263,7 +1277,7 @@ impl ChangeLog {
             version: 1,
             units: BTreeMap::new(),
         };
-        let mut files: Vec<Arc<File>> = Vec::new();
+        let mut files: Vec<Arc<SealedFile>> = Vec::new();
         let mut dirs: Vec<PathBuf> = Vec::new();
         let mut taken: Vec<(Unit, Vec<(u64, u64)>)> = Vec::new();
         let mut floors: Vec<(UnitId, u64)> = Vec::new();
@@ -1748,7 +1762,7 @@ impl Reader {
             if self.after.index.saturating_add(1) < s.lost_before {
                 return Err(history_lost(self.unit, self.after));
             }
-            let mut out: Vec<(u64, Arc<File>, u64, u64)> = Vec::new();
+            let mut out: Vec<(u64, Arc<SealedFile>, u64, u64)> = Vec::new();
             match self.cursor {
                 Some((base, at)) if s.segs.iter().any(|g| g.base == base) => {
                     for g in s.segs.iter().filter(|g| g.base >= base) {
@@ -1897,7 +1911,7 @@ impl sprig_engine::snapshot::UnitSnapshotPart for SnapshotPart {
         // Raft driver, for as long as gigabytes took to copy.
         let (applied, max_cts, lost_before, segs, open) = {
             let s = lock(&st);
-            let segs: Vec<(u64, u64, i64, Arc<File>)> = s
+            let segs: Vec<(u64, u64, i64, Arc<SealedFile>)> = s
                 .segs
                 .iter()
                 .map(|g| (g.base, g.len, g.created_ms, Arc::clone(&g.file)))
@@ -2006,7 +2020,11 @@ fn ingest_unit(inner: &Inner, unit: UnitId, index: u64, input: &mut dyn io::Read
         let created = i64::try_from(u64_of(input)?).unwrap_or(0);
         let p = s.dir.join(Seg::name(base));
         {
-            let mut f = File::create(&p).map_err(|e| io_err("snapshot", &e))?;
+            let mut f = s
+                .seal
+                .create(&p)
+                .map_err(|e| io_err("snapshot", &e))?
+                .into_cursor(0);
             let mut left = len;
             let mut buf = vec![0u8; 1 << 20];
             while left > 0 {
@@ -2018,8 +2036,16 @@ fn ingest_unit(inner: &Inner, unit: UnitId, index: u64, input: &mut dyn io::Read
                 left -= k as u64;
             }
         }
-        let mut g = Seg::open(&p, base, len, created, inner.cfg.index_interval, &mut seen)
-            .map_err(|e| io_err("snapshot", &e))?;
+        let mut g = Seg::open(
+            &p,
+            base,
+            len,
+            created,
+            inner.cfg.index_interval,
+            &mut seen,
+            &s.seal,
+        )
+        .map_err(|e| io_err("snapshot", &e))?;
         g.synced = 0;
         s.segs.push(g);
     }

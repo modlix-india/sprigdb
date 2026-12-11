@@ -392,7 +392,19 @@ async fn builds_follows_recovers_and_rebuilds() {
         // The header's node count damaged: refused before any allocation,
         // the node comes up and searches exactly until it is built again.
         let mut b = std::fs::read(&file).unwrap_or_else(|e| panic!("{e}"));
-        b[25..33].copy_from_slice(&(1u64 << 31).to_le_bytes());
+        // Past a sealed file's header (SE2073); XORed in, so the count
+        // gains 2^31 whether the file is sealed (CTR flips the same plaintext
+        // bit) or plain.
+        let base = sprig_engine::crypt::Header::decode(&b)
+            .ok()
+            .flatten()
+            .map_or(0, |h| usize::try_from(h.base()).unwrap_or(0));
+        for (x, m) in b[base + 25..base + 33]
+            .iter_mut()
+            .zip((1u64 << 31).to_le_bytes())
+        {
+            *x ^= m;
+        }
         std::fs::write(&file, &b).unwrap_or_else(|e| panic!("{e}"));
         let eng = open(&dir.0);
         let m = Manager::open_alone(&eng).unwrap_or_else(|e| panic!("{e}"));
@@ -1527,8 +1539,14 @@ async fn a_damaged_file_fails_the_index_and_it_is_built_again() {
     // file still opens).
     let mut b = std::fs::read(&file).unwrap_or_else(|e| panic!("{e}"));
     let block = sprig_vector::disk::BLOCK;
+    // A sealed file (encryption at rest, SE2073) starts with its header
+    // page; the vector file's blocks follow it.
+    let base = sprig_engine::crypt::Header::decode(&b)
+        .ok()
+        .flatten()
+        .map_or(0, |h| usize::try_from(h.base()).unwrap_or(0));
     for i in 1..(b.len() * 2 / 5) / block {
-        b[i * block + 100] ^= 0x10;
+        b[base + i * block + 100] ^= 0x10;
     }
     std::fs::write(&file, &b).unwrap_or_else(|e| panic!("{e}"));
     let eng = open(&dir.0);

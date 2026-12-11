@@ -19,6 +19,12 @@
 //!    shardCollection (39471); the ranged key `{_id: 1}` on a missing
 //!    collection makes it, takes the key as hashed and says so; a second
 //!    shardCollection answers ok.
+//! 3. `ms_3_mongos_presentation` (step 3b, SE1650): what `sh.status()`
+//!    reads answers on every gateway: `listShards` (one shard per gateway),
+//!    `balancerStatus`, `isdbgrid`, `config.collections` (key hashed),
+//!    `config.chunks` (one per shard unit, `MinKey` to `MaxKey`, on listed
+//!    shards), `$shardedDataDistribution`, the other `config` reads; `config`
+//!    is read-only (13).
 //!
 //! Needs the local stack of `tools/live/stack.sh` with three gateways and
 //! placement on, and a tenant made by `stack.sh tenant`:
@@ -528,5 +534,207 @@ async fn ms_2_refusals() {
         said.contains("39471") && said.contains("shardCollection"),
         "{said}"
     );
+    c.database(db).drop().await.unwrap();
+}
+
+/// What `sh.status()` reads (its commands as a MongoDB 8.0 `mongosh` sends
+/// them to a `mongos`), and the answers' shape for a sharded collection.
+#[tokio::test]
+#[ignore = "needs the live stack (see the module's doc)"]
+async fn ms_3_mongos_presentation() {
+    let db = "m15docs3";
+    let c = client(1).await;
+    let _ = c.database(db).drop().await;
+    let coll = c.database(db).collection::<Document>("p");
+    coll.insert_many(docs(0, 400)).await.unwrap();
+    let r = admin(
+        &c,
+        doc! {"shardCollection": format!("{db}.p"), "key": {"_id": "hashed"}, "numInitialChunks": 3},
+    )
+    .await
+    .unwrap();
+    println!("shardCollection: {r}");
+    let cfg = c.database("config");
+    for n in 1..=NODES {
+        let cn = client(n).await;
+        // listShards: every gateway, as config.shards.
+        let ls = admin(&cn, doc! {"listShards": 1}).await.unwrap();
+        let shards: Vec<String> = ls
+            .get_array("shards")
+            .unwrap()
+            .iter()
+            .map(|s| s.as_document().unwrap().get_str("_id").unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            shards.len(),
+            usize::try_from(NODES).unwrap(),
+            "gw{n}: listShards {ls}"
+        );
+        let b = admin(&cn, doc! {"balancerStatus": 1}).await.unwrap();
+        assert_eq!(b.get_str("mode").unwrap(), "off", "gw{n}: {b}");
+        let g = admin(&cn, doc! {"isdbgrid": 1}).await.unwrap();
+        assert_eq!(g.get_i32("isdbgrid").unwrap(), 1, "gw{n}: {g}");
+        let h = admin(&cn, doc! {"hello": 1}).await.unwrap();
+        assert_eq!(h.get_str("msg").unwrap(), "isdbgrid", "gw{n}: {h}");
+        let cfg = cn.database("config");
+        // config.collections: the collection, its key taken as hashed.
+        let cl = cfg
+            .run_command(doc! {"find": "collections", "filter": {"_id": format!("{db}.p")}})
+            .await
+            .unwrap();
+        let first = cl
+            .get_document("cursor")
+            .unwrap()
+            .get_array("firstBatch")
+            .unwrap();
+        assert_eq!(first.len(), 1, "gw{n}: {cl}");
+        let rec = first[0].as_document().unwrap();
+        assert_eq!(
+            rec.get_document("key").unwrap(),
+            &doc! {"_id": "hashed"},
+            "gw{n}"
+        );
+        let uuid = rec.get("uuid").unwrap().clone();
+        // config.chunks: three, MinKey to MaxKey, rising, each on a shard.
+        let ch = cfg
+            .run_command(doc! {"find": "chunks", "filter": {"uuid": uuid}, "sort": {"min": 1}})
+            .await
+            .unwrap();
+        let chunks = ch
+            .get_document("cursor")
+            .unwrap()
+            .get_array("firstBatch")
+            .unwrap();
+        assert_eq!(chunks.len(), 3, "gw{n}: {ch}");
+        let mins: Vec<Bson> = chunks
+            .iter()
+            .map(|x| {
+                x.as_document()
+                    .unwrap()
+                    .get_document("min")
+                    .unwrap()
+                    .get("_id")
+                    .unwrap()
+                    .clone()
+            })
+            .collect();
+        assert_eq!(mins[0], Bson::MinKey, "gw{n}: {mins:?}");
+        let last = chunks[2].as_document().unwrap();
+        assert_eq!(
+            last.get_document("max").unwrap().get("_id"),
+            Some(&Bson::MaxKey),
+            "gw{n}"
+        );
+        let (Bson::Int64(a), Bson::Int64(b)) = (&mins[1], &mins[2]) else {
+            panic!("gw{n}: bounds {mins:?}")
+        };
+        assert!(a < b, "gw{n}: bounds rise {mins:?}");
+        for x in chunks {
+            let s = x.as_document().unwrap().get_str("shard").unwrap();
+            assert!(
+                shards.iter().any(|y| y == s),
+                "gw{n}: chunk on {s}, shards {shards:?}"
+            );
+        }
+        // $shardedDataDistribution: the collection's documents.
+        let dd = cn
+            .database("admin")
+            .run_command(doc! {"aggregate": 1, "pipeline": [{"$shardedDataDistribution": {}}, {"$match": {"ns": format!("{db}.p")}}], "cursor": {}})
+            .await
+            .unwrap();
+        let rows = dd
+            .get_document("cursor")
+            .unwrap()
+            .get_array("firstBatch")
+            .unwrap();
+        assert_eq!(rows.len(), 1, "gw{n}: {dd}");
+        let owned: i64 = rows[0]
+            .as_document()
+            .unwrap()
+            .get_array("shards")
+            .unwrap()
+            .iter()
+            .map(|s| {
+                s.as_document()
+                    .unwrap()
+                    .get_i64("numOwnedDocuments")
+                    .unwrap()
+            })
+            .sum();
+        assert!((390..=400).contains(&owned), "gw{n}: owned {owned}: {dd}");
+        // What else sh.status() reads answers (empty is fine).
+        for (cmd, what) in [
+            (
+                doc! {"find": "version", "filter": {}, "limit": 1},
+                "version",
+            ),
+            (
+                doc! {"find": "shards", "filter": {}, "sort": {"_id": 1}},
+                "shards",
+            ),
+            (
+                doc! {"find": "mongos", "filter": {}, "sort": {"ping": -1}, "limit": 1},
+                "mongos",
+            ),
+            (
+                doc! {"find": "settings", "filter": {"_id": "balancer"}, "limit": 1},
+                "settings",
+            ),
+            (
+                doc! {"find": "databases", "filter": {}, "sort": {"_id": 1}},
+                "databases",
+            ),
+            (
+                doc! {"find": "tags", "filter": {"ns": format!("{db}.p")}, "sort": {"min": 1}},
+                "tags",
+            ),
+            (
+                doc! {"find": "locks", "filter": {"state": {"$eq": 2}}},
+                "locks",
+            ),
+            (
+                doc! {"find": "actionlog", "filter": {"what": "balancer.round"}, "sort": {"time": -1}, "limit": 5},
+                "actionlog",
+            ),
+            (
+                doc! {"aggregate": "changelog", "pipeline": [{"$match": {"what": "moveChunk.from"}}, {"$group": {"_id": "$details.errmsg", "count": {"$sum": 1}}}], "cursor": {}},
+                "changelog",
+            ),
+            (
+                doc! {"aggregate": "mongos", "pipeline": [{"$group": {"_id": "$mongoVersion", "num": {"$sum": 1}}}], "cursor": {}},
+                "mongos agg",
+            ),
+            (
+                doc! {"aggregate": "chunks", "pipeline": [{"$group": {"_id": "$shard", "cnt": {"$sum": 1}}}], "cursor": {}},
+                "chunks agg",
+            ),
+        ] {
+            let r = cfg.run_command(cmd).await;
+            assert!(r.is_ok(), "gw{n}: {what}: {r:?}");
+        }
+        let dbs = cfg
+            .run_command(doc! {"find": "databases", "filter": {"_id": db}})
+            .await
+            .unwrap();
+        let d = dbs
+            .get_document("cursor")
+            .unwrap()
+            .get_array("firstBatch")
+            .unwrap();
+        assert_eq!(d.len(), 1, "gw{n}: {dbs}");
+        assert!(
+            shards
+                .iter()
+                .any(|s| s == d[0].as_document().unwrap().get_str("primary").unwrap()),
+            "gw{n}: {dbs}"
+        );
+    }
+    // config is read-only.
+    let e = cfg
+        .collection::<Document>("settings")
+        .insert_one(doc! {"_id": "balancer", "stopped": true})
+        .await
+        .expect_err("a write to config");
+    assert_eq!(code_of(&e), 13, "{e:?}");
     c.database(db).drop().await.unwrap();
 }

@@ -182,7 +182,10 @@ fn a_partition_groups_marker_refuses_later_moments() {
         units::markers(&target, &k, T).unwrap()[0].first_seen_ms,
         later
     );
-    svc.restore(T, Some(now + 1000), 9, false).unwrap();
+    // A moment every unit's archive holds (SE2080: one in the future isn't
+    // held yet, and is refused).
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    svc.restore(T, Some(now), 9, false).unwrap();
     let err = svc.restore(T, None, 10, false).unwrap_err();
     assert_eq!(err.code(), Some(SprigCode::BackupUnitsNotCovered), "{err}");
     assert!(err.to_string().contains("partition group"), "{err}");
@@ -266,4 +269,144 @@ fn a_commit_across_units_comes_back_whole_at_a_moment() {
         common::get(&e, &shard_key(10, 3, 100)).as_deref(),
         Some(&b"across"[..])
     );
+}
+
+/// One cut for every unit (SE2080): a restore of the newest state replays
+/// the tenant's unit and its shard unit to the lowest timestamp their
+/// archives are complete through, so a unit whose leader archived less
+/// (here: the shard unit, led "elsewhere") holds the newer rows of every
+/// unit back, not only its own. A moment past that is refused as retryable
+/// (39470, SE2081); once the shard unit's leader archives again, the
+/// newest state and that moment come back whole. A restore check without
+/// the live engine (a tenant not on it) refuses the moment as invalid.
+#[test]
+#[allow(clippy::too_many_lines)] // one story: the cut, the refusal, the catch-up
+fn the_newest_state_is_one_cut_over_every_unit_and_a_moment_not_archived_yet_is_refused() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = Dir::new("units-cut");
+    let e = open_engine(&dir.0.join("engine"), StoreKind::Rocks);
+    let shard = sprig_engine::shards::shard_unit(T, 3).unwrap();
+    let shard_led = Arc::new(AtomicBool::new(true));
+    let mut cfg = backup_cfg(&dir);
+    let led = Arc::clone(&shard_led);
+    cfg.leads = Some(Arc::new(move |u| u != shard || led.load(Ordering::SeqCst)));
+    let svc = BackupService::open(e.clone(), cfg, Arc::new(TestKeys)).unwrap();
+    let rows = |from: u32, to: u32| {
+        for i in from..to {
+            commit(&e, &[(key(T, i), Some(format!("v{i}")))]);
+            commit(&e, &[(shard_key(T, 3, i), Some(format!("s{i}")))]);
+        }
+        settle(&e, T);
+        settle(&e, shard.0);
+    };
+    rows(0, 10);
+    svc.backup_now(T).unwrap();
+    rows(10, 20);
+    svc.archive_pass(true).unwrap();
+    let target = LocalDir::new(dir.0.join("backups"));
+    let complete = |u: UnitId| {
+        sprig_backup::archive::read_head_full(&target, &TestKeys, u)
+            .unwrap()
+            .and_then(|(_, c)| c)
+    };
+    let state = |u: UnitId| {
+        let c = e.consensus();
+        format!(
+            "unit {}: head {:?}, applied {}, durable {}, proposed {}",
+            u.0,
+            sprig_backup::archive::read_head_full(&target, &TestKeys, u).unwrap(),
+            e.last_applied_of(u),
+            c.durable_index(u),
+            c.proposed_index(u)
+        )
+    };
+    let c1 = complete(shard).unwrap_or_else(|| {
+        panic!(
+            "the shard unit's archive doesn't say how far it is complete: {}; {}",
+            state(shard),
+            state(UnitId(T))
+        )
+    });
+    assert!(complete(UnitId(T)).is_some_and(|c| c >= c1));
+    // The shard unit's leader moves away: this node archives only the
+    // tenant's own unit from here on.
+    shard_led.store(false, Ordering::SeqCst);
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    rows(20, 30);
+    let moment = sprig_backup::now_ms();
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let rep = svc.restore(T, None, 9, false).unwrap();
+    assert_eq!(rep.cut, Some(c1), "{rep:?}");
+    assert!(complete(UnitId(T)).is_some_and(|c| c > c1));
+    assert_eq!(complete(shard), Some(c1));
+    for i in 0..30u32 {
+        let want = |p: &str| (i < 20).then(|| format!("{p}{i}"));
+        assert_eq!(
+            common::get(&e, &key(9, i)).map(|b| String::from_utf8_lossy(&b).into_owned()),
+            want("v"),
+            "the tenant's unit, row {i}: not at the cut"
+        );
+        assert_eq!(
+            common::get(&e, &shard_key(9, 3, i)).map(|b| String::from_utf8_lossy(&b).into_owned()),
+            want("s"),
+            "the shard unit, row {i}: not at the cut"
+        );
+    }
+    // A moment after the shard unit's archive: refused, retryable.
+    let err = svc.restore(T, Some(moment), 10, false).unwrap_err();
+    assert_eq!(err.code(), Some(SprigCode::ShardBusy), "{err}");
+    assert!(err.code().is_some_and(SprigCode::retryable), "{err}");
+    let msg = err.to_string();
+    assert!(
+        msg.contains(&format!("unit {}", shard.0)) && msg.contains("retry"),
+        "{msg}"
+    );
+    assert!(
+        common::get(&e, &key(10, 0)).is_none(),
+        "a refused restore wrote"
+    );
+    let err = svc.verify(T, Some(moment)).unwrap_err();
+    assert_eq!(err.code(), Some(SprigCode::ShardBusy), "{err}");
+    // Without the live engine (a tenant not on it): its archive won't
+    // grow, so the moment is refused for good.
+    let err = sprig_backup::restore::verify(
+        &target,
+        &TestKeys.key(T),
+        T,
+        Some(moment),
+        &dir.0.join("w2"),
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), Some(SprigCode::AdminRequestInvalid), "{err}");
+    assert!(!err.code().is_some_and(SprigCode::retryable), "{err}");
+    // The newest state there is the same cut.
+    let v = sprig_backup::restore::verify(&target, &TestKeys.key(T), T, None, &dir.0.join("w3"))
+        .unwrap();
+    assert_eq!(v.cut, Some(c1), "{v:?}");
+    // Its leader archives again: the moment and the newest state restore,
+    // every row of both units there.
+    shard_led.store(true, Ordering::SeqCst);
+    let rep = svc.restore(T, Some(moment), 10, false).unwrap();
+    assert_eq!(rep.cut, Some(restore_ts(moment)), "{rep:?}");
+    let rep = svc.restore(T, None, 11, false).unwrap();
+    assert!(rep.cut.is_some_and(|c| c > c1), "{rep:?}");
+    for into in [10, 11] {
+        for i in 0..30u32 {
+            assert_eq!(
+                common::get(&e, &shard_key(into, 3, i)).as_deref(),
+                Some(format!("s{i}").as_bytes()),
+                "tenant {into}, shard row {i}"
+            );
+            assert_eq!(
+                common::get(&e, &key(into, i)).as_deref(),
+                Some(format!("v{i}").as_bytes()),
+                "tenant {into}, row {i}"
+            );
+        }
+    }
+}
+
+/// The commit timestamp bound a moment restores to.
+fn restore_ts(ms: u64) -> u64 {
+    sprig_backup::restore::ts_of_ms(ms)
 }

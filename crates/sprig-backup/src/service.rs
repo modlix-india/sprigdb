@@ -13,6 +13,16 @@
 //! (object storage, or a directory they share) and every node must have the
 //! same key file: a leader change hands the archive and the daily backup to
 //! another node, which continues where the last leader stopped.
+//!
+//! **Closed timestamps before a cut (SE2080).** A restore cuts every unit of
+//! a tenant at the lowest timestamp its archive is complete through, which
+//! comes from closed timestamps archived with the unit's log; those are
+//! written only on demand (SE2006). So a pass that uploads everything
+//! (`force`) first asks every tenant unit this node leads to close at the
+//! node's clock; a restore and a restore check first ask every unit of
+//! the tenant this node holds (a unit led elsewhere: its leader, which
+//! archives the entry at its next due segment) and wait for the ones led
+//! here before their pass; `backup_now` asks the same after its export.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -32,6 +42,10 @@ use crate::retention::{self, RetentionReport};
 use crate::target::{BackupTarget, open_location};
 
 const DAY_MS: u64 = 86_400_000;
+/// How long a pass that needs closed timestamps waits for the units led
+/// here to apply them (a unit holding a prepare record writes none until
+/// it is resolved: SE2006); past it, the pass goes on with what it has.
+const CLOSE_WAIT: Duration = Duration::from_secs(5);
 
 /// A tenant's backup settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -272,19 +286,60 @@ impl BackupService {
         }
     }
 
-    /// One archive pass (`force`: upload everything applied now).
+    /// One archive pass (`force`: upload everything applied now, after
+    /// closing at the node's clock every tenant unit led here that has an
+    /// archive, entries this pass uploads, or a tenant with a backup, so
+    /// each archive is complete through about now: SE2080). An idle unit
+    /// of a tenant never backed up isn't closed here: that would start the
+    /// archive of every idle tenant (and make its backup key) on every
+    /// forced pass.
     ///
     /// # Errors
     /// See [`Archiver::pass`].
     pub fn archive_pass(&self, force: bool) -> Result<PassReport> {
+        if force {
+            let e = &self.inner.engine;
+            let mut backed_up: HashMap<u64, bool> = HashMap::new();
+            let led: Vec<UnitId> = e
+                .units()
+                .into_iter()
+                .filter(|&(u, applied)| {
+                    is_tenant_unit(u)
+                        && self.leads(u)
+                        && (self.inner.archiver.has_archive(u)
+                            || e.log_floor_of(u, crate::archive::FLOOR)
+                                .is_none_or(|f| f < applied)
+                            || *backed_up
+                                .entry(tenant_of(u))
+                                .or_insert_with(|| self.has_backup(tenant_of(u))))
+                })
+                .map(|(u, _)| u)
+                .collect();
+            self.close_units(&led);
+        }
+        self.pass(&|_| force)
+    }
+
+    /// Whether `tenant`'s backup location holds a backup of it (its
+    /// manifests listed, none opened: no key is read or made).
+    fn has_backup(&self, tenant: u64) -> bool {
+        self.enabled_target(tenant).ok().flatten().is_some_and(|t| {
+            t.list(&format!("t{tenant}/backups/"))
+                .is_ok_and(|l| !l.is_empty())
+        })
+    }
+
+    /// [`BackupService::archive_pass`] without the closes, uploading
+    /// everything applied now for the units `forced` names.
+    fn pass(&self, forced: &dyn Fn(UnitId) -> bool) -> Result<PassReport> {
         let i = &self.inner;
-        let r = i.archiver.pass(
+        let r = i.archiver.pass_forcing(
             &i.engine,
             &|t| self.enabled_target(t),
             i.keys.as_ref(),
             &|u| self.leads(u),
             &|t| self.heads_here(t),
-            force,
+            forced,
         );
         self.mark_groups();
         r
@@ -364,13 +419,69 @@ impl BackupService {
         self.inner.archiver.floors_let_go()
     }
 
-    /// Takes a backup of `tenant` now.
+    /// Takes a backup of `tenant` now. Then every unit of the tenant is
+    /// asked to close at the node's clock, so each unit's archive is soon
+    /// complete through the backup's moment (at its leader's next segment,
+    /// or the pass before a restore: SE2080).
     ///
     /// # Errors
     /// The engine or the storage failed.
     pub fn backup_now(&self, tenant: u64) -> Result<BackupReport> {
-        let _g = lock(&self.inner.ops);
-        self.backup_locked(tenant)
+        let r = {
+            let _g = lock(&self.inner.ops);
+            self.backup_locked(tenant)
+        }?;
+        self.archive_tenant_now(tenant, false);
+        Ok(r)
+    }
+
+    /// Asks each of `units` to close at the node's clock now (SE2006): a
+    /// unit led elsewhere is asked of its leader; for the replicated units
+    /// led here, waits until each applied a closed timestamp at or above
+    /// it, asking again every 10 ms, for [`CLOSE_WAIT`] at most. Returns
+    /// the timestamp asked for.
+    pub fn close_units(&self, units: &[UnitId]) -> u64 {
+        let e = &self.inner.engine;
+        let want = e.txn_shared().now().0;
+        let deadline = std::time::Instant::now() + CLOSE_WAIT;
+        let mut left: Vec<UnitId> = units.to_vec();
+        loop {
+            left.retain(|u| {
+                e.want_closed(*u, want);
+                e.is_replicated_unit(*u) && e.leader_epoch(*u) != 0 && e.unit_readable_ts(*u) < want
+            });
+            if left.is_empty() {
+                return want;
+            }
+            if std::time::Instant::now() >= deadline {
+                tracing::info!(units = ?left.iter().map(|u| u.0).collect::<Vec<_>>(), want,
+                    "backup: units led here didn't close in time (a prepare record open); the archive goes on without");
+                return want;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Before a cut of `tenant` (a restore, its check, a backup's moment):
+    /// asks every unit of it this node holds to close now, and with
+    /// `upload` uploads the archive of the ones led here (SE2080). Nothing
+    /// for a tenant this node doesn't hold (its archive is what it is).
+    fn archive_tenant_now(&self, tenant: u64, upload: bool) -> bool {
+        let e = &self.inner.engine;
+        let held: std::collections::HashSet<UnitId> =
+            e.units().into_iter().map(|(u, _)| u).collect();
+        let units: Vec<UnitId> = crate::units::units_of(e, tenant)
+            .into_iter()
+            .filter(|u| held.contains(u))
+            .collect();
+        if units.is_empty() {
+            return false;
+        }
+        self.close_units(&units);
+        if upload && let Err(e) = self.pass(&|u| tenant_of(u) == tenant) {
+            tracing::warn!(tenant, error = %e, "archive pass before a cut failed");
+        }
+        true
     }
 
     fn backup_locked(&self, tenant: u64) -> Result<BackupReport> {
@@ -512,9 +623,12 @@ impl BackupService {
         into: u64,
         replace: bool,
     ) -> Result<RestoreReport> {
-        // Recent moments need what the archive hasn't uploaded yet.
-        if self.recent(to_ms)
-            && let Err(e) = self.archive_pass(true)
+        // Every unit closed and archived up to now where this node can
+        // (SE2080); a tenant held elsewhere: recent moments still need what
+        // this node's archive hasn't uploaded yet.
+        if !self.archive_tenant_now(tenant, true)
+            && self.recent(to_ms)
+            && let Err(e) = self.pass(&|_| true)
         {
             tracing::warn!(error = %e, "archive pass before a restore failed");
         }
@@ -582,8 +696,9 @@ impl BackupService {
     /// # Errors
     /// See [`restore::verify`].
     pub fn verify(&self, tenant: u64, to_ms: Option<u64>) -> Result<RestoreReport> {
-        if self.recent(to_ms)
-            && let Err(e) = self.archive_pass(true)
+        if !self.archive_tenant_now(tenant, true)
+            && self.recent(to_ms)
+            && let Err(e) = self.pass(&|_| true)
         {
             tracing::warn!(error = %e, "archive pass before a restore check failed");
         }
@@ -591,7 +706,14 @@ impl BackupService {
         let i = &self.inner;
         let target = self.target(tenant)?;
         let key = i.keys.key_in(target.as_ref(), tenant)?;
-        restore::verify(target.as_ref(), &key, tenant, to_ms, &i.cfg.work_dir)
+        restore::verify_in(
+            Some(&i.engine),
+            target.as_ref(),
+            &key,
+            tenant,
+            to_ms,
+            &i.cfg.work_dir,
+        )
     }
 
     /// Destroys `tenant`'s backup keys in its backup location, so none of

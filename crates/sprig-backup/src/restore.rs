@@ -29,6 +29,17 @@
 //! **A check** ([`verify`]): the same rebuild under the tenant's own id,
 //! returning the restored span checksum, for scheduled restore tests and
 //! the gates.
+//!
+//! **One cut for every unit (SE2080).** A tenant's units (its own, its
+//! shard units, its partition groups) are each replayed to the same commit
+//! timestamp: the moment asked, or for the newest state the lowest
+//! timestamp every unit's archive is complete through (each archive head
+//! says it: [`crate::archive`]). A moment some unit's archive isn't complete
+//! through yet is refused: as retryable (39470) on the engine holding the
+//! tenant, whose units' closed timestamps are asked for and archived
+//! within `close_after`; as invalid for a tenant not on the engine, whose
+//! archive won't grow. Units whose head doesn't say (written before
+//! SE2080) are left out of the cut there and replay to their archive's end.
 
 use std::io::{Read, Write as _};
 use std::path::{Path, PathBuf};
@@ -102,10 +113,17 @@ pub struct RestoreReport {
     #[serde(default)]
     pub mode: String,
     /// Every unit restored (renumbered for `into`): its own, its shard units
-    /// and its partition groups (SE1676). Each is consistent at `to_ms`; a
-    /// commit across units is whole only with N2 M17 step 6.
+    /// and its partition groups (SE1676), each replayed to the same commit
+    /// timestamp; a commit across units comes back whole (SE1940).
     #[serde(default)]
     pub units: Vec<u64>,
+    /// The commit timestamp every unit was restored to (SE2080): the moment
+    /// asked, or for the newest state the lowest one every unit's archive
+    /// is complete through. `None`: some unit's archive didn't say (written
+    /// before SE2080, of a tenant not on this engine), so each unit went to
+    /// its archive's end as before.
+    #[serde(default)]
+    pub cut: Option<u64>,
 }
 
 /// The newest backup of `tenant` whose state is at or before `to_ts`.
@@ -118,7 +136,16 @@ pub fn choose(
     tenant: u64,
     to_ts: u64,
 ) -> Result<BackupManifest> {
-    let all = list(target, key, tenant)?;
+    choose_in(list(target, key, tenant)?, target, tenant, to_ts)
+}
+
+/// [`choose`] among `all` (oldest first).
+fn choose_in(
+    all: Vec<BackupManifest>,
+    target: &dyn BackupTarget,
+    tenant: u64,
+    to_ts: u64,
+) -> Result<BackupManifest> {
     if all.is_empty() {
         return Err(invalid(format!(
             "tenant {tenant} has no backups in {}",
@@ -348,19 +375,22 @@ pub fn ts_of_ms(ms: u64) -> u64 {
     Ts::from_parts(ms, u16::MAX).0
 }
 
-/// Rebuilds every unit of `tenant` as of `to_ms` (the newest archived
-/// state when `None`) in a scratch engine at `dir`, renumbered for tenant
-/// `into` (SE1676): its own unit, its shard units and its partition groups,
-/// each from the backup's export of it (or, for a unit born after the
-/// backup, from nothing) and its own archive up to `to_ms`. Units are
-/// rebuilt in id order, so a split's source applies its cutover (which
-/// gives birth to the targets) before a target's own entries. Each unit is
-/// consistent at `to_ms`; a commit across units is whole only once
-/// restores resolve them across units (N2 M17 step 6).
+/// Rebuilds every unit of `tenant` as of `to_ms` (the newest state every
+/// unit's archive holds when `None`: one cut, SE2080) in a scratch engine
+/// at `dir`, renumbered for tenant `into` (SE1676): its own unit, its shard
+/// units and its partition groups, each from the backup's export of it
+/// (or, for a unit born after the backup, from nothing) and its own
+/// archive up to the cut. Units are rebuilt in id order, so a split's
+/// source applies its cutover (which gives birth to the targets) before a
+/// target's own entries; a commit across units comes back whole (SE1940).
+/// `live`: the engine holding `tenant`, when it is on this node (its
+/// units' archives still grow: a moment they don't hold yet is refused as
+/// retryable).
 ///
 /// # Errors
-/// No backup qualifies, the storage failed, a chunk or segment is damaged,
-/// or the archive skips entries.
+/// No backup qualifies, a unit's archive isn't complete through the moment
+/// (SE2081), the storage failed, a chunk or segment is damaged, or the
+/// archive skips entries.
 #[allow(clippy::too_many_arguments)] // the source, the moment, the scratch place and its keys
 pub fn rebuild(
     target: &dyn BackupTarget,
@@ -371,10 +401,18 @@ pub fn rebuild(
     store: StoreKind,
     dir: &Path,
     keyring: Option<std::sync::Arc<sprig_engine::crypt::Keyring>>,
+    live: Option<&Engine>,
 ) -> Result<Rebuilt> {
     let started = Instant::now();
-    let bound = to_ms.map_or(u64::MAX, ts_of_ms);
-    let m = choose(target, key, tenant, bound)?;
+    let all = list(target, key, tenant)?;
+    if all.is_empty() {
+        return Err(choose_in(all, target, tenant, 0)
+            .err()
+            .unwrap_or_else(|| err("no backups")));
+    }
+    let plan = plan_cut(target, key, tenant, to_ms, &all, live)?;
+    let bound = plan.bound;
+    let m = choose_in(all, target, tenant, bound)?;
     let own = Engine::unit_of_tenant(tenant).0;
     if !m.units.iter().any(|u| u.unit == own) {
         return Err(err(format!("backup {} has no unit {own}", m.taken_ms)));
@@ -409,6 +447,7 @@ pub fn rebuild(
         took_ms: 0,
         mode: String::new(),
         units: Vec::new(),
+        cut: plan.cut,
     };
     // Every unit's base goes in before any replay: replayed entries are
     // applied without a commit log, and a stream log taking in a later
@@ -455,6 +494,180 @@ pub fn rebuild(
         moved,
         keep,
     })
+}
+
+/// How far every unit of a restore replays (SE2080).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Cut {
+    /// The commit timestamp each unit replays to (`u64::MAX`: its archive's
+    /// end).
+    bound: u64,
+    /// The single cut, when every unit's archive said how far it is
+    /// complete.
+    cut: Option<u64>,
+}
+
+/// What a unit's archive is complete through, by unit, for the cut.
+#[derive(Debug, Default)]
+struct Completes {
+    /// Units whose archive head says it (`u64::MAX`: every timestamp).
+    known: Vec<(u64, u64)>,
+    /// Units whose head doesn't say, held by the live engine (their closed
+    /// timestamps can still be archived).
+    unknown_held: Vec<u64>,
+    /// Units whose head doesn't say and that the engine doesn't hold.
+    unknown_away: Vec<u64>,
+}
+
+/// Reads every unit's archive head of `tenant`: its archived units, the
+/// newest backup's, and those `live` holds (SE2080).
+fn completes(
+    target: &dyn BackupTarget,
+    key: &DataKey,
+    tenant: u64,
+    all: &[BackupManifest],
+    live: Option<&Engine>,
+) -> Result<Completes> {
+    let held: std::collections::HashSet<u64> = live
+        .map(|e| e.units().into_iter().map(|(u, _)| u.0).collect())
+        .unwrap_or_default();
+    let mut units = crate::archive::archived_units(target, tenant)?;
+    if let Some(m) = all.last() {
+        units.extend(m.units.iter().map(|u| u.unit));
+    }
+    if let Some(e) = live {
+        units.extend(
+            crate::units::units_of(e, tenant)
+                .into_iter()
+                .map(|u| u.0)
+                .filter(|u| held.contains(u)),
+        );
+    }
+    units.sort_unstable();
+    units.dedup();
+    let mut out = Completes::default();
+    for u in units {
+        match crate::archive::head_with(target, key, UnitId(u))?.and_then(|(_, c)| c) {
+            Some(c) => out.known.push((u, c)),
+            None if held.contains(&u) => out.unknown_held.push(u),
+            None => out.unknown_away.push(u),
+        }
+    }
+    Ok(out)
+}
+
+/// The cut a restore of `tenant` as of `to_ms` replays every unit to
+/// (SE2080), or the refusal when a unit's archive isn't complete through
+/// it (SE2081): retryable when `live` holds the tenant.
+fn plan_cut(
+    target: &dyn BackupTarget,
+    key: &DataKey,
+    tenant: u64,
+    to_ms: Option<u64>,
+    all: &[BackupManifest],
+    live: Option<&Engine>,
+) -> Result<Cut> {
+    let c = completes(target, key, tenant, all, live)?;
+    let own = Engine::unit_of_tenant(tenant);
+    let growing = live.is_some_and(|e| e.units().iter().any(|(u, _)| *u == own));
+    let all_known = c.unknown_held.is_empty() && c.unknown_away.is_empty();
+    if growing && !c.unknown_held.is_empty() {
+        return Err(busy(&format!(
+            "tenant {tenant}'s units {:?} have no closed timestamp in their archive yet, so it \
+             doesn't say how far they are complete; they were asked for one, which their leaders \
+             archive within the backup's close-after time (30 s by default)",
+            c.unknown_held
+        )));
+    }
+    let lowest = c.known.iter().min_by_key(|(_, t)| *t).copied();
+    let Some(ms) = to_ms else {
+        // The newest state: the lowest complete-through over the units.
+        let Some((u, low)) = lowest.filter(|(_, t)| *t != u64::MAX) else {
+            return Ok(Cut {
+                bound: u64::MAX,
+                cut: None,
+            });
+        };
+        let newest = all.last().map_or(0, |m| m.ts);
+        if growing && newest > low {
+            return Err(busy(&format!(
+                "unit {u} of tenant {tenant} is archived complete through {} only, before the \
+             tenant's newest backup ({}); its leader archives the closed timestamp it was \
+             asked for within the backup's close-after time (30 s by default)",
+                when(low),
+                when(newest)
+            )));
+        }
+        tracing::info!(
+            tenant,
+            cut = low,
+            unit = u,
+            "restore: the newest state every unit's archive holds"
+        );
+        return Ok(Cut {
+            bound: low,
+            cut: all_known.then_some(low),
+        });
+    };
+    let bound = ts_of_ms(ms);
+    if let Some((u, low)) = lowest.filter(|(_, t)| *t < bound) {
+        let msg = format!(
+            "unit {u} of tenant {tenant} is archived complete through {} only, before the moment \
+             asked ({})",
+            when(low),
+            when(bound)
+        );
+        return Err(if growing {
+            busy(&format!(
+                "{msg}; its leader archives the closed timestamp it was asked for within the \
+             backup's close-after time (30 s by default), or choose a moment at or before {}",
+                when(low)
+            ))
+        } else {
+            invalid(format!(
+                "{msg}, and the tenant isn't on this engine, so its archive won't grow: choose a \
+             moment at or before {}",
+                when(low)
+            ))
+        });
+    }
+    Ok(Cut {
+        bound,
+        cut: all_known.then_some(bound),
+    })
+}
+
+/// A refusal that a retry soon passes (39470, SE2081).
+fn busy(m: &str) -> SprigError {
+    let m = format!("restore: {m}; retry");
+    tracing::info!("{m}");
+    SprigError::new(SprigCode::ShardBusy, m)
+}
+
+/// A commit timestamp for people: its UTC time to the millisecond, and the
+/// timestamp itself (milliseconds since the epoch, then the logical count).
+fn when(ts: u64) -> String {
+    let stamp = Ts(ts);
+    let ms = stamp.physical_ms();
+    let days = i64::try_from(ms / 86_400_000).unwrap_or(0);
+    let rem = ms % 86_400_000;
+    // Days since 1970-01-01 to a civil date (H. Hinnant's algorithm).
+    let shifted = days + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let doe = shifted.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}.{:03} UTC (commit timestamp {stamp})",
+        rem / 3_600_000,
+        rem / 60_000 % 60,
+        rem / 1000 % 60,
+        rem % 1000
+    )
 }
 
 /// Finishes the commits across units the replay left half-done (SE1940):
@@ -746,6 +959,22 @@ pub fn verify(
     to_ms: Option<u64>,
     work: &Path,
 ) -> Result<RestoreReport> {
+    verify_in(None, target, key, tenant, to_ms, work)
+}
+
+/// [`verify`] on the engine holding `tenant` (`live`): a moment its units'
+/// archives don't hold yet is refused as retryable (SE2081).
+///
+/// # Errors
+/// As [`rebuild`].
+pub fn verify_in(
+    live: Option<&Engine>,
+    target: &dyn BackupTarget,
+    key: &DataKey,
+    tenant: u64,
+    to_ms: Option<u64>,
+    work: &Path,
+) -> Result<RestoreReport> {
     let dir = work.join(format!("verify-t{tenant}-{}", now_ms()));
     let r = rebuild(
         target,
@@ -756,6 +985,7 @@ pub fn verify(
         StoreKind::Rocks,
         &dir,
         None,
+        live,
     )
     .and_then(|b| {
         check_covered(target, key, tenant, tenant, to_ms, &b)?;
@@ -854,6 +1084,7 @@ pub fn restore_into(
         (engine.config().store == StoreKind::Rocks)
             .then(|| engine.keyring().cloned())
             .flatten(),
+        Some(engine),
     )
     .and_then(|b| {
         check_covered(target, key, tenant, into, to_ms, &b)?;
@@ -1457,4 +1688,20 @@ pub fn recover(engine: &Engine, work: &Path) -> Result<Vec<u64>> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_commit_timestamp_reads_as_its_utc_time() {
+        // 2026-12-11 07:45:12.345 UTC.
+        let ts = Ts::from_parts(1_796_975_112_345, 7).0;
+        assert_eq!(
+            when(ts),
+            "2026-12-11 07:45:12.345 UTC (commit timestamp 1796975112345.7)"
+        );
+        assert!(when(0).starts_with("1970-01-01 00:00:00.000 UTC"));
+    }
 }

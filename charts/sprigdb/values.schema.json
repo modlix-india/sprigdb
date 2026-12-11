@@ -133,7 +133,18 @@
         "resources": {"type": "object"},
         "terminationGracePeriodSeconds": {"type": "integer", "minimum": 1},
         "service": {"type": "object", "properties": {"type": {"type": "string"}}},
-        "raftTlsSecret": {"type": "string"}
+        "raftTlsSecret": {"type": "string"},
+        "encryption": {
+          "type": "object",
+          "description": "Encryption at rest: Secrets holding the key-encryption key (SPRIGDB_KEK_FILE) and the backup key (SPRIGDB_BACKUP_KEY_FILE); empty: development keys beside the data",
+          "properties": {
+            "kekSecret": {"type": "string"},
+            "kekKey": {"type": "string"},
+            "backupKeySecret": {"type": "string"},
+            "backupKeyKey": {"type": "string"}
+          },
+          "additionalProperties": false
+        }
       },
       "required": ["enabled"]
     },

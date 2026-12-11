@@ -129,6 +129,55 @@ fn a_freed_file_is_written_again_in_place() {
     let _ = fs::remove_dir_all(&d);
 }
 
+/// Sealed (SE2070): a file written again from the pool gets a new header,
+/// so a new key. Its earlier life reads as noise, the scan stops there,
+/// the file stays its size, and every note reads back after a reopen.
+#[test]
+fn a_sealed_file_is_written_again_in_place() {
+    let d = dir("sealed");
+    let kek =
+        crate::crypt::LocalKek::from_secret(&crate::crypt::Secret::new([5; 32]), "t").unwrap();
+    let ring = Keyring::in_memory(Arc::new(kek)).unwrap();
+    let open = || {
+        let mut b =
+            NoteBlobs::open_sealed(&d, SyncMode::Off, pick, true, Some(ring.clone())).unwrap();
+        let m = Arc::get_mut(&mut b).unwrap();
+        m.roll_bytes = ROLL;
+        m.idle_after = Duration::from_millis(20);
+        *lock(&b.grace) = Duration::ZERO;
+        b
+    };
+    let b = open();
+    let mut kept = write(&b, 7, 1, 40);
+    assert_eq!(b.file_ids(), vec![1, 2, 3]);
+    let inode2 = ino(&d.join(blob_name(2)));
+    assert_eq!(collect_now(&b, 33), 2);
+    kept.extend(write(&b, 7, 41, 56));
+    assert_eq!(b.file_ids(), vec![3, 4]);
+    assert_eq!(b.reused_files(), 1);
+    assert_eq!(ino(&d.join(blob_name(4))), inode2, "the same file");
+    assert_eq!(
+        fs::metadata(d.join(blob_name(4))).unwrap().len(),
+        PAGE_LEN + 16 * REC,
+        "written in place: no larger"
+    );
+    drop(b);
+    let b = open();
+    assert_eq!(
+        b.tail,
+        Some((4, 8 * REC)),
+        "the scan stops at the earlier life"
+    );
+    for (i, (data, stored)) in kept.range(33..) {
+        assert_eq!(
+            &b.put_back(7, *i, 1, stored).unwrap().unwrap(),
+            data,
+            "entry {i}"
+        );
+    }
+    let _ = fs::remove_dir_all(&d);
+}
+
 /// A crash cuts the new life of a file written again anywhere: in a
 /// record's head, in its note, or exactly at a record's end, where the
 /// earlier life's record that follows is whole and matches its checksum

@@ -90,6 +90,15 @@ spec:
             {{- if .Values.tls.enabled }}
             - {name: SPRIGDB_ENGINE_RAFT_TLS_DIR, value: /etc/sprigdb/raft-tls}
             {{- end }}
+            {{- with .Values.node.encryption }}
+            {{- if .kekSecret }}
+            # The key-encryption key, from a Secret (encryption at rest).
+            - {name: SPRIGDB_KEK_FILE, value: "/etc/sprigdb/kek/{{ .kekKey | default "kek" }}"}
+            {{- end }}
+            {{- if .backupKeySecret }}
+            - {name: SPRIGDB_BACKUP_KEY_FILE, value: "/etc/sprigdb/backup-key/{{ .backupKeyKey | default "backup-key" }}"}
+            {{- end }}
+            {{- end }}
           ports:
             - {name: mysql, containerPort: 3306}
             - {name: mariadb, containerPort: 3307}
@@ -124,6 +133,12 @@ spec:
             {{- if .Values.tls.enabled }}
             - {name: raft-tls, mountPath: /etc/sprigdb/raft-tls, readOnly: true}
             {{- end }}
+            {{- if (.Values.node.encryption | default dict).kekSecret }}
+            - {name: kek, mountPath: /etc/sprigdb/kek, readOnly: true}
+            {{- end }}
+            {{- if (.Values.node.encryption | default dict).backupKeySecret }}
+            - {name: backup-key, mountPath: /etc/sprigdb/backup-key, readOnly: true}
+            {{- end }}
             {{- if $clientTls.secretName }}
             # The certificate clients see (gateway.clientTls).
             - {name: client-tls, mountPath: {{ $clientTls.mountPath | default "/etc/sprigdb/client-tls" }}, readOnly: true}
@@ -139,6 +154,16 @@ spec:
         {{- if .Values.tls.enabled }}
         - name: raft-tls
           secret: {secretName: {{ .Values.node.raftTlsSecret }}}
+        {{- end }}
+        {{- with .Values.node.encryption }}
+        {{- if .kekSecret }}
+        - name: kek
+          secret: {secretName: {{ .kekSecret }}, defaultMode: 0400}
+        {{- end }}
+        {{- if .backupKeySecret }}
+        - name: backup-key
+          secret: {secretName: {{ .backupKeySecret }}, defaultMode: 0400}
+        {{- end }}
         {{- end }}
         {{- if $clientTls.secretName }}
         - name: client-tls

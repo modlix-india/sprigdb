@@ -326,12 +326,25 @@ impl S3Target {
         query: &[(&str, String)],
         body: &[u8],
     ) -> Result<Reply> {
+        self.call_with(method, key, query, body, "")
+    }
+
+    /// [`Self::call`] with `extra` header lines (each ending in `\r\n`,
+    /// not signed: standard headers such as `If-None-Match`).
+    fn call_with(
+        &self,
+        method: &str,
+        key: &str,
+        query: &[(&str, String)],
+        body: &[u8],
+        extra: &str,
+    ) -> Result<Reply> {
         let mut last = None;
         for attempt in 0..4u32 {
             if attempt > 0 {
                 std::thread::sleep(Duration::from_millis(200 * u64::from(attempt * attempt)));
             }
-            match self.call_once(method, key, query, body) {
+            match self.call_once(method, key, query, body, extra) {
                 Ok(r) if r.status >= 500 => {
                     last = Some(err(
                         method,
@@ -356,6 +369,7 @@ impl S3Target {
         key: &str,
         query: &[(&str, String)],
         body: &[u8],
+        extra: &str,
     ) -> Result<Reply> {
         let path = if key.is_empty() {
             format!("/{}", enc(&self.cfg.bucket, false))
@@ -399,7 +413,7 @@ impl S3Target {
             format!("{path}?{qs}")
         };
         let head = format!(
-            "{method} {target} HTTP/1.1\r\nHost: {host}\r\nx-amz-date: {date}\r\nx-amz-content-sha256: {payload}\r\nAuthorization: AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature={sig}\r\nContent-Length: {}\r\n\r\n",
+            "{method} {target} HTTP/1.1\r\nHost: {host}\r\nx-amz-date: {date}\r\nx-amz-content-sha256: {payload}\r\nAuthorization: AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature={sig}\r\nContent-Length: {}\r\n{extra}\r\n",
             self.cfg.access_key,
             body.len()
         );
@@ -563,6 +577,18 @@ impl BackupTarget for S3Target {
             Ok(())
         } else {
             Err(status_err("put", name, &r))
+        }
+    }
+
+    /// A conditional write (`If-None-Match: *`): 412 means the object
+    /// was there. A retried attempt whose first try landed also sees 412;
+    /// callers read the object back either way.
+    fn put_if_absent(&self, name: &str, bytes: &[u8]) -> Result<bool> {
+        let r = self.call_with("PUT", &self.full(name), &[], bytes, "If-None-Match: *\r\n")?;
+        match r.status {
+            s if s / 100 == 2 => Ok(true),
+            412 | 409 => Ok(false),
+            _ => Err(status_err("put", name, &r)),
         }
     }
 

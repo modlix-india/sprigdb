@@ -19,6 +19,13 @@
 //! Sessions keep their state between users (current database, variables,
 //! prepared statements), as a MySQL connection pool's connections do. Give
 //! [`PoolConfig::database`] so each starts in the same database.
+//!
+//! The pool's connections run on the runtime [`Pool::new`] was called on
+//! (their socket and their reader and writer tasks), whichever runtime
+//! calls [`Pool::get`]: one pool can serve several runtimes, and a caller
+//! whose runtime stops (a short `block_on`, a per-test runtime) leaves the
+//! connections it opened working for the others. A pool made outside any
+//! runtime connects on its callers' runtimes, which must keep running.
 
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -72,6 +79,9 @@ impl std::fmt::Debug for Pool {
 struct Inner {
     cfg: Config,
     pool: PoolConfig,
+    /// Where connections are made and their tasks run: the runtime
+    /// [`Pool::new`] ran on, if any (SE2045).
+    rt: Option<tokio::runtime::Handle>,
     permits: Arc<Semaphore>,
     state: Mutex<State>,
     /// One connect at a time, so a burst of callers doesn't open a
@@ -107,7 +117,8 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl Pool {
-    /// A pool for `cfg`'s address and login. It connects on first use.
+    /// A pool for `cfg`'s address and login. It connects on first use, on
+    /// the runtime this is called on (see the module's docs).
     ///
     /// # Errors
     /// [`Error::Config`] for a pool of no connections or no sessions.
@@ -120,6 +131,7 @@ impl Pool {
         Ok(Self {
             inner: Arc::new(Inner {
                 cfg,
+                rt: tokio::runtime::Handle::try_current().ok(),
                 permits: Arc::new(Semaphore::new(pool.max_sessions)),
                 pool,
                 state: Mutex::new(State::default()),
@@ -166,7 +178,7 @@ impl Pool {
                 self.inner.pool.max_connections
             )));
         }
-        let conn = Arc::new(Connection::connect(&self.inner.cfg).await?);
+        let conn = Arc::new(self.connect().await?);
         let s = conn.session(db).await?;
         {
             let mut st = lock(&self.inner.state);
@@ -176,6 +188,24 @@ impl Pool {
             st.conns.push(Arc::clone(&conn));
         }
         Ok(self.lend(conn, s, permit))
+    }
+
+    /// A new connection, made on the pool's runtime so its socket and
+    /// tasks don't depend on the caller's (SE2045).
+    async fn connect(&self) -> Result<Connection> {
+        let Some(rt) = &self.inner.rt else {
+            return Connection::connect(&self.inner.cfg).await;
+        };
+        let cfg = self.inner.cfg.clone();
+        match rt
+            .spawn(async move { Connection::connect(&cfg).await })
+            .await
+        {
+            Ok(r) => r,
+            // The pool's runtime shut down: connect on the caller's.
+            Err(e) if e.is_cancelled() => Connection::connect(&self.inner.cfg).await,
+            Err(e) => std::panic::resume_unwind(e.into_panic()),
+        }
     }
 
     /// What the pool holds now.

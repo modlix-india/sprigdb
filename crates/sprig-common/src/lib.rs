@@ -11,7 +11,8 @@
 //! - [`audit`]: the audit spool, shipper and sinks;
 //! - [`https`]: the Admin API over TLS;
 //! - [`incidents`]: the process's error counts for the administration
-//!   agent's intake.
+//!   agent's intake;
+//! - [`peer_io`]: the runtime peer channels' own tasks run on.
 //!
 //! Not here yet: `certwatch`.
 
@@ -28,6 +29,8 @@ pub mod memory;
 pub mod names;
 pub mod net;
 pub mod outbound;
+pub mod peer_io;
+pub mod seal;
 pub mod secret_file;
 pub mod telemetry;
 pub mod time;

@@ -624,3 +624,43 @@ fn pinned_hops_entries_and_pipelined_reads_keep_the_answers() {
     assert!(r2 >= r0 - 0.03, "entries {r2} against {r0}");
     let _ = std::fs::remove_dir_all(&dd);
 }
+
+/// Under a directory registered with the seal seam (SE2073) every file of
+/// the index goes through it: the generation file, the state and the
+/// delta graph hold no key or vector bytes in the clear, and they read back
+/// whole (a stand-in sealer, so no engine keys are needed here).
+#[test]
+fn files_under_a_sealed_directory_go_through_the_seam() {
+    use sprig_common::seal::testing::XorFiles;
+    let (n, dims) = (1_500, 8);
+    let d = Data::new(n, dims, 9);
+    let dd = dir("sealed");
+    let _reg = sprig_common::seal::register(&dd, Arc::new(XorFiles(0x5a)));
+    let path = dd.join("base.vg");
+    build(&d, &path, &opts(Metric::Euclidean), None).unwrap();
+    let raw = std::fs::read(&path).unwrap();
+    assert_eq!(&raw[..8], b"XORSEAL1");
+    assert!(
+        !raw.windows(8).any(|w| w == MAGIC),
+        "the header's magic in the clear"
+    );
+    let mut ix = DiskIndex::open(&path, &OpenOpts::default()).unwrap();
+    assert_eq!(ix.len(), n);
+    let far: Vec<f32> = vec![50.0; dims];
+    ix.insert_batch(&[(key(n + 1), far.as_slice())], 1).unwrap();
+    let top = |ix: &DiskIndex, q: &[f32]| ix.search(q, 1, 64, None).unwrap()[0].0.to_vec();
+    assert_eq!(top(&ix, d.row(77)), key(77));
+    let sp = dd.join("state.bin");
+    ix.state().save(&sp, b"log 7").unwrap();
+    assert_eq!(&std::fs::read(&sp).unwrap()[..8], b"XORSEAL1");
+    let mut again = DiskIndex::open(&path, &OpenOpts::default()).unwrap();
+    assert_eq!(again.load_state(&sp).unwrap(), b"log 7");
+    assert_eq!(top(&again, &far), key(n + 1));
+    // Outside the directory, files are plain.
+    let other = dir("sealed-not");
+    let p2 = other.join("base.vg");
+    build(&d, &p2, &opts(Metric::Euclidean), None).unwrap();
+    assert_eq!(&std::fs::read(&p2).unwrap()[..8], MAGIC);
+    let _ = std::fs::remove_dir_all(&dd);
+    let _ = std::fs::remove_dir_all(&other);
+}

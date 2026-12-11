@@ -128,6 +128,9 @@ pub struct Keyring {
     path: Option<PathBuf>,
     inner: Mutex<Inner>,
     temp: Arc<DataKey>,
+    /// The data directories whose index files it seals through the seam
+    /// ([`Keyring::register_dir`]), registered while it lives.
+    dirs: Mutex<Vec<sprig_common::seal::Registration>>,
 }
 
 impl std::fmt::Debug for Keyring {
@@ -191,7 +194,26 @@ impl Keyring {
                 cache: HashMap::new(),
             }),
             temp,
+            dirs: Mutex::new(Vec::new()),
         }))
+    }
+
+    /// Seals the files that crates without the engine write under the
+    /// data directory `dir` (vector and full-text indexes) with this
+    /// keyring, each with its unit's key (from `u<unit>` in its path),
+    /// while the keyring lives (SE2073).
+    pub fn register_dir(self: &Arc<Self>, dir: &Path) {
+        let r = sprig_common::seal::register(
+            dir,
+            Arc::new(super::DirKeys {
+                root: dir.to_path_buf(),
+                keyring: Arc::downgrade(self),
+            }),
+        );
+        self.dirs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(r);
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {

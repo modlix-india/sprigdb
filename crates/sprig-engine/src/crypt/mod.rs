@@ -29,7 +29,8 @@ pub mod provider;
 
 pub use ctr::Ctr;
 pub use file::{
-    Cursor, FileCipher, HEADER_LEN, Header, SealedFile, cut_short_header, read_holes_at,
+    Cursor, FileCipher, HEADER_LEN, Header, PAGE_LEN, SealedFile, Sealer, cut_short_header,
+    read_holes_at,
 };
 pub use keyring::{DataKey, Keyring, Purpose};
 pub use provider::{KeyProvider, LocalKek};
@@ -151,23 +152,85 @@ pub fn open_dir(
         }
         return Ok(None);
     }
-    if let Choice::With(k) = choice {
-        return Ok(Some(k.clone()));
+    let k = match choice {
+        Choice::With(k) => k.clone(),
+        _ => Keyring::open(dir, std::sync::Arc::new(LocalKek::from_env(dir)?))?,
+    };
+    k.register_dir(dir);
+    Ok(Some(k))
+}
+
+/// Picks the key for index files under a data directory (SE2073): the
+/// key of the unit named by the first `u<unit>` in the path (`idx/u<unit>/`,
+/// `vidx/u<unit>/`), else the node key. Files are page-aligned (their
+/// formats read 4 KiB blocks).
+#[derive(Debug)]
+pub(crate) struct DirKeys {
+    pub(crate) root: std::path::PathBuf,
+    pub(crate) keyring: std::sync::Weak<Keyring>,
+}
+
+impl sprig_common::seal::DirSealer for DirKeys {
+    fn files_for(
+        &self,
+        path: &std::path::Path,
+    ) -> std::sync::Arc<dyn sprig_common::seal::FileSealer> {
+        let Some(k) = self.keyring.upgrade() else {
+            return sprig_common::seal::PlainFiles::shared();
+        };
+        let unit = path.strip_prefix(&self.root).ok().and_then(|rest| {
+            rest.components().find_map(|c| {
+                c.as_os_str()
+                    .to_str()?
+                    .strip_prefix('u')?
+                    .parse::<u64>()
+                    .ok()
+            })
+        });
+        let purpose = unit.map_or(Purpose::Node, |u| purpose_of_unit(crate::UnitId(u)));
+        std::sync::Arc::new(Sealer::new(Some(k), purpose))
     }
-    let kek = LocalKek::from_env(dir)?;
-    Keyring::open(dir, std::sync::Arc::new(kek)).map(Some)
 }
 
 /// The purpose of a unit's own files (SE2022): its tenant's key; the node
 /// key for the node's own unit and the reserved tenant.
 #[must_use]
 pub fn purpose_of_unit(unit: crate::UnitId) -> Purpose {
-    let t = crate::shards::unit_tenant(unit);
-    if unit == crate::NODE_UNIT || t == crate::keys::META_TENANT || t == crate::NODE_UNIT.0 {
+    // sprig-streams' partition-group units: bit 62, the tenant above the
+    // low 8 bits (`sprig_streams::seg::group_unit`).
+    const GROUP_UNIT: u64 = 1 << 62;
+    if unit == crate::NODE_UNIT {
+        Purpose::Node
+    } else if unit.0 & GROUP_UNIT != 0 && unit.0 < 1 << 63 {
+        purpose_of_tenant((unit.0 & !GROUP_UNIT) >> 8)
+    } else {
+        purpose_of_tenant(crate::shards::unit_tenant(unit))
+    }
+}
+
+/// The purpose of a tenant's own files (stream partitions, SE2022): the
+/// tenant's key; the node key for the reserved tenants.
+#[must_use]
+pub fn purpose_of_tenant(tenant: u64) -> Purpose {
+    if tenant == crate::keys::META_TENANT || tenant == crate::NODE_UNIT.0 {
         Purpose::Node
     } else {
-        Purpose::Tenant(t)
+        Purpose::Tenant(tenant)
     }
+}
+
+/// The sealer for files of `unit` on an engine with `keyring`
+/// ([`purpose_of_unit`]).
+#[must_use]
+pub fn sealer_for_unit(keyring: Option<&std::sync::Arc<Keyring>>, unit: crate::UnitId) -> Sealer {
+    Sealer::new(keyring.cloned(), purpose_of_unit(unit))
+}
+
+/// The sealer for files of `tenant` on an engine with `keyring`
+/// ([`purpose_of_tenant`]).
+#[must_use]
+pub fn sealer_for_tenant(keyring: Option<&std::sync::Arc<Keyring>>, tenant: u64) -> Sealer {
+    Sealer::new(keyring.cloned(), purpose_of_tenant(tenant))
 }
 
 /// The process's temporary key (SE2028): random, held in memory only, so

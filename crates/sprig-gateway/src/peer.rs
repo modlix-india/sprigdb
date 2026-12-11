@@ -710,7 +710,10 @@ impl Peers {
         let mut ep = Endpoint::from_shared(uri.clone())
             .map_err(|e| unavailable("peer address", e))?
             .connect_timeout(CALL_TIMEOUT)
-            .timeout(CALL_TIMEOUT);
+            .timeout(CALL_TIMEOUT)
+            // The channel's tasks on the peer channel runtime, not its
+            // first caller's (SE2045).
+            .executor(sprig_common::peer_io::PeerExec);
         if let Some(t) = &self.tls {
             let cfg = ClientTlsConfig::new()
                 .ca_certificate(Certificate::from_pem(&t.ca_pem))

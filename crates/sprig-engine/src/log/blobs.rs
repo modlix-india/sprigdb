@@ -59,6 +59,15 @@
 //! holder (the stream log's segments) refers to it. Until a holder has
 //! registered in this process only files this process wrote may go: a
 //! holder that opens later may still refer to older ones.
+//!
+//! **Encryption at rest** ([`NoteBlobs::open_sealed`], SE2070). On an
+//! encrypted node each blob file is sealed with the node key: its first
+//! 4 KiB page holds the sealed-file header ([`crate::crypt`]) and the
+//! records follow from the second page on, so writes stay page-aligned
+//! (SE1452). A file written again gets a new header, so a new key: its
+//! earlier life's records read as noise and the scan stops at them, as
+//! the tag makes it stop in a plaintext file. Pool files of zeros carry no
+//! header until they are taken.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -72,6 +81,7 @@ use std::time::{Duration, Instant};
 use super::SyncMode;
 use super::fs::SyncGate;
 use super::payload::{self, BLOB, FORMAT, NOTE};
+use crate::crypt::{Keyring, PAGE_LEN, Purpose, SealedFile};
 
 /// Which notes go to blob files (the stream log's appends).
 pub type NoteFilter = fn(&[u8]) -> bool;
@@ -147,7 +157,7 @@ fn tag_of(id: u64) -> u32 {
 #[derive(Debug)]
 pub struct BlobFile {
     id: u64,
-    file: File,
+    file: SealedFile,
 }
 
 impl BlobFile {
@@ -216,6 +226,8 @@ type Located = BTreeMap<(u64, u64), (u64, Vec<(u32, BlobLoc)>)>;
 /// See the module docs.
 pub struct NoteBlobs {
     dir: PathBuf,
+    /// Seals new blob files with the node key (encryption at rest).
+    keyring: Option<Arc<Keyring>>,
     sync: SyncMode,
     filter: NoteFilter,
     take: AtomicBool,
@@ -309,6 +321,19 @@ fn corrupt(what: String) -> io::Error {
 /// The page size the writes below keep to.
 const PAGE: u64 = 4096;
 
+/// Writes `buf` at plaintext `at` of `f`, sealed when `f` is, one page at
+/// a time ([`write_paged_raw`]); a sealed blob file's body starts on a page.
+fn write_paged(f: &SealedFile, buf: &[u8], at: u64) -> io::Result<()> {
+    match f.cipher() {
+        None => write_paged_raw(f.file(), buf, at),
+        Some(c) => {
+            let mut b = buf.to_vec();
+            c.apply(at, &mut b);
+            write_paged_raw(f.file(), &b, at + f.base())
+        }
+    }
+}
+
 /// Writes `buf` at `at` one page (or the part of one) at a time.
 ///
 /// On Linux with large folios (ext4 since 6.x; the build and OCI VMs run
@@ -318,7 +343,7 @@ const PAGE: u64 = 4096;
 /// made every 16 KiB write and sync of the file's next life write 1 MiB
 /// (SE1452). Written a page at a time, a blob file's cached pages stay
 /// single pages, in this life and the next.
-fn write_paged(f: &File, buf: &[u8], at: u64) -> io::Result<()> {
+fn write_paged_raw(f: &File, buf: &[u8], at: u64) -> io::Result<()> {
     let mut done = 0usize;
     while done < buf.len() {
         let pos = at + done as u64;
@@ -344,8 +369,8 @@ struct Scanned {
 /// their heads up to the first malformed or incomplete one or the first of
 /// an earlier life (another tag, module docs), and where they end; with
 /// `check`, a record must also match its checksum.
-fn scan(f: &File, id: u64, check: bool) -> io::Result<Scanned> {
-    let size = f.metadata()?.len();
+fn scan(f: &SealedFile, id: u64, check: bool) -> io::Result<Scanned> {
+    let size = f.len()?;
     let mut units = BTreeMap::new();
     let mut pos = 0u64;
     let mut h = [0u8; HEAD];
@@ -386,9 +411,19 @@ fn scan(f: &File, id: u64, check: bool) -> io::Result<Scanned> {
     })
 }
 
+/// Whether the file at `path` starts with a sealed header that is damaged
+/// or cut short (a crash while it was written).
+fn header_torn(path: &Path) -> bool {
+    let mut b = [0u8; crate::crypt::file::HEADER_BYTES];
+    let n = File::open(path)
+        .and_then(|f| crate::crypt::file::read_up_to(&f, &mut b, 0))
+        .unwrap_or(0);
+    crate::crypt::Header::decode(&b[..n]).is_err()
+}
+
 /// Whether a file's first record carries tags (a file without records
 /// counts as tagged: it holds nothing of its own to misread).
-fn first_tagged(f: &File) -> bool {
+fn first_tagged(f: &SealedFile) -> bool {
     let mut h = [0u8; HEAD];
     if f.read_exact_at(&mut h, 0).is_err() || &h[..4] != MAGIC {
         return true;
@@ -441,6 +476,24 @@ impl NoteBlobs {
         filter: NoteFilter,
         take: bool,
     ) -> io::Result<Arc<NoteBlobs>> {
+        Self::open_sealed(dir, sync, filter, take, None)
+    }
+
+    /// [`NoteBlobs::open`] on an encrypted node: new blob files are sealed
+    /// with `keyring`'s node key (module docs), and sealed files read with
+    /// the key their header names. With `None`, as [`NoteBlobs::open`].
+    ///
+    /// # Errors
+    /// The directory or a file can't be read, or a sealed file's key isn't
+    /// in the keyring.
+    #[allow(clippy::too_many_lines)] // the files found, their summaries
+    pub fn open_sealed(
+        dir: impl Into<PathBuf>,
+        sync: SyncMode,
+        filter: NoteFilter,
+        take: bool,
+        keyring: Option<Arc<Keyring>>,
+    ) -> io::Result<Arc<NoteBlobs>> {
         let dir = dir.into();
         fs::create_dir_all(&dir)?;
         let mut files = BTreeMap::new();
@@ -452,7 +505,7 @@ impl NoteBlobs {
             let name = e.file_name().to_string_lossy().into_owned();
             if let Some(id) = parse_id(&name, ".blob") {
                 let f = File::open(e.path())?;
-                files.insert(id, Arc::new(BlobFile { id, file: f }));
+                files.insert(id, (f, e.path()));
                 last_id = last_id.max(id);
             } else if let Some(id) = parse_id(&name, ".sum") {
                 sum_files.insert(id);
@@ -465,6 +518,25 @@ impl NoteBlobs {
             }
         }
         let newest = files.keys().next_back().copied();
+        let files: BTreeMap<u64, Arc<BlobFile>> = files
+            .into_iter()
+            .map(|(id, (f, path))| {
+                let file = match SealedFile::attach(f, keyring.as_deref()) {
+                    Ok(f) => f,
+                    // The file being written at a crash, its header page
+                    // torn: none of its records was synced. (A sound
+                    // header whose key isn't here is an error.)
+                    Err(e) if Some(id) == newest && header_torn(&path) => {
+                        tracing::warn!(file = %path.display(), error = %e,
+                            "note blobs: the newest blob file's header doesn't read; \
+                             taken as holding no notes");
+                        SealedFile::plain(File::open(&path)?)
+                    }
+                    Err(e) => return Err(e),
+                };
+                Ok((id, Arc::new(BlobFile { id, file })))
+            })
+            .collect::<io::Result<_>>()?;
         let mut tail = None;
         for (id, f) in &files {
             let (units, tagged) = if Some(*id) == newest {
@@ -498,6 +570,7 @@ impl NoteBlobs {
         let epoch = Instant::now();
         Ok(Arc::new(NoteBlobs {
             dir,
+            keyring,
             sync,
             filter,
             take: AtomicBool::new(take),
@@ -622,6 +695,11 @@ impl NoteBlobs {
             }
             _ => o.truncate(true).open(&path)?,
         };
+        let key = match &self.keyring {
+            Some(k) => Some(k.writer_key(Purpose::Node).map_err(io::Error::other)?),
+            None => None,
+        };
+        let w = SealedFile::init_paged(w, key.as_deref(), 1)?;
         if self.sync == SyncMode::Full
             && let Ok(d) = File::open(&self.dir)
         {
@@ -1033,7 +1111,7 @@ impl NoteBlobs {
     /// writing again.
     fn to_pool(&self, file: Arc<BlobFile>) {
         let id = file.id;
-        let size = file.file.metadata().map_or(0, |m| m.len());
+        let size = file.file.file().metadata().map_or(0, |m| m.len());
         drop(file);
         let max = lock(&self.pool_cfg).max_files;
         let path = self.dir.join(blob_name(id));
@@ -1122,6 +1200,12 @@ impl NoteBlobs {
         lock(&self.pool).filling = false;
     }
 
+    /// How long pool files are written ahead: a file's length at roll,
+    /// plus a sealed file's header page.
+    fn fill_bytes(&self) -> u64 {
+        self.roll_bytes + if self.keyring.is_some() { PAGE_LEN } else { 0 }
+    }
+
     /// Bytes in blob files and their summaries (tests, figures); not the
     /// pool's ([`NoteBlobs::pool_files`]). A file written again counts
     /// whole, earlier life included.
@@ -1189,8 +1273,8 @@ fn fill_pool(w: &Weak<NoteBlobs>, dir: &Path) {
         let Some((id, f, len)) = cur.as_mut() else {
             continue;
         };
-        let n = usize::try_from(b.roll_bytes - *len).map_or(FILL_CHUNK, |l| l.min(FILL_CHUNK));
-        if let Err(e) = write_paged(f, &zeros[..n], *len) {
+        let n = usize::try_from(b.fill_bytes() - *len).map_or(FILL_CHUNK, |l| l.min(FILL_CHUNK));
+        if let Err(e) = write_paged_raw(f, &zeros[..n], *len) {
             tracing::warn!(error = %e, "note blobs: writing a pool file ahead failed");
             b.abandon_fill(*id);
             cur = None;
@@ -1199,7 +1283,7 @@ fn fill_pool(w: &Weak<NoteBlobs>, dir: &Path) {
             continue;
         }
         *len += n as u64;
-        if *len >= b.roll_bytes {
+        if *len >= b.fill_bytes() {
             let (id, f, len) = (*id, &*f, *len);
             if let Err(e) = b.end_fill(id, f, len) {
                 tracing::warn!(error = %e, "note blobs: a pool file written ahead couldn't be kept");
@@ -1307,6 +1391,55 @@ mod tests {
         assert_eq!(
             b.put_back(5, 9, 2, &stored).unwrap_err().kind(),
             io::ErrorKind::InvalidData
+        );
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// On an encrypted node (SE2070) a blob file is sealed with the node
+    /// key, its records from the second page on: no note's bytes are on
+    /// disk in the clear, notes come back byte for byte after a reopen,
+    /// and the files don't open without the keyring.
+    #[test]
+    fn sealed_blob_files_hold_no_plaintext() {
+        let d = dir("sealed");
+        let kek =
+            crate::crypt::LocalKek::from_secret(&crate::crypt::Secret::new([3; 32]), "t").unwrap();
+        let ring = Keyring::in_memory(Arc::new(kek)).unwrap();
+        let open = || NoteBlobs::open_sealed(&d, SyncMode::Off, pick, true, Some(ring.clone()));
+        let b = open().unwrap();
+        let mut a = b"K-MARKER-blob-0123456789abcdef-".repeat(40);
+        a.truncate(1000);
+        let data = entry(&[&a]);
+        let stored = b.take_out(5, 9, 2, &data).unwrap().unwrap();
+        b.persist(true).unwrap();
+        let locs = b.take_located(5, 9, 2);
+        assert_eq!(locs[0].1.at, HEAD as u64, "plaintext offsets");
+        assert_eq!(b.put_back(5, 9, 2, &stored).unwrap().unwrap(), data);
+        drop(b);
+        let raw = fs::read(d.join(blob_name(locs[0].1.file))).unwrap();
+        assert_eq!(&raw[..7], b"SPRENC1", "a sealed header");
+        assert_eq!(raw.len() as u64, PAGE_LEN + (HEAD + 1000) as u64);
+        assert!(
+            !raw.windows(16).any(|w| w == &a[2..18]),
+            "a note's bytes in the clear"
+        );
+        let b = open().unwrap();
+        assert_eq!(b.put_back(5, 9, 2, &stored).unwrap().unwrap(), data);
+        assert_eq!(b.tail, Some((locs[0].1.file, (HEAD + 1000) as u64)));
+        drop(b);
+        assert!(
+            NoteBlobs::open(&d, SyncMode::Off, pick, true).is_err(),
+            "sealed files need the keyring"
+        );
+        // The newest file's header page torn in a crash: no notes in it.
+        let p = d.join(blob_name(locs[0].1.file));
+        let mut raw = fs::read(&p).unwrap();
+        raw[20] ^= 1;
+        fs::write(&p, &raw).unwrap();
+        let b = open().unwrap();
+        assert_eq!(
+            b.put_back(5, 9, 2, &stored).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
         );
         let _ = fs::remove_dir_all(&d);
     }

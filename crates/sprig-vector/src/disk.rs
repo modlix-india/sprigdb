@@ -36,17 +36,21 @@
 //!   block fails the search that reads it. A kill during a build leaves the
 //!   temporary file (removed at the next build), never a half file under
 //!   the index's name.
+//! - **Encryption at rest** (SE2073): files are read and written through
+//!   [`sprig_common::seal::files_for`], so under an encrypted engine's
+//!   data directory they are sealed with the unit's key (positions are
+//!   plaintext ones; blocks stay 4 KiB-aligned on disk).
 
 mod cache;
 
 use std::io::{self, BufWriter, Write};
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Instant;
 
 pub use cache::{CacheStats, PageCache};
+use sprig_common::seal::{SealedIo, SeqWriter, files_for};
 
 use crate::hnsw::{self, Inserted, Keep};
 use crate::index::Metric;
@@ -353,7 +357,7 @@ impl Cur<'_> {
 /// Reads node block `u` of `file` (`ub` bytes a block), checks its sum,
 /// and folds the read's time into `read_ns`.
 fn read_block(
-    file: &std::fs::File,
+    file: &dyn SealedIo,
     u: u64,
     ub: usize,
     read_ns: &AtomicU64,
@@ -394,7 +398,7 @@ struct ReadPool {
 const READERS: usize = 16;
 
 impl ReadPool {
-    fn new(file: &Arc<std::fs::File>, ub: usize, read_ns: &Arc<AtomicU64>) -> Self {
+    fn new(file: &Arc<dyn SealedIo>, ub: usize, read_ns: &Arc<AtomicU64>) -> Self {
         let (tx, rx) = std::sync::mpsc::channel::<ReadJob>();
         let rx = Arc::new(Mutex::new(rx));
         for i in 0..READERS {
@@ -407,7 +411,7 @@ impl ReadPool {
                         let Ok((u, back, at)) = job else {
                             return;
                         };
-                        let _ = back.send((at, read_block(&file, u, ub, &read_ns)));
+                        let _ = back.send((at, read_block(&*file, u, ub, &read_ns)));
                     }
                 });
         }
@@ -730,8 +734,8 @@ pub fn build(
     let (rec, per_unit, unit_bytes) = Header::layout(dims, r, key_slot);
     let units = (n as u64).div_ceil(per_unit as u64);
     let tmp = path.with_extension("tmp");
-    let file = std::fs::File::create(&tmp)?;
-    let mut w = BufWriter::with_capacity(8 << 20, &file);
+    let file: Arc<dyn SealedIo> = Arc::from(files_for(&tmp).create(&tmp)?);
+    let mut w = BufWriter::with_capacity(8 << 20, SeqWriter::new(Arc::clone(&file)));
     w.write_all(&[0u8; BLOCK])?;
     let mut hashes: Vec<(u64, u32)> = Vec::with_capacity(n);
     let chunk_units = (16_384 / per_unit).max(1);
@@ -815,7 +819,7 @@ pub fn build(
     // Sections, each from a block boundary.
     let mut off = Header::nodes_off() + units * unit_bytes as u64;
     let mut sections = Vec::new();
-    let mut put = |w: &mut BufWriter<&std::fs::File>,
+    let mut put = |w: &mut BufWriter<SeqWriter<Arc<dyn SealedIo>>>,
                    kind: u8,
                    sub: u8,
                    parts: &[&[u8]],
@@ -1053,7 +1057,7 @@ impl std::fmt::Debug for Pinned {
 #[derive(Debug)]
 pub struct Shared {
     path: PathBuf,
-    file: Arc<std::fs::File>,
+    file: Arc<dyn SealedIo>,
     h: Header,
     quant: Quantizer,
     codes: Vec<u8>,
@@ -1088,7 +1092,7 @@ impl Shared {
     }
 
     fn read_unit_uncached(&self, u: u64) -> io::Result<Arc<[u8]>> {
-        read_block(&self.file, u, self.h.unit_bytes, &self.read_ns)
+        read_block(&*self.file, u, self.h.unit_bytes, &self.read_ns)
     }
 
     fn pinned_now(&self) -> Arc<Pinned> {
@@ -1663,8 +1667,8 @@ impl DiskIndex {
     /// The file is missing, cut short, damaged, of another version, or
     /// doesn't carry the codes asked for.
     pub fn open(path: &Path, o: &OpenOpts) -> io::Result<Self> {
-        let file = std::fs::File::open(path)?;
-        let len = file.metadata()?.len();
+        let file: Arc<dyn SealedIo> = Arc::from(files_for(path).open(path)?);
+        let len = file.len()?;
         let mut hb = vec![0u8; BLOCK];
         file.read_exact_at(&mut hb, 0)?;
         let h = Header::decode(&hb, len)?;
@@ -1717,7 +1721,7 @@ impl DiskIndex {
         let nw = (h.n as usize).div_ceil(64);
         let s = Arc::new(Shared {
             path: path.to_path_buf(),
-            file: Arc::new(file),
+            file,
             h,
             quant,
             codes,
@@ -1977,7 +1981,7 @@ impl DiskIndex {
     /// The file's size, bytes.
     #[must_use]
     pub fn disk_bytes(&self) -> u64 {
-        self.s.file.metadata().map_or(0, |m| m.len())
+        self.s.file.len().unwrap_or(0)
     }
 
     fn is_dead(&self, n: u32) -> bool {

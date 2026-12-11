@@ -40,6 +40,11 @@
 //! stream log tells the blobs which files its segments still refer to
 //! ([`BlobHolder`]); compaction and snapshots read through the references
 //! and write plain segments.
+//!
+//! **Encryption at rest** (SE2071). On an encrypted engine a partition's
+//! segment files are sealed with its tenant's key from the engine's
+//! keyring ([`segment`]); the manifest holds no record bytes and stays
+//! plain.
 
 pub mod batch;
 pub mod compact;
@@ -61,6 +66,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use sprig_common::{Result, SprigCode, SprigError};
+use sprig_engine::crypt::Sealer;
 use sprig_engine::log::blobs::{BlobHolder, NoteBlobs};
 use sprig_engine::log::{LogEntry, Payload};
 use sprig_engine::{ApplyObserver, Durability, Engine};
@@ -980,6 +986,7 @@ impl SegLog {
     /// Replaces `unit`'s partitions with a snapshot's (see
     /// [`SnapshotPart`]): files written and synced, then the partitions
     /// taken over, the manifest written.
+    #[allow(clippy::too_many_lines)] // the checks, the files, the takeover
     fn ingest_unit(&self, unit: u64, index: u64, input: &mut dyn io::Read) -> Result<()> {
         let r = |input: &mut dyn io::Read, b: &mut [u8]| {
             input
@@ -1029,7 +1036,12 @@ impl SegLog {
             fs::create_dir_all(&dir).map_err(|e| io_err("snapshot: create", &e))?;
             for sm in &pm.segments {
                 let path = dir.join(segment::file_name(sm.base));
-                let mut f = fs::File::create(&path).map_err(|e| io_err("snapshot: create", &e))?;
+                let mut f = self
+                    .inner
+                    .seal(pm.key.tenant)
+                    .create(&path)
+                    .map_err(|e| io_err("snapshot: create", &e))?
+                    .into_cursor(0);
                 let mut left = sm.len;
                 while left > 0 {
                     let k = usize::try_from(left.min(buf.len() as u64)).unwrap_or(buf.len());
@@ -1038,7 +1050,9 @@ impl SegLog {
                         .map_err(|e| io_err("snapshot: write", &e))?;
                     left -= k as u64;
                 }
-                f.sync_all().map_err(|e| io_err("snapshot: sync", &e))?;
+                f.get_ref()
+                    .sync_all()
+                    .map_err(|e| io_err("snapshot: sync", &e))?;
             }
             sync_dir(&dir);
             if let Some(t) = dir.parent() {
@@ -1153,6 +1167,11 @@ fn sync_dir_checked(p: &Path) -> io::Result<()> {
 }
 
 impl Inner {
+    /// How `tenant`'s segment files are sealed (SE2071).
+    fn seal(&self, tenant: u64) -> Sealer {
+        sprig_engine::crypt::sealer_for_tenant(self.engine.keyring(), tenant)
+    }
+
     fn part(&self, k: PartKey) -> Arc<Part> {
         if let Some(p) = self
             .parts
@@ -1165,7 +1184,7 @@ impl Inner {
         let mut w = self.parts.write().unwrap_or_else(PoisonError::into_inner);
         Arc::clone(w.entry(k).or_insert_with(|| {
             Arc::new(Part {
-                st: Mutex::new(PartState::new(part_dir(&self.dir, &k))),
+                st: Mutex::new(PartState::new(part_dir(&self.dir, &k), self.seal(k.tenant))),
             })
         }))
     }
@@ -2549,9 +2568,11 @@ fn catch_up_start(floor: u64, first_held: Option<u64>, last_applied: u64) -> Opt
 
 /// One partition as the manifest lists it: its active segment cut back to
 /// the recorded length, files it doesn't list removed.
+#[allow(clippy::too_many_lines)] // the state, the files, each segment's case
 fn restore_part(inner: &Inner, pm: &PartMeta) -> Result<PartState> {
     let dir = part_dir(&inner.dir, &pm.key);
-    let mut st = PartState::new(dir.clone());
+    let mut st = PartState::new(dir.clone(), inner.seal(pm.key.tenant));
+    let seal = st.seal.clone();
     st.next_offset = pm.next_offset;
     st.log_start = pm.log_start;
     st.cleaned_to = pm.cleaned_to;
@@ -2603,6 +2624,7 @@ fn restore_part(inner: &Inner, pm: &PartMeta) -> Result<PartState> {
                 sm.created_ms,
                 inner.cfg.index_interval,
                 &|id| b.file(id),
+                &seal,
             )
         } else {
             Segment::open(
@@ -2611,6 +2633,7 @@ fn restore_part(inner: &Inner, pm: &PartMeta) -> Result<PartState> {
                 active.then_some(sm.len),
                 sm.created_ms,
                 inner.cfg.index_interval,
+                &seal,
             )
         };
         match opened {
@@ -2624,8 +2647,14 @@ fn restore_part(inner: &Inner, pm: &PartMeta) -> Result<PartState> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 fs::create_dir_all(&dir).map_err(|e| io_err("restore", &e))?;
                 st.segments.push(
-                    Segment::create(&dir, sm.base, sm.created_ms, inner.cfg.index_interval)
-                        .map_err(|e| io_err("restore", &e))?,
+                    Segment::create(
+                        &dir,
+                        sm.base,
+                        sm.created_ms,
+                        inner.cfg.index_interval,
+                        &seal,
+                    )
+                    .map_err(|e| io_err("restore", &e))?,
                 );
             }
             Err(e) => return Err(io_err("restore", &e)),

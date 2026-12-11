@@ -5,6 +5,14 @@ It needs cert-manager and trust-manager in this cluster.
 TLS is off (tls.enabled=false): development only.
 {{- end }}
 Admin API: {{ include "sprigdb.adminEndpoint" . }}
+{{- if .Values.node.enabled }}
+{{- if not (.Values.node.encryption | default dict).kekSecret }}
+Encryption at rest: no node.encryption.kekSecret, so each node keeps its key-encryption key beside its data (development only; see docs/security/encryption-at-rest.md).
+{{- end }}
+{{- if not (.Values.node.encryption | default dict).backupKeySecret }}
+Backups: no node.encryption.backupKeySecret, so each node makes its own backup key; nodes can't restore each other's backups.
+{{- end }}
+{{- end }}
 Client listeners: mysql 3306, mariadb 3307, http 8080, https 8443
 {{- range $name := splitList "," (include "sprigdb.optionalListeners" .) }}
 {{- $l := get ($.Values.gateway.listeners | default dict) $name | default dict }}

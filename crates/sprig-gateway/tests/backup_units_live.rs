@@ -16,6 +16,11 @@
 //!   run, two shards merged back, the tenant's leading gateway killed; its
 //!   change stream holds every transfer whole and in order, and restores
 //!   to 20 moments hold the same total.
+//! - One cut for the newest state (SE2080): a backup taken while transfers
+//!   run across a table split four ways, then a restore of the newest
+//!   state while they still run: every shard is restored at the restore's
+//!   cut (each account equals the change stream's state at that commit
+//!   timestamp) and the total is exact.
 //!
 //! ```sh
 //! SPRIG_LIVE_BACKUP_DIR=$PWD/target/live-backups tools/live/stack.sh up 3
@@ -1590,4 +1595,282 @@ async fn the_m17_gate_a_bank_stays_whole_in_its_feed_and_restores() {
         }
     }
     assert!(failures.is_empty(), "the bank: {failures:#?}");
+}
+
+/// A change stream event's commit timestamp as the engine's (the API's HLC
+/// is seconds << 32 | millisecond << 16 | counter).
+fn cts_of_event(ev: &Value) -> u64 {
+    let hlc = event_hlc(ev);
+    let ms = (hlc >> 32) * 1000 + ((hlc & 0xFFFF_FFFF) >> 16);
+    (ms << 16) | (hlc & 0xFFFF)
+}
+
+/// The accounts of `as_name`'s restored `nbk_db.acct`, read over MySQL on
+/// gateway 1 as `<as_name>.app` (retried while the restored tenant's
+/// login settles, up to 120 s).
+async fn restored_accounts(as_name: &str) -> BTreeMap<i64, i64> {
+    let addr = format!("127.0.0.1:{}", base() + 106);
+    let (host, port) = addr.rsplit_once(':').unwrap();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let o = mysql_async::OptsBuilder::default()
+            .ip_or_hostname(host)
+            .tcp_port(port.parse().unwrap())
+            .user(Some(format!("{as_name}.app")))
+            .pass(Some(var("SPRIG_LIVE_PASSWORD")))
+            .ssl_opts(Some(
+                mysql_async::SslOpts::default().with_danger_accept_invalid_certs(true),
+            ))
+            .prefer_socket(false);
+        let r = async {
+            let mut c = mysql_async::Conn::new(o).await?;
+            mysql_async::prelude::Queryable::query::<(i64, String), _>(
+                &mut c,
+                "SELECT id, CAST(bal AS CHAR) FROM nbk_db.acct",
+            )
+            .await
+        }
+        .await;
+        match r {
+            Ok(v) => {
+                return v
+                    .into_iter()
+                    .map(|(id, b)| (id, b.parse().unwrap_or(i64::MIN)))
+                    .collect();
+            }
+            Err(e) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "reading {as_name} over MySQL: {e}"
+                );
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+    }
+}
+
+/// The bank's accounts after the stream's events at or below commit
+/// timestamp `upto`, applied in order to the starting balances.
+fn accounts_at(events: &[Value], upto: u64) -> BTreeMap<i64, i64> {
+    let mut acct: BTreeMap<i64, i64> = (0..64).map(|i| (i, 1000)).collect();
+    for ev in events {
+        if cts_of_event(ev) <= upto
+            && let Some((id, bal)) = event_row(ev)
+        {
+            acct.insert(id, bal);
+        }
+    }
+    acct
+}
+
+/// One cut for the newest state (SE2080): a backup taken "now" while
+/// transfers run across a table split four ways (each a commit across
+/// shard units), then a restore of the newest state while they still run.
+/// The restore names its cut, at or after the backup's moment; every shard
+/// is restored at that cut: each restored account equals the table's
+/// change stream (read on the tenant's leader from before the first
+/// transfer) applied up to the cut, and the total is exact. A refusal
+/// while the units' archives catch up with the backup's moment is
+/// retryable (39470, SE2081) and retried, as `sprigctl` does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "live: needs `stack.sh up 1|3` with SPRIG_LIVE_BACKUP_DIR, and SPRIG_LIVE_PORT, SPRIG_LIVE_PASSWORD, SPRIG_LIVE_ADMIN, SPRIG_LIVE_BIN, SPRIG_LIVE_STACK; tools/live/README.md"]
+async fn a_backup_now_across_a_split_with_writes_in_flight_restores_at_one_cut() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    const ACCOUNTS: i64 = 64;
+    let h = http();
+    // A tenant of its own (no idle units of earlier tests' tables).
+    let name = format!("m17c{}", std::process::id() % 100_000);
+    assert!(stack(&["tenant", &name]), "stack.sh tenant {name}");
+    let user = format!("{name}.app");
+    let tenant = tenant_id(&name);
+    let home = leader_of(&h, tenant).await;
+    sql_by(&h, home, &user, "-", "CREATE DATABASE nbk_db").await;
+    let before = objects(&h, home, tenant).await;
+    sql_by(&h, home, &user, "nbk_db", "CREATE TABLE acct (id BIGINT NOT NULL PRIMARY KEY, bal BIGINT NOT NULL, pad VARCHAR(200) NOT NULL)").await;
+    let vals: Vec<String> = (0..ACCOUNTS)
+        .map(|i| format!("({i}, 1000, '{}')", "p".repeat(150)))
+        .collect();
+    sql_by(
+        &h,
+        home,
+        &user,
+        "nbk_db",
+        &format!("INSERT INTO acct (id, bal, pad) VALUES {}", vals.join(",")),
+    )
+    .await;
+    let table = *objects(&h, home, tenant)
+        .await
+        .keys()
+        .find(|o| !before.contains_key(o))
+        .expect("the table's object");
+    let (st, v) = admin(
+        &h,
+        home,
+        "/admin/v1/engine/shards:split",
+        &json!({"tenant": tenant, "object": table, "ways": 4}),
+    )
+    .await;
+    assert_eq!(st, 200, "split: {v}");
+    wait_retired(&h, home, tenant, v["job"].as_u64().unwrap()).await;
+    // The table's change stream on the tenant's leader, open before the
+    // first transfer.
+    let stop_stream = Arc::new(AtomicBool::new(false));
+    let stream = Arc::new(Mutex::new(Stream::default()));
+    let reader = tokio::spawn(bank_stream(
+        h.clone(),
+        tenant,
+        user.clone(),
+        false,
+        stop_stream.clone(),
+        stream.clone(),
+    ));
+    let t0 = Instant::now();
+    while stream.lock().unwrap().opens == 0 {
+        assert!(
+            t0.elapsed() < Duration::from_secs(60),
+            "the stream never opened"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    // Transfers across the shards from 4 writers until the restore is done.
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut writers = Vec::new();
+    for w in 0..4u64 {
+        let (h, stop, user) = (h.clone(), stop.clone(), user.clone());
+        writers.push(tokio::spawn(async move {
+            let (mut ok, mut failed) = (0u64, 0u64);
+            let mut x = w * 7919 + 3;
+            while !stop.load(Ordering::Relaxed) {
+                x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                let a = (x >> 33) % 64;
+                let b = (a + 1 + (x >> 40) % 63) % 64;
+                let amt = 1 + (x >> 50) % 50;
+                let q = format!("UPDATE acct SET bal = bal + CASE WHEN id = {a} THEN -{amt} ELSE {amt} END WHERE id IN ({a}, {b})");
+                if transfer_once(&h, 1 + w % gateways(), &user, &q).await == Sent::Done {
+                    ok += 1;
+                } else {
+                    failed += 1;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+            (ok, failed)
+        }));
+    }
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    // The backup, taken now, with transfers in flight.
+    let (st, b) = admin(
+        &h,
+        home,
+        "/admin/v1/engine/backups:take",
+        &json!({"tenant": tenant}),
+    )
+    .await;
+    assert_eq!(st, 200, "backup: {b}");
+    let backup_ts = b["manifest"]["ts"].as_u64().expect("the backup's ts");
+    let units = b["manifest"]["units"].as_array().map_or(0, Vec::len);
+    assert!(units >= 5, "the tenant's unit and four shard units: {b}");
+    println!("backup with transfers in flight: {units} units, ts {backup_ts}");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    // The newest state, restored while the transfers still run.
+    let as_name = format!("{name}c");
+    assert!(stack(&["tenant", &as_name]), "stack.sh tenant {as_name}");
+    let into = tenant_id(&as_name);
+    let body = json!({"tenant": tenant, "into": into, "replace": true});
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let mut refused = 0u32;
+    let report = loop {
+        let (st, v) = admin(&h, 1, "/admin/v1/engine/backups:restore", &body).await;
+        if st == 200 {
+            break v;
+        }
+        assert!(
+            Instant::now() < deadline && (st == 0 || v["retryable"] == true),
+            "restore of the newest state: {st} {v}"
+        );
+        if refused.is_multiple_of(10) {
+            println!("restore refused (retrying): {st} {v}");
+        }
+        refused += 1;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    };
+    let restored_at = Instant::now();
+    stop.store(true, Ordering::Relaxed);
+    let mut transfers = 0;
+    for w in writers {
+        let (ok, failed) = w.await.unwrap();
+        println!("writer: {ok} transfers, {failed} refused");
+        transfers += ok;
+    }
+    let cut = report["cut"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("the restore names no cut: {report}"));
+    println!(
+        "restored the newest state after {refused} refusals: cut {cut} ({} ms after the backup's ts), units {}",
+        (cut >> 16).saturating_sub(backup_ts >> 16),
+        report["units"]
+    );
+    assert!(
+        cut >= backup_ts,
+        "the cut {cut} is before the backup's ts {backup_ts}: {report}"
+    );
+    assert!(transfers > 0, "no transfer ran");
+    // The stream reaches the table's final state.
+    let fin: BTreeMap<i64, i64> = rows(
+        &sql_by(
+            &h,
+            home,
+            &user,
+            "nbk_db",
+            "SELECT id, CAST(bal AS CHAR) FROM acct",
+        )
+        .await,
+    )
+    .iter()
+    .map(|r| (num(&r[0]).cast_signed(), text(&r[1]).parse().unwrap()))
+    .collect();
+    let t0 = Instant::now();
+    loop {
+        let events = stream.lock().unwrap().events.clone();
+        if accounts_at(&events, u64::MAX) == fin {
+            break;
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(120),
+            "the stream didn't reach the table's final state ({} events)",
+            events.len()
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    stop_stream.store(true, Ordering::Relaxed);
+    let _ = reader.await;
+    let events = stream.lock().unwrap().events.clone();
+    let want = accounts_at(&events, cut);
+    let after = events.iter().filter(|e| cts_of_event(e) > cut).count();
+    println!(
+        "stream: {} events, {after} after the cut; the restore took {:?} before the writers stopped",
+        events.len(),
+        restored_at.elapsed()
+    );
+    assert!(
+        after > 0,
+        "no transfer came after the cut: the writes weren't in flight"
+    );
+    let got = restored_accounts(&as_name).await;
+    let total: i64 = got.values().sum();
+    assert_eq!(
+        (total, got.len()),
+        (ACCOUNTS * 1000, usize::try_from(ACCOUNTS).unwrap()),
+        "the restored bank's total and accounts: a commit across shards came back half"
+    );
+    let off: Vec<String> = want
+        .iter()
+        .filter(|(id, bal)| got.get(id) != Some(bal))
+        .map(|(id, bal)| format!("account {id}: restored {:?}, {bal} at the cut", got.get(id)))
+        .collect();
+    assert!(
+        off.is_empty(),
+        "shards restored at another cut than {cut}: {off:?}"
+    );
 }

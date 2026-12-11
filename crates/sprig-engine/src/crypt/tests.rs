@@ -242,6 +242,60 @@ fn a_plain_file_still_reads_and_a_short_one_starts_over_sealed() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A paged header (SE2070): the body starts on a page, the header says
+/// so, and a reader finds the base from the header alone. A file written
+/// again keeps its older bytes past the header page, and reads them as
+/// noise under the new key.
+#[test]
+fn a_paged_header_starts_the_body_on_a_page() {
+    let d = tmpdir("paged");
+    let r = Keyring::open(&d, kek(1)).unwrap();
+    let p = d.join("f");
+    let open = || {
+        std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&p)
+            .unwrap()
+    };
+    let key = r.writer_key(Purpose::Node).unwrap();
+    let sf = SealedFile::init_paged(open(), Some(&key), 1).unwrap();
+    assert_eq!(sf.base(), PAGE_LEN);
+    let marker = b"MARKER-paged-0123456789abcdef-XYZ";
+    sf.write_all_at(marker, 0).unwrap();
+    let raw = std::fs::read(&p).unwrap();
+    assert_eq!(raw.len() as u64, PAGE_LEN + marker.len() as u64);
+    assert_eq!(raw[17], 1, "the header names one page");
+    assert!(raw[64..4096].iter().all(|b| *b == 0), "zeros to the page");
+    assert!(!contains(&raw, &marker[..16]));
+    let again = SealedFile::open(&p, Some(&r)).unwrap();
+    assert_eq!(again.base(), PAGE_LEN);
+    let mut b = vec![0u8; marker.len()];
+    again.read_exact_at(&mut b, 0).unwrap();
+    assert_eq!(&b, marker);
+    assert_eq!(again.len().unwrap(), marker.len() as u64);
+    // Written again over the same file: a new salt, the old body is noise.
+    let sf = SealedFile::init_paged(open(), Some(&key), 1).unwrap();
+    let mut b = vec![0u8; marker.len()];
+    sf.read_exact_at(&mut b, 0).unwrap();
+    assert_ne!(&b, marker);
+    // A header without pages starts the body at 64, as before.
+    let h = Header::decode(
+        &SealedFile::init(open(), Some(&key))
+            .unwrap()
+            .cipher()
+            .unwrap()
+            .header()
+            .encode(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!((h.pages, h.base()), (0, HEADER_LEN));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 #[test]
 fn two_files_under_one_key_have_different_keystreams() {
     let r = Keyring::in_memory(kek(1)).unwrap();
@@ -385,6 +439,60 @@ fn a_directory_from_before_encryption_stays_plain() {
     );
     drop(e);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An encrypted data directory is registered with the seal seam (SE2073):
+/// index files under `idx/u<unit>/` are sealed with the unit's tenant key,
+/// page-aligned, and other paths with the node key; a plain directory and
+/// paths outside stay plain; the registration ends with the keyring.
+#[test]
+fn index_files_under_an_encrypted_directory_are_sealed_through_the_seam() {
+    use sprig_common::seal::files_for;
+    let dir = tmpdir("seam");
+    let k = Keyring::in_memory(kek(4)).unwrap();
+    let got = open_dir(&dir, &Choice::With(k.clone())).unwrap().unwrap();
+    assert!(Arc::ptr_eq(&got, &k));
+    let ix = dir.join("idx").join("u77").join("t1");
+    std::fs::create_dir_all(&ix).unwrap();
+    let files = files_for(&ix.join("seg.idx"));
+    assert!(files.sealed());
+    let f = files.create(&ix.join("seg.idx")).unwrap();
+    f.write_all_at(b"MARKER-seam-0123456789abcdef", 0).unwrap();
+    f.sync_all().unwrap();
+    drop(f);
+    let raw = std::fs::read(ix.join("seg.idx")).unwrap();
+    let h = Header::decode(&raw).unwrap().unwrap();
+    assert_eq!(
+        (h.purpose, h.base()),
+        (Purpose::Tenant(77).code(), PAGE_LEN)
+    );
+    assert!(!contains(&raw, b"MARKER-seam"));
+    let mut b = [0u8; 11];
+    files_for(&ix.join("seg.idx"))
+        .open(&ix.join("seg.idx"))
+        .unwrap()
+        .read_exact_at(&mut b, 0)
+        .unwrap();
+    assert_eq!(&b, b"MARKER-seam");
+    let node = files_for(&dir.join("other").join("x"));
+    let f = node.create(&dir.join("x")).unwrap();
+    drop(f);
+    let raw = std::fs::read(dir.join("x")).unwrap();
+    assert_eq!(
+        Header::decode(&raw).unwrap().unwrap().purpose,
+        Purpose::Node.code()
+    );
+    assert!(!files_for(&std::env::temp_dir().join("elsewhere-xyz")).sealed());
+    drop((got, k, files, node));
+    assert!(
+        !files_for(&ix.join("seg.idx")).sealed(),
+        "ends with the keyring"
+    );
+    let plain = tmpdir("seam-plain");
+    assert!(open_dir(&plain, &Choice::Off).unwrap().is_none());
+    assert!(!files_for(&plain.join("idx/u1/x")).sealed());
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&plain);
 }
 
 /// Temporary files are sealed with the process's own key (SE2028).

@@ -820,8 +820,12 @@ impl Graph {
     pub fn save(&self, path: &Path, meta: &[u8]) -> io::Result<()> {
         let tmp = path.with_extension("tmp");
         {
-            let f = std::fs::File::create(&tmp)?;
-            let mut w = Sum::new(BufWriter::with_capacity(1 << 20, f));
+            // Sealed under an encrypted engine's data directory (SE2073).
+            let f = sprig_common::seal::files_for(&tmp).create(&tmp)?;
+            let mut w = Sum::new(BufWriter::with_capacity(
+                1 << 20,
+                sprig_common::seal::SeqWriter::new(f),
+            ));
             w.write_all(MAGIC)?;
             w.write_all(&VERSION.to_le_bytes())?;
             w.write_all(&u32::try_from(self.p.dims).unwrap_or(u32::MAX).to_le_bytes())?;
@@ -868,7 +872,7 @@ impl Graph {
             inner.write_all(&sum.to_le_bytes())?;
             inner.write_all(END)?;
             let f = inner.into_inner().map_err(io::IntoInnerError::into_error)?;
-            f.sync_all()?;
+            f.get().sync_all()?;
         }
         std::fs::rename(&tmp, path)?;
         if let Some(dir) = path.parent()
@@ -885,9 +889,12 @@ impl Graph {
     /// The file is missing, short, damaged or of another version.
     #[allow(clippy::too_many_lines)] // one field after another
     pub fn load(path: &Path) -> io::Result<(Self, Vec<u8>)> {
-        let f = std::fs::File::open(path)?;
-        let file_len = f.metadata()?.len();
-        let mut r = Sum::new(BufReader::with_capacity(1 << 20, f));
+        let f = sprig_common::seal::files_for(path).open(path)?;
+        let file_len = f.len()?;
+        let mut r = Sum::new(BufReader::with_capacity(
+            1 << 20,
+            sprig_common::seal::SeqReader::new(f),
+        ));
         let bad = |what: &str| {
             io::Error::new(
                 io::ErrorKind::InvalidData,

@@ -17,7 +17,9 @@
 //! padding per row, default 400) size the table; `SPRIG_SPLIT_WRITERS`
 //! (default 4) writers update and insert rows through gateway 1 while the
 //! split runs. The test works in a database of its own (`nsplit_db`),
-//! dropped at the start and kept at the end for inspection.
+//! dropped at the start and kept at the end for inspection. The final check
+//! reads the table in primary-key ranges of `SPRIG_SPLIT_CHECK_CHUNK` rows
+//! (default 50,000), so a table of any size is checked in bounded memory.
 
 #![allow(
     clippy::unwrap_used,
@@ -499,73 +501,144 @@ async fn a_table_splits_and_merges_under_writes() {
     println!("longest gap over the whole run: {gap} ms");
 
     // Every acknowledged write is there, read by primary key; the table's
-    // count adds up; the secondary and unique indexes find rows.
+    // count adds up; the secondary and unique indexes find rows. The table
+    // is read in primary-key ranges of at most SPRIG_SPLIT_CHECK_CHUNK
+    // expected rows (default 50,000), never whole: a gateway answers one
+    // SELECT from memory, and 20M rows at once ran it short (39003, the
+    // 11 Dec OCI window). The ranges cover every key from the lowest to the
+    // highest, so a row nobody wrote is found in whichever range holds it.
     let mut c = env.conn(2, Some("nsplit_db")).await;
-    let got: Vec<(u64, String)> = c.query("SELECT id, v FROM t").await.unwrap();
-    let got: BTreeMap<u64, String> = got.into_iter().collect();
+    let chunk = num("SPRIG_SPLIT_CHECK_CHUNK", 50_000).max(1) as usize;
+    let keys: Vec<u64> = g.last.keys().copied().collect();
+    let mut read = 0u64;
     let mut missing = 0;
     let mut wrong = 0;
-    for (id, v) in &g.last {
-        match got.get(id) {
-            None => {
-                missing += 1;
-                let (a, b) = g.when.get(id).copied().unwrap_or((0, 0));
-                println!(
-                    "missing row {id} ({}), last acknowledged {v}, written {a}..{b} ms (jobs started at {:?})",
-                    if *id >= rows { "inserted" } else { "loaded" },
-                    report.iter().map(|r| (r.1, r.2)).collect::<Vec<_>>()
-                );
-                let one: Option<(u64, String)> = c
-                    .query_first(format!("SELECT id, v FROM t WHERE id = {id}"))
-                    .await
-                    .unwrap();
-                let by_u: Option<u64> = c
-                    .query_first(format!("SELECT id FROM t WHERE u = 'u{id}'"))
-                    .await
-                    .unwrap();
-                println!("  point read by id: {one:?}; by its unique key: {by_u:?}");
-            }
-            Some(x) if x != v => {
-                wrong += 1;
-                if wrong < 5 {
-                    println!("row {id}: {x}, last acknowledged {v}");
+    let mut extra = 0;
+    let t_check = Instant::now();
+    for (i, part) in keys.chunks(chunk).enumerate() {
+        // [part's first key, the next part's first key); the first range is
+        // open below and the last above.
+        let lo = if i == 0 {
+            String::new()
+        } else {
+            format!("id >= {}", part[0])
+        };
+        let hi = keys
+            .get((i + 1) * chunk)
+            .map(|k| format!("id < {k}"))
+            .unwrap_or_default();
+        let cond: Vec<&str> = [lo.as_str(), hi.as_str()]
+            .into_iter()
+            .filter(|c| !c.is_empty())
+            .collect();
+        let q = if cond.is_empty() {
+            "SELECT id, v FROM t".to_owned()
+        } else {
+            format!("SELECT id, v FROM t WHERE {}", cond.join(" AND "))
+        };
+        let got: Vec<(u64, String)> = c.query(q.as_str()).await.unwrap();
+        let got: BTreeMap<u64, String> = got.into_iter().collect();
+        read += got.len() as u64;
+        for (id, v) in &got {
+            if !g.last.contains_key(id) {
+                extra += 1;
+                if extra <= 5 {
+                    println!("row {id} ({v}): nobody wrote it");
                 }
             }
-            Some(_) => {}
+        }
+        for id in part {
+            let v = &g.last[id];
+            match got.get(id) {
+                None => {
+                    missing += 1;
+                    let (a, b) = g.when.get(id).copied().unwrap_or((0, 0));
+                    println!(
+                        "missing row {id} ({}), last acknowledged {v}, written {a}..{b} ms (jobs started at {:?})",
+                        if *id >= rows { "inserted" } else { "loaded" },
+                        report.iter().map(|r| (r.1, r.2)).collect::<Vec<_>>()
+                    );
+                    let one: Option<(u64, String)> = c
+                        .query_first(format!("SELECT id, v FROM t WHERE id = {id}"))
+                        .await
+                        .unwrap();
+                    let by_u: Option<u64> = c
+                        .query_first(format!("SELECT id FROM t WHERE u = 'u{id}'"))
+                        .await
+                        .unwrap();
+                    println!("  point read by id: {one:?}; by its unique key: {by_u:?}");
+                }
+                Some(x) if x != v => {
+                    wrong += 1;
+                    if wrong < 5 {
+                        println!("row {id}: {x}, last acknowledged {v}");
+                    }
+                }
+                Some(_) => {}
+            }
         }
     }
+    println!(
+        "checked {} rows in {} primary-key ranges of up to {chunk} in {:.1} s",
+        keys.len(),
+        keys.len().div_ceil(chunk).max(1),
+        t_check.elapsed().as_secs_f64()
+    );
     let count: Option<u64> = c.query_first("SELECT COUNT(*) FROM t").await.unwrap();
+    let mut by_index = BTreeMap::new();
     for ix in ["PRIMARY", "k", "u"] {
         let n: Option<u64> = c
             .query_first(format!("SELECT COUNT(*) FROM t FORCE INDEX ({ix})"))
             .await
             .unwrap();
         println!("COUNT(*) by index {ix}: {n:?}");
+        by_index.insert(ix, n);
     }
-    let by_u: Vec<u64> = c.query("SELECT id FROM t FORCE INDEX (u)").await.unwrap();
-    let by_u: std::collections::BTreeSet<u64> = by_u.into_iter().collect();
-    let lost: Vec<&u64> = got.keys().filter(|id| !by_u.contains(id)).take(5).collect();
-    println!(
-        "rows the unique index doesn't list: {lost:?} (of {})",
-        got.len() - by_u.len().min(got.len())
-    );
-    if let Some(id) = lost.first() {
-        let v: Option<(String, String)> = c
-            .query_first(format!("SELECT u, v FROM t WHERE id = {id}"))
-            .await
-            .unwrap();
-        println!(
-            "  row {id}: {v:?}; written by the writers: {}",
-            g.last.get(id).map_or("no", |_| "yes")
-        );
+    // The unique index lists every row when its count is the table's. If
+    // not, find a few rows it doesn't list, by point reads through it in
+    // batches (bounded memory; it stops after five).
+    if by_index["u"] != count {
+        let mut lost: Vec<u64> = Vec::new();
+        for part in keys.chunks(1_000) {
+            let list: Vec<String> = part.iter().map(|id| format!("'u{id}'")).collect();
+            let listed: Vec<u64> = c
+                .query(format!(
+                    "SELECT id FROM t FORCE INDEX (u) WHERE u IN ({})",
+                    list.join(",")
+                ))
+                .await
+                .unwrap();
+            let listed: std::collections::BTreeSet<u64> = listed.into_iter().collect();
+            let room = 5 - lost.len();
+            lost.extend(
+                part.iter()
+                    .copied()
+                    .filter(|id| !listed.contains(id))
+                    .take(room),
+            );
+            if lost.len() >= 5 {
+                break;
+            }
+        }
+        println!("rows the unique index doesn't list: {lost:?}");
+        if let Some(id) = lost.first() {
+            let v: Option<(String, String)> = c
+                .query_first(format!("SELECT u, v FROM t WHERE id = {id}"))
+                .await
+                .unwrap();
+            println!(
+                "  row {id}: {v:?}; written by the writers: {}",
+                g.last.get(id).map_or("no", |_| "yes")
+            );
+        }
     }
     println!(
-        "rows read {}, expected {}, missing {missing}, other value {wrong}, COUNT(*) {count:?}",
-        got.len(),
+        "rows read {read}, expected {}, missing {missing}, other value {wrong}, nobody wrote {extra}, COUNT(*) {count:?}",
         g.last.len()
     );
     assert_eq!(missing, 0, "acknowledged rows are missing");
-    assert_eq!(got.len(), g.last.len(), "rows nobody wrote");
+    assert_eq!(extra, 0, "rows nobody wrote");
+    assert_eq!(read, g.last.len() as u64, "rows read");
     assert_eq!(count, Some(g.last.len() as u64));
     // A secondary index across the shards, and point reads by it.
     let by_k: Option<u64> = c

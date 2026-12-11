@@ -436,3 +436,33 @@ fn the_chart_has_no_operator_pools_or_agent() {
     assert!(!template("certificates.yaml").contains("\"operator\""));
     assert!(!template("pdb.yaml").contains("\"operator\""));
 }
+
+/// Encryption at rest: the nodes take the key-encryption key and the
+/// backup key from Secrets when `node.encryption` names them, mounted
+/// read-only (0400) and named by `SPRIGDB_KEK_FILE` and
+/// `SPRIGDB_BACKUP_KEY_FILE`; the values and the schema offer the four
+/// settings, and the notes warn when the KEK isn't from a Secret.
+#[test]
+fn nodes_take_the_kek_and_the_backup_key_from_secrets() {
+    let n = template("node.yaml");
+    for want in [
+        "- {name: SPRIGDB_KEK_FILE, value: \"/etc/sprigdb/kek/{{ .kekKey | default \"kek\" }}\"}",
+        "- {name: SPRIGDB_BACKUP_KEY_FILE, value: \"/etc/sprigdb/backup-key/{{ .backupKeyKey | default \"backup-key\" }}\"}",
+        "- {name: kek, mountPath: /etc/sprigdb/kek, readOnly: true}",
+        "- {name: backup-key, mountPath: /etc/sprigdb/backup-key, readOnly: true}",
+        "secret: {secretName: {{ .kekSecret }}, defaultMode: 0400}",
+        "secret: {secretName: {{ .backupKeySecret }}, defaultMode: 0400}",
+    ] {
+        assert!(n.contains(want), "node.yaml lacks {want}");
+    }
+    let values = std::fs::read_to_string(chart().join("values.yaml")).unwrap();
+    assert!(values.contains("  encryption:\n    kekSecret: \"\"\n    kekKey: kek\n"));
+    let schema: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(chart().join("values.schema.json")).unwrap())
+            .unwrap();
+    let props = &schema["properties"]["node"]["properties"]["encryption"]["properties"];
+    for k in ["kekSecret", "kekKey", "backupKeySecret", "backupKeyKey"] {
+        assert!(props.get(k).is_some(), "schema lacks node.encryption.{k}");
+    }
+    assert!(template("NOTES.txt").contains("no node.encryption.kekSecret"));
+}

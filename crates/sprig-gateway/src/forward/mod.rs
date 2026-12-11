@@ -521,59 +521,10 @@ fn splice_channel(host: &Host, addr: &str) -> Result<Channel> {
     )
 }
 
-/// The runtime the shared RPC channels' own tasks run on (SE2044): each
-/// channel's request queue (tower's buffer worker) and its HTTP/2
-/// connection. By default tonic spawns them on the runtime of whoever opens
-/// the channel first, and the cache shares that channel with every caller.
-/// When that was a runtime driven only now and then (the deadlock
-/// detector's, run inside `block_on` once a period, not at all while
-/// idle), every later call on the channel queued in front of a worker that
-/// didn't run, for good: the request never reached the peer, and its
-/// `grpc-timeout` never started. This runtime always runs and runs nothing
-/// else.
-fn peer_runtime() -> Option<&'static tokio::runtime::Runtime> {
-    static RT: OnceLock<Option<tokio::runtime::Runtime>> = OnceLock::new();
-    RT.get_or_init(|| {
-        let threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
-        match tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(threads)
-            .thread_name("sprig-peer-io")
-            .enable_all()
-            .build()
-        {
-            Ok(rt) => Some(rt),
-            Err(e) => {
-                tracing::error!(error = %e, "the peer channel runtime didn't start; peer channels run on their callers' runtimes");
-                None
-            }
-        }
-    })
-    .as_ref()
-}
-
-/// Spawns a peer channel's tasks on [`peer_runtime`].
-#[derive(Clone, Copy)]
-struct PeerExec;
-
-impl<F> hyper::rt::Executor<F> for PeerExec
-where
-    F: std::future::Future<Output = ()> + Send + 'static,
-{
-    fn execute(&self, fut: F) {
-        match peer_runtime() {
-            Some(rt) => {
-                rt.spawn(fut);
-            }
-            None => {
-                tokio::spawn(fut);
-            }
-        }
-    }
-}
-
-/// `own_runtime`: the channel's tasks run on [`peer_runtime`] (the shared
-/// RPC channels); otherwise on the caller's runtime (splices, opened only
-/// from client connections' tasks on the main runtime).
+/// `own_runtime`: the channel's tasks run on the process's peer channel
+/// runtime ([`sprig_common::peer_io`], SE2044: the shared RPC channels);
+/// otherwise on the caller's runtime (splices, opened only from client
+/// connections' tasks on the main runtime).
 fn open_channel(
     tls: Option<&PeerTls>,
     addr: &str,
@@ -595,7 +546,7 @@ fn open_channel(
         .keep_alive_timeout(timeout)
         .keep_alive_while_idle(true);
     if own_runtime {
-        ep = ep.executor(PeerExec);
+        ep = ep.executor(sprig_common::peer_io::PeerExec);
     }
     if let Some(t) = tls {
         let domain = addr.rsplit_once(':').map_or(addr, |(h, _)| h).to_owned();

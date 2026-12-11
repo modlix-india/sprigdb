@@ -115,6 +115,13 @@ pub fn keys_prefix(tenant: u64) -> String {
     format!("keys/{tenant}/")
 }
 
+/// The name of a tenant's first key: one name, so nodes that find no key
+/// at once all make it with a conditional write and exactly one wins
+/// (SE2075). It sorts before every later key (`<created ms>-<id>.key`).
+fn first_key_name(tenant: u64) -> String {
+    format!("{}{:020}-{}.key", keys_prefix(tenant), 0, "0".repeat(16))
+}
+
 impl TenantKeys {
     /// Keys wrapped by `file`'s key.
     ///
@@ -169,19 +176,34 @@ impl TenantKeys {
             out.push((name, k));
         }
         if out.is_empty() {
-            let mut id = [0u8; 8];
-            SystemRandom::new()
-                .fill(&mut id)
-                .map_err(|_| err("no randomness"))?;
-            let name = format!(
-                "{}{:020}-{}.key",
-                keys_prefix(tenant),
-                crate::now_ms(),
-                hex(&id)
-            );
-            let k = sprig_engine::crypt::Secret::random()?;
-            target.put(&name, &self.kek.wrap(name.as_bytes(), &k)?)?;
-            tracing::info!(tenant, key = %name, "made the tenant's backup key");
+            // Nodes that find no key at once (a leader's first archive, a
+            // follower's) race to make it: a conditional write, then every
+            // one reads back the key that won, so they all seal with it
+            // (SE2075; each making and caching its own made objects that
+            // another node couldn't open).
+            let name = first_key_name(tenant);
+            let mine = sprig_engine::crypt::Secret::random()?;
+            let made = target.put_if_absent(&name, &self.kek.wrap(name.as_bytes(), &mine)?)?;
+            let mut stored = target.get(&name)?;
+            for _ in 0..20 {
+                if stored.is_some() {
+                    break;
+                }
+                // Another node's write is still landing (S3 answers 409).
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                stored = target.get(&name)?;
+            }
+            let w =
+                stored.ok_or_else(|| err(format!("{name}: the tenant's first key vanished")))?;
+            let k = self.kek.unwrap(name.as_bytes(), &w).map_err(|e| {
+                err(format!(
+                    "{name} doesn't open with the backup key file {}: {e}",
+                    self.file.path.display()
+                ))
+            })?;
+            if made {
+                tracing::info!(tenant, key = %name, "made the tenant's backup key");
+            }
             out.push((name, k));
         }
         out.sort_by(|a, b| a.0.cmp(&b.0));
@@ -558,6 +580,42 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("destroyed"), "{e}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// SE2075: nodes that find no key at once all end up with one key, the
+    /// one the conditional write let through, and open each other's objects.
+    #[test]
+    fn racing_nodes_make_one_first_key() {
+        let d = std::env::temp_dir().join(format!("sprig-bk-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        KeyFile::open_or_create(d.join("backup.key")).unwrap();
+        let target = std::sync::Arc::new(crate::target::LocalDir::new(d.join("store")));
+        for tenant in 0..10u64 {
+            let go = std::sync::Arc::new(std::sync::Barrier::new(4));
+            let keys: Vec<DataKey> = (0..4)
+                .map(|_| {
+                    let (target, go, p) = (target.clone(), go.clone(), d.join("backup.key"));
+                    std::thread::spawn(move || {
+                        // A node of its own: its own cache.
+                        let node = TenantKeys::new(KeyFile::open_or_create(p).unwrap()).unwrap();
+                        go.wait();
+                        node.key_in(target.as_ref(), tenant).unwrap()
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect();
+            assert_eq!(target.list(&keys_prefix(tenant)).unwrap().len(), 1);
+            for a in &keys {
+                assert_eq!(a.id, keys[0].id, "tenant {tenant}: two keys");
+                let s = a.seal("t/x", b"row").unwrap();
+                for b in &keys {
+                    assert_eq!(b.open("t/x", &s).unwrap(), b"row");
+                }
+            }
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 

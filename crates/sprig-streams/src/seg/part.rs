@@ -7,6 +7,7 @@ use std::io;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+use sprig_engine::crypt::Sealer;
 
 use super::batch::{self, Head};
 use super::segment::{BlobBatch, Segment, View};
@@ -109,6 +110,8 @@ pub struct PartState {
     pub new_files: bool,
     /// The first offset not yet cleaned by compaction.
     pub cleaned_to: i64,
+    /// How its segment files are sealed (its tenant's key, SE2071).
+    pub seal: Sealer,
 }
 
 /// Whether sequence `a` is `b` or comes before it, within half the
@@ -118,9 +121,9 @@ fn seq_at_or_before(a: i32, b: i32) -> bool {
 }
 
 impl PartState {
-    /// An empty partition in `dir`.
+    /// An empty partition in `dir`, its files sealed by `seal`.
     #[must_use]
-    pub fn new(dir: PathBuf) -> Self {
+    pub fn new(dir: PathBuf, seal: Sealer) -> Self {
         Self {
             dir,
             segments: Vec::new(),
@@ -131,6 +134,7 @@ impl PartState {
             dirty: true,
             new_files: true,
             cleaned_to: 0,
+            seal,
         }
     }
 
@@ -397,9 +401,9 @@ impl PartState {
             std::fs::create_dir_all(&self.dir)?;
             self.new_files = true;
             self.segments.push(if refs {
-                Segment::create_refs(&self.dir, base, now_ms, interval)?
+                Segment::create_refs(&self.dir, base, now_ms, interval, &self.seal)?
             } else {
-                Segment::create(&self.dir, base, now_ms, interval)?
+                Segment::create(&self.dir, base, now_ms, interval, &self.seal)?
             });
         }
         let seg = self

@@ -66,6 +66,8 @@ It compiles SprigDB in a Debian 12 container, then writes `target/quickstart/spr
 
 A login names its tenant: `demo.app` is user `app` of tenant `demo`. Set `SPRIGDB_QS_PASSWORD` on the first start to choose the password instead. The data, logs and password stay in the data directory (`/var/lib/sprigdb` in the image, `./sprigdb-data` for the tarball), and the next start picks them up.
 
+The node encrypts its data. For a quick start it keeps its key-encryption key in the data directory (`kek.key`) and logs a warning; anything beyond a trial should keep the key elsewhere, as [Encryption at rest](../security/encryption-at-rest.md) explains. With the image, for example: make a key once with `openssl rand -hex 32 > sprigdb-kek`, then add `-v "$PWD/sprigdb-kek:/run/secrets/sprigdb-kek:ro" -e SPRIGDB_KEK_FILE=/run/secrets/sprigdb-kek` to `docker run` on a new data volume.
+
 ## Connect
 
 Use the password the node printed. The ports are the usual ones for each protocol.

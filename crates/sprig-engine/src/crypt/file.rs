@@ -2,15 +2,18 @@
 //! plaintext offsets under the file's own key.
 //!
 //! ```text
-//! header (64):  "SPRENC1\0" | key id u64 BE | purpose u8 | 0 x7 | salt (16) | 0 x20
-//!               | check u32 (the first 4 bytes of SHA-256 of the 60 before)
-//! body:         byte i of the plaintext at file offset 64 + i, XORed with
+//! header (64):  "SPRENC1\0" | key id u64 BE | purpose u8 | pages u8 | 0 x6 | salt (16)
+//!               | 0 x20 | check u32 (the first 4 bytes of SHA-256 of the 60 before)
+//! body:         byte i of the plaintext at file offset base + i, XORed with
 //!               keystream byte i of AES-256-CTR under
 //!               HKDF-SHA256(salt, data key, "sprigdb file v1")
 //! ```
 //!
-//! Every read and write maps its offset by 64, so a format written at
-//! offsets (raft-engine's log, segments, blobs, index blocks) keeps them.
+//! Every read and write maps its offset by the body's base, so a format
+//! written at offsets (raft-engine's log, segments, blobs, index blocks)
+//! keeps them. The base is 64, or `pages` x 4 KiB when the header says so
+//! (zeros after the header): a format that writes whole pages (note blobs,
+//! SE1452) keeps its body page-aligned (SE2070).
 //! There is no MAC: each format's own checksums catch damage, as with
 //! RocksDB's encrypted environment. A file whose first bytes aren't a
 //! header is plaintext (written before encryption, SE2024).
@@ -27,8 +30,11 @@ use super::ctr::Ctr;
 use super::keyring::{DataKey, Keyring, Purpose};
 use super::{err, fill_random};
 
-/// The header's length: the body starts here.
+/// The header's length: the body starts here, unless the header names
+/// pages ([`Header::base`]).
 pub const HEADER_LEN: u64 = 64;
+/// The page a paged header pads to ([`Header::pages`]).
+pub const PAGE_LEN: u64 = 4096;
 /// [`HEADER_LEN`] as a buffer length.
 pub(crate) const HEADER_BYTES: usize = 64;
 const MAGIC: &[u8; 8] = b"SPRENC1\0";
@@ -41,6 +47,9 @@ pub struct Header {
     pub key_id: u64,
     /// The data key's purpose ([`Purpose::code`]).
     pub purpose: u8,
+    /// 0: the body starts right after the header ([`HEADER_LEN`]); else
+    /// at this many 4 KiB pages ([`PAGE_LEN`]), zeros between.
+    pub pages: u8,
     /// The file key's salt.
     pub salt: [u8; 16],
 }
@@ -53,6 +62,7 @@ impl Header {
         b[..8].copy_from_slice(MAGIC);
         b[8..16].copy_from_slice(&self.key_id.to_be_bytes());
         b[16] = self.purpose;
+        b[17] = self.pages;
         b[24..40].copy_from_slice(&self.salt);
         let d = ring::digest::digest(&ring::digest::SHA256, &b[..60]);
         b[60..].copy_from_slice(&d.as_ref()[..4]);
@@ -82,8 +92,19 @@ impl Header {
         Ok(Some(Header {
             key_id: u64::from_be_bytes(id),
             purpose: b[16],
+            pages: b[17],
             salt,
         }))
+    }
+
+    /// Where the body starts in the file.
+    #[must_use]
+    pub fn base(&self) -> u64 {
+        if self.pages == 0 {
+            HEADER_LEN
+        } else {
+            u64::from(self.pages) * PAGE_LEN
+        }
     }
 }
 
@@ -116,6 +137,15 @@ impl FileCipher {
     /// # Errors
     /// No randomness.
     pub fn new(key: &DataKey) -> Result<Self> {
+        Self::new_paged(key, 0)
+    }
+
+    /// [`FileCipher::new`] for a file whose body starts at `pages` x 4 KiB
+    /// ([`Header::pages`]; 0: right after the header).
+    ///
+    /// # Errors
+    /// No randomness.
+    pub fn new_paged(key: &DataKey, pages: u8) -> Result<Self> {
         let mut salt = [0u8; 16];
         fill_random(&mut salt)?;
         Self::with_header(
@@ -123,6 +153,7 @@ impl FileCipher {
             Header {
                 key_id: key.id(),
                 purpose: key.purpose().code(),
+                pages,
                 salt,
             },
         )
@@ -181,6 +212,8 @@ pub(crate) fn io_err(e: impl std::fmt::Display) -> io::Error {
 pub struct SealedFile {
     file: File,
     cipher: Option<Arc<FileCipher>>,
+    /// Where the body starts (0 for a plaintext file).
+    base: u64,
 }
 
 impl SealedFile {
@@ -190,14 +223,33 @@ impl SealedFile {
     /// # Errors
     /// The header can't be written.
     pub fn init(file: File, key: Option<&DataKey>) -> io::Result<Self> {
+        Self::init_paged(file, key, 0)
+    }
+
+    /// [`SealedFile::init`] with the body at `pages` x 4 KiB (the header
+    /// written as whole pages, zeros after it; 0: right after the header),
+    /// for formats that write whole pages (SE2070). The file may hold
+    /// older bytes past the header pages (a file written again).
+    ///
+    /// # Errors
+    /// The header can't be written.
+    pub fn init_paged(file: File, key: Option<&DataKey>, pages: u8) -> io::Result<Self> {
         let Some(key) = key else {
-            return Ok(Self { file, cipher: None });
+            return Ok(Self {
+                file,
+                cipher: None,
+                base: 0,
+            });
         };
-        let c = FileCipher::new(key).map_err(io_err)?;
-        file.write_all_at(&c.header().encode(), 0)?;
+        let c = FileCipher::new_paged(key, pages).map_err(io_err)?;
+        let base = c.header().base();
+        let mut head = vec![0u8; usize::try_from(base).unwrap_or(HEADER_BYTES)];
+        head[..HEADER_BYTES].copy_from_slice(&c.header().encode());
+        file.write_all_at(&head, 0)?;
         Ok(Self {
             file,
             cipher: Some(Arc::new(c)),
+            base,
         })
     }
 
@@ -222,7 +274,19 @@ impl SealedFile {
                 Some(Arc::new(FileCipher::with_header(&key, h).map_err(io_err)?))
             }
         };
-        Ok(Self { file, cipher })
+        Ok(Self::with(file, cipher))
+    }
+
+    /// `file` read and written as plaintext, whatever it holds (a file
+    /// whose header was torn in a crash, taken as holding nothing of use).
+    #[must_use]
+    pub fn plain(file: File) -> Self {
+        Self::with(file, None)
+    }
+
+    fn with(file: File, cipher: Option<Arc<FileCipher>>) -> Self {
+        let base = cipher.as_ref().map_or(0, |c| c.header().base());
+        Self { file, cipher, base }
     }
 
     /// An existing file sealed with `key` (or plaintext, without a
@@ -238,7 +302,7 @@ impl SealedFile {
             None => None,
             Some(h) => Some(Arc::new(FileCipher::with_header(key, h).map_err(io_err)?)),
         };
-        Ok(Self { file, cipher })
+        Ok(Self::with(file, cipher))
     }
 
     /// [`SealedFile::attach`], except that an empty file, or one holding
@@ -280,13 +344,29 @@ impl SealedFile {
     /// Where the body starts in the file.
     #[must_use]
     pub fn base(&self) -> u64 {
-        if self.cipher.is_some() { HEADER_LEN } else { 0 }
+        self.base
     }
 
     /// The underlying file (sync, metadata).
     #[must_use]
     pub fn file(&self) -> &File {
         &self.file
+    }
+
+    /// Syncs the file's data ([`File::sync_data`]).
+    ///
+    /// # Errors
+    /// The sync failed.
+    pub fn sync_data(&self) -> io::Result<()> {
+        self.file.sync_data()
+    }
+
+    /// Syncs the file's data and metadata ([`File::sync_all`]).
+    ///
+    /// # Errors
+    /// The sync failed.
+    pub fn sync_all(&self) -> io::Result<()> {
+        self.file.sync_all()
     }
 
     /// Reads at plaintext `offset`; returns the bytes read.
@@ -323,7 +403,7 @@ impl SealedFile {
             Some(c) => {
                 let mut b = buf.to_vec();
                 c.apply(offset, &mut b);
-                self.file.write_all_at(&b, offset + HEADER_LEN)
+                self.file.write_all_at(&b, offset + self.base)
             }
         }
     }
@@ -389,7 +469,7 @@ pub fn read_holes_at(
     let pre = usize::try_from(offset - start).unwrap_or(0);
     let end = (offset + buf.len() as u64).div_ceil(16) * 16;
     let mut tmp = vec![0u8; usize::try_from(end - start).unwrap_or(0)];
-    let n = read_up_to(file, &mut tmp, start + HEADER_LEN)?;
+    let n = read_up_to(file, &mut tmp, start + cipher.header().base())?;
     if n <= pre {
         return Ok(0);
     }
@@ -505,6 +585,96 @@ impl SealedFile {
     }
 }
 
+/// How one owner's files are sealed (SE2022): the node's keyring and the
+/// purpose of the key new files take; plaintext without a keyring. Files
+/// are read with the key their header names, whatever the purpose. Clones
+/// share the keyring.
+#[derive(Debug, Clone)]
+pub struct Sealer {
+    keyring: Option<Arc<Keyring>>,
+    purpose: Purpose,
+}
+
+impl Default for Sealer {
+    fn default() -> Self {
+        Self::plain()
+    }
+}
+
+impl Sealer {
+    /// New files sealed for `purpose` with `keyring`; plaintext with `None`.
+    #[must_use]
+    pub fn new(keyring: Option<Arc<Keyring>>, purpose: Purpose) -> Self {
+        Self { keyring, purpose }
+    }
+
+    /// Plaintext files (encryption off, tests).
+    #[must_use]
+    pub fn plain() -> Self {
+        Self {
+            keyring: None,
+            purpose: Purpose::Node,
+        }
+    }
+
+    /// The keyring, when new files are sealed.
+    #[must_use]
+    pub fn keyring(&self) -> Option<&Keyring> {
+        self.keyring.as_deref()
+    }
+
+    /// The purpose new files are sealed for.
+    #[must_use]
+    pub fn purpose(&self) -> Purpose {
+        self.purpose
+    }
+
+    /// Whether new files are sealed.
+    #[must_use]
+    pub fn sealed(&self) -> bool {
+        self.keyring.is_some()
+    }
+
+    /// Creates (or truncates) the file at `path` for reading and writing.
+    ///
+    /// # Errors
+    /// As [`SealedFile::create`].
+    pub fn create(&self, path: &std::path::Path) -> io::Result<SealedFile> {
+        SealedFile::create(path, self.keyring(), self.purpose)
+    }
+
+    /// Starts a new file on the empty `file`.
+    ///
+    /// # Errors
+    /// The key can't be had or the header written.
+    pub fn init(&self, file: File) -> io::Result<SealedFile> {
+        let key = match self.keyring() {
+            Some(k) => Some(k.writer_key(self.purpose).map_err(io_err)?),
+            None => None,
+        };
+        SealedFile::init(file, key.as_deref())
+    }
+
+    /// Opens the existing file at `path` for reading and writing: sealed
+    /// as its header says (a creation a crash cut short starts over
+    /// sealed), plaintext without one.
+    ///
+    /// # Errors
+    /// As [`File::open`] and [`SealedFile::attach_or_init`].
+    pub fn open_rw(&self, path: &std::path::Path) -> io::Result<SealedFile> {
+        let f = File::options().read(true).write(true).open(path)?;
+        SealedFile::attach_or_init(f, self.keyring(), self.purpose)
+    }
+
+    /// Opens the file at `path` for reading.
+    ///
+    /// # Errors
+    /// As [`SealedFile::open`].
+    pub fn open(&self, path: &std::path::Path) -> io::Result<SealedFile> {
+        SealedFile::open(path, self.keyring())
+    }
+}
+
 impl Cursor {
     /// The file.
     #[must_use]
@@ -543,5 +713,54 @@ impl Seek for Cursor {
     fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
         self.pos = self.f.at(self.pos).seek(to)?;
         Ok(self.pos)
+    }
+}
+
+impl sprig_common::seal::SealedIo for SealedFile {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        SealedFile::read_at(self, buf, offset)
+    }
+
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+        SealedFile::read_exact_at(self, buf, offset)
+    }
+
+    fn write_all_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
+        SealedFile::write_all_at(self, buf, offset)
+    }
+
+    fn len(&self) -> io::Result<u64> {
+        SealedFile::len(self)
+    }
+
+    fn sync_all(&self) -> io::Result<()> {
+        SealedFile::sync_all(self)
+    }
+}
+
+/// The seam crates without the engine seal their files through (vector
+/// and full-text indexes, SE2073).
+impl sprig_common::seal::FileSealer for Sealer {
+    /// Page-aligned: the formats behind the seam read 4 KiB blocks.
+    fn create(&self, path: &std::path::Path) -> io::Result<Box<dyn sprig_common::seal::SealedIo>> {
+        let f = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)?;
+        let key = match self.keyring() {
+            Some(k) => Some(k.writer_key(self.purpose).map_err(io_err)?),
+            None => None,
+        };
+        Ok(Box::new(SealedFile::init_paged(f, key.as_deref(), 1)?))
+    }
+
+    fn open(&self, path: &std::path::Path) -> io::Result<Box<dyn sprig_common::seal::SealedIo>> {
+        Ok(Box::new(Sealer::open(self, path)?))
+    }
+
+    fn sealed(&self) -> bool {
+        Sealer::sealed(self)
     }
 }

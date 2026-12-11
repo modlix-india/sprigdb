@@ -39,6 +39,22 @@ pub trait BackupTarget: Send + Sync {
     /// The storage failed.
     fn list(&self, prefix: &str) -> Result<Vec<String>>;
 
+    /// Stores `bytes` as `name` only if no object has that name: `true`
+    /// when this call made it, `false` when one was there. Two callers
+    /// racing on one name: exactly one makes it, where the storage can say
+    /// so (a local directory; S3 with conditional writes). The default
+    /// reads, then writes: not atomic, for targets that can't do better.
+    ///
+    /// # Errors
+    /// The storage failed.
+    fn put_if_absent(&self, name: &str, bytes: &[u8]) -> Result<bool> {
+        if self.get(name)?.is_some() {
+            return Ok(false);
+        }
+        self.put(name, bytes)?;
+        Ok(true)
+    }
+
     /// Removes `name` (nothing if it's absent).
     ///
     /// # Errors
@@ -169,6 +185,34 @@ impl BackupTarget for LocalDir {
         Ok(())
     }
 
+    fn put_if_absent(&self, name: &str, bytes: &[u8]) -> Result<bool> {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let p = self.path(name)?;
+        let dir = p.parent().unwrap_or(&self.root).to_path_buf();
+        std::fs::create_dir_all(&dir).map_err(|e| err(&format!("create {}", dir.display()), e))?;
+        let tmp = dir.join(format!(
+            ".{}.{}.{}.new",
+            p.file_name().and_then(|n| n.to_str()).unwrap_or("o"),
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let mut f = std::fs::File::create(&tmp)
+            .map_err(|e| err(&format!("create {}", tmp.display()), e))?;
+        let wrote = write_paced(&mut f, bytes).and_then(|()| f.sync_all());
+        drop(f);
+        // A hard link fails when the name exists: whole, and only once.
+        let r = wrote.and_then(|()| std::fs::hard_link(&tmp, &p));
+        let _ = std::fs::remove_file(&tmp);
+        match r {
+            Ok(()) => {
+                sync_dir(&dir);
+                Ok(true)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(err(&format!("write {}", p.display()), e)),
+        }
+    }
+
     fn get(&self, name: &str) -> Result<Option<Vec<u8>>> {
         match std::fs::read(self.path(name)?) {
             Ok(b) => Ok(Some(b)),
@@ -275,6 +319,34 @@ mod tests {
         assert!(!now());
         let _ = std::panic::catch_unwind(|| unpaced_if(true, || panic!("x")));
         assert!(!now());
+    }
+
+    #[test]
+    fn put_if_absent_makes_an_object_once() {
+        let d = std::env::temp_dir().join(format!("sprig-bk-pia-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let t = std::sync::Arc::new(LocalDir::new(&d));
+        for round in 0..20 {
+            let name = format!("keys/{round}/first.key");
+            let go = std::sync::Arc::new(std::sync::Barrier::new(4));
+            let made: Vec<(bool, u8)> = (0..4u8)
+                .map(|i| {
+                    let (t, go, name) = (t.clone(), go.clone(), name.clone());
+                    std::thread::spawn(move || {
+                        go.wait();
+                        (t.put_if_absent(&name, &[i; 64]).unwrap(), i)
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect();
+            let winners: Vec<u8> = made.iter().filter(|m| m.0).map(|m| m.1).collect();
+            assert_eq!(winners.len(), 1, "round {round}: {made:?}");
+            assert_eq!(t.get(&name).unwrap().unwrap(), vec![winners[0]; 64]);
+            assert_eq!(t.list(&format!("keys/{round}/")).unwrap(), vec![name]);
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

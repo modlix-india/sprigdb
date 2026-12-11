@@ -27,6 +27,22 @@ With `node.enabled: true` the chart adds a StatefulSet, `sprigdb-node`, of stora
 | `node.terminationGracePeriodSeconds` | `120` | Long enough for a stopping node to hand the units it leads to other voters and drain its sessions |
 | `node.service` | `{type: LoadBalancer}` | The client Service |
 | `node.raftTlsSecret` | `sprigdb-node-raft-tls` | With `tls.enabled`: the secret with `ca.pem`, `node.pem` and `node-key.pem` for Raft's mutual TLS; each node's certificate names it `node-<raft id>` |
+| `node.encryption.kekSecret` | empty | A Secret holding the key-encryption key (64 hexadecimal characters) under `node.encryption.kekKey` (`kek`). Mounted read-only and named by `SPRIGDB_KEK_FILE`. Empty: each node keeps a development key beside its data and warns |
+| `node.encryption.backupKeySecret` | empty | A Secret holding the backup key (64 hexadecimal characters) under `node.encryption.backupKeyKey` (`backup-key`), named by `SPRIGDB_BACKUP_KEY_FILE`. Empty: each node makes its own, and nodes can't restore each other's backups |
+
+### Encryption keys
+
+Every node encrypts its data ([Encryption at rest](../security/encryption-at-rest.md)). Give all the nodes of a data centre the same two keys from Secrets, made once:
+
+```sh
+kubectl -n sprigdb create secret generic sprigdb-kek --from-literal=kek="$(openssl rand -hex 32)"
+kubectl -n sprigdb create secret generic sprigdb-backup-key --from-literal=backup-key="$(openssl rand -hex 32)"
+helm upgrade --install sprigdb charts/sprigdb -n sprigdb --reuse-values \
+  --set node.encryption.kekSecret=sprigdb-kek \
+  --set node.encryption.backupKeySecret=sprigdb-backup-key
+```
+
+Keep a copy of both keys outside the cluster, apart from the backups: losing the key-encryption key loses every node's data, and losing the backup key loses every backup. Set them before the nodes first start; a node whose data was encrypted with its development key won't open with another one.
 
 Pods are spread over hosts (required) and zones (preferred). The StatefulSet's update strategy is `OnDelete`, so whoever drives an upgrade replaces pods one at a time, for example with `sprigctl node rollout`. A stopping pod hands the units it leads to other voters on `SIGTERM`. A pod gone longer than `replication.dead_node_minutes` has its units copied to the other nodes.
 

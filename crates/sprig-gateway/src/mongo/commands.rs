@@ -381,6 +381,11 @@ async fn run_inner(c: &mut Conn, name: &str, body: &Document) -> Result<Document
         }
         _ => {}
     }
+    // The `mongos` presentation: listShards, balancerStatus, the config
+    // database (SE1650).
+    if let Some(r) = super::mongos::route(c, name, body, &db).await {
+        return r;
+    }
     // Databases stored on the storage engine.
     if let Some(r) = super::engine::route(c, name, body, &db).await {
         return r;

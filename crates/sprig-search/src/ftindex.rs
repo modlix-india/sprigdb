@@ -175,8 +175,17 @@ impl FtStore {
             None => Index::create_in_ram(schema),
             Some(d) => {
                 std::fs::create_dir_all(d).map_err(|e| terr("directory", e))?;
-                let md = MmapDirectory::open(d).map_err(|e| terr("directory", e))?;
-                Index::open_or_create(md, schema).map_err(|e| terr("open", e))?
+                // Under an encrypted engine's data directory, sealed with
+                // the unit's key (SE2074).
+                let files = sprig_common::seal::files_for(d);
+                if files.sealed() {
+                    let sd = crate::sealdir::SealedDir::open(d, files)
+                        .map_err(|e| terr("directory", e))?;
+                    Index::open_or_create(sd, schema).map_err(|e| terr("open", e))?
+                } else {
+                    let md = MmapDirectory::open(d).map_err(|e| terr("directory", e))?;
+                    Index::open_or_create(md, schema).map_err(|e| terr("open", e))?
+                }
             }
         };
         let writer = index
@@ -811,6 +820,49 @@ mod tests {
         assert_eq!(snap.raw_df(&a.term("mysql").0), 4);
         let h = snap.hits(&rank(&parse_natural("mysql", &a), &snap));
         assert_eq!(h.iter().find(|h| h.key == [0]).map(|h| h.seq), Some(2));
+    }
+
+    /// Under a directory registered with the seal seam (SE2074) the index
+    /// lives in a sealed directory: no term is on disk in the clear, and a
+    /// reopen finds every row (a stand-in sealer, so no engine keys here).
+    #[test]
+    fn a_sealed_directory_hides_terms_and_reopens() {
+        use sprig_common::seal::testing::XorFiles;
+        let d = std::env::temp_dir().join(format!("sprig-ftseal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap_or_else(|e| panic!("{e}"));
+        let _reg = sprig_common::seal::register(&d, Arc::new(XorFiles(0x33)));
+        let a = Analyzer::new(Rules::default(), Arc::new(LowerFold));
+        let marker = "zyxsealedmarkerqwv";
+        {
+            let st = FtStore::open(Some(&d), MIN_WRITER_BYTES).unwrap_or_else(|e| panic!("{e}"));
+            for i in 0..50u8 {
+                let t = format!("{marker} row{i} database tutorial");
+                st.upsert(&[i], &[i], 2 + u64::from(i), toks(&a, &t))
+                    .unwrap_or_else(|e| panic!("{e}"));
+            }
+            st.commit(9).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(st.snapshot().docs(&a.term(marker).0).len(), 50);
+        }
+        let mut found = 0;
+        for e in std::fs::read_dir(&d)
+            .unwrap_or_else(|e| panic!("{e}"))
+            .flatten()
+        {
+            let b = std::fs::read(e.path()).unwrap_or_default();
+            assert!(
+                !b.windows(marker.len()).any(|w| w == marker.as_bytes()),
+                "{} holds a term in the clear",
+                e.path().display()
+            );
+            found += usize::from(b.starts_with(b"XORSEAL1"));
+        }
+        assert!(found > 3, "sealed files: {found}");
+        let st = FtStore::open(Some(&d), MIN_WRITER_BYTES).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(st.applied().unwrap_or_else(|e| panic!("{e}")), Some(9));
+        assert_eq!(st.snapshot().docs(&a.term(marker).0).len(), 50);
+        drop(st);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// SE909: a build's flush writes its rows without claiming a log

@@ -521,3 +521,89 @@ async fn a_session_that_ends_and_a_goaway() {
         Err(Error::Closed(_))
     ));
 }
+
+/// A current-thread runtime built on a blocking thread, with what `f` gave
+/// inside its `block_on`. The runtime is not driven afterwards: tasks
+/// spawned on it don't run (SE2045).
+async fn on_a_short_runtime<T, F>(
+    f: impl FnOnce() -> F + Send + 'static,
+) -> (tokio::runtime::Runtime, T)
+where
+    F: std::future::Future<Output = T>,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let v = rt.block_on(f());
+        (rt, v)
+    })
+    .await
+    .unwrap()
+}
+
+/// Drops a runtime off the async threads (a runtime can't be dropped
+/// inside one).
+async fn shut_down(rt: tokio::runtime::Runtime) {
+    tokio::task::spawn_blocking(move || drop(rt)).await.unwrap();
+}
+
+/// SE2045: a pool's connections run on the runtime the pool was made on.
+/// The first `get` comes from a runtime that then stops running (a short
+/// `block_on`); the connection it opened still serves the pool's other
+/// callers, before and after that runtime is dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pool_connection_outlives_the_runtime_that_opened_it() {
+    let addr = start().await;
+    let pool = Pool::new(cfg(&addr, token("good")), PoolConfig::default()).unwrap();
+    let p = pool.clone();
+    let (short, s) = on_a_short_runtime(move || async move { p.get().await.unwrap() }).await;
+    // The short runtime is idle now: a connection whose tasks ran there
+    // would never write this request.
+    let r = tokio::time::timeout(Duration::from_secs(5), s.query("SELECT 3 rows"))
+        .await
+        .expect("the pool's connection answers while its opener's runtime is idle")
+        .unwrap();
+    assert_eq!(r.rows.len(), 3);
+    let channel = s.channel();
+    drop(s);
+    shut_down(short).await;
+    // The same session, on the same connection, after that runtime is gone.
+    let s = pool.get().await.unwrap();
+    assert_eq!(s.channel(), channel, "the idle session was reused");
+    let r = tokio::time::timeout(Duration::from_secs(5), s.query("SELECT 3 rows"))
+        .await
+        .expect("the pool's connection answers after its opener's runtime is gone")
+        .unwrap();
+    assert_eq!(r.rows.len(), 3);
+    assert_eq!(pool.status().connections, 1);
+}
+
+/// SE2045: a bare connection's tasks run on its caller's runtime. When that
+/// runtime shuts down, the connection closes, and requests fail with
+/// `Closed` (a retryable error: connect again) rather than wait for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_closes_when_its_runtime_shuts_down() {
+    let addr = start().await;
+    let c = cfg(&addr, token("good"));
+    let (short, (conn, s)) = on_a_short_runtime(move || async move {
+        let conn = Connection::connect(&c).await.unwrap();
+        let s = conn.session(None).await.unwrap();
+        (conn, s)
+    })
+    .await;
+    assert!(!conn.is_closed());
+    shut_down(short).await;
+    assert!(
+        conn.is_closed(),
+        "its tasks were dropped with their runtime"
+    );
+    let e = tokio::time::timeout(Duration::from_secs(5), s.query("SELECT 3 rows"))
+        .await
+        .expect("a request fails at once, not waits")
+        .unwrap_err();
+    assert!(matches!(e, Error::Closed(None)), "{e}");
+    assert!(e.is_retryable());
+}

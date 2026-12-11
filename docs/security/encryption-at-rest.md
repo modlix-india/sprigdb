@@ -18,10 +18,17 @@ This page covers what is encrypted, the keys, how to keep them, and how to rotat
 | The commit logs | `raft/`, `raft-repl/` in the engine directory | the node key |
 | The store (RocksDB: SST files, WAL, MANIFEST, its own log) | `rocksdb/` | the node key |
 | Raft snapshot files of units moving between nodes | `raft-snapshots/` | the key of the unit's tenant on this node |
+| The note blobs of stream appends | `raft-notes/` | the node key |
+| Stream segments | `streams/` | the key of the stream's tenant |
+| The change log (row changes kept for change streams and feeds) | `changes/` | the key of the unit's tenant |
+| Vector index files | `vidx/` | the key of the unit's tenant |
+| Full-text index files | `idx/` | the key of the unit's tenant |
 | MongoDB `allowDiskUse` spill files | `doc.spill_dir` | a key that lives only in the process's memory |
 | Backups (manifests, chunks, archived logs) | the backup location | the tenant's backup keys |
 
-Not encrypted yet: stream and change-log segments, the note blobs of stream appends (`raft-notes/`), and vector and full-text index files. They are next on the [roadmap](../roadmap.md). Until then, keep the engine directory on an encrypted volume as well.
+A few small files stay plain because they hold no data: the manifests of the stream log and the change log (offsets and lengths), the index definitions (`def.json`), and the summaries and empty pool files beside the note blobs.
+
+On an encrypted node, full-text index files are read through a decrypting layer instead of being mapped into memory.
 
 Every encrypted file starts with a 64-byte header that names its key. The rest is AES-256-CTR under a key made for that file alone. The store compresses its blocks before they are encrypted, so compression works as before. The measured cost of encrypting the commit log is within the noise of a write benchmark.
 
@@ -46,6 +53,8 @@ A directory made before encryption stays plaintext and logs a warning at start. 
 ## Kubernetes and VMs
 
 Keep the KEK in a Secret (Kubernetes) or a file only root can read, outside the data volume. Point `SPRIGDB_KEK_FILE` at it. Do the same for `SPRIGDB_BACKUP_KEY_FILE`. Give every node the same two files.
+
+The Helm chart does this from two Secrets: set `node.encryption.kekSecret` and `node.encryption.backupKeySecret` ([Deploy on Kubernetes](../operate/deploy-kubernetes.md#encryption-keys)).
 
 ## Rotation
 

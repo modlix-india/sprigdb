@@ -23,14 +23,18 @@
 //! (`head | blob file id u64 | position u64`, little-endian). Readers see
 //! the same bytes as from a plain segment: positions, lengths and the
 //! index count the batches' bytes, not the records'.
+//!
+//! **Encryption at rest** (SE2071). On an encrypted node a segment file is
+//! sealed with its tenant's key ([`Sealer`]): positions above are
+//! plaintext positions, the file holds a header first. A file without one
+//! (written before encryption) reads as it is.
 
 use std::collections::BTreeSet;
-use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use sprig_engine::crypt::{Keyring, SealedFile, Sealer};
 use sprig_engine::log::blobs::BlobFile;
 
 use super::batch::{HEAD, Head};
@@ -91,7 +95,7 @@ pub struct Segment {
     pub base: i64,
     /// Its file.
     pub path: PathBuf,
-    file: Arc<File>,
+    file: Arc<SealedFile>,
     /// Bytes of its batches (in the file, pending, or in blob files).
     pub len: u64,
     /// Bytes of its file, pending ones included (`len` for a plain
@@ -123,7 +127,7 @@ enum Src {
     /// A plain segment's file below `written`, its pending batches from
     /// there on.
     Data {
-        file: Arc<File>,
+        file: Arc<SealedFile>,
         written: u64,
         tail: Chunks,
     },
@@ -158,7 +162,7 @@ pub struct View {
 /// ([`Segment::pending_write`], then [`Segment::written_through`]).
 #[derive(Debug)]
 pub struct PendingWrite {
-    file: Arc<File>,
+    file: Arc<SealedFile>,
     /// The segment's base offset.
     pub base: i64,
     /// Where the bytes go.
@@ -184,7 +188,7 @@ impl PendingWrite {
     }
 }
 
-fn write_chunks(file: &File, at: u64, chunks: &[(u64, Arc<[u8]>)]) -> io::Result<()> {
+fn write_chunks(file: &SealedFile, at: u64, chunks: &[(u64, Arc<[u8]>)]) -> io::Result<()> {
     match chunks {
         [] => Ok(()),
         [(_, b)] => file.write_all_at(b, at),
@@ -202,7 +206,7 @@ fn write_chunks(file: &File, at: u64, chunks: &[(u64, Arc<[u8]>)]) -> io::Result
 /// Fills `buf` from position `pos`: from the file below `written`, from
 /// `tail` (pending batches) from there on.
 fn fill(
-    file: &File,
+    file: &SealedFile,
     written: u64,
     tail: &[(u64, Arc<[u8]>)],
     buf: &mut [u8],
@@ -291,7 +295,7 @@ pub fn parse_name(name: &str) -> Option<i64> {
         .and_then(|n| n.parse().ok())
 }
 
-fn read_head(file: &File, pos: u64) -> io::Result<Option<Head>> {
+fn read_head(file: &SealedFile, pos: u64) -> io::Result<Option<Head>> {
     let mut h = [0u8; HEAD];
     let mut got = 0;
     while got < HEAD {
@@ -304,20 +308,34 @@ fn read_head(file: &File, pos: u64) -> io::Result<Option<Head>> {
 }
 
 impl Segment {
-    /// Creates an empty segment file (replacing a stale one).
+    /// Creates an empty segment file (replacing a stale one), sealed by
+    /// `seal`.
     ///
     /// # Errors
     /// The file system's.
-    pub fn create(dir: &Path, base: i64, now_ms: i64, interval: u64) -> io::Result<Segment> {
-        Self::create_kind(dir, base, now_ms, interval, false)
+    pub fn create(
+        dir: &Path,
+        base: i64,
+        now_ms: i64,
+        interval: u64,
+        seal: &Sealer,
+    ) -> io::Result<Segment> {
+        Self::create_kind(dir, base, now_ms, interval, false, seal)
     }
 
-    /// Creates an empty blob segment (replacing a stale one).
+    /// Creates an empty blob segment (replacing a stale one), sealed by
+    /// `seal`.
     ///
     /// # Errors
     /// The file system's.
-    pub fn create_refs(dir: &Path, base: i64, now_ms: i64, interval: u64) -> io::Result<Segment> {
-        Self::create_kind(dir, base, now_ms, interval, true)
+    pub fn create_refs(
+        dir: &Path,
+        base: i64,
+        now_ms: i64,
+        interval: u64,
+        seal: &Sealer,
+    ) -> io::Result<Segment> {
+        Self::create_kind(dir, base, now_ms, interval, true, seal)
     }
 
     fn create_kind(
@@ -326,18 +344,14 @@ impl Segment {
         now_ms: i64,
         interval: u64,
         refs: bool,
+        seal: &Sealer,
     ) -> io::Result<Segment> {
         let path = dir.join(if refs {
             ref_file_name(base)
         } else {
             file_name(base)
         });
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)?;
+        let file = seal.create(&path)?;
         Ok(Segment {
             base,
             path,
@@ -360,7 +374,8 @@ impl Segment {
 
     /// Opens a segment, reading every batch head to rebuild the index.
     /// The file is cut at `keep` bytes when given (what the manifest knows
-    /// was written), and at the first incomplete or malformed batch.
+    /// was written), and at the first incomplete or malformed batch. A
+    /// sealed file reads with the key its header names (`seal`'s keyring).
     ///
     /// # Errors
     /// The file system's.
@@ -370,9 +385,10 @@ impl Segment {
         keep: Option<u64>,
         created_ms: i64,
         interval: u64,
+        seal: &Sealer,
     ) -> io::Result<Segment> {
-        let file = OpenOptions::new().read(true).write(true).open(path)?;
-        let size = file.metadata()?.len();
+        let file = seal.open_rw(path)?;
+        let size = file.len()?;
         let s = Self::scan(
             file,
             path,
@@ -401,9 +417,10 @@ impl Segment {
         created_ms: i64,
         interval: u64,
         blob: &dyn Fn(u64) -> Option<Arc<BlobFile>>,
+        seal: &Sealer,
     ) -> io::Result<Segment> {
-        let file = OpenOptions::new().read(true).write(true).open(path)?;
-        let size = file.metadata()?.len();
+        let file = seal.open_rw(path)?;
+        let size = file.len()?;
         let limit = keep.map_or(size, |k| k.min(size));
         let mut s = Segment {
             base,
@@ -458,14 +475,19 @@ impl Segment {
     ///
     /// # Errors
     /// The file system's.
-    pub fn open_read(path: &Path, base: i64, interval: u64) -> io::Result<Segment> {
-        let file = OpenOptions::new().read(true).open(path)?;
-        let size = file.metadata()?.len();
+    pub fn open_read(
+        path: &Path,
+        base: i64,
+        interval: u64,
+        keyring: Option<&Keyring>,
+    ) -> io::Result<Segment> {
+        let file = SealedFile::open(path, keyring)?;
+        let size = file.len()?;
         Self::scan(file, path, base, size, 0, interval)
     }
 
     fn scan(
-        file: File,
+        file: SealedFile,
         path: &Path,
         base: i64,
         limit: u64,
@@ -662,7 +684,7 @@ impl Segment {
     /// lock). The file holds only what was written: call
     /// [`Segment::write_out`] first.
     #[must_use]
-    pub fn handle(&self) -> Arc<File> {
+    pub fn handle(&self) -> Arc<SealedFile> {
         Arc::clone(&self.file)
     }
 
@@ -849,6 +871,8 @@ impl View {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::OpenOptions;
+
     use super::*;
     use crate::seg::batch::set_offset_and_epoch;
     use crate::seg::testing::{TempDir, batch_bytes};
@@ -856,7 +880,7 @@ mod tests {
     #[test]
     fn append_find_reopen_and_cut() {
         let d = TempDir::new("segment");
-        let mut s = Segment::create(d.path(), 100, 0, 600).unwrap();
+        let mut s = Segment::create(d.path(), 100, 0, 600, &Sealer::plain()).unwrap();
         let mut off = 100;
         for i in 0..20 {
             let mut b = batch_bytes(3, 1_000 + i, 50);
@@ -887,9 +911,9 @@ mod tests {
         drop(s);
         let f = OpenOptions::new().write(true).open(&path).unwrap();
         f.set_len(full - 5).unwrap();
-        let s = Segment::open(&path, 100, None, 0, 600).unwrap();
+        let s = Segment::open(&path, 100, None, 0, 600, &Sealer::plain()).unwrap();
         assert_eq!(s.next, 157);
-        let s = Segment::open(&path, 100, Some(0), 0, 600).unwrap();
+        let s = Segment::open(&path, 100, Some(0), 0, 600, &Sealer::plain()).unwrap();
         assert_eq!((s.next, s.len), (100, 0));
     }
 
@@ -898,7 +922,7 @@ mod tests {
     #[test]
     fn pending_batches_read_like_written_ones() {
         let d = TempDir::new("segment-pending");
-        let mut s = Segment::create(d.path(), 0, 0, 100).unwrap();
+        let mut s = Segment::create(d.path(), 0, 0, 100, &Sealer::plain()).unwrap();
         let mut off = 0;
         let mut all = Vec::new();
         let mut append = |s: &mut Segment, i: i64| {
@@ -976,8 +1000,8 @@ mod tests {
             stream: 2,
             partition: 0,
         };
-        let mut plain = Segment::create(d.path(), 0, 0, 700).unwrap();
-        let mut refs = Segment::create_refs(d.path(), 0, 0, 700).unwrap();
+        let mut plain = Segment::create(d.path(), 0, 0, 700, &Sealer::plain()).unwrap();
+        let mut refs = Segment::create_refs(d.path(), 0, 0, 700, &Sealer::plain()).unwrap();
         assert!(refs.is_refs() && !plain.is_refs());
         let mut off = 0;
         let mut ends = Vec::new();
@@ -1054,9 +1078,10 @@ mod tests {
         assert!(path.to_string_lossy().ends_with(".ref"));
         drop(refs);
         let find = |id: u64| blobs.file(id);
-        let again = Segment::open_refs(&path, 0, None, 0, 700, &find).unwrap();
+        let again = Segment::open_refs(&path, 0, None, 0, 700, &find, &Sealer::plain()).unwrap();
         assert_eq!(all(&again), all(&plain));
-        let cut = Segment::open_refs(&path, 0, Some(ends[9] + 5), 0, 700, &find).unwrap();
+        let cut = Segment::open_refs(&path, 0, Some(ends[9] + 5), 0, 700, &find, &Sealer::plain())
+            .unwrap();
         assert_eq!((cut.next, cut.flen), (30, ends[9]));
         let p = cut
             .view_at(0)
@@ -1067,10 +1092,71 @@ mod tests {
         assert_eq!(p[..], all(&plain)[..usize::try_from(cut.len).unwrap()]);
         // A blob file that is gone is an error, never an empty segment.
         assert_eq!(
-            Segment::open_refs(&path, 0, None, 0, 700, &|_| None)
+            Segment::open_refs(&path, 0, None, 0, 700, &|_| None, &Sealer::plain())
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    /// Sealed with a tenant key (SE2071): the file holds no batch bytes in
+    /// the clear, reads and reopens like a plain segment (positions are
+    /// plaintext ones), a torn tail is cut, and a blob segment's records
+    /// are sealed too.
+    #[test]
+    fn sealed_segments_read_like_plain_ones() {
+        use sprig_engine::crypt::{Keyring, LocalKek, Purpose, Secret};
+        let d = TempDir::new("segment-sealed");
+        let kek = LocalKek::from_secret(&Secret::new([7; 32]), "t").unwrap();
+        let ring = Keyring::in_memory(Arc::new(kek)).unwrap();
+        let seal = Sealer::new(Some(ring.clone()), Purpose::Tenant(42));
+        let mut s = Segment::create(d.path(), 100, 0, 600, &seal).unwrap();
+        let mut off = 100;
+        let mut all = Vec::new();
+        for i in 0..20 {
+            let mut b = batch_bytes(3, 1_000 + i, 50);
+            set_offset_and_epoch(&mut b, off, 1);
+            let h = Head::parse(&b).unwrap();
+            s.append(&b, &h).unwrap();
+            off = h.next_offset();
+            all.extend_from_slice(&b);
+        }
+        s.sync().unwrap();
+        let full = s.len;
+        let raw = std::fs::read(&s.path).unwrap();
+        assert_eq!(&raw[..7], b"SPRENC1");
+        assert_eq!(raw.len() as u64, full + sprig_engine::crypt::HEADER_LEN);
+        let marker = [b'v'; 32];
+        assert!(
+            !raw.windows(32).any(|w| w == marker),
+            "a value in the clear"
+        );
+        assert!(
+            all.windows(32).any(|w| w == marker),
+            "the control: the batches hold the marker"
+        );
+        let v = s.view_at(100).unwrap().unwrap();
+        assert_eq!(v.read(usize::MAX >> 1).unwrap(), all);
+        let path = s.path.clone();
+        drop(s);
+        let s = Segment::open(&path, 100, None, 0, 600, &seal).unwrap();
+        assert_eq!((s.next, s.len), (160, full));
+        let (_, h) = s.view_at_time(1_010).unwrap().unwrap();
+        assert_eq!(h.base_offset, 124);
+        drop(s);
+        let f = OpenOptions::new().write(true).open(&path).unwrap();
+        f.set_len(sprig_engine::crypt::HEADER_LEN + full - 5)
+            .unwrap();
+        let s = Segment::open(&path, 100, None, 0, 600, &seal).unwrap();
+        assert_eq!(s.next, 157);
+        assert!(Segment::open(&path, 100, None, 0, 600, &Sealer::plain()).is_err());
+        let r = Segment::open_read(&path, 100, 600, Some(&ring)).unwrap();
+        assert_eq!(r.next, 157);
+        // A creation a crash cut short (part of a header) starts over sealed.
+        let q = d.path().join(file_name(500));
+        std::fs::write(&q, b"SPRE").unwrap();
+        let s = Segment::open(&q, 500, None, 0, 600, &seal).unwrap();
+        assert!(s.is_empty());
+        assert_eq!(&std::fs::read(&q).unwrap()[..7], b"SPRENC1");
     }
 }

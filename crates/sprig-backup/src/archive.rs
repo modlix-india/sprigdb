@@ -55,6 +55,25 @@
 //! (SE1161). [`Archiver::stalls`] says which led units' archives are
 //! failing and since when.
 //!
+//! **Complete through (SE2080).** Each head also says the commit timestamp
+//! the unit's archive is complete through: every commit of the unit at or
+//! below it is at or before the head's index. For a replicated unit it is
+//! the highest closed timestamp (SE2006) among the entries archived: a
+//! closed-timestamp entry has every commit of its unit at or below its
+//! timestamp before it, whoever leads the unit later. For a unit no other
+//! node can lead, the node's visible timestamp taken before the pass counts
+//! once the archive reaches the index proposed after it (SE1948). A shard
+//! unit whose whole span retired is complete through every timestamp once
+//! its archive reaches its cutover. Closed timestamps are written only on
+//! demand: the backup service asks for them before the passes that need
+//! them ([`crate::service::BackupService::archive_pass`]). A restore cuts
+//! every unit at the lowest of them ([`crate::restore`]).
+//!
+//! Head body: `last index u64 | complete u64`; `complete` carries
+//! [`COMPLETE_FLAG`] when it is this rule's (all ones: every timestamp);
+//! without it, it is SE1940's visible timestamp, which promised nothing
+//! for a replicated unit and reads as unknown. A v1 head is the index alone.
+//!
 //! Segment body: `magic "SPRBKL1\0" | unit u64 | (index u64 | ts u64 |
 //! len u32 | payload)*`; `ts` is the entry's commit timestamp
 //! ([`crate::payload::entry_ts`]).
@@ -74,12 +93,19 @@ use crate::target::BackupTarget;
 
 /// The engine log floor the archiver holds.
 pub const FLOOR: &str = "backup";
+/// The flag on a head's complete-through word that makes it this build's
+/// (SE2080): no hybrid-logical-clock timestamp before the year 6400 has
+/// its top bit set.
+pub const COMPLETE_FLAG: u64 = 1 << 63;
 const MAGIC: &[u8; 8] = b"SPRBKL1\0";
 /// Indexes an archive pass reads first; later reads are sized from what
 /// the earlier ones brought ([`MAX_READ`] at most).
 const FIRST_READ: u64 = 16;
 /// The most indexes one read of the log asks for.
 const MAX_READ: u64 = 1024;
+/// How long a forced pass waits for a unit nobody else leads to apply
+/// the proposals in flight when it took its visible timestamp (SE2080).
+const SETTLE: Duration = Duration::from_millis(500);
 
 /// When segments close.
 #[derive(Debug, Clone)]
@@ -342,6 +368,14 @@ pub struct Archiver {
     stalled: Mutex<HashMap<UnitId, Stalled>>,
     /// Floors let go so far: (led units, followed units).
     let_go: Mutex<(u64, u64)>,
+    /// Led units' heads as this node knows them: the last index archived
+    /// and the commit timestamp the archive is complete through (`None`:
+    /// not known), read when it took the unit over and kept as it writes
+    /// them (SE2080).
+    heads: Mutex<HashMap<UnitId, (u64, Option<u64>)>>,
+    /// Led units whose archive has a head or a segment: it was archived
+    /// before (by this node or another leader).
+    archived: Mutex<std::collections::HashSet<UnitId>>,
 }
 
 impl std::fmt::Debug for Archiver {
@@ -384,7 +418,25 @@ impl Archiver {
             rebase: Mutex::new(std::collections::HashSet::new()),
             stalled: Mutex::new(HashMap::new()),
             let_go: Mutex::new((0, 0)),
+            heads: Mutex::new(HashMap::new()),
+            archived: Mutex::new(std::collections::HashSet::new()),
         }
+    }
+
+    /// Whether a unit led here has an archive already (a head or a
+    /// segment), as this node's last pass saw it: closing it before a cut
+    /// makes its archive complete through more (SE2080).
+    #[must_use]
+    pub fn has_archive(&self, u: UnitId) -> bool {
+        lock(&self.archived).contains(&u)
+    }
+
+    /// The commit timestamp a led unit's archive is complete through, as
+    /// this node wrote or read its head (SE2080); `None`: not led here, or
+    /// not known.
+    #[must_use]
+    pub fn complete_of(&self, u: UnitId) -> Option<u64> {
+        lock(&self.heads).get(&u).and_then(|(_, c)| *c)
     }
 
     /// The led units whose archive is failing now, by unit (SE1161).
@@ -548,7 +600,6 @@ impl Archiver {
     /// # Errors
     /// Holding the log failed. A unit's upload failure is reported, not
     /// returned.
-    #[allow(clippy::too_many_lines)] // the roles, then each unit's step
     pub fn pass(
         &self,
         engine: &Engine,
@@ -558,16 +609,67 @@ impl Archiver {
         heads_here: &dyn Fn(u64) -> bool,
         force: bool,
     ) -> Result<PassReport> {
+        self.pass_forcing(engine, target_for, keys, leads, heads_here, &|_| force)
+    }
+
+    /// [`Archiver::pass`], uploading everything applied now only for the
+    /// units `forced` names (a restore's tenant, SE2080); the others as due.
+    ///
+    /// # Errors
+    /// As [`Archiver::pass`].
+    #[allow(clippy::too_many_lines)] // the roles, then each unit's step
+    pub fn pass_forcing(
+        &self,
+        engine: &Engine,
+        target_for: &dyn Fn(u64) -> Result<Option<Arc<dyn BackupTarget>>>,
+        keys: &dyn KeyProvider,
+        leads: &dyn Fn(UnitId) -> bool,
+        heads_here: &dyn Fn(u64) -> bool,
+        forced: &dyn Fn(UnitId) -> bool,
+    ) -> Result<PassReport> {
         // One pass at a time: two could move a floor back.
         let _one = lock(&self.running);
         let mut report = PassReport::default();
         let mut targets: HashMap<UnitId, Arc<dyn BackupTarget>> = HashMap::new();
         let mut off: std::collections::HashSet<UnitId> = std::collections::HashSet::new();
         let mut follow: std::collections::HashSet<UnitId> = std::collections::HashSet::new();
-        // Every commit at or below this is applied here before the applied
-        // indexes below are read: a head written at an index at or past
-        // them is complete through it (SE1940).
-        let complete = engine.txn_shared().visible_ts().0;
+        // Every commit at or below this is in the overlay here before the
+        // proposed indexes below are read: on a unit no other node can
+        // lead, an archive that reaches that index is complete through it
+        // (SE1940, SE2080). The clock's now is observed first, as a read at
+        // now would: an idle node's visible timestamp is otherwise its last
+        // commit's, and a moment since then would never be complete.
+        let visible = {
+            let shared = engine.txn_shared();
+            shared.observe(shared.now());
+            shared.visible_ts().0
+        };
+        // Shard units whose whole span retired, read before the applied
+        // indexes: an archive that reaches them holds the unit's every
+        // commit (SE2080).
+        let retired: std::collections::HashSet<UnitId> = engine
+            .units()
+            .into_iter()
+            .map(|(u, _)| u)
+            .filter(|u| wholly_retired(engine, *u))
+            .collect();
+        // Each unit's proposed index right after `visible`: every commit at
+        // or below it has an index at or below this. A unit nobody else
+        // leads, forced here, gets a moment to apply what was in flight
+        // then, so its archive can reach that index (SE2080).
+        let proposed: HashMap<UnitId, u64> = engine
+            .units()
+            .into_iter()
+            .map(|(u, _)| (u, engine.consensus().proposed_index(u)))
+            .collect();
+        let settle_by = Instant::now() + SETTLE;
+        for (u, p) in &proposed {
+            if is_tenant_unit(*u) && forced(*u) && !engine.is_replicated_unit(*u) {
+                while engine.consensus().applied_index(*u) < *p && Instant::now() < settle_by {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
         let units = engine.units();
         for &(u, applied) in &units {
             if !is_tenant_unit(u) {
@@ -622,7 +724,15 @@ impl Archiver {
             // Only what the log has synced: an entry applied but not yet
             // durable could vanish in a power loss after it was archived.
             let synced = applied.min(engine.consensus().durable_index(u));
-            let complete = if synced == applied { complete } else { 0 };
+            let rule = Completes {
+                replicated: engine.is_replicated_unit(u),
+                visible: (synced == applied).then_some(visible),
+                proposed: proposed
+                    .get(&u)
+                    .copied()
+                    .unwrap_or_else(|| engine.consensus().proposed_index(u)),
+                retired_at: (synced == applied && retired.contains(&u)).then_some(applied),
+            };
             let applied = synced;
             if follow.contains(&u) {
                 report.followed += 1;
@@ -661,7 +771,7 @@ impl Archiver {
             report.led += 1;
             if !prev_led.contains(&u) {
                 // Taken over (or the first pass): continue after the head.
-                match Self::take_over(engine, target.as_ref(), keys, u, floor, applied) {
+                match self.take_over(engine, target.as_ref(), keys, u, floor, applied) {
                     Ok(Some((f, gap))) => {
                         floor = f;
                         if gap {
@@ -680,6 +790,13 @@ impl Archiver {
             now_led.insert(u);
             if floor >= applied {
                 lock(&self.waiting).remove(&u);
+                // Nothing to upload, but the archive may be complete
+                // through more than its head says (an idle unit here, a
+                // retired shard unit): rewritten on a pass that uploads
+                // everything, and once for a retired unit (SE2080).
+                if forced(u) || rule.retired_at.is_some() {
+                    self.refresh_head(target.as_ref(), keys, u, floor, &rule);
+                }
                 // Nothing to upload: a stalled archive (its floor let go,
                 // or the log idle) asks its location whether it answers.
                 if lock(&self.stalled).get(&u).is_some_and(|s| s.passes > 0) {
@@ -690,7 +807,7 @@ impl Archiver {
                 }
                 continue;
             }
-            let due = force || {
+            let due = forced(u) || {
                 let mut w = lock(&self.waiting);
                 let since = *w.entry(u).or_insert_with(Instant::now);
                 since.elapsed() >= self.cfg.close_after
@@ -707,7 +824,7 @@ impl Archiver {
             // until the floor holds little again (SE1875).
             let behind = archive_behind(&self.cfg, engine.log_bytes_above(u, floor));
             match crate::target::unpaced_if(behind, || {
-                self.archive_unit(engine, target.as_ref(), keys, u, floor, applied, complete)
+                self.archive_unit(engine, target.as_ref(), keys, u, floor, applied, &rule)
             }) {
                 Ok((segs, n, bytes, gap)) => {
                     report.segments += segs;
@@ -727,8 +844,46 @@ impl Archiver {
                 }
             }
         }
+        lock(&self.heads).retain(|u, _| now_led.contains(u));
+        lock(&self.archived).retain(|u| now_led.contains(u));
         *lock(&self.led) = now_led;
         Ok(report)
+    }
+
+    /// Rewrites a led unit's head when the archive, ending at `last` with
+    /// nothing left to upload, is complete through more than the head says
+    /// (SE2080). Only a head this node read or wrote: the archive's last
+    /// index is then known. A failure is logged; the next pass tries again.
+    fn refresh_head(
+        &self,
+        target: &dyn BackupTarget,
+        keys: &dyn KeyProvider,
+        u: UnitId,
+        last: u64,
+        rule: &Completes,
+    ) {
+        let Some((head, known)) = lock(&self.heads).get(&u).copied() else {
+            return;
+        };
+        if head != last {
+            return;
+        }
+        let now = rule.of(known, None, last);
+        if now <= known {
+            return;
+        }
+        let r = keys
+            .key_in(target, tenant_of(u))
+            .and_then(|key| write_head(target, &key, u, last, now));
+        match r {
+            Ok(()) => {
+                lock(&self.heads).insert(u, (last, now));
+                lock(&self.archived).insert(u);
+            }
+            Err(e) => {
+                tracing::debug!(unit = u.0, error = %e, "rewriting the archive's head failed; tried again next pass");
+            }
+        }
     }
 
     /// Whether a followed unit's head is due a read: never read, or
@@ -881,7 +1036,10 @@ impl Archiver {
     /// returned, whether the archive has a gap after the head: this
     /// replica's floor had moved past it (SE1150, or backups turned off
     /// and on), so it continues after its floor and a new backup is due.
+    /// With it, the head as read (its index and complete-through) is kept
+    /// for the passes that follow (SE2080).
     fn take_over(
+        &self,
         engine: &Engine,
         target: &dyn BackupTarget,
         keys: &dyn KeyProvider,
@@ -889,14 +1047,15 @@ impl Archiver {
         floor: u64,
         applied: u64,
     ) -> Result<Option<(u64, bool)>> {
-        let head = match read_head(target, keys, u)? {
-            Some(h) => Some(h),
+        let full = read_head_full(target, keys, u)?;
+        let head = match full {
+            Some((h, _)) => Some(h),
             None => segments(target, tenant_of(u), u.0)?
                 .last()
                 .map(|(_, last, _)| *last),
         };
-        match head {
-            Some(h) if h > floor && h > applied => Ok(None),
+        let r = match head {
+            Some(h) if h > floor && h > applied => return Ok(None),
             Some(h) if h > floor => {
                 engine.set_log_floors(FLOOR, &[(u, h)])?;
                 tracing::info!(
@@ -904,7 +1063,7 @@ impl Archiver {
                     from = h + 1,
                     "archive: this node continues the unit's archive"
                 );
-                Ok(Some((h, false)))
+                (h, false)
             }
             Some(h) if h < floor => {
                 tracing::warn!(
@@ -913,15 +1072,27 @@ impl Archiver {
                     to = floor,
                     "archive gap: this node's floor had moved past the archive's head; it continues after its floor"
                 );
-                Ok(Some((floor, true)))
+                (floor, true)
             }
-            _ => Ok(Some((floor, false))),
+            _ => (floor, false),
+        };
+        // A head this node can continue from: its index is the floor (a
+        // gap's floor is past it, and its complete-through still holds: it
+        // speaks of the unit's log, whose earlier part a backup covers).
+        match full {
+            Some((h, c)) if h == r.0 => lock(&self.heads).insert(u, (h, c)),
+            _ => lock(&self.heads).insert(u, (r.0, None)),
+        };
+        if head.is_some() {
+            lock(&self.archived).insert(u);
         }
+        Ok(Some(r))
     }
 
     /// Uploads `floor+1 ..= applied` of `u` in segments, writing the head
-    /// and raising the floor after each. Returns (segments, entries, bytes,
-    /// whether the log had a gap after the floor).
+    /// and raising the floor after each. Each head says what the archive
+    /// is complete through by `rule` (SE2080). Returns (segments, entries,
+    /// bytes, whether the log had a gap after the floor).
     #[allow(clippy::too_many_lines, clippy::too_many_arguments)] // the reads, the cut, the upload
     fn archive_unit(
         &self,
@@ -931,7 +1102,7 @@ impl Archiver {
         u: UnitId,
         mut floor: u64,
         applied: u64,
-        complete: u64,
+        rule: &Completes,
     ) -> Result<(u64, u64, u64, bool)> {
         let key = keys.key_in(target, tenant_of(u))?;
         let replicated = engine.is_replicated_unit(u);
@@ -1038,16 +1209,19 @@ impl Archiver {
             let name = segment_name(tenant_of(u), u.0, first, last);
             let entries = seg.len() as u64;
             let len = segment_len(&seg);
+            // The highest closed timestamp in the segment (SE2006).
+            let closed = seg
+                .iter()
+                .filter_map(|e| sprig_engine::closed::closed_of(u, &e.data))
+                .max();
             let sealed = key.seal_built(&name, len, |out| encode_segment_into(out, u.0, seg))?;
             target.put(&name, &sealed)?;
             drop(sealed);
-            write_head(
-                target,
-                &key,
-                u,
-                last,
-                if last >= applied { complete } else { 0 },
-            )?;
+            let known = lock(&self.heads).get(&u).and_then(|(_, c)| *c);
+            let complete = rule.of(known, closed, last);
+            write_head(target, &key, u, last, complete)?;
+            lock(&self.heads).insert(u, (last, complete));
+            lock(&self.archived).insert(u);
             engine.set_log_floors(FLOOR, &[(u, last)])?;
             segs += 1;
             n += entries;
@@ -1056,6 +1230,62 @@ impl Archiver {
         }
         Ok((segs, n, bytes, gap))
     }
+}
+
+/// How a led unit's archive is complete through a timestamp, for one pass
+/// (SE2080).
+#[derive(Debug, Clone, Copy)]
+struct Completes {
+    /// Whether another node can lead the unit: then only closed
+    /// timestamps count.
+    replicated: bool,
+    /// The node's visible timestamp taken before the pass, when the unit's
+    /// applied entries are synced (an archive stopping before them isn't
+    /// complete through it).
+    visible: Option<u64>,
+    /// The unit's proposed index, read after `visible`: every commit at or
+    /// below it has an index at or below this (SE1948).
+    proposed: u64,
+    /// For a shard unit whose whole span retired: the applied index read
+    /// after that (an archive reaching it holds every commit of the unit).
+    retired_at: Option<u64>,
+}
+
+impl Completes {
+    /// What the archive is complete through once it holds every entry up
+    /// to `last`, given what it was complete through before (`known`) and
+    /// the highest closed timestamp among the entries just added.
+    fn of(&self, known: Option<u64>, closed: Option<u64>, last: u64) -> Option<u64> {
+        if self.retired_at.is_some_and(|a| last >= a) {
+            return Some(u64::MAX);
+        }
+        let mut c = known.max(closed);
+        if !self.replicated
+            && let Some(v) = self.visible
+            && last >= self.proposed
+        {
+            c = c.max(Some(v));
+        }
+        c
+    }
+}
+
+/// Whether `u` is a shard unit whose whole span retired here (it split
+/// again or merged away, so it takes no commit after its cutover, SE1947)
+/// and that holds no prepare record (a part of a commit across units still
+/// to land).
+fn wholly_retired(engine: &Engine, u: UnitId) -> bool {
+    matches!(
+        crate::units::owner(u),
+        Some((_, crate::units::Extra::Shard(_)))
+    ) && engine
+        .split_states(u)
+        .iter()
+        .any(|s| s.phase == sprig_engine::shards::Phase::Retired)
+        && matches!(
+            sprig_engine::txn::has_prepare_records(engine.store().as_ref(), u.0),
+            Ok(false)
+        )
 }
 
 /// The committed entries `from..to` of `u`, from whichever log holds it,
@@ -1094,8 +1324,10 @@ pub fn read_head(
     Ok(read_head_full(target, keys, u)?.map(|(last, _)| last))
 }
 
-/// `u`'s head: the last index archived, and the commit timestamp it is
-/// complete through (0 for a head written before SE1940, or not known).
+/// `u`'s head: the last index archived, and the commit timestamp the
+/// archive is complete through (SE2080; `u64::MAX`: every one), `None` when
+/// not known (a head written before SE2080, or a unit no closed timestamp
+/// was archived for yet).
 ///
 /// # Errors
 /// The storage failed, or the head is malformed.
@@ -1103,7 +1335,7 @@ pub fn read_head_full(
     target: &dyn BackupTarget,
     keys: &dyn KeyProvider,
     u: UnitId,
-) -> Result<Option<(u64, u64)>> {
+) -> Result<Option<(u64, Option<u64>)>> {
     head_with(target, &keys.key_in(target, tenant_of(u))?, u)
 }
 
@@ -1115,36 +1347,59 @@ pub fn head_with(
     target: &dyn BackupTarget,
     key: &crate::crypt::DataKey,
     u: UnitId,
-) -> Result<Option<(u64, u64)>> {
+) -> Result<Option<(u64, Option<u64>)>> {
     let name = crate::head_name(tenant_of(u), u.0);
     let Some(sealed) = target.get(&name)? else {
         return Ok(None);
     };
     let b = key.open(&name, &sealed)?;
-    let be = |s: &[u8]| -> Option<u64> { Some(u64::from_be_bytes(s.try_into().ok()?)) };
-    let parsed = match b.len() {
-        8 => be(&b).map(|l| (l, 0)),
-        16 => be(&b[..8]).zip(be(&b[8..])),
-        _ => None,
-    };
-    parsed
+    decode_head(&b)
         .map(Some)
         .ok_or_else(|| SprigError::internal(format!("archive: head {name} is malformed")))
 }
 
+/// A head body: `(last index, complete-through)`; see the module docs.
+fn decode_head(b: &[u8]) -> Option<(u64, Option<u64>)> {
+    let be = |s: &[u8]| -> Option<u64> { Some(u64::from_be_bytes(s.try_into().ok()?)) };
+    match b.len() {
+        8 => be(b).map(|l| (l, None)),
+        16 => {
+            let (last, c) = (be(&b[..8])?, be(&b[8..])?);
+            let complete = match c {
+                u64::MAX => Some(u64::MAX),
+                c if c & COMPLETE_FLAG != 0 => Some(c & !COMPLETE_FLAG),
+                // SE1940's visible timestamp: no promise.
+                _ => None,
+            };
+            Some((last, complete))
+        }
+        _ => None,
+    }
+}
+
+/// A head body for [`decode_head`].
+fn encode_head(last: u64, complete: Option<u64>) -> Vec<u8> {
+    let c = match complete {
+        None => 0,
+        Some(c) if c >= COMPLETE_FLAG => u64::MAX,
+        Some(c) => c | COMPLETE_FLAG,
+    };
+    let mut b = last.to_be_bytes().to_vec();
+    b.extend_from_slice(&c.to_be_bytes());
+    b
+}
+
 /// Writes `u`'s head: the last index archived, and the commit timestamp
-/// every commit at or below which is archived (0: not known; SE1940).
+/// the archive is complete through (`None`: not known; SE2080).
 fn write_head(
     target: &dyn BackupTarget,
     key: &crate::crypt::DataKey,
     u: UnitId,
     last: u64,
-    complete: u64,
+    complete: Option<u64>,
 ) -> Result<()> {
     let name = crate::head_name(tenant_of(u), u.0);
-    let mut b = last.to_be_bytes().to_vec();
-    b.extend_from_slice(&complete.to_be_bytes());
-    target.put(&name, &key.seal(&name, &b)?)
+    target.put(&name, &key.seal(&name, &encode_head(last, complete))?)
 }
 
 /// Every unit with archived segments under `tenant`'s location
@@ -1194,4 +1449,82 @@ pub fn segments(
         .collect();
     out.sort();
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_heads_complete_through_reads_back_only_when_this_rule_wrote_it() {
+        assert_eq!(decode_head(&encode_head(9, Some(77))), Some((9, Some(77))));
+        assert_eq!(decode_head(&encode_head(9, None)), Some((9, None)));
+        assert_eq!(
+            decode_head(&encode_head(9, Some(u64::MAX))),
+            Some((9, Some(u64::MAX)))
+        );
+        // SE1940's head: a visible timestamp, no promise.
+        let mut v2 = 9u64.to_be_bytes().to_vec();
+        v2.extend_from_slice(&77u64.to_be_bytes());
+        assert_eq!(decode_head(&v2), Some((9, None)));
+        // A v1 head: the index alone.
+        assert_eq!(decode_head(&9u64.to_be_bytes()), Some((9, None)));
+        assert_eq!(decode_head(&[1, 2, 3]), None);
+    }
+
+    #[test]
+    fn closed_timestamps_make_a_replicated_units_archive_complete() {
+        let replicated = Completes {
+            replicated: true,
+            visible: Some(500),
+            proposed: 10,
+            retired_at: None,
+        };
+        // The visible timestamp promises nothing for a unit another node
+        // can lead; a closed timestamp does, and is never lowered.
+        assert_eq!(replicated.of(None, None, 20), None);
+        assert_eq!(replicated.of(None, Some(300), 20), Some(300));
+        assert_eq!(replicated.of(Some(400), Some(300), 20), Some(400));
+        let local = Completes {
+            replicated: false,
+            ..replicated
+        };
+        // A unit nobody else leads: the visible timestamp counts once the
+        // archive reaches the index proposed after it.
+        assert_eq!(local.of(None, None, 9), None);
+        assert_eq!(local.of(None, None, 10), Some(500));
+        assert_eq!(
+            Completes {
+                visible: None,
+                ..local
+            }
+            .of(Some(7), None, 10),
+            Some(7)
+        );
+        // A retired shard unit: every timestamp once its cutover is in.
+        let retired = Completes {
+            retired_at: Some(15),
+            ..replicated
+        };
+        assert_eq!(retired.of(Some(5), None, 14), Some(5));
+        assert_eq!(retired.of(Some(5), None, 15), Some(u64::MAX));
+    }
+
+    #[test]
+    fn a_closed_timestamp_entry_is_found_in_a_segment() {
+        let u = UnitId(42);
+        let mut p = sprig_engine::log::Payload::new();
+        p.put(
+            sprig_engine::store::Cf::Data,
+            &keys::unit_meta_key(u.0, b"closed_ts"),
+            &77u64.to_be_bytes(),
+        );
+        let e = LogEntry::new(1, 5, p.into_bytes());
+        assert_eq!(sprig_engine::closed::closed_of(u, &e.data), Some(77));
+        let seg = decode_segment(u.0, &encode_segment(u.0, &[e])).unwrap();
+        assert_eq!(
+            seg[0].ts, 0,
+            "a closed timestamp entry has no commit timestamp"
+        );
+    }
 }

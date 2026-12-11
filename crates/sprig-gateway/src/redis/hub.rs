@@ -105,7 +105,10 @@ impl PeerTransport {
             .http2_keep_alive_interval(Duration::from_secs(5))
             .keep_alive_timeout(Duration::from_secs(5))
             .keep_alive_while_idle(true)
-            .tcp_nodelay(true);
+            .tcp_nodelay(true)
+            // The channel's tasks on the peer channel runtime, not its
+            // first caller's (SE2045).
+            .executor(sprig_common::peer_io::PeerExec);
         if let Some(t) = &self.tls {
             let cfg = ClientTlsConfig::new()
                 .ca_certificate(Certificate::from_pem(&t.ca_pem))

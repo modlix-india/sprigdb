@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
@@ -233,6 +233,14 @@ impl Shared {
 /// A connection to a SprigDB native listener. Open sessions on it with
 /// [`Connection::session`]; each runs its statements in order, and sessions
 /// run side by side.
+///
+/// Its reader and writer tasks run on the runtime that called
+/// [`Connection::connect`], which must keep running while the connection
+/// is used: a connection made inside a short `block_on` (a thread's own
+/// runtime, a test's) stops serving requests when that runtime stops. A
+/// [`Pool`](crate::Pool) connects on the runtime it was made on instead.
+/// When a task stops before the connection closes (its runtime shut down),
+/// the connection closes: waiting requests fail with [`Error::Closed`].
 pub struct Connection {
     shared: Arc<Shared>,
     logged_in: LoggedIn,
@@ -313,8 +321,19 @@ impl Connection {
         let (rd, wr) = tokio::io::split(stream);
         let (out, rx) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared::new(out, info));
-        let writer = tokio::spawn(write_loop(wr, rx, hs.codec.clone()));
-        let reader = tokio::spawn(read_loop(rd, hs.buf, hs.codec, Arc::clone(&shared)));
+        let writer = tokio::spawn(write_loop(
+            wr,
+            rx,
+            hs.codec.clone(),
+            CloseOnDrop(Arc::downgrade(&shared)),
+        ));
+        let reader = tokio::spawn(read_loop(
+            rd,
+            hs.buf,
+            hs.codec,
+            Arc::clone(&shared),
+            CloseOnDrop(Arc::downgrade(&shared)),
+        ));
         Ok(Self {
             shared,
             logged_in,
@@ -519,10 +538,26 @@ async fn login(
     })
 }
 
+/// Held by each connection task: when the task ends, however it ends (a
+/// write failed, or the task was dropped unfinished because its runtime
+/// shut down), the connection closes, so requests waiting for an answer
+/// fail with [`Error::Closed`] instead of waiting for frames nobody reads
+/// (SE2045). A connection already closed keeps its first reason.
+struct CloseOnDrop(Weak<Shared>);
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        if let Some(shared) = self.0.upgrade() {
+            shared.close(None);
+        }
+    }
+}
+
 async fn write_loop(
     mut wr: tokio::io::WriteHalf<Box<dyn Io>>,
     mut rx: mpsc::UnboundedReceiver<Out>,
     codec: FrameCodec,
+    _close: CloseOnDrop,
 ) {
     let mut buf = BytesMut::with_capacity(64 * 1024);
     while let Some(m) = rx.recv().await {
@@ -561,6 +596,7 @@ async fn read_loop(
     mut buf: BytesMut,
     codec: FrameCodec,
     shared: Arc<Shared>,
+    _close: CloseOnDrop,
 ) {
     loop {
         let f = match codec.decode(&mut buf) {

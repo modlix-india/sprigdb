@@ -117,6 +117,18 @@ node:
   # more than one replica needs a certificate per pod, which the chart
   # doesn't provide yet.
   raftTlsSecret: sprigdb-node-raft-tls
+  # Encryption at rest (docs/security/encryption-at-rest.md). Every node of
+  # a data centre needs the same two keys; keep them in Secrets, never on
+  # the data volume. kekSecret: a Secret whose key `kekKey` holds the
+  # key-encryption key (64 hex characters), mounted read-only and named by
+  # SPRIGDB_KEK_FILE. Empty: each node makes kek.key beside its data and
+  # warns (development only). backupKeySecret: the same for the backup key
+  # (SPRIGDB_BACKUP_KEY_FILE). Losing either loses the data or the backups.
+  encryption:
+    kekSecret: ""
+    kekKey: kek
+    backupKeySecret: ""
+    backupKeyKey: backup-key
 worker:
   replicas: 2
 tls:

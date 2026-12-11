@@ -38,6 +38,8 @@ pub mod failpoint;
 pub(crate) mod follow;
 pub(crate) mod handoff;
 pub mod logic;
+/// The `mongos` presentation (SE1650).
+pub(crate) mod mongos;
 pub mod publish;
 pub mod qsettings;
 pub mod retry;

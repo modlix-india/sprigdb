@@ -1538,11 +1538,13 @@ fn start_raft(engine: &Engine, r: &RaftSetup, dir: PathBuf) -> Result<()> {
     // read the blobs an earlier run wrote.
     let write_once =
         !std::env::var(STREAM_WRITE_ONCE_VAR).is_ok_and(|v| v.trim().eq_ignore_ascii_case("false"));
-    let blobs = sprig_engine::log::blobs::NoteBlobs::open(
+    // Sealed with the node key on an encrypted engine (SE2070).
+    let blobs = sprig_engine::log::blobs::NoteBlobs::open_sealed(
         &notes_dir,
         SyncMode::Full,
         sprig_streams::seg::note::is_append,
         write_once,
+        engine.keyring().cloned(),
     )
     .map_err(|e| raft_err(format!("note blobs in {}: {e}", notes_dir.display())))?;
     blobs.set_pool(blob_pool_from_env());
