@@ -631,6 +631,12 @@ impl FeedCluster {
         }
     }
 
+    /// Removes the run's files (see `ShardCluster::cleanup`): once its
+    /// checks pass.
+    pub fn cleanup(&self) {
+        self.cluster.cleanup();
+    }
+
     /// The shard checks, then the feed's (see the module docs).
     ///
     /// # Errors

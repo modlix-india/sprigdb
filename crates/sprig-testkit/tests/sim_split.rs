@@ -20,6 +20,14 @@
 //! the shard its slot routes to, and a collection's own range reads from
 //! one shard what the whole scan sees.
 //!
+//! `graph_slots_split_and_merge`: the same with a graph's data as the moving
+//! object (SE1651): it leaves shard 1 (graph data, in the tenant's unit)
+//! under the graph-slot rule; its rows are nodes and its unique values
+//! relationship records whose ids carry a slot; every entry ends in the
+//! shard its slot routes to, scans give keys back under shard 1, a node's
+//! own range reads from one shard what the whole scan sees, and the graph's
+//! names in shard 0 never move.
+//!
 //! `SPRIG_SIM_SEEDS=10000 cargo test -p sprig-testkit --test sim_split`
 //! runs many seeds; CI runs the default (its `SPRIG_SIM_SEEDS`). The
 //! regression cases in `tests/regressions/shards/` run first.
@@ -48,6 +56,17 @@ fn redis_slots_split_and_merge() {
     );
 }
 
+#[test]
+fn graph_slots_split_and_merge() {
+    run(
+        "shards_graph",
+        ShardSimConfig {
+            graph: true,
+            ..ShardSimConfig::default()
+        },
+    );
+}
+
 fn run(suite: &str, cfg: ShardSimConfig) {
     let totals = Arc::new(Mutex::new((0u64, ShardRunStats::default())));
     let plan_cfg = cfg.clone();
@@ -65,6 +84,7 @@ fn run(suite: &str, cfg: ShardSimConfig) {
                     let w = Arc::clone(&c);
                     tokio::join!(world.run_plan(&plan), w.run_workload());
                     let s = c.check().await?;
+                    c.cleanup();
                     world.record(format!("stats {s:?}"));
                     let mut t = t.lock().unwrap();
                     t.0 += 1;

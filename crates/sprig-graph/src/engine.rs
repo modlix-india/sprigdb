@@ -20,6 +20,13 @@
 //!   the dictionary in memory ([`EngineGraph`]).
 //! - **Ids** come in blocks of [`ID_BLOCK`] from a counter, also committed
 //!   on their own; a crash loses the rest of a block, never reuses one.
+//!   Once the graph's data is split into shard units (SE1651), the
+//!   relationship counter is marked and every relationship id from a block
+//!   taken after the mark is `n << 10 | slot`, `slot` its source's graph
+//!   slot, so its record and type-scan entry land in its source's shard.
+//!   Ids from blocks taken before the mark are below every marked block's
+//!   numbers, so the two kinds never meet; a process drops its unmarked
+//!   block once it sees the split.
 //! - **Deleting a node** that still has relationships fails at commit
 //!   ([`GraphTxn::commit`]), so `DELETE n` may come before deleting its
 //!   relationships in the same transaction.
@@ -73,6 +80,10 @@ const DK_SET: u8 = b's';
 const C_NODE: u8 = 0;
 const C_EDGE: u8 = 1;
 const C_INDEX: u8 = 2;
+
+/// The byte after the relationship counter's value once its blocks are
+/// slotted (SE1651).
+const SLOTTED_MARK: u8 = 1;
 
 fn poisoned<T>(e: PoisonError<T>) -> T {
     e.into_inner()
@@ -190,6 +201,9 @@ struct IdBlock {
     /// epoch is dropped (its counter raise was not waited for, so a leader
     /// whose log tail was lost may see its ids handed out again).
     epoch: u64,
+    /// Taken after the relationship counter was marked (SE1651): its
+    /// numbers become slotted relationship ids.
+    slotted: bool,
 }
 
 /// One native graph on the engine: where it lives, and what every
@@ -515,8 +529,61 @@ impl EngineGraph {
         Ok(())
     }
 
-    /// `n` new ids of `kind`.
+    /// `n` new ids of `kind`. A relationship id from a slotted block
+    /// carries its own number's slot ([`EngineGraph::alloc_edge`] gives its
+    /// source's).
     async fn alloc(&self, which: IdKind, n: usize) -> Result<Vec<u64>> {
+        Ok(self
+            .alloc_marked(which, n)
+            .await?
+            .into_iter()
+            .map(|(id, slotted)| {
+                if slotted {
+                    sprig_engine::shards::rules::graph_slotted_id(
+                        id,
+                        sprig_engine::shards::rules::graph_slot(id),
+                    )
+                } else {
+                    id
+                }
+            })
+            .collect())
+    }
+
+    /// A new relationship id for a relationship from `src`: from a slotted
+    /// block, its number with `src`'s graph slot (SE1651).
+    async fn alloc_edge(&self, src: u64) -> Result<u64> {
+        let (n, slotted) = self
+            .alloc_marked(IdKind::Edge, 1)
+            .await?
+            .first()
+            .copied()
+            .ok_or_else(|| SprigError::internal("no relationship id given"))?;
+        Ok(if slotted {
+            sprig_engine::shards::rules::graph_slotted_id(
+                n,
+                sprig_engine::shards::rules::graph_slot(src),
+            )
+        } else {
+            n
+        })
+    }
+
+    /// Whether the graph's data has left the tenant's unit (split by graph
+    /// slot into shard units, SE1651), as this node knows it.
+    fn data_split(&self) -> bool {
+        self.path
+            .place_key(
+                &self
+                    .space
+                    .node(sprig_engine::shards::rules::GRAPH_DATA_SHARD, 0),
+            )
+            .is_some()
+    }
+
+    /// `n` counter numbers of `kind`, each with whether its block was
+    /// slotted.
+    async fn alloc_marked(&self, which: IdKind, n: usize) -> Result<Vec<(u64, bool)>> {
         let slot = usize::from(which == IdKind::Edge);
         let n64 = u64::try_from(n).unwrap_or(u64::MAX);
         let mut out = Vec::with_capacity(n);
@@ -528,14 +595,22 @@ impl EngineGraph {
             {
                 let mut b = self.ids.lock().unwrap_or_else(poisoned);
                 let blk = &mut b[slot];
-                if blk.epoch != epoch {
+                // A relationship block taken before the graph's data split
+                // is dropped once the split is seen: the next block is
+                // slotted, so new records land with their sources (its
+                // unused numbers are never handed out).
+                let unslotted = which == IdKind::Edge
+                    && !blk.slotted
+                    && blk.next < blk.end
+                    && self.data_split();
+                if blk.epoch != epoch || unslotted {
                     *blk = IdBlock {
                         epoch,
                         ..IdBlock::default()
                     };
                 }
                 while blk.next < blk.end && out.len() < n {
-                    out.push(blk.next);
+                    out.push((blk.next, blk.slotted));
                     blk.next += 1;
                 }
             }
@@ -543,7 +618,7 @@ impl EngineGraph {
                 return Ok(out);
             }
             let want = (n64 - u64::try_from(out.len()).unwrap_or(0)).max(ID_BLOCK);
-            let (start, end) = self.take_block(which_c, want).await?;
+            let (start, end, slotted) = self.take_block_marked(which_c, want).await?;
             let mut b = self.ids.lock().unwrap_or_else(poisoned);
             let blk = &mut b[slot];
             if blk.epoch != epoch || blk.next >= blk.end {
@@ -551,18 +626,19 @@ impl EngineGraph {
                     next: start,
                     end,
                     epoch,
+                    slotted,
                 };
             } else {
                 // Another statement refilled first: use this block now.
                 while out.len() < n && blk.next < blk.end {
-                    out.push(blk.next);
+                    out.push((blk.next, blk.slotted));
                     blk.next += 1;
                 }
                 for id in start..end {
                     if out.len() >= n {
                         break;
                     }
-                    out.push(id);
+                    out.push((id, slotted));
                 }
             }
         }
@@ -570,19 +646,36 @@ impl EngineGraph {
 
     /// Raises counter `which` by `n`: the ids `[start, end)`.
     async fn take_block(&self, which: u8, n: u64) -> Result<(u64, u64)> {
+        self.take_block_marked(which, n)
+            .await
+            .map(|(start, end, _)| (start, end))
+    }
+
+    /// [`EngineGraph::take_block`], with whether the counter is marked
+    /// slotted (SE1651): the relationship counter's value carries a
+    /// trailing `01` once this node or another saw the graph's data split,
+    /// and every block taken from then on is slotted. The mark is written
+    /// under the counter's lock, so a block taken before it holds only
+    /// numbers below every marked block's.
+    async fn take_block_marked(&self, which: u8, n: u64) -> Result<(u64, u64, bool)> {
         let mut t = Txn::begin_on(Arc::clone(&self.path), self.opts);
         let ck = Bytes::from(self.space.id_counter(which));
-        let r: Result<(u64, u64)> = async {
+        let r: Result<(u64, u64, bool)> = async {
             t.lock(&ck, LockRequest::write()).await?;
-            let hw = match t.read_current(&ck)? {
-                Some(v) => be64(&v, 0)?,
-                None => 0,
+            let (hw, marked) = match t.read_current(&ck)? {
+                Some(v) => (be64(&v, 0)?, v.get(8) == Some(&SLOTTED_MARK)),
+                None => (0, false),
             };
             let end = hw
                 .checked_add(n)
                 .ok_or_else(|| SprigError::internal("id counter overflow"))?;
-            t.put(ck.to_vec(), end.to_be_bytes().to_vec())?;
-            Ok((hw + 1, end + 1))
+            let slotted = which == C_EDGE && (marked || self.data_split());
+            let mut v = end.to_be_bytes().to_vec();
+            if slotted {
+                v.push(SLOTTED_MARK);
+            }
+            t.put(ck.to_vec(), v)?;
+            Ok((hw + 1, end + 1, slotted))
         }
         .await;
         match r {
@@ -2741,6 +2834,10 @@ impl GraphStore for EngineStore<'_> {
 
     async fn alloc_ids(&mut self, kind: IdKind, n: usize) -> Result<Vec<u64>> {
         self.g.alloc(kind, n).await
+    }
+
+    async fn alloc_edge_id(&mut self, src: u64) -> Result<u64> {
+        self.g.alloc_edge(src).await
     }
 
     async fn insert_nodes(&mut self, rows: &[NodeRow]) -> Result<()> {

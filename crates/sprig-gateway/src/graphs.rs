@@ -537,6 +537,13 @@ impl GatewayGraphs {
             id = object_id.0,
             "graph created"
         );
+        // `placement.presplit` (test suites over shards): the new graph's
+        // data splits by graph slot (SE1651). One that can't start leaves
+        // the graph whole.
+        let ways = crate::ops::splits::presplit_ways(tenant.0, None).await;
+        if let Err(e) = crate::ops::splits::presplit_graph(tenant.0, object_id.0, ways).await {
+            tracing::warn!(tenant = tenant.0, db, graph = name, ways, error = %e, "presplit: the new graph wasn't split; it is served whole");
+        }
         Ok((g, v))
     }
 

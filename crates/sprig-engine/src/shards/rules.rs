@@ -15,6 +15,15 @@
 //!                  Redis key it belongs to (SE1646), slot `s` at routing
 //!                  hash `s << 50`, so a slot never straddles two shards and
 //!                  shards' ranges are slot ranges
+//! GraphVertex      a graph's data (its logical shard 1, `sprig-graph`'s
+//!                  `engine_keys.rs`): every entry by the graph slot of the
+//!                  element it belongs to (SE1651), the element id's low
+//!                  10 bits, slot `s` at routing hash `s << 54`: a node's
+//!                  record and label entries by the node, out-adjacency by
+//!                  its source, in-adjacency by its destination, an edge's
+//!                  record and type-scan entry by the edge id (new edge ids
+//!                  carry their source's slot), index entries by their
+//!                  element
 //! ```
 //!
 //! The rules are a closed set inside the engine, not code a model crate
@@ -32,6 +41,24 @@ pub const REDIS_SLOTS: u16 = 16_384;
 /// covers routing hashes `s << 50 .. (s + 1) << 50`.
 pub const REDIS_SLOT_SHIFT: u32 = 50;
 
+/// The engine objects graphs take: `sprig-graph`'s `GRAPH_OBJECT_BASE`
+/// (`0x4752_0000`) plus a graph id up to `0xFFFF`.
+pub const GRAPH_OBJECTS: std::ops::Range<u32> = 0x4752_0000..0x4753_0000;
+
+/// The keyspace shard a graph's data is written under (its logical shard):
+/// shard 1, in the tenant's unit until a split takes it out (SE1651). A
+/// graph's names, ids, unique entries and statistics stay in shard 0.
+pub const GRAPH_DATA_SHARD: u32 = 1;
+
+/// The bits of an element id that are its graph slot (SE1651).
+pub const GRAPH_SLOT_BITS: u32 = 10;
+
+/// Graph slots: a graph splits into at most this many shards.
+pub const GRAPH_SLOTS: u16 = 1 << GRAPH_SLOT_BITS;
+
+/// The bits a graph slot is shifted by to make a routing hash.
+pub const GRAPH_SLOT_SHIFT: u32 = 64 - GRAPH_SLOT_BITS;
+
 /// A Redis collection uid that carries its key's slot in its low 14 bits
 /// (SE1646): `UID_SLOTTED | n << 14 | slot`. Uids without the flag were
 /// handed out before; their elements are placed by the uid's own hash.
@@ -44,6 +71,8 @@ pub enum Placement {
     Dist(DistKey),
     /// A Redis database, by hash slot (SE1646).
     RedisSlot,
+    /// A graph's data, by the graph slot of each entry's element (SE1651).
+    GraphVertex,
 }
 
 impl Placement {
@@ -53,6 +82,7 @@ impl Placement {
         match self {
             Placement::Dist(_) => 0,
             Placement::RedisSlot => 1,
+            Placement::GraphVertex => 2,
         }
     }
 
@@ -61,6 +91,7 @@ impl Placement {
     pub(crate) fn of_tag(tag: u8) -> Option<Placement> {
         match tag {
             1 => Some(Placement::RedisSlot),
+            2 => Some(Placement::GraphVertex),
             _ => None,
         }
     }
@@ -70,7 +101,7 @@ impl Placement {
     pub fn dist(&self) -> Option<&DistKey> {
         match self {
             Placement::Dist(d) => Some(d),
-            Placement::RedisSlot => None,
+            Placement::RedisSlot | Placement::GraphVertex => None,
         }
     }
 
@@ -92,6 +123,17 @@ impl Placement {
                 let index = u16::from_be_bytes([l[17], l[18]]);
                 Some(redis_entry_hash(l[16], index, user))
             }
+            Placement::GraphVertex => Some(graph_entry_hash(l[16], user)),
+        }
+    }
+
+    /// The keyspace shard the entries this rule places are written under
+    /// (their logical shard): 1 for a graph's data, else 0.
+    #[must_use]
+    pub fn logical_shard(&self) -> u32 {
+        match self {
+            Placement::GraphVertex => GRAPH_DATA_SHARD,
+            Placement::Dist(_) | Placement::RedisSlot => 0,
         }
     }
 }
@@ -100,9 +142,13 @@ impl Placement {
     /// The routing hash every key of logical range `[start, end)` has,
     /// when the rule places the whole range in one spot: one Redis
     /// collection's entries (`E`, `Z` or `M,3` under one uid, up to that
-    /// uid's end or the next uid). `None`: it may span shards.
+    /// uid's end or the next uid), or one graph element's adjacency or
+    /// record (`A` or `P` under one id). `None`: it may span shards.
     #[must_use]
     pub fn range_hash(&self, start: &[u8], end: &[u8]) -> Option<u64> {
+        if matches!(self, Placement::GraphVertex) {
+            return graph_range_hash(start, end);
+        }
         if !matches!(self, Placement::RedisSlot)
             || start.len() < keys::PREFIX_LEN + 8
             || end.len() < keys::PREFIX_LEN + 8
@@ -119,25 +165,108 @@ impl Placement {
     }
 }
 
-/// The rule an object gets when it leaves shard 0 by default, by its id:
-/// Redis databases by slot; anything else by its whole key (or the
-/// distribution key its split names).
+/// The rule an object gets when it leaves its shard by default, by its
+/// id: Redis databases by slot, graphs by graph slot; anything else by its
+/// whole key (or the distribution key its split names).
 #[must_use]
 pub fn default_rule(object: u32) -> Option<Placement> {
-    keys::REDIS_OBJECTS
-        .contains(&object)
-        .then_some(Placement::RedisSlot)
+    if keys::REDIS_OBJECTS.contains(&object) {
+        Some(Placement::RedisSlot)
+    } else if GRAPH_OBJECTS.contains(&object) {
+        Some(Placement::GraphVertex)
+    } else {
+        None
+    }
 }
 
 /// Whether `rule` may place `object`: a Redis database needs the slot rule
-/// and only a Redis database takes it.
+/// and a graph the graph-slot rule, and only they take them.
 #[must_use]
 pub fn fits(object: u32, rule: Option<&Placement>) -> bool {
     let redis = keys::REDIS_OBJECTS.contains(&object);
+    let graph = GRAPH_OBJECTS.contains(&object);
     match rule {
         Some(Placement::RedisSlot) => redis,
-        Some(Placement::Dist(_)) | None => !redis,
+        Some(Placement::GraphVertex) => graph,
+        Some(Placement::Dist(_)) | None => !redis && !graph,
     }
+}
+
+/// The graph slot of element id `id` (SE1651): its low
+/// [`GRAPH_SLOT_BITS`] bits.
+#[must_use]
+pub const fn graph_slot(id: u64) -> u16 {
+    // Masked to 10 bits: always fits.
+    #[allow(clippy::cast_possible_truncation)]
+    let s = (id & (GRAPH_SLOTS as u64 - 1)) as u16;
+    s
+}
+
+/// The routing hash of graph slot `slot`'s entries.
+#[must_use]
+pub const fn graph_slot_hash(slot: u16) -> u64 {
+    ((slot as u64) & (GRAPH_SLOTS as u64 - 1)) << GRAPH_SLOT_SHIFT
+}
+
+/// The graph slot a routing hash lies in.
+#[must_use]
+pub const fn graph_slot_of_hash(h: u64) -> u16 {
+    // 64 - 54 = 10 bits: always below 1024.
+    #[allow(clippy::cast_possible_truncation)]
+    let s = (h >> GRAPH_SLOT_SHIFT) as u16;
+    s
+}
+
+/// An edge id from its counter's number `n` that carries graph slot
+/// `slot` (its source's), so its record lands with its source.
+#[must_use]
+pub const fn graph_slotted_id(n: u64, slot: u16) -> u64 {
+    (n << GRAPH_SLOT_BITS) | ((slot as u64) & (GRAPH_SLOTS as u64 - 1))
+}
+
+/// The routing hash of a graph data entry of kind `kind`, user key `user`
+/// (the layout is `sprig-graph`'s `engine_keys.rs`):
+///
+/// ```text
+/// P,0 | node                     the node's slot (its record)
+/// P,1 | edge                     the edge id's slot (its record)
+/// L,0 | labelset u32 | node      the node's slot (label scan)
+/// L,1 | type u32 | edge          the edge id's slot (type scan)
+/// A,0 | src | ...                the source's slot (out-adjacency)
+/// A,1 | dst | ...                the destination's slot (in-adjacency)
+/// S,n | key | element            the element's slot (index entry)
+/// anything else                  slot 0
+/// ```
+///
+/// A key that doesn't read goes to slot 0: placement never fails, and the
+/// same bytes always give the same answer.
+fn graph_entry_hash(kind: u8, user: &[u8]) -> u64 {
+    let id = match kind {
+        keys::kind::PRIMARY | keys::kind::ADJACENCY => u64_at(user, 0),
+        keys::kind::LABELS => u64_at(user, 4),
+        keys::kind::SECONDARY => user.len().checked_sub(8).and_then(|at| u64_at(user, at)),
+        _ => None,
+    };
+    graph_slot_hash(id.map_or(0, graph_slot))
+}
+
+/// [`Placement::range_hash`] for a graph: a range under one element id
+/// (one node's or edge's record, one vertex's adjacency, of every type or
+/// of one) lies in that element's slot.
+fn graph_range_hash(start: &[u8], end: &[u8]) -> Option<u64> {
+    let p = keys::PREFIX_LEN;
+    if start.len() < p + 8
+        || end.len() < p + 8
+        || start[..p] != end[..p]
+        || !matches!(start[16], keys::kind::ADJACENCY | keys::kind::PRIMARY)
+    {
+        return None;
+    }
+    let id = u64_at(start, p)?;
+    let last = u64_at(end, p)?;
+    let whole = (last == id && end.len() > p + 8)
+        || (end.len() == p + 8 && Some(last) == id.checked_add(1));
+    whole.then(|| graph_slot_hash(graph_slot(id)))
 }
 
 /// Redis Cluster's hash tag of `key`: the bytes between the first `{` and

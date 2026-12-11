@@ -455,6 +455,10 @@ impl GraphStore for FilteredStore<'_> {
         self.inner.alloc_ids(kind, n).await
     }
 
+    async fn alloc_edge_id(&mut self, src: u64) -> Result<u64> {
+        self.inner.alloc_edge_id(src).await
+    }
+
     async fn insert_nodes(&mut self, rows: &[NodeRow]) -> Result<()> {
         if let Some(w) = &self.writes {
             for r in rows {

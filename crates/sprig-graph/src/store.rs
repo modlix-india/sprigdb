@@ -599,6 +599,14 @@ pub trait GraphStore: Send {
     /// `n` new ids.
     async fn alloc_ids(&mut self, kind: IdKind, n: usize) -> Result<Vec<u64>>;
 
+    /// A new relationship id for a relationship from node `src`. A store
+    /// whose data is split by graph slot gives one that carries `src`'s
+    /// slot, so the relationship's record lands with its source (SE1651).
+    async fn alloc_edge_id(&mut self, src: u64) -> Result<u64> {
+        let _ = src;
+        Ok(self.alloc_ids(IdKind::Edge, 1).await?[0])
+    }
+
     /// Inserts nodes and their label rows.
     async fn insert_nodes(&mut self, rows: &[NodeRow]) -> Result<()>;
 

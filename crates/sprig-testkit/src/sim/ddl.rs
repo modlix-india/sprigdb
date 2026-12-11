@@ -1914,6 +1914,16 @@ impl DdlCluster {
         }
     }
 
+    /// Removes the run's files under the temporary directory. Called once
+    /// a run's checks pass; a failed run keeps them for debugging.
+    pub fn cleanup(&self) {
+        if let Some(m) = self.members.first()
+            && let Some(base) = m.dir.parent()
+        {
+            let _ = std::fs::remove_dir_all(base);
+        }
+    }
+
     /// Heals everything, lets the replicas converge, and checks the
     /// invariants.
     ///
@@ -2140,6 +2150,7 @@ pub async fn body(world: World, plan: FaultPlan, cfg: DdlSimConfig) -> SimResult
     let w = Arc::clone(&c);
     tokio::join!(world.run_plan(&plan), w.run_workload());
     let s = c.check().await?;
+    c.cleanup();
     world.record(format!("stats {s:?}"));
     Ok(())
 }

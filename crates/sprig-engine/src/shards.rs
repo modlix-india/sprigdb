@@ -341,7 +341,9 @@ impl SplitSpec {
         if key[8..12] != source.to_be_bytes() {
             return false;
         }
-        if self.objects.is_empty() || source != 0 {
+        // The tenant's unit gives up the objects named (shard 0's tables,
+        // shard 1's graphs, SE1651); a shard unit all of itself.
+        if self.objects.is_empty() || source >= FIRST_UNIT_SHARD {
             return true;
         }
         let object = u32::from_be_bytes(key[12..16].try_into().unwrap_or([0; 4]));
@@ -352,7 +354,7 @@ impl SplitSpec {
     /// The key ranges `source`'s span covers.
     #[must_use]
     pub fn span_ranges(&self, source: u32) -> Vec<KeyRange> {
-        if self.objects.is_empty() || source != 0 {
+        if self.objects.is_empty() || source >= FIRST_UNIT_SHARD {
             return vec![keys::shard_range(self.tenant, source)];
         }
         self.objects
@@ -405,8 +407,19 @@ impl SplitSpec {
         if self.sources.len() > 1 && self.targets.len() != 1 {
             return Err(bad("a merge makes one shard"));
         }
-        if self.sources.contains(&1) || (self.sources.len() > 1 && self.sources.contains(&0)) {
+        if self.sources.len() > 1 && self.sources.iter().any(|s| *s < FIRST_UNIT_SHARD) {
             return Err(bad("this shard can't be a source"));
+        }
+        // Graph data (shard 1) leaves the tenant's unit graph by graph
+        // (SE1651); shard 0 gives up no graph.
+        let graph = |o: &u32| rules::GRAPH_OBJECTS.contains(o);
+        if self.sources == [rules::GRAPH_DATA_SHARD]
+            && (self.objects.is_empty() || !self.objects.iter().all(graph))
+        {
+            return Err(bad("shard 1 holds graph data: a split of it names graphs"));
+        }
+        if self.sources == [0] && self.objects.iter().any(graph) {
+            return Err(bad("a graph's data splits out of shard 1, not shard 0"));
         }
         if let Some(o) = self
             .objects
@@ -414,7 +427,8 @@ impl SplitSpec {
             .find(|o| !rules::fits(**o, self.rule_of(**o)))
         {
             return Err(bad(&format!(
-                "object {o} needs its model's placement rule (a Redis database splits by hash slot)"
+                "object {o} needs its model's placement rule (a Redis database splits by hash \
+                 slot, a graph by graph slot)"
             )));
         }
         Ok(())
@@ -1203,6 +1217,20 @@ impl ObjectMap {
     pub fn dist(&self) -> Option<&DistKey> {
         self.rule.as_ref().and_then(Placement::dist)
     }
+
+    /// The keyspace shard its entries are written under before placement
+    /// (their logical shard): 1 for a graph's data (SE1651), else 0.
+    #[must_use]
+    pub fn logical_shard(&self) -> u32 {
+        self.rule.as_ref().map_or(0, Placement::logical_shard)
+    }
+}
+
+/// The shard field of a key, when it is a logical shard (0, or 1 for graph
+/// data): `None` for a shard unit's key, which is its own physical key.
+fn logical_shard_at(key: &[u8]) -> Option<u32> {
+    let s = u32::from_be_bytes(key.get(8..12)?.try_into().ok()?);
+    (s < FIRST_UNIT_SHARD).then_some(s)
 }
 
 /// One unit's share of a batch of index entries
@@ -1553,12 +1581,14 @@ impl Shards {
     }
 
     /// The physical key of `key` (a logical key of a sharded object, under
-    /// shard 0): the same key under the shard its map routes it to. `None`
-    /// for any other key (it is its own physical key).
+    /// its logical shard: 0, or 1 for a graph's data, SE1651): the same key
+    /// under the shard its map routes it to. `None` for any other key (it
+    /// is its own physical key).
     pub(crate) fn place(&self, key: &[u8]) -> Option<Vec<u8>> {
-        if !self.any() || key.len() < keys::PREFIX_LEN || key[8..12] != [0; 4] {
+        if !self.any() || key.len() < keys::PREFIX_LEN {
             return None;
         }
+        let shard = logical_shard_at(key)?;
         // A table's META keys stay in the tenant's unit (SE1672 (a)).
         if meta_stays_home(key) {
             return None;
@@ -1566,6 +1596,9 @@ impl Shards {
         let tenant = u64::from_be_bytes(key[..8].try_into().ok()?);
         let object = u32::from_be_bytes(key[12..16].try_into().ok()?);
         let map = self.object_map(tenant, object)?;
+        if map.logical_shard() != shard {
+            return None;
+        }
         let h = logical_hash_ruled(key, map.rule.as_ref())?;
         Some(with_shard(key, map.route(h)))
     }
@@ -1574,9 +1607,10 @@ impl Shards {
     /// object): one per shard of its map. `None` when the range isn't inside
     /// a sharded object.
     pub(crate) fn place_range(&self, range: &KeyRange) -> Option<Vec<KeyRange>> {
-        if !self.any() || range.start.len() < 16 || range.start[8..12] != [0; 4] {
+        if !self.any() || range.start.len() < 16 {
             return None;
         }
+        let shard = logical_shard_at(&range.start)?;
         let head = &range.start[..16];
         let end = range.end.as_deref()?;
         // The end must stay inside the object (or be the object's own end).
@@ -1588,6 +1622,9 @@ impl Shards {
         let tenant = u64::from_be_bytes(head[..8].try_into().ok()?);
         let object = u32::from_be_bytes(head[12..16].try_into().ok()?);
         let map = self.object_map(tenant, object)?;
+        if map.logical_shard() != shard {
+            return None;
+        }
         // A table's META keys stay in the tenant's unit (SE1672 (a)): a
         // range of them alone is its own physical range there; a range
         // that covers them and more gets their part there too.
@@ -1805,6 +1842,17 @@ impl Shards {
         let shard = shard_of_unit(unit).map_or(0, |(_, s)| s);
         match cmd {
             SplitCmd::Build(spec) => {
+                // The tenant's unit gives up shard 0's objects or shard 1's
+                // graphs (SE1651): the job's source in it says which.
+                let shard = if shard_of_unit(unit).is_none() {
+                    spec.sources
+                        .iter()
+                        .copied()
+                        .find(|s| *s < FIRST_UNIT_SHARD)
+                        .unwrap_or(0)
+                } else {
+                    shard
+                };
                 let fits = spec.validate().is_ok()
                     && spec.tenant == unit_tenant(unit)
                     && spec.sources.contains(&shard);
@@ -1830,7 +1878,7 @@ impl Shards {
                 if self.states(unit).iter().any(|x| x.spec.job == spec.job) {
                     return Ok(Vec::new());
                 }
-                if shard != 0 && !self.states(unit).is_empty() {
+                if shard >= FIRST_UNIT_SHARD && !self.states(unit).is_empty() {
                     tracing::warn!(
                         unit = unit.0,
                         job = spec.job,
@@ -1989,8 +2037,8 @@ impl Shards {
                     if rec.job != *job {
                         continue;
                     }
-                    if !rec.cut.contains(&shard) {
-                        rec.cut.push(shard);
+                    if !rec.cut.contains(&st.shard) {
+                        rec.cut.push(st.shard);
                     }
                     let whole = st.spec.sources.iter().all(|x| rec.cut.contains(x));
                     batch.put(Cf::Data, key, rec.encode());

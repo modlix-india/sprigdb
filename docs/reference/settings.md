@@ -608,7 +608,7 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 | Key | Type | Default | Scopes | Bounds | Applies | Description |
 |---|---|---|---|---|---|---|
 | `placement.least_busy_weights` | text | `storage=0.4,cpu=0.4,connections=0.2` | dc, global (operator only) | - | live | Spare-capacity weights when no cluster clearly wins (also across DCs) |
-| `placement.presplit` | int | `0` | tenant, dc, global | 0 to 4 | live | Shards each new SQL table of the tenant is split into when it is created (0 or 1: none); for running test suites over shards |
+| `placement.presplit` | int | `0` | tenant, dc, global | 0 to 4 | live | Shards each new SQL table or graph of the tenant is split into when it is created (0 or 1: none); for running test suites over shards |
 | `placement.read_copies` | int | `0` | tenant, dc, global | 0 to 16 | live | Extra read-only copies (non-voting learners) of each of the tenant's units, serving reads from copies |
 
 ## `queue`

@@ -1286,3 +1286,224 @@ fn a_tables_meta_keys_stay_in_the_tenants_unit() {
     assert!(!meta_stays_home(&mkey(0, r, b"k")));
     assert!(meta_stays_home(&mkey(0, 1, b"layout")));
 }
+
+// ----- graphs by graph slot (SE1651) ----------------------------------------
+
+const GRAPH1: u32 = rules::GRAPH_OBJECTS.start + 1;
+
+/// A graph data key (logical shard 1) of `kind`/`index`, then `user`.
+fn gkey(kind: u8, index: u16, user: &[u8]) -> Vec<u8> {
+    let mut k = KeyPrefix {
+        tenant: T,
+        shard: rules::GRAPH_DATA_SHARD,
+        object: GRAPH1,
+        kind,
+        index,
+    }
+    .to_vec();
+    k.extend_from_slice(user);
+    k
+}
+
+fn gnode(id: u64) -> Vec<u8> {
+    gkey(kind::PRIMARY, 0, &id.to_be_bytes())
+}
+
+/// Out-adjacency of `src` to `dst` by edge `edge` (type 4, no sort key).
+fn gout(src: u64, dst: u64, edge: u64) -> Vec<u8> {
+    let mut u = src.to_be_bytes().to_vec();
+    u.extend_from_slice(&4u32.to_be_bytes());
+    u.push(0);
+    u.extend_from_slice(&dst.to_be_bytes());
+    u.extend_from_slice(&edge.to_be_bytes());
+    gkey(kind::ADJACENCY, 0, &u)
+}
+
+fn graph_spec(job: u64) -> SplitSpec {
+    SplitSpec {
+        job,
+        tenant: T,
+        sources: vec![rules::GRAPH_DATA_SHARD],
+        objects: vec![GRAPH1],
+        targets: vec![
+            Target { lo: 0, shard: 2 },
+            Target {
+                lo: rules::graph_slot_hash(512),
+                shard: 3,
+            },
+        ],
+        dist: vec![(GRAPH1, Placement::GraphVertex)],
+    }
+}
+
+#[test]
+fn a_graph_entry_is_placed_by_its_elements_slot() {
+    let r = Placement::GraphVertex;
+    let h = |k: &[u8]| r.hash(k).unwrap();
+    let slot = |id: u64| rules::graph_slot_hash(rules::graph_slot(id));
+    assert_eq!(rules::graph_slot(1027), 3);
+    assert_eq!(
+        rules::graph_slot_of_hash(rules::graph_slot_hash(1023)),
+        1023
+    );
+    assert_eq!(rules::graph_slotted_id(7, 1029 % 1024), (7 << 10) | 5);
+    // A node's record and label entry by the node.
+    assert_eq!(h(&gnode(1027)), slot(1027));
+    let mut l = 9u32.to_be_bytes().to_vec();
+    l.extend_from_slice(&1027u64.to_be_bytes());
+    assert_eq!(h(&gkey(kind::LABELS, 0, &l)), slot(1027));
+    // Out-adjacency by its source, in-adjacency by its destination.
+    assert_eq!(h(&gout(5, 6, 7)), slot(5));
+    let mut i = gout(6, 5, 7);
+    i[17..19].copy_from_slice(&1u16.to_be_bytes());
+    assert_eq!(h(&i), slot(6));
+    // An edge's record and type-scan entry by the edge id's slot: a
+    // slotted id carries its source's.
+    let e = rules::graph_slotted_id(40, rules::graph_slot(5));
+    assert_eq!(h(&gkey(kind::PRIMARY, 1, &e.to_be_bytes())), slot(5));
+    let mut ts = 4u32.to_be_bytes().to_vec();
+    ts.extend_from_slice(&e.to_be_bytes());
+    assert_eq!(h(&gkey(kind::LABELS, 1, &ts)), slot(5));
+    // An index entry by its element (its last 8 bytes).
+    let mut s = b"\x02abc\x00\x00".to_vec();
+    s.extend_from_slice(&1027u64.to_be_bytes());
+    assert_eq!(h(&gkey(kind::SECONDARY, 3, &s)), slot(1027));
+    // Anything else, or a key that doesn't read: slot 0.
+    assert_eq!(h(&gkey(kind::META, 5, b"x")), 0);
+    assert_eq!(h(&gkey(kind::PRIMARY, 0, b"abc")), 0);
+    // One vertex's adjacency (all types, or one) and one record: whole.
+    let p = gkey(kind::ADJACENCY, 0, &5u64.to_be_bytes());
+    let pe = keys::prefix_end(&p).unwrap();
+    assert_eq!(r.range_hash(&p, &pe), Some(slot(5)));
+    let mut pt = p.clone();
+    pt.extend_from_slice(&4u32.to_be_bytes());
+    let pte = keys::prefix_end(&pt).unwrap();
+    assert_eq!(r.range_hash(&pt, &pte), Some(slot(5)));
+    let n = gnode(77);
+    assert_eq!(
+        r.range_hash(&n, &keys::prefix_end(&n).unwrap()),
+        Some(slot(77))
+    );
+    // Two vertices, or the label scan: may span shards.
+    assert_eq!(r.range_hash(&gnode(5), &gnode(7)), None);
+    let all = gkey(kind::LABELS, 0, &[]);
+    assert_eq!(r.range_hash(&all, &keys::prefix_end(&all).unwrap()), None);
+}
+
+#[test]
+fn graph_rules_fit_only_graphs_out_of_shard_one() {
+    let spec = graph_spec(6);
+    spec.validate().unwrap();
+    let c = SplitCmd::Build(spec.clone());
+    assert_eq!(SplitCmd::decode(&c.encode()).unwrap(), c);
+    let st = SourceState {
+        spec: spec.clone(),
+        shard: rules::GRAPH_DATA_SHARD,
+        phase: Phase::Building,
+        cut_ts: 0,
+    };
+    assert_eq!(SourceState::decode(&st.encode()).unwrap(), st);
+    assert_eq!(rules::default_rule(GRAPH1), Some(Placement::GraphVertex));
+    assert!(spec.in_span(1, &gnode(3)));
+    assert!(!spec.in_span(1, &with_shard(&gnode(3), 0)));
+    let mut other = gnode(3);
+    other[12..16].copy_from_slice(&(GRAPH1 + 1).to_be_bytes());
+    assert!(!spec.in_span(1, &other));
+    assert_eq!(spec.span_ranges(1), vec![keys::object_range(T, 1, GRAPH1)]);
+    // Shard 1 names graphs, under their rule; shard 0 gives up none; a
+    // table doesn't take the graph rule; shard 1 doesn't merge.
+    let mut bare = spec.clone();
+    bare.objects.clear();
+    bare.dist.clear();
+    assert!(bare.validate().is_err());
+    let mut norule = spec.clone();
+    norule.dist.clear();
+    assert!(norule.validate().is_err());
+    let mut table = spec.clone();
+    table.objects = vec![1];
+    table.dist = vec![(1, Placement::GraphVertex)];
+    assert!(table.validate().is_err());
+    let mut zero = spec.clone();
+    zero.sources = vec![0];
+    assert!(zero.validate().is_err());
+    let mut merge = spec;
+    merge.sources = vec![1, 2];
+    merge.targets.truncate(1);
+    assert!(merge.validate().is_err());
+}
+
+/// A graph's data split out of shard 1 by graph slot: each entry lands in
+/// the shard of its element's slot, a vertex's adjacency reads from that
+/// one shard, scans read every shard and give keys back under shard 1, and
+/// the graph's shard-0 keys (names, counters) stay in the tenant's unit.
+#[test]
+fn a_graphs_data_splits_out_of_shard_one_by_graph_slot() {
+    let dir = TempDir::new("shards-graph");
+    let e = Engine::open(cfg(dir.path())).unwrap();
+    let tu = UnitId(T);
+    let ids: Vec<u64> = (1..=64).map(|i| i * 37).collect();
+    for &n in &ids {
+        put(&e, gnode(n), "node").unwrap();
+        put(&e, gout(n, n + 1, n * 1000), "out").unwrap();
+    }
+    let dict = with_shard(&gkey(kind::META, 1, b"lPerson"), 0);
+    put(&e, dict.clone(), "1").unwrap();
+    let spec = graph_spec(51);
+    step(&e, tu, &SplitCmd::Build(spec.clone()));
+    put(&e, gnode(9_001), "during").unwrap();
+    copy_all(&e, tu, 51, 2_000);
+    cutover(&e, tu, 51);
+    let map = e.object_map(T, GRAPH1).unwrap();
+    assert_eq!(map.rule, Some(Placement::GraphVertex));
+    assert_eq!(map.logical_shard(), 1);
+    put(&e, gnode(9_002), "after").unwrap();
+    let shard_of = |id: u64| if rules::graph_slot(id) < 512 { 2 } else { 3 };
+    let in_shard = |k: &[u8], s: u32| {
+        let p = with_shard(k, s);
+        let mut it = e.store().iter(Cf::Data, IterOpts::default());
+        it.seek(&p);
+        it.valid() && it.key().starts_with(&p)
+    };
+    let mut both = [0u32; 2];
+    for &n in ids.iter().chain(&[9_001, 9_002]) {
+        let s = shard_of(n);
+        both[usize::try_from(s - 2).unwrap()] += 1;
+        assert!(in_shard(&gnode(n), s), "node {n}");
+        assert!(!in_shard(&gnode(n), 5 - s), "node {n} twice");
+        assert!(get(&e, &gnode(n)).is_some());
+        assert_eq!(e.shards().place(&gnode(n)), Some(with_shard(&gnode(n), s)));
+    }
+    assert!(
+        both[0] > 0 && both[1] > 0,
+        "both shards hold nodes: {both:?}"
+    );
+    for &n in &ids {
+        // One vertex's out-adjacency: one shard, its entry.
+        let p = gkey(kind::ADJACENCY, 0, &n.to_be_bytes());
+        let r = KeyRange::prefix(&p);
+        let parts = e.shards().place_range(&r).unwrap();
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].start[8..12], shard_of(n).to_be_bytes());
+        let mut t = e.begin(TxnOptions::default()).unwrap();
+        let got = t
+            .scan(&r, crate::txn::Dir::Forward, 10, ReadMode::Snapshot)
+            .unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(&got[0].0[..], gout(n, n + 1, n * 1000).as_slice());
+    }
+    // Every node: every shard, merged in key order, under shard 1.
+    let all = KeyRange::prefix(&gkey(kind::PRIMARY, 0, &[]));
+    assert_eq!(e.shards().place_range(&all).unwrap().len(), 2);
+    let mut t = e.begin(TxnOptions::default()).unwrap();
+    let got = t
+        .scan(&all, crate::txn::Dir::Forward, 1_000, ReadMode::Snapshot)
+        .unwrap();
+    assert_eq!(got.len(), ids.len() + 2);
+    assert!(got.windows(2).all(|w| w[0].0 < w[1].0));
+    assert!(got.iter().all(|(k, _)| k[8..12] == 1u32.to_be_bytes()));
+    // The graph's shard-0 keys stay in the tenant's unit.
+    assert!(e.shards().place(&dict).is_none());
+    assert_eq!(get(&e, &dict).as_deref(), Some("1"));
+    let d0 = KeyRange::prefix(&with_shard(&gkey(kind::META, 1, &[]), 0));
+    assert!(e.shards().place_range(&d0).is_none());
+}

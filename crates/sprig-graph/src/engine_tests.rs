@@ -700,3 +700,134 @@ async fn batched_node_reads_equal_single_reads() {
         tx.rollback();
     }
 }
+
+/// A real engine for a split test: an in-memory store under a temporary
+/// directory of its own (removed by the caller).
+fn split_engine(name: &str) -> (sprig_engine::Engine, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!(
+        "sprig-graph-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let mut c = sprig_engine::EngineConfig::new(&dir);
+    c.store = sprig_engine::StoreKind::Mem;
+    c.checkpoint_interval = Duration::ZERO;
+    c.log.sync = sprig_engine::log::SyncMode::Off;
+    (sprig_engine::Engine::open(c).unwrap(), dir)
+}
+
+/// Splits graph `object`'s data out of shard 1 into shards 2 and 3 by
+/// graph slot (SE1651), as the split route's job runner does on one node.
+fn split_graph(e: &sprig_engine::Engine, tenant: u64, object: u32) {
+    use sprig_engine::shards::{Placement, SplitCmd, SplitSpec, Target, rules};
+    let unit = sprig_engine::UnitId(tenant);
+    let job = 77;
+    let spec = SplitSpec {
+        job,
+        tenant,
+        sources: vec![rules::GRAPH_DATA_SHARD],
+        objects: vec![object],
+        targets: vec![
+            Target { lo: 0, shard: 2 },
+            Target {
+                lo: rules::graph_slot_hash(512),
+                shard: 3,
+            },
+        ],
+        dist: vec![(object, Placement::GraphVertex)],
+    };
+    let d = sprig_engine::log::Durability::Local;
+    e.propose_split(unit, &SplitCmd::Build(spec), d)
+        .unwrap()
+        .wait_applied()
+        .unwrap();
+    let mut after = Vec::new();
+    while let Some((from, to)) = e.next_split_chunk(unit, &after, 4096).unwrap() {
+        let cmd = SplitCmd::Chunk {
+            job,
+            from,
+            to: to.clone(),
+        };
+        e.propose_split(unit, &cmd, d)
+            .unwrap()
+            .wait_applied()
+            .unwrap();
+        after = to;
+    }
+    e.propose_cutover(unit, job, vec![1], 0, d)
+        .unwrap()
+        .wait_applied()
+        .unwrap();
+    assert!(e.object_map(tenant, object).is_some());
+}
+
+/// A graph whose data leaves shard 1 (SE1651) answers as before; new
+/// relationship ids carry their source's slot, so each relationship's
+/// record and type-scan entry land in its source's shard; the layout's
+/// invariants hold over the shards.
+#[tokio::test]
+async fn a_graph_split_by_graph_slot_answers_the_same() {
+    use sprig_engine::shards::rules::{GRAPH_DATA_SHARD, graph_slot};
+    let (e, dir) = split_engine("split");
+    let tenant = 7;
+    let g = EngineGraph::open(Arc::new(e.clone()), tenant, 9, 1).unwrap();
+    run(&g, "UNWIND range(1, 60) AS i CREATE (:P {i: i})")
+        .await
+        .unwrap();
+    run(
+        &g,
+        "MATCH (a:P), (b:P) WHERE b.i = a.i + 1 OR b.i = a.i * 2 CREATE (a)-[:N {w: a.i}]->(b)",
+    )
+    .await
+    .unwrap();
+    run(&g, "CREATE INDEX FOR (p:P) ON (p.i)").await.unwrap();
+    let queries = [
+        "MATCH (a:P)-[r:N]->(b) RETURN count(r), sum(r.w), sum(b.i)",
+        "MATCH (a:P {i: 7})-[:N*1..3]->(b) RETURN DISTINCT b.i ORDER BY b.i",
+        "MATCH (a)<-[:N]-(b:P) WHERE a.i = 40 RETURN b.i ORDER BY b.i",
+        "MATCH (p:P) WHERE p.i > 55 RETURN p.i ORDER BY p.i",
+        "MATCH ()-[r]->() WITH r ORDER BY id(r) LIMIT 3 RETURN r.w",
+    ];
+    let mut before = Vec::new();
+    for q in queries {
+        before.push(show(&run(&g, q).await.unwrap()));
+    }
+    let edges_before: Vec<String> =
+        show(&run(&g, "MATCH ()-[r]->() RETURN max(id(r))").await.unwrap());
+    split_graph(&e, tenant, g.space().object);
+    for (q, want) in queries.iter().zip(&before) {
+        assert_eq!(&show(&run(&g, q).await.unwrap()), want, "{q}");
+    }
+    assert_eq!(check_invariants(&g).unwrap(), Vec::<String>::new());
+    // New relationships: slotted ids, records with their sources.
+    let o = run(
+        &g,
+        "MATCH (a:P), (b:P) WHERE a.i IN [3, 9, 27] AND b.i = 1 CREATE (a)-[r:M]->(b) RETURN id(a), id(r)",
+    )
+    .await
+    .unwrap();
+    let max_before: u64 = edges_before[0].parse().unwrap();
+    for row in show(&o) {
+        let (a, r) = row.split_once('|').unwrap();
+        let (a, r): (u64, u64) = (a.parse().unwrap(), r.parse().unwrap());
+        assert!(r > max_before, "a fresh id {r} above {max_before}");
+        assert_eq!(graph_slot(r), graph_slot(a), "relationship {r} from {a}");
+        let rec = g.space().edge(GRAPH_DATA_SHARD, r);
+        let shard: u32 = if graph_slot(a) < 512 { 2 } else { 3 };
+        let phys = sprig_engine::txn::CommitPath::place_key(&e, &rec).unwrap();
+        assert_eq!(phys[8..12], shard.to_be_bytes(), "record of {r}");
+    }
+    let o = run(&g, "MATCH (a:P)-[:M]->(b) RETURN a.i ORDER BY a.i")
+        .await
+        .unwrap();
+    assert_eq!(show(&o), ["3", "9", "27"]);
+    run(&g, "MATCH (a:P {i: 9}) DETACH DELETE a").await.unwrap();
+    assert_eq!(check_invariants(&g).unwrap(), Vec::<String>::new());
+    let o = run(&g, "MATCH (a:P) RETURN count(a)").await.unwrap();
+    assert_eq!(show(&o), ["59"]);
+    drop(g);
+    drop(e);
+    let _ = std::fs::remove_dir_all(&dir);
+}

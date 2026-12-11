@@ -218,7 +218,7 @@ impl Exec<'_> {
                 .type_id(t, true)
                 .await?
                 .ok_or_else(|| SprigError::internal("type id not created"))?;
-            let id = self.store.alloc_ids(IdKind::Edge, 1).await?[0];
+            let id = self.store.alloc_edge_id(src.id).await?;
             let (pj, tj) = props_to_json(&props);
             let e = EdgeRow {
                 id,

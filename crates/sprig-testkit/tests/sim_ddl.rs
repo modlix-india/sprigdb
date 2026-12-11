@@ -50,6 +50,7 @@ fn online_index_changes_on_a_split_table() {
                     let w = Arc::clone(&c);
                     tokio::join!(world.run_plan(&plan), w.run_workload());
                     let s = c.check().await?;
+                    c.cleanup();
                     world.record(format!("stats {s:?}"));
                     let mut t = t.lock().unwrap();
                     t.0 += 1;

@@ -174,8 +174,9 @@ fn model_of_id(object: u32) -> Option<&'static str> {
 fn not_a_table(object: u32, catalog: Option<&str>) -> Option<SprigError> {
     let model = model_of_id(object).or(catalog);
     let what = match model {
-        // A Redis database splits by hash slot (SE1646).
-        Some("table" | "redis") => return None,
+        // A Redis database splits by hash slot (SE1646), a graph's data by
+        // graph slot (SE1651).
+        Some("table" | "redis" | "graph") => return None,
         // A collection splits through MongoDB's `shardCollection`, which
         // sees its indexes (SE1649).
         Some("collection") => {
@@ -187,7 +188,6 @@ fn not_a_table(object: u32, catalog: Option<&str>) -> Option<SprigError> {
                 ),
             ));
         }
-        Some("graph") => "a graph's data (the graph model)".to_owned(),
         Some("stream") => "the tenant's streams (Kafka topics and offsets)".to_owned(),
         Some("kv_namespace") => "a key-value namespace".to_owned(),
         Some(m) => format!("a {m}, not a table"),
@@ -196,9 +196,9 @@ fn not_a_table(object: u32, catalog: Option<&str>) -> Option<SprigError> {
     Some(SprigError::new(
         SprigCode::SplitNotAllowed,
         format!(
-            "object {object} is {what}: only SQL tables, Redis databases and MongoDB \
-             collections (through shardCollection) split into shard units; graphs and streams \
-             stay in the tenant's unit until N2 M15 shards them"
+            "object {object} is {what}: only SQL tables, Redis databases, graphs and MongoDB \
+             collections (through shardCollection) split into shard units; streams stay in the \
+             tenant's unit until N2 M15 shards them"
         ),
     ))
 }
@@ -561,6 +561,9 @@ fn points(lo: u64, hi: Option<u64>, n: u64) -> Vec<u64> {
 /// shard and `CLUSTER SLOTS` lists whole slots.
 fn points_for(object: u32, lo: u64, hi: Option<u64>, n: u64) -> Result<Vec<u64>> {
     let p = points(lo, hi, n);
+    if shards::rules::GRAPH_OBJECTS.contains(&object) {
+        return graph_points(lo, p, n);
+    }
     if !keys::REDIS_OBJECTS.contains(&object) {
         return Ok(p);
     }
@@ -577,6 +580,112 @@ fn points_for(object: u32, lo: u64, hi: Option<u64>, n: u64) -> Result<Vec<u64>>
         )));
     }
     Ok(out)
+}
+
+/// [`points_for`] of a graph: `p` moved down onto graph-slot boundaries
+/// (SE1651), so each graph slot stays in one shard.
+fn graph_points(lo: u64, p: Vec<u64>, n: u64) -> Result<Vec<u64>> {
+    use shards::rules::{graph_slot_hash, graph_slot_of_hash};
+    let mut out: Vec<u64> = p
+        .into_iter()
+        .map(|h| graph_slot_hash(graph_slot_of_hash(h)))
+        .collect();
+    out[0] = lo;
+    out.dedup();
+    if u64::try_from(out.len()).ok() != Some(n) || out.windows(2).any(|w| w[0] >= w[1]) {
+        return Err(bad(format!(
+            "this shard's graph slots (from {}) are too few to split {n} ways",
+            graph_slot_of_hash(lo)
+        )));
+    }
+    Ok(out)
+}
+
+/// The engine object of the graph with catalog id `id` (`sprig-graph`'s
+/// `GRAPH_OBJECT_BASE` + the id).
+fn graph_object(id: u64) -> Result<u32> {
+    use sprig_graph::engine_keys::{GRAPH_OBJECT_BASE, MAX_GRAPH_ID};
+    if id == 0 || id > MAX_GRAPH_ID {
+        return Err(bad(format!(
+            "graph {id} is outside the storage engine's graph range"
+        )));
+    }
+    u32::try_from(id)
+        .ok()
+        .and_then(|i| GRAPH_OBJECT_BASE.checked_add(i))
+        .ok_or_else(|| {
+            bad(format!(
+                "graph {id} is outside the storage engine's graph range"
+            ))
+        })
+}
+
+/// `placement.presplit` for a graph `tenant` just created (graph `graph_id`,
+/// still empty): its data splits out of shard 1 into `ways` shards by graph
+/// slot (SE1651), and this waits up to [`PRESPLIT_WAIT`] for the cutover.
+/// Fewer than 2 ways: nothing. More than [`MAX_WAYS`]: that many.
+pub(crate) async fn presplit_graph(tenant: u64, graph_id: u64, ways: u64) -> Result<()> {
+    if ways < 2 {
+        return Ok(());
+    }
+    let object = graph_object(graph_id)?;
+    let e = node_engine::engine()?;
+    if e.object_map(tenant, object).is_some() {
+        return Ok(());
+    }
+    let ways = ways.min(MAX_WAYS);
+    leads_tenant(&e, tenant)?;
+    let spec = SplitSpec {
+        job: now_ms(),
+        tenant,
+        sources: vec![shards::rules::GRAPH_DATA_SHARD],
+        objects: vec![object],
+        dist: vec![(object, shards::Placement::GraphVertex)],
+        targets: graph_points(0, points(0, None, ways), ways)?
+            .into_iter()
+            .zip(fresh_shards(&e, tenant, ways))
+            .map(|(lo, shard)| Target { lo, shard })
+            .collect(),
+    };
+    let job = e.clone();
+    tokio::task::spawn_blocking(move || start_job(&job, &spec, &[object]).map(drop))
+        .await
+        .map_err(|j| SprigError::internal(format!("presplit: {j}")))??;
+    let t0 = Instant::now();
+    while e.object_map(tenant, object).is_none() {
+        if t0.elapsed() > PRESPLIT_WAIT {
+            tracing::warn!(
+                tenant,
+                graph = graph_id,
+                ways,
+                "presplit: the graph isn't cut over yet; it is served meanwhile and the split goes on"
+            );
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tracing::info!(
+        tenant,
+        graph = graph_id,
+        ways,
+        "presplit: a new graph split by graph slot"
+    );
+    Ok(())
+}
+
+/// The graphs of `tenant` whose data a job took out of shard 1 (SE1651).
+fn sharded_graphs(e: &Engine, tenant: u64) -> Vec<u32> {
+    let mut out: Vec<u32> = e
+        .split_sources()
+        .into_iter()
+        .filter(|(_, s)| {
+            s.spec.tenant == tenant && s.spec.sources == [shards::rules::GRAPH_DATA_SHARD]
+        })
+        .flat_map(|(_, s)| s.spec.objects)
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 /// The objects of the tenant's Redis databases that a split may have
@@ -720,6 +829,41 @@ fn list(e: &Engine, tenant: u64) -> Value {
             })).collect::<Vec<_>>(),
         }));
     }
+    // Graphs (SE1651): data in shard 1 until a split, then by graph slot.
+    let mut graphs: Vec<u32> = shard0_objects(e, tenant)
+        .into_iter()
+        .map(|(o, _)| o)
+        .filter(|o| shards::rules::GRAPH_OBJECTS.contains(o))
+        .chain(sharded_graphs(e, tenant))
+        .collect();
+    graphs.sort_unstable();
+    graphs.dedup();
+    for o in graphs {
+        let m = e.object_map(tenant, o);
+        maps.retain(|v| v.get("object").and_then(Value::as_u64) != Some(u64::from(o)));
+        maps.push(json!({
+            "object": o,
+            "graph_id": o - shards::rules::GRAPH_OBJECTS.start,
+            "shard1_bytes": e.store().approx_size(
+                sprig_engine::Cf::Data,
+                &keys::object_range(tenant, shards::rules::GRAPH_DATA_SHARD, o),
+            ),
+            "map": m.map(|m| {
+                let ends: Vec<Option<u64>> =
+                    m.ranges.iter().skip(1).map(|r| Some(r.0)).chain([None]).collect();
+                m.ranges.iter().zip(ends).map(|((lo, s), hi)| json!({
+                    "lo": format!("{lo:#018x}"),
+                    "graph_slots": [
+                        shards::rules::graph_slot_of_hash(*lo),
+                        hi.map_or(shards::rules::GRAPH_SLOTS - 1, |h| shards::rules::graph_slot_of_hash(h) - 1),
+                    ],
+                    "shard": s,
+                    "unit": shards::shard_unit(tenant, *s).map(|u| u.0),
+                    "bytes": e.store().approx_size(sprig_engine::Cf::Data, &keys::shard_range(tenant, *s)),
+                })).collect::<Vec<_>>()
+            }),
+        }));
+    }
     json!({"tenant": tenant, "jobs": jobs, "objects": maps})
 }
 
@@ -735,7 +879,7 @@ pub static PRESPLIT: Setting<u64> = Setting {
     apply: Apply::Live,
     operator_only: false,
     owner: 61,
-    doc: "Shards each new SQL table of the tenant is split into when it is created (0 or 1: none); for running test suites over shards",
+    doc: "Shards each new SQL table or graph of the tenant is split into when it is created (0 or 1: none); for running test suites over shards",
 };
 sprig_settings::register!(PRESPLIT);
 
@@ -864,6 +1008,7 @@ fn split(e: &Engine, tenant: u64, body: &Value, cat: &SplitCatalog) -> Result<Va
             .into_iter()
             .map(|(o, _)| o)
             .chain(redis_databases())
+            .chain(sharded_graphs(e, tenant))
             .filter_map(|o| Some((o, e.object_map(tenant, o)?)))
             .find_map(|(o, m)| {
                 let i = m.ranges.iter().position(|(_, s)| *s == shard)?;
@@ -903,10 +1048,16 @@ fn split(e: &Engine, tenant: u64, body: &Value, cat: &SplitCatalog) -> Result<Va
                 .and_then(|db| keys::REDIS_OBJECTS.start.checked_add(db))
                 .filter(|o| keys::REDIS_OBJECTS.contains(o))
                 .ok_or_else(|| bad("'redis:<n>' names a Redis database by its number"))?,
+            Some(Value::String(s)) if s.starts_with("graph:") => graph_object(
+                s["graph:".len()..]
+                    .parse::<u64>()
+                    .map_err(|_| bad("'graph:<id>' names a graph by its catalog id"))?,
+            )?,
             Some(Value::String(s)) if s == "largest" => shard0_objects(e, tenant)
                 .into_iter()
                 .filter(|(o, _)| {
                     e.object_map(tenant, *o).is_none()
+                        && model_of_id(*o) != Some("graph")
                         && not_a_table(*o, models.get(o).copied()).is_none()
                 })
                 .max_by_key(|(_, size)| *size)
@@ -917,6 +1068,12 @@ fn split(e: &Engine, tenant: u64, body: &Value, cat: &SplitCatalog) -> Result<Va
                 .and_then(|o| u32::try_from(o).ok())
                 .ok_or_else(|| bad("'object' is a table's object id, or \"largest\""))?,
             None => return Err(bad("'object' or 'shard' is required")),
+        };
+        // A graph named by its catalog id splits as its engine object
+        // (`sprig-graph`'s `GRAPH_OBJECT_BASE` + the id, SE1651).
+        let object = match models.get(&object) {
+            Some(&"graph") if model_of_id(object).is_none() => graph_object(u64::from(object))?,
+            _ => object,
         };
         // A table group: more tables split with it, by one distribution key
         // (N2P-12), so equal key values land in one shard in every table.
@@ -972,13 +1129,24 @@ fn split(e: &Engine, tenant: u64, body: &Value, cat: &SplitCatalog) -> Result<Va
                 "a Redis database splits on its own, not in a table group",
             ));
         }
+        let graph = objects
+            .iter()
+            .any(|o| shards::rules::GRAPH_OBJECTS.contains(o));
+        if objects.len() > 1 && graph {
+            return Err(bad("a graph splits on its own, not in a table group"));
+        }
         tables = objects.clone();
         let ids = fresh_shards(e, tenant, ways);
         let pts = points_for(objects[0], 0, None, ways)?;
         SplitSpec {
             job,
             tenant,
-            sources: vec![0],
+            // A graph's data leaves shard 1 (SE1651), a table shard 0.
+            sources: vec![if graph {
+                shards::rules::GRAPH_DATA_SHARD
+            } else {
+                0
+            }],
             objects,
             targets: pts
                 .into_iter()
@@ -1006,7 +1174,9 @@ fn merge(e: &Engine, tenant: u64, body: &Value) -> Result<Value> {
     };
     let (object, lo, ok) = shard0_objects(e, tenant)
         .into_iter()
-        .filter_map(|(o, _)| Some((o, e.object_map(tenant, o)?)))
+        .map(|(o, _)| o)
+        .chain(sharded_graphs(e, tenant))
+        .filter_map(|o| Some((o, e.object_map(tenant, o)?)))
         .find_map(|(o, m)| {
             let i = m.ranges.iter().position(|(_, s)| s == a || s == b)?;
             let next = m.ranges.get(i + 1)?;
@@ -1329,6 +1499,9 @@ mod tests {
         // Redis databases split by hash slot (SE1646).
         assert!(not_a_table(keys::REDIS_OBJECTS.start, None).is_none());
         assert!(not_a_table(keys::REDIS_OBJECTS.start + 15, None).is_none());
+        // A graph's data splits by graph slot (SE1651).
+        assert!(not_a_table(7, Some("graph")).is_none());
+        assert!(not_a_table(0x4752_0001, None).is_none());
         // A collection: through MongoDB's shardCollection only (SE1649).
         for (object, model) in [
             (7, Some("collection")),
@@ -1346,12 +1519,10 @@ mod tests {
             );
         }
         for (object, model, says) in [
-            (7, Some("graph"), "graph model"),
             (7, Some("kv_namespace"), "key-value namespace"),
             (7, Some("view"), "a view, not a table"),
             (7, None, "not a SQL table"),
             // By id, whatever the catalog says (the ids live runs saw).
-            (0x4752_0001, None, "graph model"),
             (0x4B00_0000, None, "streams"),
         ] {
             let e = not_a_table(object, model).expect("refused");
@@ -1381,6 +1552,37 @@ mod tests {
         assert!(points_for(db, lo, hi, 3).is_err());
         // A table's points are unchanged.
         assert_eq!(points_for(7, 0, None, 3).unwrap(), points(0, None, 3));
+    }
+
+    #[test]
+    fn graph_points_fall_on_graph_slot_boundaries() {
+        use shards::rules::{graph_slot_hash, graph_slot_of_hash};
+        let g = shards::rules::GRAPH_OBJECTS.start + 3;
+        assert_eq!(
+            points_for(g, 0, None, 4).unwrap(),
+            vec![
+                0,
+                graph_slot_hash(256),
+                graph_slot_hash(512),
+                graph_slot_hash(768)
+            ]
+        );
+        let p = points_for(g, 0, None, 3).unwrap();
+        assert!(
+            p.iter()
+                .all(|h| graph_slot_hash(graph_slot_of_hash(*h)) == *h),
+            "{p:?}"
+        );
+        // A shard of graph slots 10..=11 splits two ways, not three.
+        let (lo, hi) = (graph_slot_hash(10), Some(graph_slot_hash(12)));
+        assert_eq!(
+            points_for(g, lo, hi, 2).unwrap(),
+            vec![lo, graph_slot_hash(11)]
+        );
+        assert!(points_for(g, lo, hi, 3).is_err());
+        assert_eq!(graph_object(3).unwrap(), g);
+        assert!(graph_object(0).is_err());
+        assert!(graph_object(0x1_0000).is_err());
     }
 
     #[test]

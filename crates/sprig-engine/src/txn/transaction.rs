@@ -1966,7 +1966,7 @@ impl Txn {
                 let (rows, _) = self.scan_rows(r, dir, limit, at, false)?;
                 all.extend(rows.into_iter().filter_map(|r| r.value.map(|v| (r.key, v))));
             }
-            return Ok(merge_placed(all, dir, limit));
+            return Ok(merge_placed(all, dir, limit, &range.start));
         }
         let (rows, _) = self.scan_rows(range, dir, limit, at, false)?;
         Ok(rows
@@ -2978,7 +2978,7 @@ impl Txn {
                     .await?,
             );
         }
-        Ok(merge_placed(all, dir, limit))
+        Ok(merge_placed(all, dir, limit, &range.start))
     }
 
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -3756,12 +3756,22 @@ pub(super) trait Visible {
 }
 
 /// Rows of a sharded object read shard by shard, as one scan would give
-/// them: keys back under shard 0 (the object's logical keys), in `dir`
-/// order, the first `limit`.
-fn merge_placed(mut rows: Vec<(Bytes, Bytes)>, dir: Dir, limit: usize) -> Vec<(Bytes, Bytes)> {
+/// them: keys back under the logical shard of `logical` (the range's
+/// start: shard 0, or 1 for a graph's data, SE1651), in `dir` order, the
+/// first `limit`.
+fn merge_placed(
+    mut rows: Vec<(Bytes, Bytes)>,
+    dir: Dir,
+    limit: usize,
+    logical: &[u8],
+) -> Vec<(Bytes, Bytes)> {
+    let shard = logical
+        .get(8..12)
+        .and_then(|b| b.try_into().ok())
+        .map_or(0, u32::from_be_bytes);
     for (k, _) in &mut rows {
         if k.len() >= 12 {
-            *k = Bytes::from(crate::shards::with_shard(k, 0));
+            *k = Bytes::from(crate::shards::with_shard(k, shard));
         }
     }
     match dir {
