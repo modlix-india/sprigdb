@@ -78,6 +78,13 @@
 //!   loses its own. `tenant` (the default): new shards follow their
 //!   tenant's descriptor and are led on its home, as before (SE584). Any
 //!   node honours descriptors it finds either way.
+//! - `SPRIGDB_ENGINE_STREAM_GROUP_PLACEMENT=own` (SE1652, with placement
+//!   on): each of a tenant's partition groups gets a descriptor of its own
+//!   (a copy of its tenant's, written by the tenant's leader once the group
+//!   runs on the tenant's voters; `ops::groups`), so moves, homes,
+//!   re-replication and the balancer place it as a unit of its own and a
+//!   topic's partitions spread past the tenant's three voters. `tenant`
+//!   (the default): groups follow their tenant's descriptor (SE227).
 //! - `SPRIGDB_ENGINE_SHARD_LEADERS`: where a sharded table's shard units are
 //!   led: `home` (the default) on the tenant's home, `spread` over the
 //!   tenant's own voters (SE1600; module `shard_leaders`, with its damping,
@@ -528,8 +535,13 @@ pub fn start_placement(
         since_ms: 0,
         reason: String::new(),
         raft_features: vec![sprig_catalog::units::RAFT_SNAPSHOT_CHUNKS.to_owned()],
+        // Its DC: the tier it registers in (N3, SE2100).
+        dc: crate::ops::dcs::dc_of(dc.as_ref()),
+        region: String::new(),
     };
     crate::ops::start(id, &dc, stop.clone());
+    // One cluster across DCs (off by default): this node's global record.
+    crate::ops::dcs::start(id, &dc, &global, rec.gateway_id.clone(), stop.clone());
     let store = Arc::clone(&dc);
     let until = stop.clone();
     tokio::spawn(async move {
@@ -1208,7 +1220,7 @@ pub fn first_write_elsewhere(unit: u64) -> bool {
 /// the groups of one tenant (and of tenants side by side) sit on
 /// different replicas. `None` for other units (wherever elections put
 /// them).
-fn preferred_leader(voters: &[u64], unit: u64) -> Option<u64> {
+pub(crate) fn preferred_leader(voters: &[u64], unit: u64) -> Option<u64> {
     let (tenant, g) = sprig_streams::seg::group_of_unit(unit)?;
     let n = u64::try_from(voters.len()).ok().filter(|n| *n > 0)?;
     let at = (tenant % n + u64::from(g)) % n;
@@ -1242,6 +1254,17 @@ fn preferred_any(all: &[u64], unit: u64) -> Option<u64> {
     let spread = shard_leaders::spreads(unit);
     if let Some(dir) = unit_directory() {
         let d = descriptor_of(&dir, unit)?;
+        // SE1652: a partition group placed on its own is led on its own
+        // descriptor's home, as a tenant's unit is (moved by
+        // `POST /admin/v1/units/<tenant>:home` and the balancer), where that
+        // node is a voter of the tenant's unit (`ops::groups::group_leader`).
+        if d.unit == unit
+            && let Some((tenant, _)) = sprig_streams::seg::group_of_unit(unit)
+        {
+            let own = sprig_engine::Engine::unit_of_tenant(tenant).0;
+            let td = dir.get(own).filter(|t| t.unit == own);
+            return Some(crate::ops::groups::group_leader(&d, td.as_ref()));
+        }
         if spread || sprig_streams::seg::group_of_unit(unit).is_some() {
             let mut voters = d.voters;
             voters.sort_unstable();

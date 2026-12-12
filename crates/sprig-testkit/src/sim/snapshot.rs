@@ -72,6 +72,16 @@
 //! refuses across partitions and to stopped nodes. Kills hit coordinators
 //! and participants alike; the invariants don't change.
 //!
+//! **Resharding (`reshard`, SE2140).** With every shard on the home, a
+//! driver on the home merges shards 2 and 3 into shard 6 and then splits
+//! shard 5 into shards 7 and 8 while the transfers run, step by step from
+//! each source's state in the home's store (a kill of the home only delays
+//! it). Transfers lock their rows, pause, then write them, and many of them
+//! cross the merging shards (commits across units with prepare records on
+//! a source as it cuts over): a transfer whose read and write straddle a
+//! cutover must not commit its old read over a newer one in the rows' new
+//! shard. The invariants don't change.
+//!
 //! (When the clock stop exists, M12 step 8: a node beyond the clock bound
 //! stops serving and none of its reads are counted. `SnapshotRunStats`
 //! already counts reads served by a node a clock probe would find beyond
@@ -89,7 +99,7 @@ use sprig_engine::keys::{KeyPrefix, KeyRange, kind};
 use sprig_engine::log::{Durability, SimDisk, SyncMode};
 use sprig_engine::shards::{self, SplitCmd, SplitSpec, Target};
 use sprig_engine::txn::hlc::CommonClock;
-use sprig_engine::txn::participant::{Done, PartFuture};
+use sprig_engine::txn::participant::{Done, OtherShare, PartFuture};
 use sprig_engine::txn::remote::uncertain_of;
 use sprig_engine::txn::{
     CommitPath, Dir, DurableTicket, LockOp, LockReply, LockRequest, Locked, OutcomeReq, PartRef,
@@ -158,9 +168,25 @@ pub struct SnapshotSimConfig {
     /// Transfers across shards owned by different nodes through the remote
     /// participant (seam S2); needs `spread` and `global_snapshot`.
     pub remote_participant: bool,
+    /// Sessions on any node (N2P-10, SE1628): a transfer and a read run on
+    /// the client's own node as coordinator, which may own none of the
+    /// shards (the owner of the busiest one then coordinates the commit);
+    /// needs `remote_participant`.
+    pub sessions_anywhere: bool,
+    /// With `spread`: node 2 owns two shards (owners n1, n2, n2, n3), so a
+    /// commit coordinated on the home prepares two units on one remote
+    /// node (one participant entry for both there).
+    pub two_on_one: bool,
     /// For the checker's own test: point reads each in a transaction of
     /// their own (no common view), which the invariants must catch.
     pub torn_reads: bool,
+    /// A merge of two of the four shards and a split of another, on the
+    /// home, while the transfers run (SE2140); needs every shard on the
+    /// home (not `spread`).
+    pub reshard: bool,
+    /// A transfer pauses up to this long between locking its rows and
+    /// writing them (0: none), so cutovers land inside the window.
+    pub write_pause_ms: u64,
 }
 
 impl Default for SnapshotSimConfig {
@@ -181,7 +207,11 @@ impl Default for SnapshotSimConfig {
             spread: false,
             global_snapshot: false,
             remote_participant: false,
+            sessions_anywhere: false,
+            two_on_one: false,
             torn_reads: false,
+            reshard: false,
+            write_pause_ms: 0,
         }
     }
 }
@@ -231,6 +261,14 @@ pub struct SnapshotRunStats {
     /// Acknowledged transfers between shards owned by different nodes
     /// (seam S2: a participant on another node).
     pub acked_remote: u64,
+    /// `reshard`: jobs (the merge, the split) that cut over.
+    pub reshards: u64,
+    /// `reshard`: cutovers held back by a commit across units prepared on
+    /// their source (refused at the fence, or applied without retiring).
+    pub cutover_waits: u64,
+    /// `reshard`: transactions ended with 39424 (a cutover moved rows they
+    /// had locked or written, SE2140).
+    pub err_map_changed: u64,
 }
 
 impl SnapshotRunStats {
@@ -255,6 +293,9 @@ impl SnapshotRunStats {
         self.max_pair_offset_ms = self.max_pair_offset_ms.max(o.max_pair_offset_ms);
         self.reads_beyond_bound += o.reads_beyond_bound;
         self.acked_remote += o.acked_remote;
+        self.reshards += o.reshards;
+        self.cutover_waits += o.cutover_waits;
+        self.err_map_changed += o.err_map_changed;
     }
 }
 
@@ -310,6 +351,41 @@ fn split_spec() -> SplitSpec {
             .collect(),
         dist: Vec::new(),
     }
+}
+
+/// `reshard`'s jobs, in order: shards 2 and 3 merged into shard 6, then
+/// shard 5 split into shards 7 and 8. Accounts keep their first shard in
+/// `shard_of` (who coordinates; every shard is on the home anyway).
+fn reshard_specs() -> [SplitSpec; 2] {
+    [
+        SplitSpec {
+            job: JOB + 1,
+            tenant: TENANT,
+            sources: vec![2, 3],
+            objects: Vec::new(),
+            targets: vec![Target { lo: 0, shard: 6 }],
+            dist: Vec::new(),
+        },
+        SplitSpec {
+            job: JOB + 2,
+            tenant: TENANT,
+            sources: vec![5],
+            objects: Vec::new(),
+            // In the routing hash's own terms: shard 5 holds its top
+            // quarter.
+            targets: vec![
+                Target {
+                    lo: 3 << 62,
+                    shard: 7,
+                },
+                Target {
+                    lo: 7 << 61,
+                    shard: 8,
+                },
+            ],
+            dist: Vec::new(),
+        },
+    ]
 }
 
 /// An account's row: balance, how many writes it has had (its sequence),
@@ -536,6 +612,12 @@ impl SnapshotCluster {
     /// # Errors
     /// A mode that isn't available yet, or an engine failed at setup.
     pub fn start(world: &World, cfg: SnapshotSimConfig) -> Result<Arc<Self>, String> {
+        if cfg.reshard && cfg.spread {
+            return Err("sim::snapshot: resharding needs every shard on the home".into());
+        }
+        if cfg.sessions_anywhere && !cfg.remote_participant {
+            return Err("sim::snapshot: sessions on any node need the remote participant".into());
+        }
         if cfg.remote_participant && !cfg.spread {
             return Err("sim::snapshot: the remote participant needs spread shard owners".into());
         }
@@ -587,7 +669,11 @@ impl SnapshotCluster {
         // Every shard on the home node: today's rule (SE584); spread: round
         // robin (S1a).
         let owners: Vec<usize> = (0..SHARDS.len())
-            .map(|i| if cfg.spread { i % n } else { 0 })
+            .map(|i| match (cfg.spread, cfg.two_on_one && n >= 3) {
+                (false, _) => 0,
+                (true, true) => [0, 1, 1, 2][i],
+                (true, false) => i % n,
+            })
             .collect();
         let c = Arc::new(Self {
             world: world.clone(),
@@ -707,6 +793,7 @@ impl SnapshotCluster {
         let m = Arc::clone(m);
         let skew = self.cfg.skew_ms;
         let stats = Arc::clone(&self.stats);
+        let anywhere = self.cfg.sessions_anywhere;
         let s2 = self
             .cfg
             .remote_participant
@@ -768,6 +855,7 @@ impl SnapshotCluster {
                         owners,
                     })));
                     e.set_remote_participant(true);
+                    e.set_sessions_anywhere(anywhere);
                 }
                 *lock(&m.current) = Some(e.clone());
                 *lock(&m.last) = Some(e.downgrade());
@@ -867,6 +955,7 @@ impl SnapshotCluster {
                 1213 => s.err_1213 += 1,
                 1205 => s.err_1205 += 1,
                 1020 => s.err_1020 += 1,
+                39424 => s.err_map_changed += 1,
                 _ => s.err_other += 1,
             },
             StepError::Gone(_) => {}
@@ -893,6 +982,13 @@ impl SnapshotCluster {
                     }),
             );
         }
+        if self.cfg.reshard {
+            let me = Arc::clone(self);
+            let rng = self.world.rng().fork();
+            tasks.push(self.world.spawn("snapshot reshard", async move {
+                me.reshard(deadline, &rng).await;
+            }));
+        }
         for r in 0..self.cfg.readers {
             let me = Arc::clone(self);
             let rng = self.world.rng().fork();
@@ -912,6 +1008,121 @@ impl SnapshotCluster {
         for t in tasks {
             let _ = t.await;
         }
+    }
+
+    /// `reshard`: the merge, then the split, on the home, each carried
+    /// through from the sources' states there.
+    async fn reshard(&self, deadline: tokio::time::Instant, rng: &SimRng) {
+        tokio::time::sleep(rng.duration(Duration::from_millis(300), Duration::from_secs(3))).await;
+        for spec in reshard_specs() {
+            loop {
+                if tokio::time::Instant::now() >= deadline {
+                    return;
+                }
+                match self.reshard_pass(&spec).await {
+                    Ok(true) => break,
+                    Ok(false) => {}
+                    Err(x) => self
+                        .world
+                        .record(format!("snapshot reshard job {}: {x}", spec.job)),
+                }
+                tokio::time::sleep(
+                    rng.duration(Duration::from_millis(2), Duration::from_millis(40)),
+                )
+                .await;
+            }
+            lock(&self.stats).reshards += 1;
+            self.world
+                .record(format!("snapshot reshard job {} cut over", spec.job));
+            tokio::time::sleep(rng.duration(Duration::from_millis(200), Duration::from_secs(2)))
+                .await;
+        }
+    }
+
+    /// One pass of job `spec` on the home: each source built, copied (again:
+    /// copies are idempotent) and cut over. True once every source retired.
+    async fn reshard_pass(&self, spec: &SplitSpec) -> Result<bool, String> {
+        let Some((e, inc)) = self.engine(0) else {
+            return Ok(false);
+        };
+        let phase = |u: UnitId| {
+            e.split_states(u)
+                .iter()
+                .find(|x| x.spec.job == spec.job)
+                .map(|x| x.phase)
+        };
+        let units: Vec<UnitId> = spec.source_units();
+        if units
+            .iter()
+            .all(|u| phase(*u) == Some(shards::Phase::Retired))
+        {
+            return Ok(true);
+        }
+        let err = |x: SprigError| x.to_string();
+        for u in &units {
+            if phase(*u).is_none() {
+                let t = e
+                    .propose_split(*u, &SplitCmd::Build(spec.clone()), Durability::Local)
+                    .map_err(err)?;
+                self.reshard_applied(&e, inc, &t).await?;
+            }
+        }
+        for u in &units {
+            if phase(*u) != Some(shards::Phase::Building) {
+                continue;
+            }
+            let mut after = Vec::new();
+            while let Some((from, to)) = e.next_split_chunk(*u, &after, 1_024).map_err(err)? {
+                let cmd = SplitCmd::Chunk {
+                    job: spec.job,
+                    from,
+                    to: to.clone(),
+                };
+                let t = e.propose_split(*u, &cmd, Durability::Local).map_err(err)?;
+                self.reshard_applied(&e, inc, &t).await?;
+                after = to;
+            }
+        }
+        for u in &units {
+            if phase(*u) != Some(shards::Phase::Building) {
+                continue;
+            }
+            // Held back while a commit across units is prepared on the
+            // source (refused at the fence, or applied without retiring):
+            // the next pass tries again.
+            let t = match e.propose_cutover(*u, spec.job, vec![1], 0, Durability::Local) {
+                Ok(t) => t,
+                Err(x) => {
+                    if x.code() == Some(sprig_common::SprigCode::ShardBusy) {
+                        lock(&self.stats).cutover_waits += 1;
+                    }
+                    return Err(err(x));
+                }
+            };
+            self.reshard_applied(&e, inc, &t).await?;
+            if phase(*u) == Some(shards::Phase::Building) {
+                lock(&self.stats).cutover_waits += 1;
+            }
+        }
+        Ok(false)
+    }
+
+    /// Waits until the home applied `t` (its log is stepped by the node's
+    /// own task); fails when the home went away.
+    async fn reshard_applied(
+        &self,
+        e: &Engine,
+        inc: u64,
+        t: &sprig_engine::log::Ticket,
+    ) -> Result<(), String> {
+        for _ in 0..5_000 {
+            if e.consensus().applied_index(t.unit()) >= t.index() {
+                return Ok(());
+            }
+            self.step_on(0, inc).await.map_err(|x| x.to_string())?;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        Err("a step never applied".into())
     }
 
     /// Account `id`'s shard.
@@ -963,8 +1174,17 @@ impl SnapshotCluster {
         let shards = [self.shard(a), self.shard(b)];
         // S2: shards owned by different nodes are coordinated on the home
         // (the tenant's sessions run there, M7), locked on their owners.
-        let remote = self.cfg.remote_participant && self.coordinator(&shards).is_none();
-        let Some(coord) = self.coordinator(&shards).or_else(|| remote.then_some(0)) else {
+        // With sessions on any node, on the client's own node.
+        let (remote, coord) = if self.cfg.sessions_anywhere {
+            (self.coordinator(&shards) != Some(client), Some(client))
+        } else {
+            let remote = self.cfg.remote_participant && self.coordinator(&shards).is_none();
+            (
+                remote,
+                self.coordinator(&shards).or_else(|| remote.then_some(0)),
+            )
+        };
+        let Some(coord) = coord else {
             return;
         };
         let amount = i64::try_from(rng.range(1..200)).unwrap_or(1);
@@ -1078,6 +1298,12 @@ impl SnapshotCluster {
                 tokio::time::sleep(Duration::from_millis(rng.below(3))).await;
             }
         }
+        if self.cfg.write_pause_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(
+                rng.below(self.cfg.write_pause_ms + 1),
+            ))
+            .await;
+        }
         let (ra, rb) = (rows[&a], rows[&b]);
         let na = Row {
             balance: ra.balance - amount,
@@ -1132,7 +1358,12 @@ impl SnapshotCluster {
     async fn read(&self, r: u64, rng: &SimRng) {
         let client = self.client_node(r);
         let all: Vec<u32> = SHARDS.to_vec();
-        let Some(coord) = self.read_coordinator(&all) else {
+        let coord = if self.cfg.sessions_anywhere {
+            Some(client)
+        } else {
+            self.read_coordinator(&all)
+        };
+        let Some(coord) = coord else {
             return;
         };
         // True time at which the client asked: every transfer acknowledged
@@ -1466,11 +1697,13 @@ impl SnapshotCluster {
         let mut coords: Vec<usize> = self.owners.clone();
         coords.sort_unstable();
         coords.dedup();
-        for e in &engines {
+        for (i, e) in engines.iter().enumerate() {
             if e.txn_shared().cross_unit_open() != 0 {
                 return Err(format!(
-                    "{} commits across units still open after healing",
-                    e.txn_shared().cross_unit_open()
+                    "{} commits across units still open after healing on node {i}: {} (units led per node: {:?})",
+                    e.txn_shared().cross_unit_open(),
+                    e.txn_shared().describe_cross_open(),
+                    led_per_node(&engines)
                 ));
             }
             if e.proxies_open() != 0 {
@@ -1621,6 +1854,9 @@ impl CommitPath for SimPath {
     }
     fn place_range(&self, range: &KeyRange) -> Option<Vec<KeyRange>> {
         CommitPath::place_range(&self.local, range)
+    }
+    fn map_epoch(&self, tenant: u64, object: u32) -> u64 {
+        CommitPath::map_epoch(&self.local, tenant, object)
     }
     fn remote_reads(&self) -> bool {
         true
@@ -1832,6 +2068,18 @@ impl UnitParticipant for SimParticipant {
         e.part_prepare(at, req)
     }
 
+    fn commit(
+        &self,
+        at: &PartRef,
+        req: &PrepareReq,
+        others: &[OtherShare],
+    ) -> PartResult<sprig_engine::Ts> {
+        let e = self
+            .target(at.unit)
+            .map_err(sprig_engine::txn::PartError::ends)?;
+        e.part_commit(at, req, others)
+    }
+
     fn release(&self, at: &PartRef, interrupt_only: bool) {
         if let Ok(e) = self.target(at.unit) {
             e.part_release(at, interrupt_only);
@@ -1907,4 +2155,18 @@ pub async fn body(
         t.1.add(&s);
     }
     Ok(())
+}
+
+/// The units each engine leads, for a failing check's message.
+fn led_per_node(engines: &[Engine]) -> Vec<Vec<u64>> {
+    engines
+        .iter()
+        .map(|x| {
+            x.units()
+                .into_iter()
+                .filter(|(u, _)| x.leader_epoch(*u) > 0)
+                .map(|(u, _)| u.0)
+                .collect()
+        })
+        .collect()
 }

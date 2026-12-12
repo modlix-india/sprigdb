@@ -29,14 +29,14 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use sprig_api::proto::internal::{
     UnitError, UnitLockReply, UnitLockRequest, UnitLockSpec, UnitOutcomeReply, UnitOutcomeRequest,
-    UnitPartRef, UnitPrepareReply, UnitPrepareRequest, UnitReleaseReply, UnitReleaseRequest,
-    UnitResolveReply, UnitResolveRequest, UnitRow, UnitTxnRef, UnitWrite,
+    UnitPartRef, UnitPrepareReply, UnitPrepareRequest, UnitPrepareShare, UnitReleaseReply,
+    UnitReleaseRequest, UnitResolveReply, UnitResolveRequest, UnitRow, UnitTxnRef, UnitWrite,
 };
 use sprig_common::{ErrorKind, SprigCode, SprigError};
 use sprig_engine::keys::KeyRange;
 use sprig_engine::locks::GlobalTxn;
 use sprig_engine::log::Durability;
-use sprig_engine::txn::participant::{Done, PartFuture};
+use sprig_engine::txn::participant::{Done, OtherShare, PartFuture};
 use sprig_engine::txn::{
     Dir, InsertLock, InsertProbe, Isolation, LockMode, LockOp, LockReply, LockRequest, Locked,
     OutcomeReq, PartError, PartRef, PartResult, Persona, PrepareReq, RemoteOutcome, ResolveReq,
@@ -69,6 +69,26 @@ sprig_settings::register!(REMOTE_PARTICIPANT);
 /// Overrides [`REMOTE_PARTICIPANT`] when set to `on` or `off`.
 pub const REMOTE_PARTICIPANT_VAR: &str = "SPRIGDB_ENGINE_REMOTE_PARTICIPANT";
 
+/// `replication.sessions_anywhere` (N2P-10, SE1628): a SQL session of a
+/// tenant whose units are led on more than one node stays on the node that
+/// received it, as its coordinator, instead of being handed to the node
+/// leading the tenant's own unit. Needs `replication.remote_participant`.
+/// Off by default until M13's gate (N2P-16).
+pub static SESSIONS_ANYWHERE: Setting<bool> = Setting {
+    key: "replication.sessions_anywhere",
+    default: false,
+    scopes: Scopes::PROCESS,
+    hard: HardBounds::NONE,
+    apply: Apply::Live,
+    operator_only: true,
+    owner: 61,
+    doc: "With replication.remote_participant on, a MySQL, MariaDB or native session of a tenant whose units are led on more than one node stays on the node it reached, which coordinates its transactions (off: every session goes to the node leading the tenant's own unit)",
+};
+sprig_settings::register!(SESSIONS_ANYWHERE);
+
+/// Overrides [`SESSIONS_ANYWHERE`] when set to `on` or `off`.
+pub const SESSIONS_ANYWHERE_VAR: &str = "SPRIGDB_ENGINE_SESSIONS_ANYWHERE";
+
 /// A participant call's time limit, beside the lock wait it may include.
 const CALL_EXTRA: Duration = Duration::from_secs(10);
 
@@ -77,7 +97,12 @@ const INTERRUPT_POLL: Duration = Duration::from_millis(50);
 
 /// The switch's value from [`REMOTE_PARTICIPANT_VAR`], when set.
 pub(super) fn env_override() -> Option<bool> {
-    match std::env::var(REMOTE_PARTICIPANT_VAR).ok()?.trim() {
+    env_switch(REMOTE_PARTICIPANT_VAR)
+}
+
+/// `on`/`off` (and `1`/`0`, `true`/`false`) from environment variable `var`.
+fn env_switch(var: &str) -> Option<bool> {
+    match std::env::var(var).ok()?.trim() {
         v if v.eq_ignore_ascii_case("on") || v == "1" || v.eq_ignore_ascii_case("true") => {
             Some(true)
         }
@@ -100,7 +125,16 @@ pub(super) fn apply(e: &Engine, installed: &mut bool) {
         tracing::info!(on, "replication.remote_participant");
         e.set_remote_participant(on);
     }
+    let anywhere = env_switch(SESSIONS_ANYWHERE_VAR)
+        .unwrap_or_else(|| crate::ops::setting(&SESSIONS_ANYWHERE));
+    if ANYWHERE.swap(anywhere, std::sync::atomic::Ordering::AcqRel) != anywhere {
+        tracing::info!(on = anywhere, "replication.sessions_anywhere");
+    }
+    e.set_sessions_anywhere(anywhere);
 }
+
+/// The last applied [`SESSIONS_ANYWHERE`].
+static ANYWHERE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn count(call: &'static str, outcome: &'static str) {
     metrics::counter!("sprig_unit_peer_participant_total", "call" => call, "outcome" => outcome)
@@ -593,6 +627,25 @@ impl PeerParticipant {
             .copied()
     }
 
+    /// The node holding `at`'s proxy: the one pinned by an earlier request
+    /// here; else, for a part another node opened (a commit this node
+    /// coordinates for a session elsewhere, SE1628), the unit's leader now
+    /// (a leader without the proxy ends the transaction: its locks are
+    /// gone).
+    fn proxy_node(&self, at: &PartRef) -> PartResult<u64> {
+        if let Some(n) = self.pinned(at) {
+            return Ok(n);
+        }
+        if !at.opened {
+            return Err(proxy_gone(at.unit, "it was never reached"));
+        }
+        let unit = at.unit;
+        super::blocking(|| super::run_blocking(async move { leader_of(unit).await }))
+            .ok()
+            .flatten()
+            .ok_or_else(|| proxy_gone(unit, "no leader known"))
+    }
+
     fn unpin(&self, at: &PartRef) {
         self.pins
             .lock()
@@ -706,64 +759,30 @@ impl UnitParticipant for PeerParticipant {
     }
 
     fn prepare(&self, at: &PartRef, req: &PrepareReq) -> PartResult<Ts> {
-        let Some(node) = self.pinned(at) else {
-            return Err(proxy_gone(at.unit, "it was never reached"));
-        };
+        let node = self.proxy_node(at)?;
         self.unpin(at);
-        let at = at.clone();
-        let req = req.clone();
         let started = Instant::now();
-        let out = super::blocking(|| {
-            super::run_blocking(async move {
-                if node == me() {
-                    let eng = node_engine::engine().map_err(PartError::ends)?;
-                    return tokio::task::spawn_blocking(move || eng.part_prepare(&at, &req))
-                        .await
-                        .map_err(|e| PartError::ends(SprigError::internal(format!("{e}"))))?;
-                }
-                let (mut c, addr) = client(node).await.map_err(|e| match e {
-                    CallErr::NotLed(_) => proxy_gone(at.unit, "its node no longer leads the unit"),
-                    CallErr::Retry(e) | CallErr::Fatal(e) => PartError::ends(e),
-                })?;
-                let msg = UnitPrepareRequest {
-                    part: Some(part_msg(&at)),
-                    anchor: req.anchor,
-                    txid: req.txid,
-                    units: req.units.clone(),
-                    writes: req
-                        .writes
-                        .iter()
-                        .map(|(k, v)| UnitWrite {
-                            key: k.to_vec(),
-                            delete: v.is_none(),
-                            value: v.as_ref().map(|v| v.to_vec()).unwrap_or_default(),
-                        })
-                        .collect(),
-                    one_phase: req.one_phase,
-                };
-                let mut r = tonic::Request::new(msg);
-                r.set_timeout(CALL_EXTRA * 3);
-                match super::within(&addr, CALL_EXTRA * 3, c.prepare(r)).await {
-                    Ok(reply) => {
-                        let reply = reply.into_inner();
-                        match reply.error {
-                            Some(e) => Err(error_of(e)),
-                            None => Ok(Ts(reply.ts)),
-                        }
-                    }
-                    Err(s) => {
-                        // Its outcome is unknown: the coordinator aborts,
-                        // and the abort reaches the participant by Resolve.
-                        let _ = super::call_failed(&addr, &s);
-                        Err(PartError::ends(sprig_api::status::from_status(&s)))
-                    }
-                }
-            })
-            .map_err(PartError::ends)
-            .and_then(|x| x)
-        });
+        let out = prepare_on(node, at.clone(), req.clone(), Vec::new());
         count("prepare", if out.is_ok() { "ok" } else { "refused" });
         metrics::histogram!("sprig_unit_peer_participant_seconds", "call" => "prepare")
+            .record(started.elapsed().as_secs_f64());
+        out
+    }
+
+    fn commit(&self, at: &PartRef, req: &PrepareReq, others: &[OtherShare]) -> PartResult<Ts> {
+        let node = self.proxy_node(at)?;
+        let started = Instant::now();
+        let out = prepare_on(node, at.clone(), req.clone(), others.to_vec());
+        // On a refusal the pins stay: the transaction's rollback releases
+        // the proxies that weren't prepared.
+        if out.is_ok() {
+            self.unpin(at);
+            for o in others {
+                self.unpin(&o.part);
+            }
+        }
+        count("commit", if out.is_ok() { "ok" } else { "refused" });
+        metrics::histogram!("sprig_unit_peer_participant_seconds", "call" => "commit")
             .record(started.elapsed().as_secs_f64());
         out
     }
@@ -825,6 +844,90 @@ impl UnitParticipant for PeerParticipant {
             done(o);
         });
     }
+}
+
+fn writes_msg(writes: &[(Bytes, Option<Bytes>)]) -> Vec<UnitWrite> {
+    writes
+        .iter()
+        .map(|(k, v)| UnitWrite {
+            key: k.to_vec(),
+            delete: v.is_none(),
+            value: v.as_ref().map(|v| v.to_vec()).unwrap_or_default(),
+        })
+        .collect()
+}
+
+fn writes_of(writes: Vec<UnitWrite>) -> Vec<(Bytes, Option<Bytes>)> {
+    writes
+        .into_iter()
+        .map(|w| {
+            (
+                Bytes::from(w.key),
+                (!w.delete).then(|| Bytes::from(w.value)),
+            )
+        })
+        .collect()
+}
+
+/// One `Prepare` (with `others`: a commit the proxy's node coordinates) to
+/// `node`, or the local engine when it is this node.
+fn prepare_on(node: u64, at: PartRef, req: PrepareReq, others: Vec<OtherShare>) -> PartResult<Ts> {
+    super::blocking(|| {
+        super::run_blocking(async move {
+            if node == me() {
+                let eng = node_engine::engine().map_err(PartError::ends)?;
+                return tokio::task::spawn_blocking(move || {
+                    if others.is_empty() {
+                        eng.part_prepare(&at, &req)
+                    } else {
+                        eng.part_commit(&at, &req, &others)
+                    }
+                })
+                .await
+                .map_err(|e| PartError::ends(SprigError::internal(format!("{e}"))))?;
+            }
+            let (mut c, addr) = client(node).await.map_err(|e| match e {
+                CallErr::NotLed(_) => proxy_gone(at.unit, "its node no longer leads the unit"),
+                CallErr::Retry(e) | CallErr::Fatal(e) => PartError::ends(e),
+            })?;
+            let msg = UnitPrepareRequest {
+                part: Some(part_msg(&at)),
+                anchor: req.anchor,
+                txid: req.txid,
+                units: req.units.clone(),
+                writes: writes_msg(&req.writes),
+                one_phase: req.one_phase,
+                others: others
+                    .iter()
+                    .map(|o| UnitPrepareShare {
+                        part: Some(part_msg(&o.part)),
+                        writes: writes_msg(&o.writes),
+                    })
+                    .collect(),
+            };
+            let mut r = tonic::Request::new(msg);
+            // A coordinated commit prepares the others first.
+            let limit = CALL_EXTRA * if others.is_empty() { 3 } else { 6 };
+            r.set_timeout(limit);
+            match super::within(&addr, limit, c.prepare(r)).await {
+                Ok(reply) => {
+                    let reply = reply.into_inner();
+                    match reply.error {
+                        Some(e) => Err(error_of(e)),
+                        None => Ok(Ts(reply.ts)),
+                    }
+                }
+                Err(s) => {
+                    // Its outcome is unknown: the coordinator aborts,
+                    // and the abort reaches the participant by Resolve.
+                    let _ = super::call_failed(&addr, &s);
+                    Err(PartError::ends(sprig_api::status::from_status(&s)))
+                }
+            }
+        })
+        .map_err(PartError::ends)
+        .and_then(|x| x)
+    })
 }
 
 /// The node leading `unit` now (this one included), within [`ROUTE_WAIT`].
@@ -940,26 +1043,36 @@ pub(super) async fn serve_prepare(
 ) -> Result<UnitPrepareReply, tonic::Status> {
     let eng = serving()?;
     let at = part_of_msg(m.part)?;
+    let others = m
+        .others
+        .into_iter()
+        .map(|o| {
+            Ok(OtherShare {
+                part: part_of_msg(o.part)?,
+                writes: writes_of(o.writes),
+            })
+        })
+        .collect::<Result<Vec<_>, tonic::Status>>()?;
+    if !others.is_empty() && !m.one_phase {
+        return Err(invalid("a prepare with other shares must be one-phase"));
+    }
     let req = PrepareReq {
         anchor: m.anchor,
         txid: m.txid,
         units: m.units,
-        writes: m
-            .writes
-            .into_iter()
-            .map(|w| {
-                (
-                    Bytes::from(w.key),
-                    (!w.delete).then(|| Bytes::from(w.value)),
-                )
-            })
-            .collect(),
+        writes: writes_of(m.writes),
         one_phase: m.one_phase,
         durability: at.opts.durability,
     };
-    let r = tokio::task::spawn_blocking(move || eng.part_prepare(&at, &req))
-        .await
-        .map_err(|e| tonic::Status::internal(format!("UnitPeer: prepare task: {e}")))?;
+    let r = tokio::task::spawn_blocking(move || {
+        if others.is_empty() {
+            eng.part_prepare(&at, &req)
+        } else {
+            eng.part_commit(&at, &req, &others)
+        }
+    })
+    .await
+    .map_err(|e| tonic::Status::internal(format!("UnitPeer: prepare task: {e}")))?;
     Ok(match r {
         Ok(ts) => UnitPrepareReply {
             error: None,

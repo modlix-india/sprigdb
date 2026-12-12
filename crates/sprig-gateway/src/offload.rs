@@ -367,6 +367,7 @@ pub struct Guarded<F> {
 impl<F: Future> Guarded<F> {
     /// `fut`, guarded; `who` is named and stopped on a stall.
     pub fn new(who: Option<Arc<dyn Stoppable>>, fut: F) -> Self {
+        install_off_hooks();
         Self {
             fut: Box::pin(fut),
             who,
@@ -442,14 +443,37 @@ impl<F: Future> Future for Guarded<F> {
 /// ([`on_stall`]) doesn't stop the statement; the poll's clock starts
 /// again when `f` returns. Call it only on a multi-threaded runtime.
 pub fn block_in_place<R>(f: impl FnOnce() -> R) -> R {
-    let saved = SLOT.with(|s| s.since_us.swap(0, Ordering::SeqCst));
+    let saved = off_enter();
     let started = Instant::now();
     let r = tokio::task::block_in_place(f);
+    off_leave(saved, started.elapsed());
+    r
+}
+
+/// Before a wait off the worker: this thread's poll stops counting.
+fn off_enter() -> u64 {
+    SLOT.with(|s| s.since_us.swap(0, Ordering::SeqCst))
+}
+
+/// After it: the poll's clock starts again, and the wait's time is taken
+/// off the poll's (a nested wait, `saved` 0, counts once).
+fn off_leave(saved: u64, took: Duration) {
     if saved != 0 {
         SLOT.with(|s| s.since_us.store(now_us(), Ordering::SeqCst));
-        OFF.with(|o| o.set(o.get() + started.elapsed()));
+        OFF.with(|o| o.set(o.get() + took));
     }
-    r
+}
+
+/// Lets every crate's waits off the worker
+/// ([`sprig_common::cpu::block_in_place`]: the engine's commit and read
+/// waits, read barriers, sequences) count as this module's
+/// [`block_in_place`] does (SE2123). Called for each [`Guarded`] future
+/// (it sets the hooks once).
+pub fn install_off_hooks() {
+    let _ = sprig_common::cpu::set_off_hooks(sprig_common::cpu::OffHooks {
+        enter: off_enter,
+        leave: off_leave,
+    });
 }
 
 /// The watchdog saw the runtime stuck for `stuck`: logs and counts it, and

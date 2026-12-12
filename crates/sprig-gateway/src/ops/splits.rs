@@ -73,6 +73,42 @@ pub struct SplitCatalog {
     pub models: Models,
     /// Each SQL table's primary key.
     pub keys: PrimaryKeys,
+    /// The tables keeping index files beside the tenant's unit (a
+    /// `FULLTEXT`, search or `VECTOR` key), with the kind of the first:
+    /// they don't split until those files follow shard units (SE1654).
+    pub index_files: HashMap<u32, &'static str>,
+}
+
+/// The kind of the first index of `def` whose files live beside its unit
+/// (SE1654): `FULLTEXT`, search (`CREATE SEARCH INDEX` over its columns) or
+/// `VECTOR`; `None` when it has none.
+pub(crate) fn index_files_kind(def: &crate::engine::table::TableDef) -> Option<&'static str> {
+    if !def.fulltext.is_empty() {
+        Some("FULLTEXT")
+    } else if !def.search.is_empty() {
+        Some("search")
+    } else if !def.vectors.is_empty() {
+        Some("VECTOR")
+    } else {
+        None
+    }
+}
+
+/// SE1654: full-text, search and vector index files live beside the
+/// tenant's unit (`idx/u<unit>/...`, built from that unit's log) and don't
+/// follow a split, so a table with one doesn't split, and a split table
+/// (or one being split) gets none, until they follow shard units
+/// (SE1655). `subject` names the table as the error shows it; `has` says
+/// what it has or would get.
+pub(crate) fn index_files_refusal(subject: &str, has: &str) -> SprigError {
+    SprigError::new(
+        SprigCode::SplitNotAllowed,
+        format!(
+            "{subject} {has}: SprigDB keeps full-text, search and vector index files beside \
+             the tenant's unit and doesn't spread them over shard units yet, so a table with one \
+             doesn't split, and a split table can't get one"
+        ),
+    )
 }
 
 /// The distribution keys a split request names: `"by"` is either the
@@ -1059,6 +1095,7 @@ fn split(e: &Engine, tenant: u64, body: &Value, cat: &SplitCatalog) -> Result<Va
                     e.object_map(tenant, *o).is_none()
                         && model_of_id(*o) != Some("graph")
                         && not_a_table(*o, models.get(o).copied()).is_none()
+                        && !cat.index_files.contains_key(o)
                 })
                 .max_by_key(|(_, size)| *size)
                 .map(|(o, _)| o)
@@ -1105,6 +1142,12 @@ fn split(e: &Engine, tenant: u64, body: &Value, cat: &SplitCatalog) -> Result<Va
             }
             if let Some(refused) = not_a_table(object, models.get(&object).copied()) {
                 return Err(refused);
+            }
+            if let Some(kind) = cat.index_files.get(&object) {
+                return Err(index_files_refusal(
+                    &format!("object {object}"),
+                    &format!("has a {kind} index"),
+                ));
             }
             if e.object_map(tenant, object).is_some() {
                 return Err(SprigError::new(
@@ -1399,6 +1442,7 @@ mod tests {
             generation: 1,
             moving: None,
             last_move: None,
+            ..Default::default()
         }
     }
 
@@ -1533,6 +1577,21 @@ mod tests {
                 "{m}"
             );
         }
+    }
+
+    /// SE1654: the refusal of tables with index files names the table, the
+    /// index's kind and why, as 39471.
+    #[test]
+    fn tables_with_index_files_dont_split() {
+        let e = index_files_refusal("object 12", "has a FULLTEXT index");
+        assert_eq!(e.code(), Some(SprigCode::SplitNotAllowed));
+        let m = e.to_string();
+        assert!(
+            m.contains("object 12 has a FULLTEXT index")
+                && m.contains("index files")
+                && m.contains("doesn't split"),
+            "{m}"
+        );
     }
 
     #[test]

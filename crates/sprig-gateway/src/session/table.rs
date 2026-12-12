@@ -394,8 +394,23 @@ impl SessionTable {
     /// Marks `close_at_safe_point` on every session of `tenant` not marked
     /// yet, because another node leads its unit now. Returns how many.
     pub fn close_moved(&self, tenant: TenantId) -> usize {
+        self.close_moved_but(tenant, false)
+    }
+
+    /// [`SessionTable::close_moved`], leaving SQL sessions (MySQL,
+    /// MariaDB, native) open when `keep_sql`: their tenant's sessions run on
+    /// any node (`replication.sessions_anywhere`, SE1628).
+    pub fn close_moved_but(&self, tenant: TenantId, keep_sql: bool) -> usize {
         self.mark(CloseReason::Moved, |h| {
-            !h.flags().close_requested() && h.activity().tenant == Some(tenant) && !h.is_reader()
+            let kept = keep_sql
+                && matches!(
+                    h.protocol,
+                    Protocol::MySql84 | Protocol::MariaDb | Protocol::Native
+                );
+            !kept
+                && !h.flags().close_requested()
+                && h.activity().tenant == Some(tenant)
+                && !h.is_reader()
         })
     }
 

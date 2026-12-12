@@ -156,6 +156,7 @@ Two objectives per data centre, with recording rules (`sprig:availability_errors
 | `SprigUnitUnderReplicated` | page | Units have run short of copies for 15 minutes |
 | `SprigUnitLeaderless` | page | A node holds units with no known leader for 2 minutes |
 | `SprigClockOffsetHigh` | ticket | A node's clock is more than half the allowed offset from the others' for 2 minutes |
+| `SprigClockOffsetHighAcrossDcs` | ticket | With the cluster across data centres: a node's clock is more than half the allowed offset from another DC's nodes for 2 minutes. Its `dc` and `peer_dc` labels name the pair |
 | `SprigNodeDeclaredDead` | ticket | An engine node was declared dead; its units are being copied to other nodes |
 
 `BackupMissed` reads `sprig_backup_last_success_timestamp_seconds{cluster, kind}`. Every engine node exports it every 30 seconds with `kind="full"` and `cluster="engine-n<raft id>"` (`engine-<engine dir>` on a node without Raft): the oldest of the newest backups of the tenants it leads, or the current time when it leads none. See [Backups and moves](backups-and-moves.md).

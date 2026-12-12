@@ -226,6 +226,9 @@ pub enum AbortReason {
     /// earlier statement read at the view, or its rows had gone to the
     /// client); reported as 1213 (SE1613).
     Uncertain,
+    /// A split's or merge's cutover moved rows of an object it had locked
+    /// or written; reported as 39424 (SE2140).
+    MapChanged,
 }
 
 /// What the protocol layer needs for OK-packet status flags.
@@ -503,12 +506,26 @@ pub struct Txn {
     /// to their leaders' participants (`replication.remote_participant`
     /// when the transaction began, on a replicated engine).
     part_on: bool,
+    /// The tenant's own unit stays on this node's copy even with sessions
+    /// on any node ([`Txn::keep_home_here`]).
+    home_here: bool,
     /// S2: the units it locks through a participant on their leader.
     pub(super) parts: Vec<PartUnit>,
     /// S2: units looked at that aren't served by a participant.
     no_parts: Vec<u64>,
     /// S2: its identity across the cluster, once it has a part elsewhere.
     gtxn: Option<crate::locks::GlobalTxn>,
+    /// Per object of a tenant `(tenant, object, epoch)`: the epoch of the
+    /// shard map its first lock or write of the object's rows was placed
+    /// under (0: not sharded then). Locks are on physical keys, so a lock
+    /// taken before a split's or merge's cutover moved the row doesn't
+    /// meet one taken after it in the row's new shard: a transaction that
+    /// locked or wrote under one map and then locks or writes under
+    /// another ends with 39424 instead (SE2140). Boxed: one word in every
+    /// transaction, not three (futures holding a transaction sit near
+    /// clippy's `large_futures` bound).
+    #[allow(clippy::box_collection)]
+    maps: Option<Box<Vec<(u64, u32, u64)>>>,
 }
 
 /// A unit led by another node that a transaction locks through the
@@ -519,6 +536,10 @@ pub(super) struct PartUnit {
     /// A request reached its proxy.
     pub(super) opened: bool,
 }
+
+/// A share [`Txn::adopt_parts`] takes: the unit, its participant and its
+/// writes.
+pub(super) type Adopted = (u64, Arc<dyn UnitParticipant>, Vec<(Bytes, Option<Bytes>)>);
 
 /// `xlocked`'s mark for a key whose row existed when a participant locked
 /// it: a later write in any statement needs no insert check there.
@@ -714,9 +735,11 @@ impl Txn {
             locks_made: 0,
             fill_cache: true,
             part_on,
+            home_here: false,
             parts: Vec::new(),
             no_parts: Vec::new(),
             gtxn: None,
+            maps: None,
         };
         // A consistent snapshot opens the view at once. (SERIALIZABLE with
         // snapshot isolation opens it when the first statement starts: see
@@ -807,7 +830,8 @@ impl Txn {
     }
 
     /// S2: the participant serving `key`'s unit, when the unit is a shard
-    /// unit led by another node and S2 is on (asked once per unit).
+    /// unit led by another node and S2 is on (asked once per unit). With
+    /// sessions on any node (SE1628) the tenant's own unit too.
     fn part_of(&mut self, key: &[u8]) -> Option<usize> {
         if !self.part_on {
             return None;
@@ -819,8 +843,16 @@ impl Txn {
         if self.no_parts.contains(&unit) {
             return None;
         }
-        let h = crate::shards::shard_of_unit(crate::log::UnitId(unit))
-            .and_then(|_| self.path.unit_participant(unit));
+        let u = crate::log::UnitId(unit);
+        let routed = crate::shards::shard_of_unit(u).is_some()
+            || (!self.home_here
+                && unit == Engine::unit_of_tenant(crate::shards::unit_tenant(u)).0
+                && self.path.sessions_anywhere());
+        let h = if routed {
+            self.path.unit_participant(unit)
+        } else {
+            None
+        };
         if let Some(handle) = h {
             self.parts.push(PartUnit {
                 unit,
@@ -831,6 +863,44 @@ impl Txn {
         } else {
             self.no_parts.push(unit);
             None
+        }
+    }
+
+    /// Keeps the tenant's own unit on this node's copy in this transaction
+    /// even with sessions on any node (SE1628): its reads stay follower
+    /// reads and its locks stay in this node's lock table, as before the
+    /// switch. For catalog loads on a replica: a load's locking read at the
+    /// unit's leader would wait for a DDL that holds the lock while it
+    /// waits for this node to load (catalog writes go to the leader through
+    /// `CatalogPeer` anyway). Call before the first read or lock.
+    pub fn keep_home_here(&mut self) {
+        self.home_here = true;
+    }
+
+    /// A commit this node coordinates for a coordinator that leads none of
+    /// the transaction's units (SE1628): the shares of its other units
+    /// join the write set without local locks (their proxies, `gtxn`'s,
+    /// hold them), each served through `handle` on its unit's leader.
+    pub(super) fn adopt_parts(&mut self, gtxn: crate::locks::GlobalTxn, parts: Vec<Adopted>) {
+        self.gtxn = Some(gtxn);
+        for (unit, handle, writes) in parts {
+            for (k, v) in writes {
+                self.writes.put(k, v);
+            }
+            self.parts.push(PartUnit {
+                unit,
+                handle,
+                opened: true,
+            });
+        }
+    }
+
+    /// A delegated commit (SE1628): another proxy's share on this node
+    /// joins the write set without local locks (that proxy holds them
+    /// until the commit is done).
+    pub(super) fn adopt_writes(&mut self, writes: Vec<(Bytes, Option<Bytes>)>) {
+        for (k, v) in writes {
+            self.writes.put(k, v);
         }
     }
 
@@ -1033,6 +1103,52 @@ impl Txn {
         self.path
             .place_key(key)
             .map_or_else(|| key.clone(), Bytes::from)
+    }
+
+    /// Notes the shard map a lock or write of `key` (a key of a tenant's
+    /// object, logical or already placed in a shard, or the start of a
+    /// range inside one) is placed under; called before it is placed. A
+    /// transaction keeps to the map it first locked or wrote each object's
+    /// rows under (`maps`, SE2140): a lock taken in a row's old shard
+    /// doesn't stop a writer in its new one, so after a cutover between its
+    /// read and its write an `UPDATE` would write its old read over a newer
+    /// commit. Placed keys count too: an S2 participant's proxy is a
+    /// transaction on the shard's leader locking the coordinator's placed
+    /// keys, and checks that node's own map so (both sides check).
+    ///
+    /// # Errors
+    /// 39424, with the transaction rolled back, when a cutover changed the
+    /// object's map since.
+    fn hold_map(&mut self, key: &[u8]) -> Result<()> {
+        if key.len() < 16 || (key[8..12] == [0; 4] && crate::shards::meta_stays_home(key)) {
+            return Ok(());
+        }
+        let tenant = u64::from_be_bytes(key[..8].try_into().unwrap_or_default());
+        let object = u32::from_be_bytes(key[12..16].try_into().unwrap_or_default());
+        let epoch = self.path.map_epoch(tenant, object);
+        let maps = self.maps.get_or_insert_with(Box::default);
+        match maps
+            .iter()
+            .find(|m| m.0 == tenant && m.1 == object)
+            .map(|m| m.2)
+        {
+            None => {
+                maps.push((tenant, object, epoch));
+                Ok(())
+            }
+            Some(e) if e == epoch => Ok(()),
+            Some(_) => Err(self.abort(AbortReason::MapChanged, errors::map_changed())),
+        }
+    }
+
+    /// At commit (and at an S2 proxy's prepare): whether every object this
+    /// transaction locked or wrote is still placed by the map it was locked
+    /// or written under (SE2140).
+    pub(super) fn maps_held(&self) -> bool {
+        self.maps.as_deref().is_none_or(|maps| {
+            maps.iter()
+                .all(|(t, o, e)| self.path.map_epoch(*t, *o) == *e)
+        })
     }
 
     /// This transaction's id (higher is younger).
@@ -1289,13 +1405,7 @@ impl Txn {
         }
         let path = self.path.clone();
         let wait = || gov.admit_write(|| path.shared().prune(&*path));
-        let multi = tokio::runtime::Handle::try_current()
-            .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
-        let got = if multi {
-            tokio::task::block_in_place(wait)
-        } else {
-            wait()
-        };
+        let got = sprig_common::cpu::block_in_place(wait);
         match got {
             Ok(()) => Ok(()),
             Err(waited) => Err(self.statement_error(SprigError::new(
@@ -1323,13 +1433,7 @@ impl Txn {
         };
         let path = self.path.clone();
         let wait = || gov.wait_free(copies as u64, || path.shared().prune(&*path));
-        let multi = tokio::runtime::Handle::try_current()
-            .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
-        let got = if multi {
-            tokio::task::block_in_place(wait)
-        } else {
-            wait()
-        };
+        let got = sprig_common::cpu::block_in_place(wait);
         got.map_err(|waited| {
             let writes = self.writes.len();
             let need = write_set_cost(self.writes.bytes(), writes);
@@ -1497,6 +1601,9 @@ impl Txn {
         // Read here under this node's leadership: stays here (a step-down
         // ends the transaction, `check_led`).
         if self.followed.iter().any(|&(u, e)| u == unit && e > 0) {
+            return None;
+        }
+        if self.home_here && crate::shards::shard_of_unit(crate::log::UnitId(unit)).is_none() {
             return None;
         }
         let reader = self.path.remote_reader(unit)?;
@@ -2615,6 +2722,7 @@ impl Txn {
         req: &LockRequest,
         how: How,
     ) -> Result<Option<Grant>> {
+        self.hold_map(key)?;
         let placed = self.phys_bytes(key);
         let key = &placed;
         if let Some(i) = self.part_of(key) {
@@ -2672,6 +2780,7 @@ impl Txn {
     }
 
     async fn lock_get_core(&mut self, key: &Bytes, req: &LockRequest, how: How) -> Result<Locked> {
+        self.hold_map(key)?;
         let placed = self.phys_bytes(key);
         let key = &placed;
         if let Some(i) = self.part_of(key) {
@@ -2792,6 +2901,7 @@ impl Txn {
         if !self.gap_locks() {
             return Ok(());
         }
+        self.hold_map(&range.start)?;
         if let Some(parts) = self.path.place_range(range) {
             for r in &parts {
                 self.lock_gap(r)?;
@@ -2955,6 +3065,7 @@ impl Txn {
         semi_consistent: bool,
         how: How,
     ) -> Result<Vec<(Bytes, Bytes)>> {
+        self.hold_map(&range.start)?;
         let Some(parts) = self.path.place_range(range) else {
             if let Some(i) = self.part_of(&range.start) {
                 return self.part_scan(i, range, dir, limit, req, keep, how).await;
@@ -3238,6 +3349,7 @@ impl Txn {
         il: InsertLock,
         how: How,
     ) -> Result<InsertProbe> {
+        self.hold_map(key)?;
         let placed = self.phys_bytes(key);
         let key = &placed;
         if let Some(i) = self.part_of(key) {
@@ -3412,6 +3524,7 @@ impl Txn {
     // ----- writes ---------------------------------------------------------
 
     fn write_entry(&mut self, key: Bytes, value: Option<Bytes>) -> Result<()> {
+        self.hold_map(&key)?;
         let key = self.path.place_key(&key).map_or(key, Bytes::from);
         self.ensure_active()?;
         self.ensure_writable()?;
@@ -3626,6 +3739,11 @@ impl Txn {
                 token,
                 std::mem::take(&mut self.dep),
             ));
+        }
+        // Locks taken under a shard map a cutover replaced no longer keep
+        // writers of those rows out (SE2140).
+        if !self.maps_held() {
+            return Err(self.abort(AbortReason::MapChanged, errors::map_changed()));
         }
         // A large commit takes its copies at once: wait for the room
         // (a refusal rolls back: the transaction drops).

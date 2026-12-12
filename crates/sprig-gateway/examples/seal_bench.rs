@@ -1,14 +1,16 @@
 //! A/B of encryption at rest on the files sealed by SE2070–SE2074: stream
-//! appends and reads (segments), a full-text index build and queries, and a
-//! disk vector index's searches with a small page cache (block reads).
+//! appends and reads (segments: through the plaintext cache, SE2077, and
+//! with it off), a full-text index build and queries, and a
+//! disk vector index's searches with the default page cache and with a
+//! small one (block reads).
 //!
 //! ```sh
 //! seal_bench <dir>                         # encrypted (a new engine directory)
 //! SPRIGDB_ENCRYPTION=off seal_bench <dir>  # plain
 //! ```
 //!
-//! Prints one line: `sealed=<bool> append_mbs=.. read_mbs=.. ft_build_s=..
-//! ft_qps=.. vec_qps=..`.
+//! Prints one line: `sealed=<bool> append_mbs=.. read_mbs=.. cold_mbs=..
+//! ft_build_s=.. ft_qps=.. vec_qps=.. vec_miss_qps=..`.
 
 #![allow(
     clippy::unwrap_used,
@@ -79,6 +81,30 @@ fn toks(a: &Analyzer, t: &str) -> Vec<Tok> {
     v
 }
 
+/// Reads one partition from its start to its end in 1 MiB reads; returns
+/// the bytes read.
+fn read_part(l: &SegLog, k: PartKey) -> usize {
+    let b = l.bounds(k);
+    let mut at = b.log_start;
+    let mut read = 0usize;
+    while at < b.high_watermark {
+        let (_, bytes) = l.read(k, at, 1 << 20).ok().unwrap();
+        if bytes.is_empty() {
+            break;
+        }
+        read += bytes.len();
+        let mut pos = 0;
+        while let Some(h) = sprig_streams::seg::batch::Head::parse(&bytes[pos..]) {
+            at = h.next_offset();
+            pos += h.total;
+            if pos >= bytes.len() {
+                break;
+            }
+        }
+    }
+    read
+}
+
 fn main() {
     let dir = std::env::args().nth(1).expect("usage: seal_bench <dir>");
     let root = Path::new(&dir);
@@ -128,30 +154,25 @@ fn main() {
     });
     l.flush().unwrap();
     let append_mbs = (n * batch.len()) as f64 / t.elapsed().as_secs_f64() / 1e6;
-    let t = Instant::now();
-    let mut read = 0usize;
-    for _ in 0..3 {
-        for p in 0..4 {
-            let b = l.bounds(key(p));
-            let mut at = b.log_start;
-            while at < b.high_watermark {
-                let (_, bytes) = l.read(key(p), at, 1 << 20).ok().unwrap();
-                if bytes.is_empty() {
-                    break;
-                }
-                read += bytes.len();
-                let mut pos = 0;
-                while let Some(h) = sprig_streams::seg::batch::Head::parse(&bytes[pos..]) {
-                    at = h.next_offset();
-                    pos += h.total;
-                    if pos >= bytes.len() {
-                        break;
-                    }
-                }
+    let read_all = |l: &SegLog, passes: usize| {
+        let mut read = 0usize;
+        for _ in 0..passes {
+            for p in 0..4 {
+                read += read_part(l, key(p));
             }
         }
-    }
+        read
+    };
+    let t = Instant::now();
+    let read = read_all(&l, 3);
     let read_mbs = read as f64 / t.elapsed().as_secs_f64() / 1e6;
+    // Cold: the plaintext cache off, every read decrypts (as before SE2077).
+    let cap = sprig_engine::crypt::plain_cache::capacity();
+    sprig_engine::crypt::plain_cache::set_capacity(0);
+    let t = Instant::now();
+    let read = read_all(&l, 1);
+    let cold_mbs = read as f64 / t.elapsed().as_secs_f64() / 1e6;
+    sprig_engine::crypt::plain_cache::set_capacity(cap);
     drop(l);
 
     // Full text: 30,000 rows, then 3,000 natural-language queries.
@@ -208,24 +229,29 @@ fn main() {
     let mut o = BuildOpts::new(Metric::Euclidean);
     o.graph.threads = 4;
     sprig_vector::disk::build(&v, &path, &o, None).unwrap();
-    let ix = DiskIndex::open(
-        &path,
-        &OpenOpts {
-            cache: 1 << 20,
-            ..OpenOpts::default()
-        },
-    )
-    .unwrap();
     let qs = rand_vecs(2_000, dims);
-    let t = Instant::now();
-    for q in qs.chunks(dims) {
-        let _ = ix.search(q, 10, 64, None).unwrap();
-    }
-    let vec_qps = 2_000.0 / t.elapsed().as_secs_f64();
+    let qps = |cache: u64| {
+        let ix = DiskIndex::open(
+            &path,
+            &OpenOpts {
+                cache,
+                ..OpenOpts::default()
+            },
+        )
+        .unwrap();
+        let t = Instant::now();
+        for q in qs.chunks(dims) {
+            let _ = ix.search(q, 10, 64, None).unwrap();
+        }
+        2_000.0 / t.elapsed().as_secs_f64()
+    };
+    // The default page cache (it holds plaintext), then a 1 MiB one that
+    // misses on most block reads (each miss decrypts a block).
+    let vec_qps = qps(sprig_vector::disk::DEFAULT_CACHE);
+    let vec_miss_qps = qps(1 << 20);
     println!(
-        "sealed={sealed} append_mbs={append_mbs:.1} read_mbs={read_mbs:.1} ft_build_s={ft_build_s:.3} ft_qps={ft_qps:.0} vec_qps={vec_qps:.0}"
+        "sealed={sealed} append_mbs={append_mbs:.1} read_mbs={read_mbs:.1} cold_mbs={cold_mbs:.1} ft_build_s={ft_build_s:.3} ft_qps={ft_qps:.0} vec_qps={vec_qps:.0} vec_miss_qps={vec_miss_qps:.0}"
     );
-    drop(ix);
     drop(e);
     let _ = std::fs::remove_dir_all(root);
 }

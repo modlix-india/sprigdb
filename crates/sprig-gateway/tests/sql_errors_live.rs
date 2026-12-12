@@ -1,9 +1,13 @@
 //! The error codes clients key on, on both SQL ports of an engine tenant
-//! (SE2010–SE2013): text that isn't SQL is the server's syntax error (1064,
-//! near where it stops), SQL the engine doesn't run yet is 39960, a column
-//! a `SET` value reads is named in the servers' clause, and a variable only
-//! the other port's server has is 1193. Every expectation was taken from
-//! `mysql:8.4` (3306) and `mariadb:11.8` (3307).
+//! (SE2010–SE2013, SE2090–SE2094): text that isn't SQL is the server's
+//! syntax error (1064, near where it stops), also when the parser reads it
+//! (`==`, `LEFT JOIN` without `ON`, a cast type the server doesn't have,
+//! one server's syntax on the other's port); SQL the engine doesn't run
+//! yet is 39960; a function or database no server has is the servers'
+//! 1305 / 1146; a column a `SET` value reads is named in the servers'
+//! clause, and a variable only the other port's server has is 1193. Every
+//! expectation was taken from `mysql:8.4` (3306) and `mariadb:11.8`
+//! (3307).
 //!
 //! ```sh
 //! export SPRIG_TEST_SQLERR=127.0.0.1:<mysql port>,127.0.0.1:<mariadb port>,<user>,<password>
@@ -194,6 +198,98 @@ const CASES: &[Case] = &[
         mysql: (1232, "sql_select_limit"),
         maria: (1232, "sql_select_limit"),
     },
+    // What the parser reads and the servers refuse (SE2090, SE2091).
+    Case {
+        sql: "SELECT * FROM t WHERE a == 1",
+        mysql: (1064, "near '== 1' at line 1"),
+        maria: (1064, "near '= 1' at line 1"),
+    },
+    Case {
+        sql: "SELECT * FROM t LEFT JOIN u WHERE t.id = 1",
+        mysql: (1064, "near 'WHERE t.id = 1' at line 1"),
+        maria: (1064, "near 'WHERE t.id = 1' at line 1"),
+    },
+    Case {
+        sql: "SELECT * FROM t PROCEDURE",
+        mysql: (1064, "near 'PROCEDURE' at line 1"),
+        maria: (1064, "near '' at line 1"),
+    },
+    Case {
+        sql: "SELECT a FROM t INTO",
+        mysql: (1064, "near '' at line 1"),
+        maria: (1064, "near '' at line 1"),
+    },
+    Case {
+        sql: "SELECT MAX() FROM t",
+        mysql: (1064, "near ') FROM t' at line 1"),
+        maria: (1064, "near ') FROM t' at line 1"),
+    },
+    Case {
+        sql: "SELECT CAST(a AS FOO) FROM t",
+        mysql: (1064, "near 'FOO) FROM t' at line 1"),
+        maria: (4161, "Unknown data type: 'FOO'"),
+    },
+    Case {
+        sql: "SELECT CAST(a AS INT) FROM t",
+        mysql: (1064, "near 'INT) FROM t' at line 1"),
+        maria: (0, ""),
+    },
+    Case {
+        sql: "SELECT CAST(a AS JSON) FROM t",
+        mysql: (0, ""),
+        maria: (1064, "near 'JSON) FROM t' at line 1"),
+    },
+    Case {
+        sql: "SELECT * FROM t LIMIT a",
+        mysql: (1327, "Undeclared variable: a"),
+        maria: (1327, "Undeclared variable: a"),
+    },
+    Case {
+        sql: "TABLE t",
+        mysql: (0, ""),
+        maria: (1064, "near 'TABLE t' at line 1"),
+    },
+    Case {
+        sql: "SELECT 1 MEMBER OF ('[1,2]')",
+        mysql: (0, ""),
+        maria: (1064, "near 'OF ('[1,2]')' at line 1"),
+    },
+    Case {
+        sql: "EXPLAIN FORMAT=TREE SELECT * FROM t",
+        mysql: (0, ""),
+        maria: (1791, "Unknown EXPLAIN/ANALYZE format name: 'TREE'"),
+    },
+    // Names no server has (SE2092).
+    Case {
+        sql: "SELECT nosuch()",
+        mysql: (1305, ".nosuch does not exist"),
+        maria: (1305, ".nosuch does not exist"),
+    },
+    Case {
+        sql: "SELECT nosuch.f(1)",
+        mysql: (1305, "FUNCTION nosuch.f does not exist"),
+        maria: (1305, "FUNCTION nosuch.f does not exist"),
+    },
+    Case {
+        sql: "SELECT * FROM nosuchdb.t",
+        mysql: (1049, "Unknown database 'nosuchdb'"),
+        maria: (1146, "Table 'nosuchdb.t' doesn't exist"),
+    },
+    // Read as the servers read them (SE2093).
+    Case {
+        sql: "SELECT GET_FORMAT(DATE, 'USA'), 0b11 FROM t",
+        mysql: (0, ""),
+        maria: (0, ""),
+    },
+    // MariaDB's variable tables: not MySQL 8.4's (SE2094).
+    Case {
+        sql: "SELECT * FROM information_schema.SESSION_VARIABLES LIMIT 1",
+        mysql: (
+            1109,
+            "Unknown table 'SESSION_VARIABLES' in information_schema",
+        ),
+        maria: (0, ""),
+    },
 ];
 
 async fn port(addr: &str, mysql: bool) {
@@ -215,6 +311,9 @@ async fn port(addr: &str, mysql: bool) {
     c.query_drop("INSERT INTO t VALUES (1, 10, 'x')")
         .await
         .unwrap();
+    c.query_drop("CREATE TABLE u (id INT PRIMARY KEY, t_id INT)")
+        .await
+        .unwrap();
     let mut wrong = Vec::new();
     for case in CASES {
         let (code, piece) = if mysql { case.mysql } else { case.maria };
@@ -229,6 +328,11 @@ async fn port(addr: &str, mysql: bool) {
         if !ok {
             wrong.push(format!("{}: want {code} '{piece}', got {got:?}", case.sql));
         }
+        // 3306's `SET max_execution_time = 1` (a case above) would stop
+        // the statements after it.
+        if mysql && case.sql.starts_with("SET max_execution_time") {
+            c.query_drop("SET max_execution_time = 0").await.unwrap();
+        }
         // The session goes on after every error.
         let one: Option<i64> = c.query_first("SELECT 1").await.unwrap();
         assert_eq!(one, Some(1));
@@ -241,6 +345,24 @@ async fn port(addr: &str, mysql: bool) {
             }
         }
         other => wrong.push(format!("prepare: {other:?}")),
+    }
+    // `GET_FORMAT` and `0b..` as both servers answer them (SE2093).
+    let got: Option<(String, String, u64)> = c
+        .query_first("SELECT GET_FORMAT(DATE, 'USA'), HEX(0b11), 0b101 + 0")
+        .await
+        .unwrap();
+    if got != Some(("%m.%d.%Y".into(), "03".into(), 5)) {
+        wrong.push(format!("GET_FORMAT / 0b: {got:?}"));
+    }
+    // A prepared statement too (SE2090).
+    match c.prep("SELECT * FROM t LEFT JOIN u").await {
+        Err(mysql_async::Error::Server(s)) if s.code == 1064 && s.message.contains("near ''") => {}
+        other => wrong.push(format!("prepare LEFT JOIN: {other:?}")),
+    }
+    match c.prep("SELECT nosuch(?)").await {
+        Err(mysql_async::Error::Server(s))
+            if s.code == 1305 && s.message == format!("FUNCTION {db}.nosuch does not exist") => {}
+        other => wrong.push(format!("prepare nosuch(): {other:?}")),
     }
     // 3306 neither reads nor lists the variables MySQL 8.4 hasn't got.
     let rows: Vec<(String, String)> = c

@@ -23,6 +23,7 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use sprig_engine::keys::{KeyPrefix, kind};
 use sprig_engine::log::{Durability, SimDisk, SyncMode};
@@ -139,11 +140,16 @@ fn read(t: &mut sprig_engine::txn::Txn, tenant: u64, id: u32) -> Option<Vec<u8>>
 // Async like every simulation body, though the stepped engine never awaits.
 #[allow(clippy::unused_async, clippy::too_many_lines)]
 pub async fn run(world: &World, cfg: &EngineSimConfig) -> Result<EngineRunStats, String> {
+    // Runs started in this process: suites running at once in one process
+    // may run the same seed (a fixed `SPRIG_SIM_SEED_BASE`), and each run
+    // needs a directory of its own.
+    static RUNS: AtomicU64 = AtomicU64::new(0);
     let rng = world.rng();
     let dir = std::env::temp_dir().join(format!(
-        "sprig-sim-engine-{}-{}",
+        "sprig-sim-engine-{}-{}-{}",
         std::process::id(),
-        world.seed()
+        world.seed(),
+        RUNS.fetch_add(1, Ordering::Relaxed)
     ));
     let _ = std::fs::remove_dir_all(&dir);
     let raft = dir.join("raft");

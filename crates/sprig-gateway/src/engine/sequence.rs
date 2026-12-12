@@ -514,16 +514,25 @@ impl Cache {
 
 /// Runs `f`, which may wait for a commit, off the async scheduler's
 /// queue when it runs on one with several workers.
-fn blocking<R>(f: impl FnOnce() -> R) -> R {
-    match tokio::runtime::Handle::try_current() {
-        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(f)
-        }
-        _ => f(),
-    }
+pub(super) fn blocking<R>(f: impl FnOnce() -> R) -> R {
+    sprig_common::cpu::block_in_place(f)
 }
 
 impl super::Engine {
+    /// The node's sequence caches. A session that finds them held (another
+    /// one reserves a block, which waits for its commit to apply) waits off
+    /// the async scheduler's queue, so a store write stall holds no worker
+    /// of the runtime (SE2123).
+    fn seqs_lock(&self) -> std::sync::MutexGuard<'_, HashMap<(u64, u32), Cache>> {
+        match self.seqs.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                blocking(|| self.seqs.lock().unwrap_or_else(PoisonError::into_inner))
+            }
+        }
+    }
+
     fn seq_object(object: ObjectId) -> Result<u32> {
         u32::try_from(object.0).map_err(|_| SprigError::internal("engine: sequence id too large"))
     }
@@ -553,10 +562,7 @@ impl super::Engine {
     ) -> Result<()> {
         let o = Self::seq_object(object)?;
         let key = record_key(tenant, o);
-        self.seqs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&(tenant, o));
+        self.seqs_lock().remove(&(tenant, o));
         blocking(|| {
             let mut t = self.eng.begin(TxnOptions::default())?;
             match rec {
@@ -630,9 +636,9 @@ impl super::Engine {
     pub(crate) fn seq_next(&self, tenant: u64, db: &str, e: &SeqEntry) -> Result<i64> {
         let def = e.def.as_ref().map_err(|w| super::not_on_engine(w))?;
         let o = Self::seq_object(e.object)?;
-        let epoch = self.epoch_of(tenant)?;
+        let epoch = self.cache_epoch(tenant)?;
         let step = def.step();
-        let mut map = self.seqs.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut map = self.seqs_lock();
         let c = match map.get(&(tenant, o)) {
             Some(c) if c.epoch == epoch && c.version == e.version && !c.empty(step) => *c,
             _ => self.seq_reserve(tenant, o, db, def, epoch, e.version)?,
@@ -662,10 +668,10 @@ impl super::Engine {
     ) -> Result<Option<i64>> {
         let def = e.def.as_ref().map_err(|w| super::not_on_engine(w))?;
         let o = Self::seq_object(e.object)?;
-        let epoch = self.epoch_of(tenant)?;
+        let epoch = self.cache_epoch(tenant)?;
         let step = def.step();
         let round = i64::try_from(round).unwrap_or(i64::MAX);
-        let mut map = self.seqs.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut map = self.seqs_lock();
         let cached = map
             .get(&(tenant, o))
             .filter(|c| c.epoch == epoch && c.version == e.version)

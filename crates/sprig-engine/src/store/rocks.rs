@@ -133,11 +133,41 @@ impl rust_rocksdb::event_listener::EventListener for BackgroundJobs {
 /// left longer Raft write windows (up to 300 ms against 75 ms).
 const PACE_PCT: i64 = 60;
 
-/// The probe's size: its writes in 1 MiB pieces, synced every 8 MiB.
-const PROBE_BYTES: usize = 32 << 20;
+/// RocksDB's write rate while it slows writes (too many level-0 files or
+/// too much compaction debt) is the compaction cap over this, at least
+/// [`SLOWDOWN_MIN_MBPS`] (SE2124). Left unset, RocksDB took the rate
+/// limiter's rate, the cap itself, so the slowdown let writes in faster
+/// than compactions could take them out: on OCI's ~120 MB/s volumes
+/// writes were "slowed" to 150-368 MB/s at 20-33 level-0 files (M11 at
+/// 10M rows, 11 Dec 2026), and at 20M rows they reached the stop at 36 and
+/// a split's writes waited 57 s. A level-0 compaction rewrites what it
+/// takes in plus the overlapping level-1 files, so writes taken in at a
+/// quarter of its pace leave it room to catch up.
+const SLOWDOWN_DIV: i64 = 4;
+
+/// The least write rate a slowdown starts at, MiB/s (RocksDB lowers it
+/// further while the debt still grows).
+const SLOWDOWN_MIN_MBPS: i64 = 8;
+
+/// The write rate RocksDB slows writes to, bytes/s, under a compaction cap
+/// of `cap_mb` MiB/s (SE2124).
+fn slowdown_rate(cap_mb: i64) -> u64 {
+    u64::try_from((cap_mb / SLOWDOWN_DIV).max(SLOWDOWN_MIN_MBPS)).unwrap_or(8) << 20
+}
+
+/// The probe's size: its writes in 1 MiB pieces, synced every 8 MiB. A
+/// fast volume (an `NVMe` drive) writes it in well under a second; a cloud
+/// volume with burst credits (OCI's block volumes) writes its first tens
+/// of MiB at the burst rate and the rest at its sustained rate (SE2120).
+const PROBE_BYTES: usize = 512 << 20;
 /// The probe stops after this long, whatever it wrote (startup never waits
-/// longer for it).
-const PROBE_MAX: std::time::Duration = std::time::Duration::from_millis(750);
+/// longer for it): long enough to see a short burst run out.
+const PROBE_MAX: std::time::Duration = std::time::Duration::from_secs(3);
+/// The probe's rate is read in windows of this length.
+const PROBE_WINDOW: f64 = 0.25;
+/// A volume whose later windows write under this share of its first one
+/// ran out of burst credits: its rate is the later windows' (SE2120).
+const PROBE_BURST_DROP: f64 = 0.8;
 /// The least a probe must write to count.
 const PROBE_MIN_BYTES: usize = 4 << 20;
 /// Rates outside these are taken for a wrong measurement (a cache that
@@ -147,12 +177,14 @@ const PROBE_PLAUSIBLE_MBPS: std::ops::RangeInclusive<i64> = 5..=50_000;
 /// disk image): no cap.
 const PROBE_MIN_VOLUME: u64 = 8 << 30;
 
-/// The sequential write rate of the volume holding `dir`, in MB/s,
-/// measured once per volume in this process (SE1539): 32 MiB written in
-/// 1 MiB pieces, synced every 8 MiB, for at most 750 ms. Only block-device
-/// file systems of 8 GiB or more on Linux are measured; tmpfs, small or
-/// unknown volumes and other systems get an error (no cap), as does a
-/// failed or implausible measurement. Logged once per volume.
+/// The sequential write rate the volume holding `dir` keeps up, in MB/s,
+/// measured once per volume in this process (SE1539, SE2120): up to 512 MiB
+/// written in 1 MiB pieces, synced every 8 MiB, for at most 3 s, read in
+/// 250 ms windows so a burst at the start doesn't count as the volume's
+/// rate ([`sustained_mbps`]). Only block-device file systems of 8 GiB or
+/// more on Linux are measured; tmpfs, small or unknown volumes and other
+/// systems get an error (no cap), as does a failed or implausible
+/// measurement. Logged once per volume.
 fn measured_write_mbps(dir: &Path) -> std::result::Result<i64, String> {
     use std::os::unix::fs::MetadataExt as _;
     static SEEN: std::sync::OnceLock<
@@ -165,11 +197,15 @@ fn measured_write_mbps(dir: &Path) -> std::result::Result<i64, String> {
         return r.clone();
     }
     let began = std::time::Instant::now();
-    let r = probe_volume(dir).and_then(|()| probe_writes(dir));
-    match &r {
-        Ok(mb) => tracing::info!(
+    let probed = probe_volume(dir).and_then(|()| probe_writes(dir));
+    let r = probed.as_ref().map(|p| p.mbps).map_err(Clone::clone);
+    match &probed {
+        Ok(p) => tracing::info!(
             dir = %dir.display(),
-            mb_per_s = mb,
+            mb_per_s = p.mbps,
+            opening_mb_per_s = p.opening_mbps,
+            burst = p.burst,
+            probe_mib = p.bytes >> 20,
             probe_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX),
             "engine: compactions paced to a share of the engine volume's measured write rate ({COMPACTION_MBPS_VAR} overrides)"
         ),
@@ -222,40 +258,98 @@ fn probe_volume(dir: &Path) -> std::result::Result<(), String> {
     Ok(())
 }
 
-/// Writes the probe file in `dir` and returns the rate (see
+/// What a volume probe measured.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Probed {
+    /// The rate the volume keeps up, MB/s (see [`sustained_mbps`]).
+    mbps: i64,
+    /// Its first window's rate, MB/s.
+    opening_mbps: i64,
+    /// Whether the later windows wrote slower than the first (burst credits
+    /// ran out during the probe).
+    burst: bool,
+    /// Bytes written.
+    bytes: usize,
+}
+
+/// Writes the probe file in `dir` and returns what it measured (see
 /// [`measured_write_mbps`]); the file goes in any case.
-fn probe_writes(dir: &Path) -> std::result::Result<i64, String> {
+fn probe_writes(dir: &Path) -> std::result::Result<Probed, String> {
     use std::io::Write as _;
     let path = dir.join(".sprig-write-probe");
-    let run = || -> std::io::Result<(usize, std::time::Duration)> {
+    let run = || -> std::io::Result<Vec<(f64, usize)>> {
         let mut f = std::fs::File::create(&path)?;
         let piece: Vec<u8> = (0..1u32 << 20)
             .map(|i| i.wrapping_mul(2_654_435_761).to_le_bytes()[2])
             .collect();
         let began = std::time::Instant::now();
         let mut written = 0;
+        // (seconds since the start, bytes synced by then), at each sync.
+        let mut marks = Vec::new();
         while written < PROBE_BYTES && began.elapsed() < PROBE_MAX {
             f.write_all(&piece)?;
             written += piece.len();
             if written % (8 << 20) == 0 {
                 f.sync_data()?;
+                marks.push((began.elapsed().as_secs_f64(), written));
             }
         }
         f.sync_data()?;
-        Ok((written, began.elapsed()))
+        marks.push((began.elapsed().as_secs_f64(), written));
+        Ok(marks)
     };
     let r = run();
     let _ = std::fs::remove_file(&path);
-    let (written, took) = r.map_err(|e| format!("the probe failed: {e}"))?;
+    let marks = r.map_err(|e| format!("the probe failed: {e}"))?;
+    let written = marks.last().map_or(0, |m| m.1);
     if written < PROBE_MIN_BYTES {
         return Err(format!("the probe wrote only {} MiB", written >> 20));
     }
-    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-    let mb = (written as f64 / 1e6 / took.as_secs_f64().max(1e-6)).round() as i64;
-    if !PROBE_PLAUSIBLE_MBPS.contains(&mb) {
-        return Err(format!("an implausible {mb} MB/s"));
+    let p = sustained_mbps(&marks);
+    if !PROBE_PLAUSIBLE_MBPS.contains(&p.mbps) {
+        return Err(format!("an implausible {} MB/s", p.mbps));
     }
-    Ok(mb)
+    Ok(p)
+}
+
+/// The rate a volume keeps up, from a probe's `marks` (seconds since its
+/// start, bytes synced by then), SE2120. The marks are read in windows of
+/// [`PROBE_WINDOW`]: with fewer than four (a fast volume) the rate is the
+/// probe's overall one; when the median of the later half of the windows
+/// is under [`PROBE_BURST_DROP`] of the first window's, the volume wrote
+/// its first MiB on burst credits that ran out, and its rate is that
+/// median; otherwise the overall rate.
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+fn sustained_mbps(marks: &[(f64, usize)]) -> Probed {
+    let (end, bytes) = marks.last().copied().unwrap_or((0.0, 0));
+    let mb = |b: f64, t: f64| b / 1e6 / t.max(1e-6);
+    let overall = mb(bytes as f64, end);
+    let mut windows = Vec::new();
+    let (mut t0, mut b0) = (0.0, 0usize);
+    for &(t, b) in marks {
+        if t - t0 >= PROBE_WINDOW {
+            windows.push(mb((b - b0) as f64, t - t0));
+            (t0, b0) = (t, b);
+        }
+    }
+    let opening = windows.first().copied().unwrap_or(overall);
+    let mut rate = overall;
+    let mut burst = false;
+    if windows.len() >= 4 {
+        let mut later = windows[windows.len() / 2..].to_vec();
+        later.sort_by(f64::total_cmp);
+        let median = later[later.len() / 2];
+        if median < opening * PROBE_BURST_DROP {
+            rate = median;
+            burst = true;
+        }
+    }
+    Probed {
+        mbps: rate.round() as i64,
+        opening_mbps: opening.round() as i64,
+        burst,
+        bytes,
+    }
 }
 
 /// What [`RocksStore::open`] needs.
@@ -585,6 +679,8 @@ impl RocksStore {
             CompactionCap::None | CompactionCap::Measure => {}
             CompactionCap::Fixed(mb) => {
                 db_opts.set_ratelimiter(mb << 20, 100_000, 10);
+                // A slowdown below what compactions take out (SE2124).
+                db_opts.set_delayed_write_rate(slowdown_rate(mb));
                 // The process's background-write budget learns the volume
                 // and the store's share of it (SE1966; measured once per
                 // volume, so this reads the result just taken).
@@ -1152,6 +1248,72 @@ mod pacing_tests {
         let d = std::env::temp_dir();
         assert_eq!(CompactionCap::Fixed(7).resolve(&d), CompactionCap::Fixed(7));
         assert_eq!(CompactionCap::None.resolve(&d), CompactionCap::None);
+    }
+
+    /// SE2120: a probe that ran out of burst credits reads the rate after
+    /// them; a steady or fast volume reads its overall rate.
+    #[test]
+    fn a_probe_reads_the_rate_after_a_burst() {
+        // (seconds, bytes) at every 8 MiB sync of a volume at `mbps`.
+        let marks = |rates: &[(f64, f64)]| {
+            let (mut t, mut b, mut out) = (0.0, 0usize, Vec::new());
+            for &(secs, mbps) in rates {
+                let end = t + secs;
+                while t < end {
+                    let dt = 8.0 * 1_048_576.0 / (mbps * 1e6);
+                    t += dt;
+                    b += 8 << 20;
+                    out.push((t, b));
+                }
+            }
+            out
+        };
+        // OCI's 200 GB / 20 VPU volume as seen 11 Dec: ~330 MB/s for a while,
+        // then ~120 MB/s.
+        let p = sustained_mbps(&marks(&[(0.6, 330.0), (2.4, 120.0)]));
+        assert!(p.burst, "{p:?}");
+        assert!((110..=130).contains(&p.mbps), "{p:?}");
+        assert!(p.opening_mbps > 300, "{p:?}");
+        // A steady volume: its overall rate, no burst.
+        let p = sustained_mbps(&marks(&[(3.0, 120.0)]));
+        assert!(!p.burst && (115..=125).contains(&p.mbps), "{p:?}");
+        // A fast volume (512 MiB in ~0.3 s): too few windows, the overall rate.
+        let p = sustained_mbps(&marks(&[(0.3, 1800.0)]));
+        assert!(!p.burst && p.mbps > 1500, "{p:?}");
+        // A burst that outlasts the probe can't be told from the volume.
+        let p = sustained_mbps(&marks(&[(3.0, 330.0)]));
+        assert!(!p.burst && p.mbps > 300, "{p:?}");
+        assert_eq!(sustained_mbps(&[]).mbps, 0);
+    }
+
+    /// SE2124: a slowdown takes writes in at a quarter of the compaction
+    /// cap (at least 8 MiB/s), and a store with a cap opens with it, where
+    /// before RocksDB took the cap itself.
+    #[test]
+    fn writes_slow_below_the_compaction_cap() {
+        // OCI's ~120 MB/s volume at 60%: 72 MiB/s compactions, 18 MiB/s writes.
+        assert_eq!(slowdown_rate(72), 18 << 20);
+        assert_eq!(slowdown_rate(1200), 300 << 20);
+        assert_eq!(slowdown_rate(20), 8 << 20);
+        assert_eq!(slowdown_rate(0), 8 << 20);
+        let dir = crate::testutil::TempDir::new("slowdown");
+        let opts = RocksOptions {
+            block_cache_bytes: 4 << 20,
+            memtable_bytes: 4 << 20,
+            ..RocksOptions::default()
+        };
+        drop(RocksStore::open(dir.path(), &opts).unwrap());
+        let cap = CompactionCap::parse(std::env::var(COMPACTION_MBPS_VAR).ok().as_deref());
+        let CompactionCap::Fixed(mb) = cap.resolve(dir.path()) else {
+            // No cap here (a tmpfs, or set off): RocksDB's own default.
+            return;
+        };
+        let log = std::fs::read_to_string(dir.path().join("LOG")).unwrap();
+        let want = format!("Options.delayed_write_rate : {}", slowdown_rate(mb));
+        assert!(
+            log.lines().any(|l| l.trim_end().ends_with(&want)),
+            "{want} not in the LOG (cap {mb} MiB/s)"
+        );
     }
 
     /// SE1539: a tmpfs (or any non-block) volume isn't measured, so a test's

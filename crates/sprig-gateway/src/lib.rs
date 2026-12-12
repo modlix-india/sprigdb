@@ -278,6 +278,8 @@ pub async fn run(ctx: RoleContext) -> Result<()> {
     if node_engine::replicated_from_env() {
         // No start older than the cluster version (rolling upgrades).
         ops::version::check(stores.dc.as_ref()).await?;
+        // A cluster across DCs: no start with another node's Raft id (SE2100).
+        ops::dcs::claim(stores.global.as_ref(), stores.dc.as_ref(), &gateway_id).await?;
     }
     node_engine::start_placement(
         Arc::clone(&stores.dc),

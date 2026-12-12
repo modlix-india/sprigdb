@@ -157,6 +157,10 @@ impl AdminService {
                 from.join(" or ")
             )));
         }
+        // A cluster across DCs: the node's global record follows (SE2100).
+        if let Err(e) = units::set_global_node_state(self.stores.global.as_ref(), id, to).await {
+            tracing::warn!(node = id, error = %e, "a node's state wasn't copied into its global record now");
+        }
         tracing::info!(event = "decision", component = "controller", kind = "node.state",
             node = id, state = %to, reason = %reason, "an operator changed an engine node's state");
         self.list_nodes()

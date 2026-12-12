@@ -1495,6 +1495,87 @@ impl Shards {
         m
     }
 
+    /// The routing-hash range `[lo, end)` (`end` `None`: to the top) that
+    /// shard `shard` of `tenant` holds in a map here; `None` when no map
+    /// here names it.
+    fn shard_hash_range(&self, tenant: u64, shard: u32) -> Option<(u64, Option<u64>)> {
+        let objects: Vec<u32> = read(&self.sources)
+            .get(&UnitId(tenant))
+            .map(|v| {
+                v.iter()
+                    .filter(|x| x.phase == Phase::Retired)
+                    .flat_map(|x| x.spec.objects.iter().copied())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for o in objects {
+            if let Some(m) = self.object_map(tenant, o)
+                && let Some(i) = m.ranges.iter().position(|r| r.1 == shard)
+            {
+                return Some((m.ranges[i].0, m.ranges.get(i + 1).map(|r| r.0)));
+            }
+        }
+        None
+    }
+
+    /// Whether job `spec`'s targets cover exactly its sources' part of the
+    /// routing hash (SE2141): a split out of shard 0 starts at 0; a split
+    /// or merge of shards starts at its sources' first `lo` and stays below
+    /// their end, and a merge's sources are neighbours. Targets outside
+    /// would overlap other shards in the map once the job cut over. A
+    /// source no map here names is not checked.
+    ///
+    /// # Errors
+    /// 39471 when the targets don't fit.
+    pub(crate) fn fits_map(&self, spec: &SplitSpec) -> Result<()> {
+        let bad = |m: String| Err(SprigError::new(SprigCode::SplitNotAllowed, m));
+        let Some(first) = spec.targets.first() else {
+            return Ok(());
+        };
+        if spec.sources == [0] {
+            if first.lo != 0 {
+                return bad(format!(
+                    "a split out of shard 0 covers the whole routing hash: its first target \
+                     must start at 0, not {:#018x}",
+                    first.lo
+                ));
+            }
+            return Ok(());
+        }
+        let mut ranges = Vec::with_capacity(spec.sources.len());
+        for s in &spec.sources {
+            match self.shard_hash_range(spec.tenant, *s) {
+                Some(r) => ranges.push((*s, r)),
+                None => return Ok(()),
+            }
+        }
+        ranges.sort_by_key(|(_, (lo, _))| *lo);
+        for w in ranges.windows(2) {
+            if w[0].1.1 != Some(w[1].1.0) {
+                return bad(format!(
+                    "shards {} and {} aren't neighbours in the routing hash: only neighbours merge",
+                    w[0].0, w[1].0
+                ));
+            }
+        }
+        let lo = ranges[0].1.0;
+        let end = ranges[ranges.len() - 1].1.1;
+        if first.lo != lo {
+            return bad(format!(
+                "the job's first target starts at {:#018x}, but its sources start at {lo:#018x}",
+                first.lo
+            ));
+        }
+        if let Some(end) = end
+            && spec.targets.iter().any(|t| t.lo >= end)
+        {
+            return bad(format!(
+                "a target starts at or past the end of its sources' range ({end:#018x})"
+            ));
+        }
+        Ok(())
+    }
+
     fn derive_map(&self, tenant: u64, object: u32) -> Option<ObjectMap> {
         let m = read(&self.sources);
         let retired = |unit: UnitId, job: u64| {
@@ -2392,6 +2473,7 @@ impl crate::Engine {
         }
         if let SplitCmd::Build(spec) = cmd {
             spec.validate()?;
+            self.shards().fits_map(spec)?;
         }
         self.consensus()
             .propose(unit, cmd.payload(unit), durability)

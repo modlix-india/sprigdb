@@ -1237,6 +1237,18 @@ impl PassSession {
         if let Some(e) = self.stored_collection_write(text, lex) {
             return self.fail(out, &e).await;
         }
+        // 3306: MariaDB's variable and status tables of
+        // `information_schema`, which MySQL 8.4 has in `performance_schema`
+        // only: its 1109 (SE2094).
+        if self.persona == Persona::MySql84
+            && let Some(client) = self.eng.entry.as_deref()
+            && let Some(e) = super::engine_seam::unparsed::mariadb_variable_table(
+                client,
+                self.current_logical().as_deref(),
+            )
+        {
+            return self.fail(out, &e).await;
+        }
         // 3306: `USE performance_schema` and `USE sys`: see `tenant_init_db`.
         let use_owned;
         let text: &Bytes = match self.use_system_schema(text, lex) {
@@ -1647,6 +1659,14 @@ impl PassSession {
                             out,
                         )
                         .await;
+                }
+                // `db.f(..)`, and MariaDB's table of a query or a write
+                // (SE2092).
+                let client = self.eng.entry.as_deref().unwrap_or(text);
+                if let Some(e) =
+                    super::engine_seam::unparsed::unknown_database(client, &db, self.persona)
+                {
+                    return self.fail(out, &e).await;
                 }
                 return self.fail(out, &NameError::UnknownDatabase(db).into()).await;
             }
@@ -2255,6 +2275,23 @@ impl PassSession {
         out: &mut dyn ResultSink,
         err: &SprigError,
     ) -> Result<Step> {
+        // A function neither the engine nor the port's server has: the
+        // server's 1305 (SE2092).
+        let named;
+        let err = match self.eng.entry.as_deref().and_then(|client| {
+            super::engine_seam::unparsed::no_such_function(
+                err,
+                client,
+                self.persona,
+                self.current_logical().as_deref(),
+            )
+        }) {
+            Some(e) => {
+                named = e;
+                &named
+            }
+            None => err,
+        };
         // A failed statement's diagnostics area holds its error.
         if self.tenant.is_some() {
             self.diag_set(self.diag_error(err), 0);
@@ -2924,11 +2961,21 @@ impl PassSession {
                 return Ok(self.prepared_deferred(sql, cols));
             }
         };
-        // An engine database's statement: planned once, here.
-        if let Some(summary) =
+        // An engine database's statement: planned once, here. A function
+        // no server has: the server's 1305 (SE2092).
+        let prepared =
             Box::pin(self.engine_prepare(cx, &rewritten, &sql, &client_text, recheck.clone()))
-                .await?
-        {
+                .await
+                .map_err(|e| {
+                    super::engine_seam::unparsed::no_such_function(
+                        &e,
+                        &client_text,
+                        self.persona,
+                        self.current_logical().as_deref(),
+                    )
+                    .unwrap_or(e)
+                });
+        if let Some(summary) = prepared? {
             return Ok(summary);
         }
         // Anything else only MariaDB could prepare.

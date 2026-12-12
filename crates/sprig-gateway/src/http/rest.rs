@@ -408,7 +408,8 @@ async fn shard_catalog(core: &Arc<Core>, tenant: u64) -> Option<crate::ops::spli
         .filter(|o| o.state != sprig_catalog::store::ObjectState::Dropped)
         .filter_map(|o| Some((u32::try_from(o.object_id.0).ok()?, o.kind.as_str())))
         .collect();
-    let keys = crate::engine::catalog::of(&cat)
+    let ec = crate::engine::catalog::of(&cat);
+    let keys = ec
         .map(|ec| {
             ec.tables
                 .iter()
@@ -426,7 +427,26 @@ async fn shard_catalog(core: &Arc<Core>, tenant: u64) -> Option<crate::ops::spli
                 .collect()
         })
         .unwrap_or_default();
-    Some(crate::ops::splits::SplitCatalog { models, keys })
+    // SE1654: tables whose index files stay beside the tenant's unit.
+    let index_files = ec
+        .map(|ec| {
+            ec.tables
+                .iter()
+                .filter_map(|(id, parsed)| {
+                    let Ok(def) = parsed.as_ref() else {
+                        return None;
+                    };
+                    let kind = crate::ops::splits::index_files_kind(def)?;
+                    Some((u32::try_from(id.0).ok()?, kind))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(crate::ops::splits::SplitCatalog {
+        models,
+        keys,
+        index_files,
+    })
 }
 
 async fn admin(

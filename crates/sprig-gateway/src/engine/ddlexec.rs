@@ -786,6 +786,16 @@ impl Hook {
                 let Some(object) = found.and_then(|o| u32::try_from(o.0).ok()) else {
                     continue;
                 };
+                // SE1654: a table with full-text or vector indexes stays
+                // whole (the tenant's `placement.presplit` passes it by).
+                if let Some(kind) = found
+                    .and_then(|o| ec.tables.get(o))
+                    .and_then(|p| p.as_ref().as_ref().ok())
+                    .and_then(|d| crate::ops::splits::index_files_kind(d))
+                {
+                    tracing::info!(tenant = %self.tenant, table = %name, kind, "presplit: a table with index files stays whole (SE1654)");
+                    continue;
+                }
                 let ways = crate::ops::splits::presplit_ways(self.tenant.0, shards).await;
                 if let Err(e) = crate::ops::splits::presplit(self.tenant.0, object, ways).await {
                     tracing::warn!(tenant = %self.tenant, table = %name, ways, error = %e, "presplit: the new table wasn't split; it is served whole");
@@ -866,9 +876,20 @@ impl EngineDdl<'_> {
         self.hook.check_fks(db, &def, &fks)?;
         let text = define::render(&def);
         // The engine must be able to serve what results.
-        if let Err(why) = table::parse(ObjectId(0), 1, db, &text) {
-            return Err(not_on_engine(
-                why.trim_start_matches("table definition not served by the engine: "),
+        let served = table::parse(ObjectId(0), 1, db, &text).map_err(|why| {
+            not_on_engine(why.trim_start_matches("table definition not served by the engine: "))
+        })?;
+        // SE1654: a table asking for shards (`SHARDS n`) can't have index
+        // files, which stay beside the tenant's unit.
+        if def.shards.is_some_and(|n| n > 1)
+            && let Some(kind) = crate::ops::splits::index_files_kind(&served)
+        {
+            return Err(crate::ops::splits::index_files_refusal(
+                &format!(
+                    "table '{name}' asks for SHARDS {} and",
+                    def.shards.unwrap_or(0)
+                ),
+                &format!("has a {kind} index"),
             ));
         }
         // `CREATE OR REPLACE`: the table it replaces goes.
@@ -934,6 +955,29 @@ impl EngineDdl<'_> {
                 not_on_engine(why.trim_start_matches("table definition not served by the engine: "))
             },
         )?;
+        // SE1654: a split table (or one being split) gets no full-text or
+        // vector key: their index files stay beside the tenant's unit.
+        let new_key = d1
+            .fulltext
+            .iter()
+            .map(|k| (&k.name, "FULLTEXT"))
+            .find(|(n, _)| !d0.fulltext.iter().any(|o| o.name.eq_ignore_ascii_case(n)))
+            .or_else(|| {
+                d1.vectors
+                    .iter()
+                    .map(|k| (&k.name, "VECTOR"))
+                    .find(|(n, _)| !d0.vectors.iter().any(|o| o.name.eq_ignore_ascii_case(n)))
+            });
+        if let Some((_, kind)) = new_key
+            && let Ok(object) = u32::try_from(d0.object.0)
+            && let Ok(e) = crate::node_engine::engine()
+            && crate::ops::splits::sharded_or_splitting(&e, self.hook.tenant.0, object)
+        {
+            return Err(crate::ops::splits::index_files_refusal(
+                &format!("table '{name}' is split into shard units and"),
+                &format!("can't get a {kind} index"),
+            ));
+        }
         // Foreign keys the statement adds: checked against their parents,
         // and (with `foreign_key_checks` on) against the rows.
         let added: Vec<&define::Fk> = new

@@ -267,13 +267,66 @@ pub fn enabled() -> bool {
     HOST.get().is_some() && node_engine::raft_id_from_env().is_some()
 }
 
+/// Whether a `protocol` session of `tenant` stays on this node, as its
+/// coordinator, rather than going to the node leading the tenant's own unit
+/// (N2P-10, SE1628): `replication.sessions_anywhere` and
+/// `replication.remote_participant` are on, the protocol is SQL (MySQL,
+/// MariaDB, native), this node holds a replica of the tenant's unit (its
+/// catalog and shard maps), and the units of the tenant held here are led
+/// on more than one node. Other tenants, and other protocols, keep M7's
+/// rule.
+#[must_use]
+pub fn anywhere(tenant: u64, protocol: Protocol) -> bool {
+    if tenant == 0
+        || !matches!(
+            protocol,
+            Protocol::MySql84 | Protocol::MariaDb | Protocol::Native
+        )
+    {
+        return false;
+    }
+    let Ok(eng) = node_engine::engine() else {
+        return false;
+    };
+    if !eng.sessions_anywhere() || !holds_replica(tenant) {
+        return false;
+    }
+    spread_units(&eng, tenant)
+}
+
+/// Whether the units of `tenant` this node holds (its own and its shards')
+/// are led on more than one node, as this node knows.
+fn spread_units(eng: &sprig_engine::Engine, tenant: u64) -> bool {
+    let me = node_engine::raft_id_from_env().unwrap_or(0);
+    let own = sprig_engine::Engine::unit_of_tenant(tenant);
+    let mut first: Option<u64> = None;
+    for (u, _) in eng.units() {
+        let ours =
+            u == own || sprig_engine::shards::shard_of_unit(u).is_some_and(|(t, _)| t == tenant);
+        if !ours {
+            continue;
+        }
+        let at = match node_engine::unit_leader(u.0) {
+            UnitLeader::Here => me,
+            UnitLeader::Node(n) => n,
+            UnitLeader::Any | UnitLeader::Unknown => continue,
+        };
+        match first {
+            None => first = Some(at),
+            Some(f) if f != at => return true,
+            Some(_) => {}
+        }
+    }
+    false
+}
+
 /// Where `tenant`'s sessions for `protocol` are served, as this node knows
 /// now: the node leading its unit. During an election this waits up to 2 s
 /// for a leader, then names the unit's home node. Kafka connections are
 /// served by any node that holds a replica of the tenant (Metadata sends
 /// clients on to each partition's leader); only other nodes forward them.
 pub async fn route(tenant: u64, protocol: Protocol) -> Route {
-    if !enabled() || tenant == 0 {
+    if !enabled() || tenant == 0 || anywhere(tenant, protocol) {
         return Route::Here;
     }
     let Some(me) = node_engine::raft_id_from_env() else {

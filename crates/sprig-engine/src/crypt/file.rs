@@ -28,6 +28,7 @@ use sprig_common::Result;
 
 use super::ctr::Ctr;
 use super::keyring::{DataKey, Keyring, Purpose};
+use super::plain_cache::FileSlots;
 use super::{err, fill_random};
 
 /// The header's length: the body starts here, unless the header names
@@ -214,6 +215,16 @@ pub struct SealedFile {
     cipher: Option<Arc<FileCipher>>,
     /// Where the body starts (0 for a plaintext file).
     base: u64,
+    /// Its place in the plaintext cache, when it asked for one (SE2077).
+    cache: Option<FileSlots>,
+}
+
+impl Drop for SealedFile {
+    fn drop(&mut self) {
+        if let Some(c) = &self.cache {
+            c.forget();
+        }
+    }
 }
 
 impl SealedFile {
@@ -239,6 +250,7 @@ impl SealedFile {
                 file,
                 cipher: None,
                 base: 0,
+                cache: None,
             });
         };
         let c = FileCipher::new_paged(key, pages).map_err(io_err)?;
@@ -250,6 +262,7 @@ impl SealedFile {
             file,
             cipher: Some(Arc::new(c)),
             base,
+            cache: None,
         })
     }
 
@@ -286,7 +299,36 @@ impl SealedFile {
 
     fn with(file: File, cipher: Option<Arc<FileCipher>>) -> Self {
         let base = cipher.as_ref().map_or(0, |c| c.header().base());
-        Self { file, cipher, base }
+        Self {
+            file,
+            cipher,
+            base,
+            cache: None,
+        }
+    }
+
+    /// Reads of this sealed file go through the plaintext cache
+    /// ([`super::plain_cache`], SE2077), and its writes through
+    /// [`SealedFile::write_all_at`] (or reported with
+    /// [`SealedFile::wrote_at`]) keep it current. For files read again
+    /// (stream segments, note blobs, change-log segments) whose every
+    /// writer is this handle. A plaintext file is left as it is.
+    #[must_use]
+    pub fn cache_plain(mut self) -> Self {
+        if self.cipher.is_some() && self.cache.is_none() {
+            let len = self.len().unwrap_or(u64::MAX);
+            self.cache = Some(FileSlots::new(len));
+        }
+        self
+    }
+
+    /// Tells the plaintext cache that `buf` was written at plaintext
+    /// `offset`, by a writer that wrote the file's bytes itself (sealed
+    /// with [`SealedFile::cipher`]). Call it after the write.
+    pub fn wrote_at(&self, buf: &[u8], offset: u64) {
+        if let Some(c) = &self.cache {
+            c.wrote(buf, offset);
+        }
     }
 
     /// An existing file sealed with `key` (or plaintext, without a
@@ -374,6 +416,9 @@ impl SealedFile {
     /// # Errors
     /// The read failed.
     pub fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        if let (Some(slots), Some(c)) = (&self.cache, &self.cipher) {
+            return slots.read(&self.file, c, self.base, buf, offset);
+        }
         let n = self.file.read_at(buf, offset + self.base())?;
         if let Some(c) = &self.cipher {
             c.apply(offset, &mut buf[..n]);
@@ -386,6 +431,16 @@ impl SealedFile {
     /// # Errors
     /// The read failed or the file ends first.
     pub fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+        if let (Some(slots), Some(c)) = (&self.cache, &self.cipher) {
+            let n = slots.read(&self.file, c, self.base, buf, offset)?;
+            if n < buf.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "failed to fill whole buffer",
+                ));
+            }
+            return Ok(());
+        }
         self.file.read_exact_at(buf, offset + self.base())?;
         if let Some(c) = &self.cipher {
             c.apply(offset, buf);
@@ -403,7 +458,9 @@ impl SealedFile {
             Some(c) => {
                 let mut b = buf.to_vec();
                 c.apply(offset, &mut b);
-                self.file.write_all_at(&b, offset + self.base)
+                self.file.write_all_at(&b, offset + self.base)?;
+                self.wrote_at(buf, offset);
+                Ok(())
             }
         }
     }
@@ -429,7 +486,11 @@ impl SealedFile {
     /// # Errors
     /// The file can't be resized.
     pub fn set_len(&self, len: u64) -> io::Result<()> {
-        self.file.set_len(len + self.base())
+        self.file.set_len(len + self.base())?;
+        if let Some(c) = &self.cache {
+            c.cut(len);
+        }
+        Ok(())
     }
 
     /// A cursor at plaintext `pos`, for `Read`, `Write` and `Seek` users.
@@ -593,6 +654,8 @@ impl SealedFile {
 pub struct Sealer {
     keyring: Option<Arc<Keyring>>,
     purpose: Purpose,
+    /// Files it opens use the plaintext cache ([`Sealer::cached`]).
+    cache: bool,
 }
 
 impl Default for Sealer {
@@ -605,7 +668,23 @@ impl Sealer {
     /// New files sealed for `purpose` with `keyring`; plaintext with `None`.
     #[must_use]
     pub fn new(keyring: Option<Arc<Keyring>>, purpose: Purpose) -> Self {
-        Self { keyring, purpose }
+        Self {
+            keyring,
+            purpose,
+            cache: false,
+        }
+    }
+
+    /// This sealer, with the sealed files it creates and opens read
+    /// through the plaintext cache ([`SealedFile::cache_plain`], SE2077).
+    #[must_use]
+    pub fn cached(mut self) -> Self {
+        self.cache = true;
+        self
+    }
+
+    fn take(&self, f: SealedFile) -> SealedFile {
+        if self.cache { f.cache_plain() } else { f }
     }
 
     /// Plaintext files (encryption off, tests).
@@ -614,6 +693,7 @@ impl Sealer {
         Self {
             keyring: None,
             purpose: Purpose::Node,
+            cache: false,
         }
     }
 
@@ -640,7 +720,7 @@ impl Sealer {
     /// # Errors
     /// As [`SealedFile::create`].
     pub fn create(&self, path: &std::path::Path) -> io::Result<SealedFile> {
-        SealedFile::create(path, self.keyring(), self.purpose)
+        SealedFile::create(path, self.keyring(), self.purpose).map(|f| self.take(f))
     }
 
     /// Starts a new file on the empty `file`.
@@ -652,7 +732,7 @@ impl Sealer {
             Some(k) => Some(k.writer_key(self.purpose).map_err(io_err)?),
             None => None,
         };
-        SealedFile::init(file, key.as_deref())
+        SealedFile::init(file, key.as_deref()).map(|f| self.take(f))
     }
 
     /// Opens the existing file at `path` for reading and writing: sealed
@@ -663,7 +743,7 @@ impl Sealer {
     /// As [`File::open`] and [`SealedFile::attach_or_init`].
     pub fn open_rw(&self, path: &std::path::Path) -> io::Result<SealedFile> {
         let f = File::options().read(true).write(true).open(path)?;
-        SealedFile::attach_or_init(f, self.keyring(), self.purpose)
+        SealedFile::attach_or_init(f, self.keyring(), self.purpose).map(|f| self.take(f))
     }
 
     /// Opens the file at `path` for reading.
@@ -671,7 +751,7 @@ impl Sealer {
     /// # Errors
     /// As [`SealedFile::open`].
     pub fn open(&self, path: &std::path::Path) -> io::Result<SealedFile> {
-        SealedFile::open(path, self.keyring())
+        SealedFile::open(path, self.keyring()).map(|f| self.take(f))
     }
 }
 

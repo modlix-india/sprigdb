@@ -39,7 +39,7 @@ Within one tenant, these behave as on a single MySQL or MariaDB server:
 - `GET_LOCK()` and the other user-level locks, scoped to your tenant (`LOCK TABLES` on a table isn't: it fails with 39960; use a transaction);
 - `FLUSH TABLES` and `FLUSH PRIVILEGES` (accepted; there is nothing to flush).
 
-A statement the storage engine can't run yet fails with 39960 `ER_SPRIG_NOT_ON_ENGINE`; the message names what it can't run, and nothing ran (an open transaction stays open). That includes SQL the port's server takes that the engine doesn't run, such as `HELP`, `HANDLER`, `SIGNAL` or `SELECT ... INTO OUTFILE`. Text that isn't SQL gets the server's own syntax error, 1064 (SQLSTATE `42000`), quoting the text from where it stops: `near 'FROM nowhere' at line 1`, or `near ''` when the statement ends too soon.
+A statement the storage engine can't run yet fails with 39960 `ER_SPRIG_NOT_ON_ENGINE`; the message names what it can't run, and nothing ran (an open transaction stays open). That includes SQL the port's server takes that the engine doesn't run, such as `HELP`, `HANDLER`, `SIGNAL` or `SELECT ... INTO OUTFILE`. Text that isn't SQL gets the server's own syntax error, 1064 (SQLSTATE `42000`), quoting the text from where it stops: `near 'FROM nowhere' at line 1`, or `near ''` when the statement ends too soon. Each port judges by its own server: `a == 1` and `LEFT JOIN t` without `ON` are 1064 on both, `CAST(x AS INT)` on 3306, `CAST(x AS JSON)`, `TABLE t` and `x MEMBER OF (...)` on 3307; and a call of a function neither server has (`SELECT nosuch()`) is 1305 `FUNCTION db.nosuch does not exist`, not 39960.
 
 ## What differs
 

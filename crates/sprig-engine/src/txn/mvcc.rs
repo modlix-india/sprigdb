@@ -58,13 +58,7 @@ pub fn is_tombstone(raw: &[u8]) -> bool {
 /// thread for the read's time. A read the memtables or the block cache
 /// answer never gets here (SE1547).
 pub(crate) fn off_worker<R>(f: impl FnOnce() -> R) -> R {
-    let multi = tokio::runtime::Handle::try_current()
-        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
-    if multi {
-        tokio::task::block_in_place(f)
-    } else {
-        f()
-    }
+    sprig_common::cpu::block_in_place(f)
 }
 
 /// The newest version of `logical` with `ts <= at`, from the store. A read

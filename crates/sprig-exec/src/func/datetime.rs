@@ -1329,6 +1329,56 @@ pub(crate) fn name_of(name: &str, a: Node, env: Env<'_>) -> Node {
     node
 }
 
+/// `GET_FORMAT(DATE | TIME | DATETIME | TIMESTAMP, f)` (the dialect passes
+/// the type as a string): the format string of standard `f` (`'USA'`,
+/// `'JIS'`, `'ISO'`, `'EUR'`, `'INTERNAL'`, in any case), `NULL` for any
+/// other. A `VARCHAR(17)`: `latin1` on MySQL, the connection's character
+/// set on MariaDB (black-box, SE2093).
+pub(crate) fn get_format(kind: Node, f: Node, env: Env<'_>) -> Node {
+    let maria = env.maria();
+    let coll = if maria {
+        env.conn()
+    } else {
+        sprig_engine::keys::collation::Collation::Latin1SwedishCi
+    };
+    let ty = ExprType {
+        dec: if maria { 0 } else { crate::types::NOT_FIXED },
+        ..ExprType::string(17, coll, Derivation::Coercible)
+    }
+    .nullable();
+    let f = string_node(f, env);
+    Node::new(ty, "get_format", move |ctx, row| {
+        let (Some(k), Some(f)) = (
+            super::string::text(kind.eval(ctx, row)?),
+            super::string::text(f.eval(ctx, row)?),
+        ) else {
+            return Ok(Value::Null);
+        };
+        Ok(format_of(&k, &f).map_or(Value::Null, Value::str))
+    })
+}
+
+/// [`get_format`]'s table: the type's name and the standard's.
+fn format_of(kind: &[u8], standard: &[u8]) -> Option<&'static str> {
+    let up = standard.to_ascii_uppercase();
+    let i = ["USA", "JIS", "ISO", "EUR", "INTERNAL"]
+        .iter()
+        .position(|s| s.as_bytes() == up.as_slice())?;
+    let row: [&str; 5] = match kind {
+        b"DATE" => ["%m.%d.%Y", "%Y-%m-%d", "%Y-%m-%d", "%d.%m.%Y", "%Y%m%d"],
+        b"TIME" => ["%h:%i:%s %p", "%H:%i:%s", "%H:%i:%s", "%H.%i.%s", "%H%i%s"],
+        b"DATETIME" | b"TIMESTAMP" => [
+            "%Y-%m-%d %H.%i.%s",
+            "%Y-%m-%d %H:%i:%s",
+            "%Y-%m-%d %H:%i:%s",
+            "%Y-%m-%d %H.%i.%s",
+            "%Y%m%d%H%i%s",
+        ],
+        _ => return None,
+    };
+    Some(row[i])
+}
+
 /// `WEEK(d [, mode])` and `YEARWEEK(d [, mode])`.
 pub(crate) fn week_fn(name: &str, d: Node, mode: Option<Node>, env: Env<'_>) -> Node {
     let yearweek = name == "YEARWEEK";

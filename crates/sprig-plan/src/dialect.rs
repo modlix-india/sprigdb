@@ -19,6 +19,13 @@
 //!   reads as `CONCAT(a, b)` between `^` and the unary operators, as both
 //!   servers do under that mode.
 //!
+//! - `GET_FORMAT(DATE | TIME | DATETIME | TIMESTAMP, f)`: a call whose
+//!   first argument is the type's name as a string (the parser read the
+//!   type as a column); `0b101`, a bit literal (the parser read it as a
+//!   name; `0B101` is a name on both servers too) (SE2093);
+//! - what both servers refuse and the parser took (SE2090): `==` (a syntax
+//!   error where it stands), `PROCEDURE` and `INTO` as an alias.
+//!
 //! Everything else is [`MySqlDialect`]'s: the dialect reports itself as
 //! that dialect, so the parser's MySQL rules all still apply.
 
@@ -448,6 +455,84 @@ fn cast_charset(parser: &mut Parser<'_>) -> Option<Result<Expr, ParserError>> {
     }))
 }
 
+/// `GET_FORMAT(DATE | TIME | DATETIME | TIMESTAMP, f)` at the parser's
+/// place: a call of `GET_FORMAT` with the type's name as a string, covering
+/// the words as written (its column's name). `None` (nothing consumed)
+/// otherwise.
+fn get_format(parser: &mut Parser<'_>) -> Option<Result<Expr, ParserError>> {
+    let word = |t: &Token, w: &str| matches!(t, Token::Word(x) if x.quote_style.is_none() && x.value.eq_ignore_ascii_case(w));
+    let first = parser.peek_nth_token(0);
+    if !word(&first.token, "GET_FORMAT") || parser.peek_nth_token(1).token != Token::LParen {
+        return None;
+    }
+    // Anything but a type and a comma is both servers' syntax error there.
+    parser.advance_token();
+    parser.advance_token();
+    let Some(kind) = ["DATE", "TIME", "DATETIME", "TIMESTAMP"]
+        .into_iter()
+        .find(|k| word(&parser.peek_token_ref().token, k))
+    else {
+        return Some(Err(refused_here(
+            parser,
+            "DATE, TIME, DATETIME or TIMESTAMP",
+        )));
+    };
+    parser.advance_token();
+    if parser.peek_token_ref().token != Token::Comma {
+        return Some(Err(refused_here(parser, ",")));
+    }
+    parser.advance_token();
+    let arg = match parser.parse_expr() {
+        Ok(e) => e,
+        Err(e) => return Some(Err(e)),
+    };
+    let close = parser.peek_token();
+    if let Err(e) = parser.expect_token(&Token::RParen) {
+        return Some(Err(e));
+    }
+    let kind = Expr::value(ast::Value::SingleQuotedString(kind.to_owned()));
+    let mut f = call("GET_FORMAT", vec![kind, arg]);
+    if let Expr::Function(x) = &mut f
+        && let Some(ast::ObjectNamePart::Identifier(i)) = x.name.0.first_mut()
+    {
+        i.span = sqlparser::tokenizer::Span::new(first.span.start, close.span.end);
+    }
+    Some(Ok(f))
+}
+
+/// `0b101` at the parser's place (a lower-case `b` and binary digits): the
+/// bit literal `b'101'`, which the parser read as a name. `None` (nothing
+/// consumed) otherwise.
+fn bit_literal(parser: &mut Parser<'_>) -> Option<Expr> {
+    let t = parser.peek_token();
+    let Token::Word(w) = &t.token else {
+        return None;
+    };
+    let bits = w.value.strip_prefix("0b")?;
+    if w.quote_style.is_some() || bits.is_empty() || !bits.bytes().all(|b| b == b'0' || b == b'1') {
+        return None;
+    }
+    parser.advance_token();
+    Some(Expr::Value(
+        ast::Value::SingleQuotedByteStringLiteral(bits.to_owned()).with_span(t.span),
+    ))
+}
+
+/// A syntax error where the parser stands, worded as the parser words its
+/// own (the gateway reads the place from "Line: .., Column: ..").
+fn refused_here(parser: &Parser<'_>, wanted: &str) -> ParserError {
+    let t = parser.peek_token_ref();
+    ParserError::ParserError(format!(
+        "Expected: {wanted}, found: {} at Line: {}, Column: {}",
+        t.token, t.span.start.line, t.span.start.column
+    ))
+}
+
+/// Words both servers never take as an alias that the parser would.
+fn never_an_alias(kw: Keyword) -> bool {
+    matches!(kw, Keyword::PROCEDURE | Keyword::INTO)
+}
+
 impl Dialect for SprigMySql {
     fn dialect(&self) -> std::any::TypeId {
         std::any::TypeId::of::<MySqlDialect>()
@@ -496,7 +581,10 @@ impl Dialect for SprigMySql {
         if let Some(f) = cast_charset(parser) {
             return Some(f);
         }
-        None
+        if let Some(f) = get_format(parser) {
+            return Some(f);
+        }
+        bit_literal(parser).map(Ok)
     }
 
     fn allow_extract_custom(&self) -> bool {
@@ -569,6 +657,8 @@ impl Dialect for SprigMySql {
             Token::PGSquareRoot => Some(Ok(CONCAT)),
             Token::Caret => Some(Ok(CARET)),
             Token::Word(ref w) if w.keyword == Keyword::XOR => Some(Ok(XOR)),
+            // `a == 1`: both servers' syntax error, there.
+            Token::DoubleEq => Some(Err(refused_here(parser, "an expression"))),
             _ => M.get_next_precedence(parser),
         }
     }
@@ -597,7 +687,10 @@ impl Dialect for SprigMySql {
         M.supports_user_host_grantee()
     }
     fn is_table_factor_alias(&self, explicit: bool, kw: &Keyword, parser: &mut Parser<'_>) -> bool {
-        M.is_table_factor_alias(explicit, kw, parser)
+        !never_an_alias(*kw) && M.is_table_factor_alias(explicit, kw, parser)
+    }
+    fn is_select_item_alias(&self, explicit: bool, kw: &Keyword, parser: &mut Parser<'_>) -> bool {
+        !never_an_alias(*kw) && (explicit || self.is_column_alias(kw, parser))
     }
     fn supports_table_hints(&self) -> bool {
         M.supports_table_hints()
@@ -795,6 +888,56 @@ mod tests {
             one("SELECT BINARY 'a' = 'A'"),
             "SELECT CAST('a' AS BINARY) = 'A'"
         );
+    }
+
+    /// `GET_FORMAT`'s type argument and `0b..` bit literals (SE2093).
+    #[test]
+    fn get_format_and_bit_literals_parse() {
+        assert_eq!(
+            one("SELECT GET_FORMAT(DATE, 'USA'), get_format(datetime, f) FROM t"),
+            "SELECT GET_FORMAT('DATE', 'USA'), GET_FORMAT('DATETIME', f) FROM t"
+        );
+        assert_eq!(one("SELECT 0b101, 0b1 + 1"), "SELECT B'101', B'1' + 1");
+        // Names on both servers: `0B1`, `0b2`, `0b`, and a quoted `0b1`.
+        assert_eq!(
+            one("SELECT 0B1, 0b2, 0b, `0b1` FROM t"),
+            "SELECT 0B1, 0b2, 0b, `0b1` FROM t"
+        );
+        // Any other first argument, or no second one: a syntax error there.
+        for (sql, col) in [
+            ("SELECT GET_FORMAT(FOO, 'EUR')", 19),
+            ("SELECT GET_FORMAT(DATE)", 23),
+        ] {
+            let e = Parser::parse_sql(&SprigMySql, sql).unwrap_err().to_string();
+            assert!(e.contains(&format!("Column: {col}")), "{sql}: {e}");
+        }
+    }
+
+    /// What both servers refuse and the parser took (SE2090).
+    #[test]
+    fn double_equals_and_reserved_aliases_are_refused() {
+        let err = |sql: &str| {
+            Parser::parse_sql(&SprigMySql, sql)
+                .err()
+                .unwrap_or_else(|| panic!("{sql}: parsed"))
+                .to_string()
+        };
+        assert!(err("SELECT * FROM t WHERE a == 1").contains("Column: 25"));
+        for sql in [
+            "SELECT * FROM t PROCEDURE",
+            "SELECT a FROM t INTO",
+            "SELECT a FROM t AS PROCEDURE",
+            "SELECT a PROCEDURE FROM t",
+            "SELECT 1 AS into",
+        ] {
+            err(sql);
+        }
+        // Still names when quoted, and other aliases as before.
+        assert_eq!(
+            one("SELECT a `procedure` FROM t AS `into`"),
+            "SELECT a AS `procedure` FROM t AS `into`"
+        );
+        assert_eq!(one("SELECT a b FROM t c"), "SELECT a AS b FROM t c");
     }
 
     #[test]

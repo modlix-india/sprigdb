@@ -436,14 +436,22 @@ impl crate::Engine {
 
     /// The reader for `unit` when a snapshot read of it goes to its leader
     /// elsewhere: the switch is on, a reader is installed, and `unit` is a
-    /// replicated shard unit this node doesn't lead.
+    /// replicated shard unit this node doesn't lead. With sessions on any
+    /// node ([`crate::Engine::set_sessions_anywhere`], SE1628) the tenant's
+    /// own unit too, except for a reader session's statement (a read
+    /// policy in scope: it reads the copy here, `crate::reads`).
     pub(crate) fn remote_reader_for(&self, unit: u64) -> Option<Arc<dyn UnitReader>> {
         let slot = self.remote_slot();
         if !slot.on.load(Ordering::Acquire) {
             return None;
         }
         let u = UnitId(unit);
-        if crate::shards::shard_of_unit(u).is_none()
+        let own = crate::shards::shard_of_unit(u).is_none()
+            && unit >> 61 == 0
+            && unit != 0
+            && self.sessions_anywhere()
+            && crate::reads::current().is_none();
+        if (crate::shards::shard_of_unit(u).is_none() && !own)
             || !self.is_replicated_unit(u)
             || self.leader_epoch(u) > 0
         {
@@ -611,6 +619,7 @@ impl crate::Engine {
                 break;
             }
             if started.elapsed() >= READ_AT_WAIT {
+                tracing::warn!(unit = at.unit, entries = %self.txn_shared().describe_prepared(at.unit), "a read waited out a commit across nodes prepared here");
                 return Err(SprigError::new(
                     SprigCode::ShardMoved,
                     format!(

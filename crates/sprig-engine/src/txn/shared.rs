@@ -670,6 +670,65 @@ impl TxnShared {
         Ok((done.cts, done.ticket.max(done.later)))
     }
 
+    /// A commit whose units are all led by other nodes, on a node leading
+    /// none of the tenant's units (SE1628): the leader of the unit with
+    /// most writes (ties: the lowest unit) commits the whole transaction
+    /// as its coordinator, through that unit's proxy, preparing the others
+    /// on theirs. This node observes the commit timestamp, so the
+    /// session's next read view sees the commit.
+    fn commit_elsewhere(
+        &self,
+        parts: BTreeMap<u64, UnitPart<'_>>,
+        far: &Remotes,
+        durability: Option<Durability>,
+    ) -> Result<Committed> {
+        let units: Vec<u64> = parts.keys().copied().collect();
+        let mut best: Option<(usize, u64)> = None;
+        for (u, p) in &parts {
+            if best.is_none_or(|(n, _)| p.writes.len() > n) {
+                best = Some((p.writes.len(), *u));
+            }
+        }
+        let Some((_, anchor)) = best else {
+            return Err(sprig_common::SprigError::internal("commit: no part"));
+        };
+        let mut writes = Vec::new();
+        let mut others = Vec::new();
+        for (u, p) in parts {
+            if u == anchor {
+                writes = p.writes;
+                continue;
+            }
+            let Some((_, at)) = far.get(&u) else {
+                return Err(sprig_common::SprigError::internal("commit: no participant"));
+            };
+            others.push(crate::txn::participant::OtherShare {
+                part: at.clone(),
+                writes: p.writes,
+            });
+        }
+        let Some((h, at)) = far.get(&anchor) else {
+            return Err(sprig_common::SprigError::internal("commit: no participant"));
+        };
+        let req = crate::txn::participant::PrepareReq {
+            anchor: 0,
+            txid: 0,
+            units,
+            writes,
+            one_phase: true,
+            durability,
+        };
+        let cts = h.commit(at, &req, &others).map_err(|e| e.error)?;
+        self.observe(cts);
+        crate::reads::note_commit(cts.0);
+        self.stats.commits.fetch_add(1, Ordering::Relaxed);
+        Ok(Committed {
+            cts,
+            ticket: DurableTicket::Ready,
+            later: DurableTicket::Ready,
+        })
+    }
+
     /// Commits a transaction's writes and notes.
     ///
     /// Each write goes to the unit its key belongs to, notes to the unit
@@ -730,6 +789,19 @@ impl TxnShared {
                 .iter()
                 .find(|(u, p)| far.contains_key(u) && (!p.extras.is_empty() || p.delete.is_some()))
             {
+                // With sessions on any node (SE1628) the tenant's own unit
+                // keeps its leader: sessions on every node pulling it here
+                // would move it back and forth.
+                if path.sessions_anywhere()
+                    && crate::shards::shard_of_unit(crate::log::UnitId(*u)).is_none()
+                {
+                    return Err(sprig_common::SprigError::new(
+                        sprig_common::SprigCode::ShardMoved,
+                        format!(
+                            "unit {u} is led by another node and the commit carries notes for it, which a transaction coordinated here can't send there; retry"
+                        ),
+                    ));
+                }
                 path.request_lead(*u);
                 return Err(sprig_common::SprigError::new(
                     sprig_common::SprigCode::ShardMoved,
@@ -772,16 +844,14 @@ impl TxnShared {
                 let first = *parts.keys().next().unwrap_or(&0);
                 let tenant = crate::shards::unit_tenant(crate::log::UnitId(first));
                 let home = crate::Engine::unit_of_tenant(tenant).0;
-                if path.leader_epoch_of(home) == 0 || far.contains_key(&home) {
-                    let most = parts
-                        .iter()
-                        .max_by_key(|(_, p)| p.writes.len())
-                        .map_or(first, |(u, _)| *u);
-                    path.request_lead(most);
-                    return Err(sprig_common::SprigError::new(
-                        sprig_common::SprigCode::ShardMoved,
-                        "the transaction's units are all led by other nodes and this node leads none of its tenant's units; retry",
-                    ));
+                if path.leader_epoch_of(home) == 0
+                    || far.contains_key(&home)
+                    || path.unit_participant(home).is_some()
+                {
+                    // This node leads none of the tenant's units (a session
+                    // on any node, SE1628): the leader of the unit with most
+                    // writes coordinates the commit from there.
+                    return self.commit_elsewhere(parts, &far, durability);
                 }
                 parts.entry(home).or_default();
             }

@@ -259,6 +259,18 @@ pub struct PrepareReq {
     pub durability: Option<Durability>,
 }
 
+/// Another unit's share in a commit that a participant's leader
+/// coordinates for a coordinator leading none of the commit's units
+/// ([`UnitParticipant::commit`], SE1628): the unit's proxy, which holds its
+/// locks, and its writes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OtherShare {
+    /// The unit's part (its proxy, `opened`).
+    pub part: PartRef,
+    /// The unit's writes, physical keys in key order (`None`: a delete).
+    pub writes: Vec<(Bytes, Option<Bytes>)>,
+}
+
 /// The outcome of a commit across units as the anchor's log says it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemoteOutcome {
@@ -336,6 +348,25 @@ pub trait UnitParticipant: Send + Sync {
     /// The participant's refusal; the transaction ends.
     fn prepare(&self, at: &PartRef, req: &PrepareReq) -> PartResult<Ts>;
 
+    /// Commits the whole transaction from `at.unit`'s leader, which
+    /// coordinates it there (SE1628): the coordinator leads none of the
+    /// commit's units, so the commit point goes to the unit with most
+    /// writes. `req` carries that unit's share (`one_phase`); `others` the
+    /// other units' shares, which the leader prepares on their proxies and
+    /// resolves itself. Answers the commit timestamp once the commit point
+    /// is durable.
+    ///
+    /// # Errors
+    /// The participant's refusal; the transaction ends. An error after the
+    /// call reached the leader leaves the outcome unknown (as a lost
+    /// one-phase commit does).
+    fn commit(&self, at: &PartRef, req: &PrepareReq, others: &[OtherShare]) -> PartResult<Ts> {
+        let _ = (at, req, others);
+        Err(PartError::ends(SprigError::internal(
+            "this participant can't coordinate a commit",
+        )))
+    }
+
     /// Rolls the proxy back (best effort: a participant that doesn't
     /// answer rolls it back itself once the coordinator is silent).
     /// `interrupt_only`: end its lock wait, keep the proxy.
@@ -388,6 +419,9 @@ struct Proxy {
 #[derive(Default)]
 pub(crate) struct PartSlot {
     on: AtomicBool,
+    /// Sessions of a sharded tenant run on any node (SE1628): the tenant's
+    /// own unit is served by a participant (and read on its leader) too.
+    anywhere: AtomicBool,
     handle: RwLock<Option<Arc<dyn UnitParticipant>>>,
     proxies: Mutex<HashMap<(GlobalTxn, u64), Proxy>>,
     count: AtomicUsize,
@@ -478,6 +512,24 @@ impl crate::Engine {
         self.part_slot().on.load(Ordering::Acquire)
     }
 
+    /// Lets sessions of a sharded tenant run on a node that doesn't lead
+    /// the tenant's own unit (`replication.sessions_anywhere`, N2P-10,
+    /// SE1628; off by default): with S2 on, the tenant's unit is then
+    /// locked and written through its leader's participant like a shard,
+    /// and snapshot reads of it go to its leader (except a reader
+    /// session's, which keep reading the copy here).
+    pub fn set_sessions_anywhere(&self, on: bool) {
+        self.part_slot().anywhere.store(on, Ordering::Release);
+    }
+
+    /// Whether sessions may run on any node: [`crate::Engine::set_sessions_anywhere`]
+    /// and S2 both on.
+    #[must_use]
+    pub fn sessions_anywhere(&self) -> bool {
+        let slot = self.part_slot();
+        slot.on.load(Ordering::Acquire) && slot.anywhere.load(Ordering::Acquire)
+    }
+
     /// Proxies standing here for transactions of other nodes.
     #[must_use]
     pub fn proxies_open(&self) -> usize {
@@ -488,7 +540,10 @@ impl crate::Engine {
     /// elsewhere: the switch is on, a participant is installed, and `unit`
     /// is a replicated unit of a tenant (its own or a shard's) that this
     /// node doesn't lead (or the participant says it serves it:
-    /// [`UnitParticipant::serves`]).
+    /// [`UnitParticipant::serves`]). Locks and writes of the tenant's own
+    /// unit go to it only with sessions on any node
+    /// ([`crate::Engine::set_sessions_anywhere`]); resolutions and outcomes
+    /// of commits anchored there always may.
     #[must_use]
     pub fn unit_participant_for(&self, unit: u64) -> Option<Arc<dyn UnitParticipant>> {
         let slot = self.part_slot();
@@ -593,6 +648,13 @@ impl crate::Engine {
             CommitPath::settle(self, ticket.durable_ticket()).map_err(PartError::ends)?;
             return Ok(cts);
         }
+        // A cutover here moved rows the proxy locked: its locks no longer
+        // keep writers of those rows out (SE2140).
+        if !t.maps_held() {
+            t.rollback();
+            self.drop_proxy(at);
+            return Err(PartError::ends(super::errors::map_changed()));
+        }
         let epoch = self.part_epoch(at.unit).unwrap_or(0);
         let dep = t.take_dep();
         if dep.index() > 0
@@ -633,6 +695,112 @@ impl crate::Engine {
                 Err(PartError::ends(e))
             }
         }
+    }
+
+    /// Commits a whole transaction whose coordinator leads none of its
+    /// units, from `at.unit`'s proxy here (`UnitPeer.Prepare` with
+    /// `others`; SE1628). This node coordinates the commit across units as
+    /// if the transaction had run here: `at.unit` (led here) anchors with
+    /// `req.writes`; each of `others` is prepared through its own proxy
+    /// (on its leader, this node included) and resolved from here. Answers
+    /// the commit timestamp once the commit point is durable.
+    ///
+    /// # Errors
+    /// Outside the tenant's scope; the proxy is gone or its unit changed
+    /// leaders (1213); no participant is installed; the commit's own
+    /// errors. The transaction ends in every case.
+    pub fn part_commit(
+        &self,
+        at: &PartRef,
+        req: &PrepareReq,
+        others: &[OtherShare],
+    ) -> PartResult<Ts> {
+        let keys: Vec<&[u8]> = req.writes.iter().map(|(k, _)| k.as_ref()).collect();
+        check_part_scope(at.unit, at.tenant, &keys, None).map_err(|w| scope_error(&w))?;
+        for o in others {
+            if o.part.tenant != at.tenant || o.part.gtxn != at.gtxn || o.part.unit == at.unit {
+                return Err(scope_error("a share of another transaction or tenant"));
+            }
+            let keys: Vec<&[u8]> = o.writes.iter().map(|(k, _)| k.as_ref()).collect();
+            check_part_scope(o.part.unit, at.tenant, &keys, None).map_err(|w| scope_error(&w))?;
+        }
+        let handle = self
+            .part_slot()
+            .handle
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let Some(handle) = handle else {
+            return Err(PartError::ends(SprigError::internal(
+                "no remote participant is installed on this node",
+            )));
+        };
+        let mut t = self.take_proxy(at, false)?;
+        // Other units whose proxies stand here too: their shares join this
+        // commit as units led here (a participant entry of this node for a
+        // commit this node coordinates would clash with its own record);
+        // their proxies keep the locks until the commit is done.
+        let mut here: Vec<(PartRef, Txn)> = Vec::new();
+        let mut far = Vec::new();
+        let mut failed = None;
+        for o in others {
+            if !self.has_proxy(&o.part) {
+                far.push((o.part.unit, Arc::clone(&handle), o.writes.clone()));
+                continue;
+            }
+            match self.take_proxy(&o.part, false) {
+                Ok(p) => {
+                    t.adopt_writes(o.writes.clone());
+                    here.push((o.part.clone(), p));
+                }
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            }
+        }
+        let finish_here = |here: Vec<(PartRef, Txn)>| {
+            for (part, p) in here {
+                self.drop_proxy(&part);
+                p.rollback();
+            }
+        };
+        if failed.is_none() {
+            for (k, v) in &req.writes {
+                let r = match v {
+                    Some(v) => t.put(k.to_vec(), v.clone()),
+                    None => t.delete(k.to_vec()),
+                };
+                if let Err(e) = r {
+                    failed = Some(PartError::ends(e));
+                    break;
+                }
+            }
+        }
+        if let Some(e) = failed {
+            t.rollback();
+            self.drop_proxy(at);
+            finish_here(here);
+            return Err(PartError::ends(e.error));
+        }
+        t.adopt_parts(at.gtxn, far);
+        // A release that came meanwhile: the coordinator gave up.
+        if self.drop_proxy(at) {
+            t.rollback();
+            finish_here(here);
+            return Err(PartError::ends(super::errors::deadlock()));
+        }
+        let done = t.commit();
+        finish_here(here);
+        let ticket = done.map_err(PartError::ends)?;
+        let cts = ticket.cts();
+        CommitPath::settle(self, ticket.durable_ticket()).map_err(PartError::ends)?;
+        Ok(cts)
+    }
+
+    /// Whether a proxy of `at` stands here.
+    fn has_proxy(&self, at: &PartRef) -> bool {
+        lock(&self.part_slot().proxies).contains_key(&(at.gtxn, at.unit))
     }
 
     /// Rolls back the proxy of `at` (`UnitPeer.Release`), or with

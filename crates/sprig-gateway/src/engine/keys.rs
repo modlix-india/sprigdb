@@ -199,6 +199,31 @@ pub(crate) fn online_mark(tenant: u64, object: u32) -> Vec<u8> {
     k
 }
 
+/// The index number of the tenant's id counter records (SE1629), in the
+/// same records object: one key per table and row generation, so the
+/// records stay in the tenant's own unit whatever shards the table has.
+const IDS_INDEX: u16 = 3;
+
+/// The counter record of table `object`'s ids in row generation `row_gen`
+/// (`which`: `b'a'` its `AUTO_INCREMENT` values, `b'r'` its hidden row
+/// numbers): `prefix | object u32 | row_gen u16 | which`. Its value is the
+/// end of the last block of ids a node took (u64, big-endian).
+pub(crate) fn id_counter_key(tenant: u64, object: u32, row_gen: u16, which: u8) -> Vec<u8> {
+    let mut k = Vec::with_capacity(32);
+    KeyPrefix {
+        tenant,
+        shard: 0,
+        object: 0,
+        kind: kind::META,
+        index: IDS_INDEX,
+    }
+    .encode_into(&mut k);
+    k.extend_from_slice(&object.to_be_bytes());
+    k.extend_from_slice(&row_gen.to_be_bytes());
+    k.push(which);
+    k
+}
+
 /// The prefix of `tenant`'s list of dropped tables whose keys are still
 /// being deleted: one key per table, `prefix | object u32`, empty value.
 pub(crate) fn drops_prefix(tenant: u64) -> Vec<u8> {

@@ -131,6 +131,7 @@ mod tests {
             since_ms: 0,
             reason: String::new(),
             raft_features: Vec::new(),
+            ..Default::default()
         };
         dir.put(rec(91, NODE_ACTIVE));
         dir.put(rec(92, NODE_DRAINING));

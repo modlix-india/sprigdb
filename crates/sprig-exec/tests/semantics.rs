@@ -1057,3 +1057,31 @@ fn random_bytes_lengths_and_range() {
     assert_eq!(a.len(), 32);
     assert_ne!(a, z);
 }
+
+/// `GET_FORMAT(type, standard)`, as both servers answered every pair
+/// (SE2093): the dialect passes the type's name as a string.
+#[test]
+fn get_format_follows_both_servers_tables() {
+    let g = |k: &str, std: Expr| f("GET_FORMAT", vec![s(k), std]);
+    both(&g("DATE", s("USA")), "%m.%d.%Y");
+    both(&g("DATE", s("eur")), "%d.%m.%Y");
+    both(&g("DATE", s("INTERNAL")), "%Y%m%d");
+    both(&g("TIME", s("USA")), "%h:%i:%s %p");
+    both(&g("TIME", s("EUR")), "%H.%i.%s");
+    both(&g("DATETIME", s("JIS")), "%Y-%m-%d %H:%i:%s");
+    both(&g("TIMESTAMP", s("USA")), "%Y-%m-%d %H.%i.%s");
+    both(&g("TIMESTAMP", s("INTERNAL")), "%Y%m%d%H%i%s");
+    // Not a standard: NULL, as is a NULL standard.
+    both(&g("DATE", s(" EUR")), "NULL");
+    both(&g("DATE", i(1)), "NULL");
+    both(&g("TIME", Expr::Null), "NULL");
+    // A VARCHAR(17): latin1 on MySQL, the connection's set on MariaDB.
+    let ty = |p: Persona| {
+        *compile(&g("DATE", s("ISO")), &Session::new(p))
+            .unwrap()
+            .ty()
+    };
+    assert_eq!(ty(Persona::MySql).len, 17);
+    assert_eq!(ty(Persona::MySql).coll, Collation::Latin1SwedishCi);
+    assert_eq!(ty(Persona::MariaDb).len, 17);
+}

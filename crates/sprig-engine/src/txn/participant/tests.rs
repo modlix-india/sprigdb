@@ -2,7 +2,12 @@
 //! coordinator's engine routes a shard unit to the other engine through an
 //! in-process [`UnitParticipant`], the way the gateway's `UnitPeer` does.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::too_many_lines,
+    clippy::many_single_char_names
+)]
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -243,6 +248,46 @@ fn a_transfer_across_nodes_commits_on_both() {
 }
 
 #[test]
+fn two_units_on_one_participant_node_prepare_into_one_entry() {
+    // Shards 2 and 3 are both P's: the coordinator prepares both there;
+    // P keeps one participant entry for the two (before SE1628's fix the
+    // second prepare was refused).
+    let pr = pair();
+    let (a, x, z) = (key_in(0, "a"), key_in(2, "x"), key_in(3, "z"));
+    seed(&pr.c, &[(a.clone(), "100")]);
+    seed(&pr.p, &[(x.clone(), "5"), (z.clone(), "7")]);
+    let mut t = pr.c.begin(TxnOptions::mariadb()).unwrap();
+    for k in [&a, &x, &z] {
+        t.lock_get_blocking(k, LockRequest::for_update()).unwrap();
+    }
+    assert_eq!(pr.p.proxies_open(), 2);
+    t.put(a.to_vec(), b("80")).unwrap();
+    t.put(x.to_vec(), b("15")).unwrap();
+    t.put(z.to_vec(), b("17")).unwrap();
+    t.commit().unwrap().wait().unwrap();
+    assert_eq!(pr.to_p.count("prepare"), 2);
+    settle_all(&pr);
+    assert_eq!(latest(&pr.c, &a), Some(b("80")));
+    assert_eq!(latest(&pr.p, &x), Some(b("15")));
+    assert_eq!(latest(&pr.p, &z), Some(b("17")));
+    assert_eq!(pr.p.proxies_open(), 0);
+    // Both units' locks are free again.
+    pr.p.set_remote_participant(false);
+    let mut local = pr.p.begin(TxnOptions::mariadb()).unwrap();
+    let nowait = LockRequest {
+        wait: Wait::NoWait,
+        ..LockRequest::for_update()
+    };
+    for k in [&x, &z] {
+        local.lock_get_blocking(k, nowait).unwrap();
+    }
+    local.rollback();
+    for u in [shard_unit(2), shard_unit(3)] {
+        assert!(!crate::txn::has_prepare_records(&**pr.p.store(), u).unwrap());
+    }
+}
+
+#[test]
 fn a_write_to_one_unit_elsewhere_commits_there_alone() {
     let pr = pair();
     let x = key_in(2, "x");
@@ -431,4 +476,255 @@ fn a_request_outside_the_tenant_is_refused() {
         .unwrap_err();
     assert!(e.ends_txn);
     assert_eq!(pr.p.proxies_open(), 0);
+}
+
+// ----- sessions on any node (SE1628): a coordinator leading none of its units
+
+/// Routes each unit to the engine owning it, from any of the three engines
+/// (the gateway's `PeerParticipant` routes by the unit's leader the same
+/// way, this node included).
+struct Router {
+    me: usize,
+    owners: Vec<(u64, usize)>,
+    engines: Mutex<Vec<WeakEngine>>,
+    calls: Mutex<Vec<&'static str>>,
+}
+
+impl Router {
+    fn owner(&self, unit: u64) -> Option<usize> {
+        self.owners
+            .iter()
+            .find(|(u, _)| *u == unit)
+            .map(|(_, o)| *o)
+    }
+    fn to(&self, unit: u64) -> Engine {
+        let o = self.owner(unit).expect("an owned unit");
+        self.engines.lock().unwrap()[o]
+            .upgrade()
+            .expect("the owner is open")
+    }
+    fn count(&self, c: &str) -> usize {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|x| **x == c)
+            .count()
+    }
+}
+
+impl UnitParticipant for Router {
+    fn lock(
+        &self,
+        at: &PartRef,
+        op: LockOp,
+        _interrupted: &(dyn Fn() -> bool + Sync),
+    ) -> PartResult<LockReply> {
+        self.to(at.unit).part_lock(at, op)
+    }
+    fn prepare(&self, at: &PartRef, req: &PrepareReq) -> PartResult<Ts> {
+        self.calls.lock().unwrap().push(if req.one_phase {
+            "one_phase"
+        } else {
+            "prepare"
+        });
+        self.to(at.unit).part_prepare(at, req)
+    }
+    fn commit(&self, at: &PartRef, req: &PrepareReq, others: &[OtherShare]) -> PartResult<Ts> {
+        self.calls.lock().unwrap().push("commit");
+        self.to(at.unit).part_commit(at, req, others)
+    }
+    fn release(&self, at: &PartRef, interrupt_only: bool) {
+        self.to(at.unit).part_release(at, interrupt_only);
+    }
+    fn resolve(&self, req: ResolveReq, done: Done<bool>) {
+        done(self.to(req.unit).part_resolve(&req).unwrap_or(false));
+    }
+    fn outcome(&self, req: OutcomeReq, done: Done<Option<RemoteOutcome>>) {
+        done(self.to(req.anchor).anchor_outcome(&req).ok());
+    }
+    fn serves(&self, unit: u64) -> Option<bool> {
+        Some(self.owner(unit).is_some_and(|o| o != self.me))
+    }
+}
+
+/// C (0) owns the tenant's unit, P (1) shards 2 and 3, D (2) none: D's
+/// sessions run there with sessions on any node.
+struct Trio {
+    _dirs: Vec<TempDir>,
+    e: Vec<Engine>,
+    r: Vec<Arc<Router>>,
+}
+
+fn trio() -> Trio {
+    let dirs: Vec<TempDir> = ["s2-c", "s2-p", "s2-d"]
+        .iter()
+        .map(|n| TempDir::new(n))
+        .collect();
+    let e: Vec<Engine> = dirs.iter().map(open).collect();
+    let owners = vec![(tenant_unit(), 0), (shard_unit(2), 1), (shard_unit(3), 1)];
+    let r: Vec<Arc<Router>> = (0..3)
+        .map(|me| {
+            Arc::new(Router {
+                me,
+                owners: owners.clone(),
+                engines: Mutex::new(e.iter().map(Engine::downgrade).collect()),
+                calls: Mutex::new(Vec::new()),
+            })
+        })
+        .collect();
+    for (x, h) in e.iter().zip(&r) {
+        x.set_unit_participant(Some(h.clone()));
+        x.set_remote_participant(true);
+        x.set_sessions_anywhere(true);
+    }
+    Trio { _dirs: dirs, e, r }
+}
+
+/// Waits (up to 5 s) until `e`'s store has `k` = `v`.
+fn eventually(e: &Engine, k: &Bytes, v: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let got = latest(e, k);
+        if got == Some(b(v)) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{k:?}: {got:?}, want {v}");
+        e.resolve_cross_unit();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn settle_trio(t: &Trio) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        for e in &t.e {
+            e.resolve_cross_unit();
+        }
+        if t.e.iter().all(|e| e.txn_shared().cross_unit_open() == 0) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "commits across nodes left open");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn the_tenants_unit_is_locked_elsewhere_only_with_sessions_anywhere() {
+    let t = trio();
+    let (c, d) = (&t.e[0], &t.e[2]);
+    let a = key_in(0, "a");
+    seed(c, &[(a.clone(), "100")]);
+    // Off: the tenant's unit is this node's (M7's rule), locked here.
+    d.set_sessions_anywhere(false);
+    assert!(!d.sessions_anywhere());
+    let mut tx = d.begin(TxnOptions::mariadb()).unwrap();
+    assert_eq!(
+        tx.lock_get_blocking(&a, LockRequest::for_update()).unwrap(),
+        Locked::Row(None)
+    );
+    assert!(!tx.has_remote_parts());
+    tx.rollback();
+    assert_eq!(c.proxies_open(), 0);
+    // On: locked on its owner.
+    d.set_sessions_anywhere(true);
+    assert!(d.sessions_anywhere());
+    let mut tx = d.begin(TxnOptions::mariadb()).unwrap();
+    assert_eq!(
+        tx.lock_get_blocking(&a, LockRequest::for_update()).unwrap(),
+        Locked::Row(Some(b("100")))
+    );
+    assert!(tx.has_remote_parts());
+    assert_eq!(c.proxies_open(), 1);
+    tx.rollback();
+    assert_eq!(c.proxies_open(), 0);
+    // It needs S2.
+    d.set_remote_participant(false);
+    assert!(!d.sessions_anywhere());
+}
+
+#[test]
+fn a_coordinator_leading_none_of_its_units_has_the_busiest_unit_commit_it() {
+    let t = trio();
+    let (c, p, d) = (&t.e[0], &t.e[1], &t.e[2]);
+    // Keys stay prefix-free, as the engine's encodings are.
+    let (a, a2, x) = (key_in(0, "a"), key_in(0, "b"), key_in(2, "x"));
+    seed(c, &[(a.clone(), "100"), (a2.clone(), "1")]);
+    seed(p, &[(x.clone(), "5")]);
+    let mut tx = d.begin(TxnOptions::mariadb()).unwrap();
+    for k in [&a, &a2, &x] {
+        tx.lock_get_blocking(k, LockRequest::for_update()).unwrap();
+    }
+    assert_eq!(c.proxies_open(), 1);
+    assert_eq!(p.proxies_open(), 1);
+    tx.put(a.to_vec(), b("90")).unwrap();
+    tx.put(a2.to_vec(), b("2")).unwrap();
+    tx.put(x.to_vec(), b("15")).unwrap();
+    let ticket = tx.commit().unwrap();
+    let cts = ticket.cts();
+    ticket.wait().unwrap();
+    // The tenant's unit (two writes) coordinated it from C; C prepared
+    // shard 2 on P.
+    assert_eq!(t.r[2].count("commit"), 1);
+    assert_eq!(t.r[0].count("prepare"), 1);
+    assert_eq!(t.r[2].count("prepare"), 0);
+    assert!(d.txn_shared().visible_ts() >= cts);
+    settle_trio(&t);
+    eventually(c, &a, "90");
+    assert_eq!(latest(c, &a2), Some(b("2")));
+    assert_eq!(latest(p, &x), Some(b("15")));
+    assert_eq!(c.proxies_open() + p.proxies_open(), 0);
+    assert_eq!(latest(d, &a), None);
+    assert!(!crate::txn::has_prepare_records(&**p.store(), shard_unit(2)).unwrap());
+}
+
+#[test]
+fn a_delegated_commit_prepares_another_unit_on_its_own_node_too() {
+    let t = trio();
+    let (c, p, d) = (&t.e[0], &t.e[1], &t.e[2]);
+    let (a, x, y, z) = (
+        key_in(0, "a"),
+        key_in(2, "x"),
+        key_in(2, "y"),
+        key_in(3, "z"),
+    );
+    let mut tx = d.begin(TxnOptions::mariadb()).unwrap();
+    tx.put(a.to_vec(), b("1")).unwrap();
+    tx.put(x.to_vec(), b("2")).unwrap();
+    tx.put(y.to_vec(), b("3")).unwrap();
+    tx.put(z.to_vec(), b("4")).unwrap();
+    tx.commit().unwrap().wait().unwrap();
+    // Shard 2 (two writes) anchored on P; shard 3's share joined it there
+    // (its proxy is P's too) and the tenant's unit (C) was prepared from P.
+    assert_eq!(t.r[2].count("commit"), 1);
+    assert_eq!(t.r[1].count("prepare"), 1);
+    settle_trio(&t);
+    assert_eq!(latest(c, &a), Some(b("1")));
+    assert_eq!(latest(p, &y), Some(b("3")));
+    assert_eq!(latest(p, &z), Some(b("4")));
+    assert_eq!(c.proxies_open() + p.proxies_open(), 0);
+}
+
+#[test]
+fn a_delegated_commit_that_fails_rolls_every_part_back() {
+    let t = trio();
+    let (c, p, d) = (&t.e[0], &t.e[1], &t.e[2]);
+    let (a, x) = (key_in(0, "a"), key_in(2, "x"));
+    seed(c, &[(a.clone(), "100")]);
+    seed(p, &[(x.clone(), "5")]);
+    let mut tx = d.begin(TxnOptions::mariadb()).unwrap();
+    tx.put(a.to_vec(), b("90")).unwrap();
+    tx.put(x.to_vec(), b("15")).unwrap();
+    // Shard 2's proxy goes away (its coordinator looked silent): the
+    // anchor's prepare of it fails, and the commit with it.
+    p.txn_shared().set_cross_unit_stale_ms(1);
+    std::thread::sleep(Duration::from_millis(1_100));
+    p.resolve_cross_unit();
+    assert_eq!(p.proxies_open(), 0);
+    let e = tx.commit().unwrap_err();
+    assert_eq!(crate::txn::errors::errno(&e), Some(1213), "{e}");
+    settle_trio(&t);
+    assert_eq!(latest(c, &a), Some(b("100")));
+    assert_eq!(latest(p, &x), Some(b("5")));
+    assert_eq!(c.proxies_open() + p.proxies_open(), 0);
 }

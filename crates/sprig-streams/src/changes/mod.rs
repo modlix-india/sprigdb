@@ -840,9 +840,10 @@ impl ApplyObserver for Applier {
 }
 
 impl Inner {
-    /// How `unit`'s segment files are sealed (SE2072).
+    /// How `unit`'s segment files are sealed (SE2072); read through the
+    /// plaintext cache (SE2077).
     fn seal(&self, unit: u64) -> Sealer {
-        sprig_engine::crypt::sealer_for_unit(self.engine.keyring(), UnitId(unit))
+        sprig_engine::crypt::sealer_for_unit(self.engine.keyring(), UnitId(unit)).cached()
     }
 
     fn unit(&self, unit: u64) -> Unit {

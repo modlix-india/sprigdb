@@ -336,6 +336,7 @@ mod tests {
             generation: 1,
             moving: None,
             last_move: None,
+            ..Default::default()
         };
         let nodes = [
             node(1, "a"),

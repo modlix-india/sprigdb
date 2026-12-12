@@ -42,12 +42,7 @@ const READ_BARRIER_BACKOFF: Duration = Duration::from_secs(1);
 /// leader nobody can reach hold every worker thread, and the whole gateway
 /// stalls (its permit loop and listeners included).
 fn blocking<T>(f: impl FnOnce() -> T) -> T {
-    match tokio::runtime::Handle::try_current() {
-        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(f)
-        }
-        _ => f(),
-    }
+    sprig_common::cpu::block_in_place(f)
 }
 
 /// Read barriers per unit, shared by every reader of the unit on this

@@ -1507,3 +1507,254 @@ fn a_graphs_data_splits_out_of_shard_one_by_graph_slot() {
     let d0 = KeyRange::prefix(&with_shard(&gkey(kind::META, 1, &[]), 0));
     assert!(e.shards().place_range(&d0).is_none());
 }
+
+/// One bank transfer's account, locked and read by `t1` before a cutover
+/// moved its row and written by it after; `t2` moves money through the row
+/// in between, in the row's new shard. Locks are on physical keys, so the
+/// two locks didn't meet: `t1` wrote its old read over `t2`'s commit, and a
+/// transfer was half lost (found live: M17 step 8's bank summed 64,003
+/// after a merge). `t1` must not commit; `t2`'s commit stays (SE2140).
+fn lost_update_across(e: &Engine, x: &[u8], cut: impl FnOnce()) {
+    use crate::txn::{LockRequest, Locked};
+    let read = |t: &mut crate::txn::Txn| match t
+        .lock_get_blocking(
+            &bytes::Bytes::copy_from_slice(x),
+            // An autocommit statement's row lock (the gateway's `CURRENT`).
+            LockRequest {
+                check_snapshot: false,
+                ..LockRequest::for_update()
+            },
+        )
+        .unwrap()
+    {
+        Locked::Row(Some(v)) => String::from_utf8(v.to_vec())
+            .unwrap()
+            .parse::<i64>()
+            .unwrap(),
+        other => panic!("{other:?}"),
+    };
+    let before = read(&mut e.begin(TxnOptions::default()).unwrap());
+    let mut t1 = e.begin(TxnOptions::default()).unwrap();
+    assert_eq!(read(&mut t1), before);
+    cut();
+    // t2, after the cutover: +5.
+    let mut t2 = e.begin(TxnOptions::default()).unwrap();
+    let v2 = read(&mut t2);
+    assert_eq!(v2, before);
+    t2.put(x.to_vec(), (v2 + 5).to_string().into_bytes())
+        .unwrap();
+    let c = t2.commit().unwrap();
+    c.wait().unwrap();
+    if let Some(l) = c.log_ticket() {
+        l.wait_applied().unwrap();
+    }
+    // t1: -3 on its read from before the cutover.
+    let w1 = t1
+        .put(x.to_vec(), (before - 3).to_string().into_bytes())
+        .and_then(|()| t1.commit())
+        .and_then(|c| {
+            c.wait()?;
+            if let Some(l) = c.log_ticket() {
+                l.wait_applied()?;
+            }
+            Ok(())
+        });
+    let after = get(e, x).unwrap().parse::<i64>().unwrap();
+    match w1 {
+        Ok(()) => panic!(
+            "a write on a read from before the cutover committed: {before} -> {after} (t2's +5 lost)"
+        ),
+        Err(err) => {
+            assert!(err.retryable, "{err}");
+            assert_eq!(after, before + 5, "t2's commit stays");
+        }
+    }
+}
+
+#[test]
+fn a_row_locked_before_a_split_cutover_is_not_written_after_it() {
+    let dir = TempDir::new("shards-lost-split");
+    let e = Engine::open(cfg(dir.path())).unwrap();
+    let tu = UnitId(T);
+    for i in 0..16 {
+        put(&e, key(0, 1, i), "1000").unwrap();
+    }
+    let spec = SplitSpec {
+        job: 11,
+        tenant: T,
+        sources: vec![0],
+        objects: vec![1],
+        targets: vec![
+            Target { lo: 0, shard: 2 },
+            Target {
+                lo: 1 << 63,
+                shard: 3,
+            },
+        ],
+        dist: Vec::new(),
+    };
+    step(&e, tu, &SplitCmd::Build(spec));
+    copy_all(&e, tu, 11, 1 << 20);
+    lost_update_across(&e, &key(0, 1, 7), || cutover(&e, tu, 11));
+}
+
+#[test]
+fn a_row_locked_before_a_merge_cutover_is_not_written_after_it() {
+    let dir = TempDir::new("shards-lost-merge");
+    let e = Engine::open(cfg(dir.path())).unwrap();
+    let tu = UnitId(T);
+    for i in 0..16 {
+        put(&e, key(0, 1, i), "1000").unwrap();
+    }
+    let spec = SplitSpec {
+        job: 12,
+        tenant: T,
+        sources: vec![0],
+        objects: vec![1],
+        targets: vec![
+            Target { lo: 0, shard: 2 },
+            Target {
+                lo: 1 << 63,
+                shard: 3,
+            },
+        ],
+        dist: Vec::new(),
+    };
+    step(&e, tu, &SplitCmd::Build(spec));
+    copy_all(&e, tu, 12, 1 << 20);
+    cutover(&e, tu, 12);
+    let (s2, s3) = (shard_unit(T, 2).unwrap(), shard_unit(T, 3).unwrap());
+    let merge = SplitSpec {
+        job: 13,
+        tenant: T,
+        sources: vec![2, 3],
+        objects: vec![],
+        targets: vec![Target { lo: 0, shard: 6 }],
+        dist: Vec::new(),
+    };
+    for u in [s2, s3] {
+        step(&e, u, &SplitCmd::Build(merge.clone()));
+        copy_all(&e, u, 13, 1 << 20);
+    }
+    lost_update_across(&e, &key(0, 1, 7), || {
+        cutover(&e, s2, 13);
+        cutover(&e, s3, 13);
+    });
+}
+
+/// SE2140 refuses only locks and writes that straddle a cutover: snapshot
+/// reads on either side of it go on, a transaction that only read before
+/// it writes after it, and one whose locks and writes all came after it
+/// commits.
+#[test]
+fn snapshot_reads_across_a_cutover_are_not_refused() {
+    let dir = TempDir::new("shards-snap-cut");
+    let e = Engine::open(cfg(dir.path())).unwrap();
+    let tu = UnitId(T);
+    for i in 0..16 {
+        put(&e, key(0, 1, i), "1000").unwrap();
+    }
+    let spec = SplitSpec {
+        job: 14,
+        tenant: T,
+        sources: vec![0],
+        objects: vec![1],
+        targets: vec![
+            Target { lo: 0, shard: 2 },
+            Target {
+                lo: 1 << 63,
+                shard: 3,
+            },
+        ],
+        dist: Vec::new(),
+    };
+    step(&e, tu, &SplitCmd::Build(spec));
+    copy_all(&e, tu, 14, 1 << 20);
+    let (x, y) = (key(0, 1, 3), key(0, 1, 9));
+    let mut reader = e.begin(TxnOptions::default()).unwrap();
+    let mut writer = e.begin(TxnOptions::default()).unwrap();
+    for t in [&mut reader, &mut writer] {
+        assert!(
+            t.get(&x, ReadMode::Snapshot)
+                .unwrap()
+                .expect_ready()
+                .unwrap()
+                .is_some()
+        );
+    }
+    cutover(&e, tu, 14);
+    assert!(
+        reader
+            .get(&y, ReadMode::Snapshot)
+            .unwrap()
+            .expect_ready()
+            .unwrap()
+            .is_some()
+    );
+    reader.commit().unwrap();
+    writer.put(x.clone(), b"1001".to_vec()).unwrap();
+    let c = writer.commit().unwrap();
+    c.wait().unwrap();
+    if let Some(l) = c.log_ticket() {
+        l.wait_applied().unwrap();
+    }
+    assert_eq!(get(&e, &x).as_deref(), Some("1001"));
+}
+
+/// SE2141: a job whose targets don't cover exactly its sources' part of
+/// the routing hash is refused when it is proposed (39471): it would
+/// overlap other shards in the map once it cut over.
+#[test]
+fn a_job_whose_targets_leave_its_sources_range_is_refused() {
+    let dir = TempDir::new("shards-fits");
+    let e = Engine::open(cfg(dir.path())).unwrap();
+    let tu = UnitId(T);
+    put(&e, key(0, 1, 1), "x").unwrap();
+    let spec = |job, sources: Vec<u32>, objects: Vec<u32>, targets: Vec<(u64, u32)>| SplitSpec {
+        job,
+        tenant: T,
+        sources,
+        objects,
+        targets: targets
+            .into_iter()
+            .map(|(lo, shard)| Target { lo, shard })
+            .collect(),
+        dist: Vec::new(),
+    };
+    let refused = |s: &SplitSpec| {
+        let u = shard_unit(T, s.sources[0]).unwrap_or(tu);
+        e.propose_split(u, &SplitCmd::Build(s.clone()), Durability::Local)
+            .unwrap_err()
+            .code()
+    };
+    // Out of shard 0: the first target starts at 0.
+    let off = spec(20, vec![0], vec![1], vec![(1 << 60, 2), (1 << 63, 3)]);
+    assert_eq!(refused(&off), Some(SprigCode::SplitNotAllowed));
+    // Three shards: 2 [0, 1/4), 3 [1/4, 1/2), 4 [1/2, top).
+    let first = spec(
+        21,
+        vec![0],
+        vec![1],
+        vec![(0, 2), (1 << 62, 3), (1 << 63, 4)],
+    );
+    step(&e, tu, &SplitCmd::Build(first));
+    copy_all(&e, tu, 21, 1 << 20);
+    cutover(&e, tu, 21);
+    // A split of shard 4 whose first target starts at 0 (the sim's slip).
+    let low = spec(22, vec![4], vec![], vec![(0, 5), (3 << 62, 6)]);
+    assert_eq!(refused(&low), Some(SprigCode::SplitNotAllowed));
+    // A split of shard 3 with a target past its end.
+    let past = spec(23, vec![3], vec![], vec![(1 << 62, 5), (1 << 63, 6)]);
+    assert_eq!(refused(&past), Some(SprigCode::SplitNotAllowed));
+    // A merge of shards that aren't neighbours.
+    let apart = spec(24, vec![2, 4], vec![], vec![(0, 5)]);
+    assert_eq!(
+        e.shards().fits_map(&apart).unwrap_err().code(),
+        Some(SprigCode::SplitNotAllowed)
+    );
+    // What fits: shard 4 in halves, and neighbours 2 and 3 merged.
+    let halves = spec(25, vec![4], vec![], vec![(1 << 63, 5), (3 << 62, 6)]);
+    assert!(e.shards().fits_map(&halves).is_ok());
+    let merge = spec(26, vec![2, 3], vec![], vec![(0, 7)]);
+    assert!(e.shards().fits_map(&merge).is_ok());
+}

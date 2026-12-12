@@ -251,6 +251,9 @@ pub(crate) struct Engine {
     swept: Mutex<std::collections::HashSet<u64>>,
     /// This node's cache of each sequence, per (tenant, object).
     seqs: Mutex<HashMap<(u64, u32), sequence::Cache>>,
+    /// With sessions on any node: this node's block of ids per (tenant,
+    /// object, row generation, `b'a'` or `b'r'`) (SE1629).
+    blocks: Mutex<HashMap<BlockKey, IdBlock>>,
 }
 
 impl std::fmt::Debug for Engine {
@@ -289,6 +292,22 @@ pub(crate) fn object_of(def: &TableDef) -> Result<u32> {
 /// A hidden row number counter's key: (tenant, object, row generation).
 type RowIdKey = (u64, u32, u16);
 
+/// How many ids a node takes at once from a table's counter record when
+/// sessions run on any node (SE1629).
+pub(crate) const ID_BLOCK: u64 = 1_000;
+
+/// An id block's key: (tenant, object, row generation, `b'a'` for
+/// `AUTO_INCREMENT` values or `b'r'` for hidden row numbers).
+type BlockKey = (u64, u32, u16, u8);
+
+/// A node's block of ids, `next..end` (`end` 0: none taken yet, `next`
+/// only a floor an explicit value set).
+#[derive(Debug, Clone, Copy, Default)]
+struct IdBlock {
+    next: u64,
+    end: u64,
+}
+
 /// A table's `AUTO_INCREMENT` counter in memory.
 #[derive(Debug, Clone, Copy)]
 struct AutoInc {
@@ -323,6 +342,7 @@ impl Engine {
             tables: Mutex::new(HashMap::new()),
             swept: Mutex::new(std::collections::HashSet::new()),
             seqs: Mutex::new(HashMap::new()),
+            blocks: Mutex::new(HashMap::new()),
         }
     }
 
@@ -353,6 +373,19 @@ impl Engine {
             }
             e => Ok(e),
         }
+    }
+
+    /// The epoch a node-local cache of reserved values (a sequence's) is
+    /// tied to: the tenant unit's leader epoch, or 0 with sessions on any
+    /// node, where every node reserves from the stored record (SE1629).
+    ///
+    /// # Errors
+    /// As [`Engine::epoch_of`].
+    fn cache_epoch(&self, tenant: u64) -> Result<u64> {
+        if self.eng.sessions_anywhere() {
+            return Ok(0);
+        }
+        self.epoch_of(tenant)
     }
 
     /// The counter of `def` as the stored rows have it: after the largest
@@ -393,6 +426,9 @@ impl Engine {
     /// that is the offset plus a multiple of the increment (an offset past
     /// the increment is read as 1, as both servers do; SE1566).
     fn next_autoinc(&self, sp: &Space, def: &TableDef, step: (u16, u16)) -> Result<u64> {
+        if self.eng.sessions_anywhere() {
+            return self.next_in_block(sp, b'a', step, &|| self.autoinc_floor(sp, def, true));
+        }
         let mut m = self.autoinc.lock().unwrap_or_else(PoisonError::into_inner);
         let c = self.autoinc_of(&mut m, sp, def)?;
         let id = stepped(c.next, step);
@@ -412,6 +448,9 @@ impl Engine {
     /// number of a deleted last row may be given again; nothing outside
     /// the table ever sees these numbers.
     fn next_rowid(&self, sp: &Space) -> Result<u64> {
+        if self.eng.sessions_anywhere() {
+            return self.next_in_block(sp, b'r', (1, 1), &|| self.last_rowid(sp).map(|n| n + 1));
+        }
         let key = (sp.tenant, sp.object, sp.layout.row_gen);
         let epoch = self.epoch_of(sp.tenant)?;
         let mut m = self.rowids.lock().unwrap_or_else(PoisonError::into_inner);
@@ -447,10 +486,121 @@ impl Engine {
             Datum::UInt(u) => *u,
             _ => return Ok(()),
         };
+        if self.eng.sessions_anywhere() {
+            // This node's later ids follow it; other nodes' blocks don't
+            // move (SE1629).
+            let k = (sp.tenant, sp.object, sp.layout.row_gen, b'a');
+            let mut m = self.blocks.lock().unwrap_or_else(PoisonError::into_inner);
+            let b = m.entry(k).or_default();
+            b.next = b.next.max(v.saturating_add(1));
+            return Ok(());
+        }
         let mut m = self.autoinc.lock().unwrap_or_else(PoisonError::into_inner);
         let c = self.autoinc_of(&mut m, sp, def)?;
         c.next = c.next.max(v.saturating_add(1));
         Ok(())
+    }
+
+    /// The next id of `which` (`b'a'`, `b'r'`) from this node's block of
+    /// table `sp`, stepped by `step` (see [`Engine::next_autoinc`]); a new
+    /// block from the table's counter record when this one is used up
+    /// (SE1629). `floor` is the lowest id the stored rows allow (asked
+    /// for each new block).
+    fn next_in_block(
+        &self,
+        sp: &Space,
+        which: u8,
+        step: (u16, u16),
+        floor: &dyn Fn() -> Result<u64>,
+    ) -> Result<u64> {
+        let k = (sp.tenant, sp.object, sp.layout.row_gen, which);
+        let mut m = self.blocks.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            let b = m.get(&k).copied().unwrap_or_default();
+            let id = stepped(b.next.max(1), step);
+            if id < b.end {
+                m.insert(
+                    k,
+                    IdBlock {
+                        next: id.saturating_add(1),
+                        end: b.end,
+                    },
+                );
+                return Ok(id);
+            }
+            let low = floor()?.max(b.next);
+            let rec = keys::id_counter_key(sp.tenant, sp.object, sp.layout.row_gen, which);
+            let (next, end) = sequence::blocking(|| self.take_block(&rec, low))?;
+            m.insert(k, IdBlock { next, end });
+        }
+    }
+
+    /// Takes the next block of ids from counter record `rec`, at or past
+    /// `low`: a locked read-modify-write of the record in the tenant's
+    /// unit, through its leader's participant when another node leads it
+    /// (SE1629). Ids are unique across nodes and increase on each node;
+    /// ids of different nodes interleave, with gaps (what
+    /// `innodb_autoinc_lock_mode = 2` lets clients see).
+    ///
+    /// # Errors
+    /// The record's lock wasn't granted within 10 s; the commit's.
+    fn take_block(&self, rec: &[u8], low: u64) -> Result<(u64, u64)> {
+        use sprig_engine::txn::{LockRequest, Locked};
+        let key = Bytes::copy_from_slice(rec);
+        let mut t = self.eng.begin(TxnOptions {
+            lock_wait_timeout: Some(std::time::Duration::from_secs(10)),
+            ..TxnOptions::default()
+        })?;
+        let taken = match t.lock_get_blocking(&key, LockRequest::for_update()) {
+            Ok(Locked::Row(Some(v))) => {
+                <[u8; 8]>::try_from(v.as_ref()).map_or(0, u64::from_be_bytes)
+            }
+            Ok(_) => 0,
+            Err(e) => {
+                t.rollback();
+                return Err(e);
+            }
+        };
+        let start = taken.max(low).max(1);
+        let end = start.saturating_add(ID_BLOCK);
+        if let Err(e) = t.put(key.to_vec(), Bytes::copy_from_slice(&end.to_be_bytes())) {
+            t.rollback();
+            return Err(e);
+        }
+        t.commit()?.wait()?;
+        Ok((start, end))
+    }
+
+    /// The lowest `AUTO_INCREMENT` value the stored rows allow: past the
+    /// largest stored value and at or past the table's start. With
+    /// `cheap`, only when the key is the column alone (one row read per
+    /// shard); else the table's start (the counter record covers the
+    /// rest once it exists).
+    fn autoinc_floor(&self, sp: &Space, def: &TableDef, cheap: bool) -> Result<u64> {
+        let start = start_of(sp, def);
+        if cheap && def.auto_inc.is_some_and(|ac| def.pk != [ac]) {
+            let rec = keys::id_counter_key(sp.tenant, sp.object, sp.layout.row_gen, b'a');
+            // No record yet: the stored rows once (a walk of the table).
+            if self.begin(TxnOptions::default())?.get(&rec)?.is_some() {
+                return Ok(start);
+            }
+        }
+        Ok((self.max_autoinc(sp, def)? + 1).max(start))
+    }
+
+    /// The largest hidden row number stored in `sp`'s row generation.
+    fn last_rowid(&self, sp: &Space) -> Result<u64> {
+        let mut tx = self.begin(TxnOptions::default())?;
+        let p = sp.rows();
+        let end = keys::prefix_end(&p);
+        let last = tx.scan(&p, &end, true, 1)?;
+        Ok(match last.first() {
+            Some((k, _)) => match row::hidden_of(k)? {
+                Datum::UInt(n) => n,
+                _ => 0,
+            },
+            None => 0,
+        })
     }
 
     /// The largest stored value of the `AUTO_INCREMENT` column (read once
@@ -499,6 +649,26 @@ impl Engine {
             return Ok(None);
         }
         let sp = self.space(tenant, def).await?;
+        if self.eng.sessions_anywhere() {
+            let k = (sp.tenant, sp.object, sp.layout.row_gen, b'a');
+            let own = self
+                .blocks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&k)
+                .copied()
+                .filter(|b| b.next < b.end);
+            if let Some(b) = own {
+                return Ok(Some(b.next));
+            }
+            let rec = keys::id_counter_key(sp.tenant, sp.object, sp.layout.row_gen, b'a');
+            let taken = self
+                .begin(TxnOptions::default())?
+                .get(&rec)?
+                .and_then(|v| <[u8; 8]>::try_from(v.as_ref()).ok())
+                .map_or(0, u64::from_be_bytes);
+            return Ok(Some(taken.max(self.autoinc_floor(&sp, def, false)?)));
+        }
         let epoch = self.epoch_of(tenant)?;
         let known = self
             .autoinc

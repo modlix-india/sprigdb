@@ -95,7 +95,12 @@ impl EngineRecords {
             lock_wait_timeout: Some(LOCK_WAIT),
             ..TxnOptions::default()
         };
-        let t = eng.begin(opts).map_err(engine_err)?;
+        let mut t = eng.begin(opts).map_err(engine_err)?;
+        // Catalog records read on this node's copy, also with sessions on
+        // any node (SE1628): writes from a replica reach the leader through
+        // `LeaderRecords`, and a load's locking read at the leader would
+        // wait for a DDL that waits for this node to load.
+        t.keep_home_here();
         Ok(EngineTx {
             t: Some(t),
             prefix: catalog_prefix(tenant.0),

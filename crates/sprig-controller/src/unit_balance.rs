@@ -423,6 +423,7 @@ mod tests {
             generation: 0,
             moving: None,
             last_move: None,
+            ..Default::default()
         };
         units::place_once(&s, &d, &[]).await.unwrap();
         let (ns, us, states) = view(&s).await.unwrap();

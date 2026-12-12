@@ -195,7 +195,11 @@ impl Tx {
     /// per tenant), and starts counting afresh.
     fn flush_counts(&mut self) {
         for (tenant, note) in self.counts.notes() {
-            let _ = self.t.add_note_for_tenant(tenant, note);
+            if super::stats::home_elsewhere(tenant) {
+                super::stats::count_here(&note);
+            } else {
+                let _ = self.t.add_note_for_tenant(tenant, note);
+            }
         }
         self.counts = super::stats::Counts::default();
         self.stmt_counts = super::stats::Counts::default();

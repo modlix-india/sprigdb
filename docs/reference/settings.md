@@ -9,7 +9,7 @@ source: the settings registry (sprig-settings)
 
 Every setting SprigDB declares, with its default, the scopes that may set it, hard bounds and when a change applies. Settings resolve from the most specific scope: object, database, tenant and its ancestors, cluster, data center, global, then the built-in default. Read them with `SHOW SPRIG SETTINGS`, change them with `ALTER TENANT|DATABASE|TABLE … SPRIG SET (key = value)` or `sprigctl settings`.
 
-585 settings in 57 groups.
+587 settings in 57 groups.
 
 ## `advisor`
 
@@ -676,6 +676,7 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 | `replication.lease_reads` | bool | `true` | dc, global (operator only) | - | live | Unit leaders answer reads under their lease, without asking the other replicas; off: every read confirms leadership with a quorum first (ReadIndex, about one network round trip). Turn off on hosts that stop or live-migrate VMs: a resumed guest's clock doesn't count the stop, and until a peer's message reaches it a resumed leader may answer from a lease that ran out |
 | `replication.max_offset_ms` | int | `250` | dc, global (operator only) | 10 to 10000 | live | Largest clock offset between nodes; above half a node warns, above 80% it leads nothing (and, with replication.global_snapshot on, serves nothing: 38702) until back under half |
 | `replication.remote_participant` | bool | `false` | dc, global (operator only) | - | live | Locks and writes of a shard led on another node go to that node's remote participant, and commits across such shards keep their leaderships where they are (off: the shard's leadership moves to the writing node) |
+| `replication.sessions_anywhere` | bool | `false` | dc, global (operator only) | - | live | With replication.remote_participant on, a MySQL, MariaDB or native session of a tenant whose units are led on more than one node stays on the node it reached, which coordinates its transactions (off: every session goes to the node leading the tenant's own unit) |
 | `replication.snapshot_mb_per_second` | int | `160` | dc, global (operator only) | 0 to 100000 | live | MB per second a node sends unit snapshots at, over all its transfers (0: no limit) |
 
 ## `residency`
@@ -775,6 +776,7 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 | `stream.descendant_key` | text | `origin` | object, database, tenant, global | origin, any | live | origin: a descendant's record is keyed by its own tenant name (39957 otherwise); any: its own key |
 | `stream.descendant_publish` | text | `off` | object, database, tenant, global | on, off | live | on: descendants' own sessions may publish into this stream (IN TENANT); the owner's consent |
 | `stream.partitions_default` | int | `12` | database, tenant, global | 1 to 10000 | live | Partitions of a new stream |
+| `stream.plain_cache_mb` | int | `64` | dc, global (operator only) | 0 to 1048576 | live | With encryption at rest, the decrypted bytes of stream segments, note blobs and change-log segments a node keeps in memory, MiB (0: off): reads of the same stream bytes decrypt them once |
 | `stream.produce_wait_ms` | int | `2000` | tenant, global | 0 to 600000 | live | How long a Kafka produce waits for its records' offsets |
 
 ## `studio`

@@ -474,14 +474,21 @@ async fn bank(db: &str, rows: u64) -> Bank {
 /// The bank's sum and row count, read again while refused as retryable.
 async fn sum_of(env: &Env, n: u64, db: &str) -> (i64, u64) {
     let opts = env.opts(n, Some(db));
-    for _ in 0..600 {
-        if let Ok(mut c) = Conn::new(opts.clone()).await {
-            let r: mysql_async::Result<Option<(i64, u64)>> = c
-                .query_first("SELECT CAST(SUM(bal) AS SIGNED), COUNT(*) FROM acct")
-                .await;
-            if let Ok(Some(x)) = r {
-                return x;
+    for i in 0..600 {
+        match Conn::new(opts.clone()).await {
+            Ok(mut c) => {
+                let q = c.query_first::<(i64, u64), _>(
+                    "SELECT CAST(SUM(bal) AS SIGNED), COUNT(*) FROM acct",
+                );
+                match tokio::time::timeout(Duration::from_secs(30), q).await {
+                    Ok(Ok(Some(x))) => return x,
+                    Ok(Err(e)) if i % 25 == 24 => println!("gateway {n}: the bank's sum: {e}"),
+                    Err(_) => println!("gateway {n}: the bank's sum got no answer in 30 s"),
+                    _ => {}
+                }
             }
+            Err(e) if i % 25 == 24 => println!("gateway {n}: no session for the sum: {e}"),
+            Err(_) => {}
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
@@ -1088,4 +1095,338 @@ async fn transfers_across_shards_led_elsewhere_keep_their_leaders() {
         after, seen,
         "a shard's leadership moved during the transfers (SE142 should be off)"
     );
+}
+
+/// Hand-offs of MySQL and MariaDB logins counted over every gateway.
+async fn handoffs(env: &Env) -> f64 {
+    let mut s = 0.0;
+    for n in 1..=3 {
+        for p in ["mysql", "mariadb"] {
+            s += env
+                .metric(
+                    n,
+                    "sprig_node_forwarded_connections_total",
+                    &format!("protocol=\"{p}\""),
+                )
+                .await;
+        }
+    }
+    s
+}
+
+/// One `INSERT` (of `k`, and with `three` the next two) into `table` by
+/// gateway `n`: the first id given, or the error.
+async fn insert_ids(
+    c: &mut Conn,
+    table: &str,
+    n: u64,
+    k: u64,
+    three: bool,
+) -> mysql_async::Result<u64> {
+    let q = if three {
+        format!(
+            "INSERT INTO {table} (gw, k) VALUES ({n}, {k}), ({n}, {}), ({n}, {})",
+            k + 1,
+            k + 2
+        )
+    } else {
+        format!("INSERT INTO {table} (gw, k) VALUES ({n}, {k})")
+    };
+    c.query_drop(q).await?;
+    Ok(c.last_insert_id().unwrap_or(0))
+}
+
+/// Sessions of a sharded tenant on several nodes (N2 M13 step 4, N2P-10,
+/// SE1628 and SE1629): with `replication.sessions_anywhere` on, a login
+/// stays on the gateway it reached (no hand-off), which coordinates its
+/// transactions: transfers on every gateway (a gateway leading none of a
+/// transfer's shards has the busiest one's leader commit it), `CREATE TABLE`
+/// through a gateway that doesn't lead the tenant's unit, `AUTO_INCREMENT`
+/// inserts from every gateway into a table presplit four ways and into an
+/// unsplit one (ids unique, increasing on each gateway), and `KILL QUERY`
+/// of a lock wait on another gateway. Leaderships stay where they are.
+#[tokio::test]
+#[ignore = "live: tools/live/stack.sh up 3 with placement on, SPRIGDB_ENGINE_SHARD_LEADERS=spread, SPRIGDB_ENGINE_GLOBAL_SNAPSHOT=on, SPRIGDB_ENGINE_REMOTE_PARTICIPANT=on and SPRIGDB_ENGINE_SESSIONS_ANYWHERE=on"]
+async fn sessions_on_every_gateway_coordinate_their_own_transactions() {
+    let db = "nsa_db";
+    let rows = num("SPRIG_S2_ROWS", 400);
+    let bank_s = num("SPRIG_S2_BANK_S", 30);
+    let writers = num("SPRIG_S2_WRITERS", 4);
+    let Bank {
+        env, home, total, ..
+    } = bank(db, rows).await;
+    let tenant = env.tenant_id().await;
+    let tunit = sprig_engine::Engine::unit_of_tenant(tenant).0;
+    let mut watch: BTreeSet<u64> = BTreeSet::new();
+    watch.insert(tunit);
+    for s in 0..64u32 {
+        if let Some(u) = sprig_engine::shards::shard_unit(tenant, s) {
+            watch.insert(u.0);
+        }
+    }
+
+    // 1. DDL through a gateway that doesn't lead the tenant's unit.
+    let lead = env.leaders(&watch).await;
+    let other = (1..=3u64).find(|n| lead.get(&tunit) != Some(n)).unwrap();
+    println!("home {home}; leaders {lead:?}; DDL through gateway {other}");
+    let handed0 = handoffs(&env).await;
+    let opts = env.opts(other, Some(db));
+    let mut c = Conn::new(opts.clone()).await.unwrap();
+    run_retrying(
+        &mut c,
+        &opts,
+        &[
+            "CREATE TABLE IF NOT EXISTS ev (id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY, \
+             gw INT NOT NULL, k INT NOT NULL) SHARDS = 4"
+                .to_owned(),
+            "CREATE TABLE IF NOT EXISTS plain (id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, \
+             gw INT NOT NULL, k INT NOT NULL)"
+                .to_owned(),
+        ],
+    )
+    .await;
+    // Let the presplit settle, then take the leaders every phase must keep.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let seen = env.leaders(&watch).await;
+    let spread: BTreeSet<u64> = seen.values().copied().collect();
+    println!(
+        "leaders after the DDL {seen:?} (on {} gateways)",
+        spread.len()
+    );
+    assert!(
+        spread.len() > 1,
+        "the tenant's units are all led on one gateway"
+    );
+
+    // 2. KILL QUERY of a lock wait on another gateway.
+    let probe = rows - 1;
+    let gws: Vec<u64> = (1..=3).collect();
+    let (h, w, k) = (gws[0], gws[1], gws[2]);
+    let mut held = Conn::new(env.opts(h, Some(db))).await.unwrap();
+    let mut waiter = Conn::new(env.opts(w, Some(db))).await.unwrap();
+    let mut killer = Conn::new(env.opts(k, Some(db))).await.unwrap();
+    let mut locked = false;
+    for _ in 0..100 {
+        let _ = held.query_drop("BEGIN").await;
+        let r: mysql_async::Result<Option<i64>> = held
+            .query_first(format!(
+                "SELECT bal FROM acct WHERE id = {probe} FOR UPDATE"
+            ))
+            .await;
+        match r {
+            Ok(_) => {
+                locked = true;
+                break;
+            }
+            Err(e) if retryable(&e) => {
+                let _ = held.query_drop("ROLLBACK").await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(e) => panic!("holder: {e}"),
+        }
+    }
+    assert!(locked, "the holder never locked account {probe}");
+    let wid: u64 = waiter
+        .query_first("SELECT CONNECTION_ID()")
+        .await
+        .unwrap()
+        .unwrap();
+    waiter
+        .query_drop("SET SESSION innodb_lock_wait_timeout = 30")
+        .await
+        .unwrap();
+    waiter.query_drop("BEGIN").await.unwrap();
+    let w0 = Instant::now();
+    let (r, ()) = tokio::join!(
+        waiter.query_first::<Option<i64>, _>(format!(
+            "SELECT bal FROM acct WHERE id = {probe} FOR UPDATE"
+        )),
+        async {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            killer
+                .query_drop(format!("KILL QUERY {wid}"))
+                .await
+                .unwrap();
+        }
+    );
+    let waited = w0.elapsed();
+    match r {
+        Err(e) => assert_eq!(code(&e), Some(1317), "the waiter's error: {e}"),
+        Ok(v) => panic!("the waiter got the row while it was locked: {v:?}"),
+    }
+    assert!(waited < Duration::from_secs(10), "the kill took {waited:?}");
+    let _ = waiter.query_drop("ROLLBACK").await;
+    held.query_drop("COMMIT").await.unwrap();
+    println!("KILL QUERY through gateway {k} of a wait on gateway {w}: 1317 after {waited:?}");
+
+    // 3. Transfers, snapshots and AUTO_INCREMENT inserts on every gateway.
+    let prepared0 = participant_calls(&env, "prepare", "ok").await;
+    let commits0 = participant_calls(&env, "commit", "ok").await;
+    let stop = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(AtomicU64::new(0));
+    let retried = Arc::new(AtomicU64::new(0));
+    let snapshots = Arc::new(AtomicU64::new(0));
+    let inserted = Arc::new(AtomicU64::new(0));
+    let mut tasks = Vec::new();
+    for n in 1..=3u64 {
+        for w in 0..writers {
+            let env = Arc::clone(&env);
+            let (stop, done, retried) =
+                (Arc::clone(&stop), Arc::clone(&done), Arc::clone(&retried));
+            tasks.push(tokio::spawn(async move {
+                let opts = env.opts(n, Some(db));
+                let mut c = Conn::new(opts.clone()).await.unwrap();
+                let mut x: u64 = 0x9E37_79B9_7F4A_7C15 ^ (n << 32) ^ w;
+                let mut next = move || {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x
+                };
+                while !stop.load(Ordering::Relaxed) {
+                    let a = next() % rows;
+                    let b = (a + 1 + next() % (rows - 1)) % rows;
+                    let amount = (next() % 50) as i64 + 1;
+                    match transfer(&mut c, a, b, amount).await {
+                        Ok(()) => {
+                            done.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(e) if retryable(&e) => {
+                            retried.fetch_add(1, Ordering::Relaxed);
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            if matches!(code(&e), None | Some(39502))
+                                && let Ok(x) = Conn::new(opts.clone()).await
+                            {
+                                c = x;
+                            }
+                        }
+                        Err(e) => panic!("gateway {n} writer {w}: {e}"),
+                    }
+                }
+            }));
+        }
+        for table in ["ev", "plain"] {
+            let env = Arc::clone(&env);
+            let (stop, inserted) = (Arc::clone(&stop), Arc::clone(&inserted));
+            tasks.push(tokio::spawn(async move {
+                let opts = env.opts(n, Some(db));
+                let mut c = Conn::new(opts.clone()).await.unwrap();
+                let (mut k, mut last) = (0u64, 0u64);
+                while !stop.load(Ordering::Relaxed) {
+                    let three = k % 10 == 9;
+                    match insert_ids(&mut c, table, n, k, three).await {
+                        Ok(id) => {
+                            assert!(
+                                id > last,
+                                "gateway {n} {table}: id {id} after {last} (ids increase on a gateway)"
+                            );
+                            last = id + if three { 2 } else { 0 };
+                            inserted.fetch_add(if three { 3 } else { 1 }, Ordering::Relaxed);
+                        }
+                        Err(e) if retryable(&e) => {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            if matches!(code(&e), None | Some(39502))
+                                && let Ok(x) = Conn::new(opts.clone()).await
+                            {
+                                c = x;
+                            }
+                        }
+                        Err(e) => panic!("gateway {n} {table}: {e}"),
+                    }
+                    k += if three { 3 } else { 1 };
+                }
+            }));
+        }
+        let env = Arc::clone(&env);
+        let (stop, snapshots) = (Arc::clone(&stop), Arc::clone(&snapshots));
+        tasks.push(tokio::spawn(async move {
+            let opts = env.opts(n, Some(db));
+            let mut c = Conn::new(opts.clone()).await.unwrap();
+            while !stop.load(Ordering::Relaxed) {
+                let r: mysql_async::Result<(Option<i64>, Option<u64>)> = async {
+                    c.query_drop("START TRANSACTION WITH CONSISTENT SNAPSHOT").await?;
+                    let s: Option<i64> = c.query_first("SELECT SUM(bal) FROM acct").await?;
+                    let k: Option<u64> = c.query_first("SELECT COUNT(*) FROM acct").await?;
+                    c.query_drop("COMMIT").await?;
+                    Ok((s, k))
+                }
+                .await;
+                match r {
+                    Ok((s, k)) => {
+                        assert!(
+                            s == Some(total) && k == Some(rows),
+                            "gateway {n}: a snapshot summed {s:?} over {k:?} rows (want {total} / {rows})"
+                        );
+                        snapshots.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(e) if retryable(&e) => {
+                        let _ = c.query_drop("ROLLBACK").await;
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        if matches!(code(&e), None | Some(39502))
+                            && let Ok(x) = Conn::new(opts.clone()).await
+                        {
+                            c = x;
+                        }
+                    }
+                    Err(e) => panic!("gateway {n} reader: {e}"),
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }));
+    }
+    tokio::time::sleep(Duration::from_secs(bank_s)).await;
+    stop.store(true, Ordering::Relaxed);
+    for t in tasks {
+        t.await.unwrap();
+    }
+    let prepared = participant_calls(&env, "prepare", "ok").await - prepared0;
+    let delegated = participant_calls(&env, "commit", "ok").await - commits0;
+    let handed = handoffs(&env).await - handed0;
+    let after = env.leaders(&watch).await;
+    for n in 1..=3u64 {
+        let (sum, count) = sum_of(&env, n, db).await;
+        assert_eq!((sum, count), (total, rows), "gateway {n}: the bank");
+    }
+    let opts = env.opts(1, Some(db));
+    let mut c = Conn::new(opts.clone()).await.unwrap();
+    let mut ids_total = 0;
+    for table in ["ev", "plain"] {
+        let (all, distinct): (u64, u64) = c
+            .query_first(format!("SELECT COUNT(*), COUNT(DISTINCT id) FROM {table}"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(all, distinct, "{table}: an id was given twice");
+        ids_total += all;
+        for n in 1..=3u64 {
+            let ids: Vec<u64> = c
+                .query(format!("SELECT id FROM {table} WHERE gw = {n} ORDER BY k"))
+                .await
+                .unwrap();
+            assert!(
+                ids.windows(2).all(|w| w[0] < w[1]),
+                "{table}: gateway {n}'s ids don't increase in its insert order"
+            );
+        }
+    }
+    println!(
+        "{} transfers ({} retried), {} snapshots, {} ids inserted ({ids_total} rows) in {bank_s} s; \
+         {prepared} remote prepares, {delegated} commits coordinated by a participant, \
+         {handed} hand-offs; leaders {seen:?} -> {after:?}",
+        done.load(Ordering::Relaxed),
+        retried.load(Ordering::Relaxed),
+        snapshots.load(Ordering::Relaxed),
+        inserted.load(Ordering::Relaxed)
+    );
+    assert!(done.load(Ordering::Relaxed) > 0, "no transfer committed");
+    assert!(ids_total >= inserted.load(Ordering::Relaxed));
+    assert!(
+        handed < 0.5,
+        "a login was handed to another gateway ({handed})"
+    );
+    assert!(
+        delegated > 0.0,
+        "no commit was coordinated by a participant"
+    );
+    assert_eq!(after, seen, "a leadership moved during the run");
 }

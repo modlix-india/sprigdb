@@ -203,7 +203,7 @@ db.getSiblingDB("admin").createUser({
 | Users and roles | see [above](#users-and-roles) | partly |
 | Query settings | `setQuerySettings`, `removeQuerySettings`, `$querySettings`, `$queryStats` | yes |
 | SprigDB extensions | `sprigCall` (logic functions), `sprigCreatePolicy`, `sprigDropPolicy`, `sprigRowSecurity` | yes |
-| Sharding | `shardCollection`, `enableSharding` | answer `ok` and change nothing; collections aren't split into shards on the storage engine yet. Ignore the reply's `note` ("SprigDB shards collections itself"): collections aren't split yet |
+| Sharding | `shardCollection`, `enableSharding`, `listShards`, `balancerStatus`, `sh.status()` | yes: `shardCollection` with a hashed `_id` splits a collection into shards; `enableSharding` answers `ok` and changes nothing. See [Sharded collections](#sharded-collections) |
 | `mapReduce`, `eval`, `geoNear` | | no: 115 `CommandNotSupported` |
 | Replication and server administration, such as `replSetGetStatus`, `fsync` and `shutdown` | | no: 59 `CommandNotFound` |
 
@@ -260,6 +260,36 @@ SprigDB's own validations, written in JavaScript, KIRun or Lua and able to read 
 
 Multi-document transactions work through the drivers' session API, across collections and databases. A transaction is one transaction of SprigDB's storage engine; a driver that retries `commitTransaction` on another gateway gets the real outcome. `readConcern: "snapshot"` works inside transactions and for reads outside them. See [Documents](../data-models/documents.md#transactions).
 
+### Sharded collections
+
+`shardCollection` splits a collection out of the tenant's unit into shards that SprigDB replicates and places like any other unit:
+
+```js
+db.adminCommand({ shardCollection: "shop.orders", key: { _id: "hashed" } })
+db.adminCommand({ shardCollection: "shop.events", key: { _id: "hashed" }, numInitialChunks: 2 })
+```
+
+- The key must be `_id`. `{_id: "hashed"}` and `{_id: 1}` both shard by a hash of `_id`; SprigDB never places documents by `_id` ranges, and the reply's `note` says so for `{_id: 1}`. Another key fails with 39662 `SprigDocFeatureUnsupported`.
+- The collection gets 4 shards, or 2 to 4 with `numInitialChunks`. The command answers once the split has cut over, waiting up to 30 seconds; after that it answers and the split carries on while the collection is served.
+- Every command keeps working through any gateway: reads, writes, indexes (unique ones too), aggregations and transactions. A query by `_id` reads one shard; other queries read every shard.
+- A collection with a `text` index, an Atlas `search` index or a `vectorSearch` index can't be sharded, and a sharded collection can't get one: both fail with 20 `IllegalOperation`. Drop those indexes first.
+- MongoDB's own checks answer as MongoDB does: only on `admin` (13), a hashed key with `unique: true` (72), a collation other than simple (2), a capped collection (72), a view (166). A missing collection is created. Asking again answers `ok`.
+- `enableSharding` answers `ok` and changes nothing: every database can hold sharded collections.
+- `sprigctl shard split` doesn't take a collection (39471); `shardCollection` is the way in. A collection's shard can be split again or merged with `sprigctl shard split <tenant> --shard <n>` and `sprigctl shard merge` (see [Shards and table groups](../concepts/shards-and-table-groups.md)).
+
+`sh.status()` and tools that read the `config` database see a sharded cluster. SprigDB builds each answer from its own shard maps when asked; there are no config servers:
+
+| You ask | You get |
+|---|---|
+| `listShards` | One shard per gateway with a MongoDB listener |
+| `config.chunks` | One chunk per shard of a sharded collection, its bounds as hashed values, its `shard` the gateway leading it now |
+| `config.collections` | Each sharded collection, key `{_id: "hashed"}` |
+| `config.databases` | Each database; `primary` is the gateway leading the tenant's unit |
+| `balancerStatus` | Mode `off`: SprigDB places shards and their leaders itself, and no MongoDB balancer runs |
+| `$shardedDataDistribution` | Each collection's bytes per gateway, and its documents shared out by size (an estimate) |
+
+You see only the databases and collections you have a privilege on, and `config` is read-only: writes fail with 13 `Unauthorized`. Connections still go to the gateway serving your tenant.
+
 ### Change streams
 
 `watch()` on a collection, a database or the whole deployment works, with `fullDocument`, `fullDocumentBeforeChange`, `resumeAfter`, `startAfter`, `startAtOperationTime` and `showExpandedEvents`. `startAtOperationTime` leaves out events stamped before the time; a time older than the feed's time index reaches back fails with 286 `ChangeStreamHistoryLost`, labelled `NonResumableChangeStreamError` (see [Change feed](../concepts/change-feed.md#starting-at-a-point-in-time)). A stream needs `find` and `changeStream` on what it watches: in SprigDB's terms `SELECT` and `WATCH`. The built-in `read` and `readWrite` roles include both; see [Grants and roles](../security/grants-and-roles.md#change-streams-need-watch). An event larger than 16,793,600 bytes ends its stream with 10334 `BSONObjectTooLarge`, as in MongoDB. `serverStatus` counts change-stream batches, events and bytes under `metrics.changeStreams`. See [Documents](../data-models/documents.md#change-streams).
@@ -272,6 +302,7 @@ Multi-document transactions work through the drivers' session API, across collec
 | Views, time-series collections, clustered collections, Queryable Encryption | 39662 `SprigDocFeatureUnsupported` |
 | `mapReduce`, `eval`, the `geoNear` command | 115 `CommandNotSupported` |
 | `text`, geospatial, search and vector indexes, and the stages that use them | 39662 `SprigDocFeatureUnsupported`; see [Indexes](#indexes) |
+| Shard keys other than `_id`, ranged shard keys | 39662 `SprigDocFeatureUnsupported`; `{_id: 1}` is taken as hashed |
 | Replica-set commands and topology | SprigDB presents a `mongos` |
 
 ## Tested clients

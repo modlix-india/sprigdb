@@ -1167,9 +1167,10 @@ fn sync_dir_checked(p: &Path) -> io::Result<()> {
 }
 
 impl Inner {
-    /// How `tenant`'s segment files are sealed (SE2071).
+    /// How `tenant`'s segment files are sealed (SE2071); read through the
+    /// plaintext cache (SE2077).
     fn seal(&self, tenant: u64) -> Sealer {
-        sprig_engine::crypt::sealer_for_tenant(self.engine.keyring(), tenant)
+        sprig_engine::crypt::sealer_for_tenant(self.engine.keyring(), tenant).cached()
     }
 
     fn part(&self, k: PartKey) -> Arc<Part> {

@@ -249,3 +249,62 @@ fn loop_keys_come_from_requests_and_node_records() {
     assert_eq!(node_of("nodes/7"), Some(7));
     assert_eq!(node_of("ca/certs/7"), None);
 }
+
+/// A cluster across DCs (N3, SE2100): every DC's nodes trust each other
+/// through the one root, and a revocation made in one DC is the one list
+/// every DC's nodes read (the global tier), naming the node's DC.
+#[tokio::test]
+async fn revocations_reach_every_dc() {
+    let g: Arc<dyn MetaStore> = Arc::new(MemStore::new(Tier::Global));
+    let a: Arc<dyn MetaStore> = Arc::new(MemStore::new(Tier::Dc(DcId::new("dc-a").unwrap())));
+    let b: Arc<dyn MetaStore> = Arc::new(MemStore::new(Tier::Dc(DcId::new("dc-b").unwrap())));
+    let c = ca(NODE_CERT_DEFAULT_SECONDS);
+    let ia = c.init(a.as_ref(), g.as_ref(), t(0)).await.unwrap();
+    let ib = c.init(b.as_ref(), g.as_ref(), t(0)).await.unwrap();
+    assert!(
+        ia.root_created && !ib.root_created,
+        "one root for the installation"
+    );
+    assert_ne!(
+        ia.issuing.fingerprint, ib.issuing.fingerprint,
+        "an issuing CA per DC"
+    );
+    let _ka = request(a.as_ref(), 5).await;
+    let _kb = request(b.as_ref(), 6).await;
+    let IssueOutcome::Issued(ca5) = c
+        .issue(a.as_ref(), g.as_ref(), 5, false, t(1))
+        .await
+        .unwrap()
+    else {
+        panic!("not issued in dc-a")
+    };
+    let IssueOutcome::Issued(cb6) = c
+        .issue(b.as_ref(), g.as_ref(), 6, false, t(1))
+        .await
+        .unwrap()
+    else {
+        panic!("not issued in dc-b")
+    };
+    let (root, _) = node_ca::read::<CaRecord>(g.as_ref(), node_ca::ROOT)
+        .await
+        .unwrap()
+        .unwrap();
+    // Each DC's node verifies against the one root the other DC trusts.
+    assert!(verifies(&root.cert_pem, &ca5.chain_pem, t(60)));
+    assert!(verifies(&root.cert_pem, &cb6.chain_pem, t(60)));
+    // dc-a revokes its node 5: the list every node of dc-b reads names it.
+    let serials = revoke(a.as_ref(), g.as_ref(), 5, "removed", t(2))
+        .await
+        .unwrap();
+    assert_eq!(serials, vec![ca5.serial.clone()]);
+    let listed = node_ca::list::<Revoked>(g.as_ref(), node_ca::REVOKED)
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!((listed[0].node, listed[0].dc.as_str()), (5, "dc-a"));
+    assert_eq!(listed[0].serial, ca5.serial);
+    // dc-b's node 6 is untouched, and dc-b's view lists dc-a's revocation.
+    let vb = view(Some(&c), b.as_ref(), g.as_ref(), t(3)).await.unwrap();
+    assert_eq!(vb.revoked.len(), 1);
+    assert!(vb.nodes.iter().all(|n| n.node != 6 || !n.revoked));
+}

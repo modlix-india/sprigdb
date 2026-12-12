@@ -140,6 +140,18 @@ pub fn leader_lost() -> SprigError {
     )
 }
 
+/// 39424: a shard whose rows the transaction locked or wrote was split or
+/// merged (its cutover moved them) while the transaction was open; it is
+/// rolled back and can be retried (SE2140).
+#[must_use]
+pub fn map_changed() -> SprigError {
+    SprigError::new(
+        sprig_common::SprigCode::ShardMapChanged,
+        "a shard this transaction locked or wrote was split or merged while it was open; the \
+         transaction was rolled back: retry it",
+    )
+}
+
 /// The log failed before the outcome was durable: the transaction did not
 /// happen. Reported as 1213 so clients and ORMs retry it.
 #[must_use]

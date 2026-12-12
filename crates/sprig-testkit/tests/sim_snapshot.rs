@@ -21,6 +21,10 @@
 //! owners (seam S3), with the uncertainty window and restarts (M12 steps 3
 //! and 5, SE1612, SE1613), clocks kept inside the bound.
 //!
+//! `bank_stays_whole_through_a_merge_and_a_split` (SE2140): today's paths
+//! while the home merges two shards and splits another under the
+//! transfers.
+//!
 //! `SPRIG_SIM_SEEDS=10000 cargo test -p sprig-testkit --test sim_snapshot`
 //! runs the gate's 10,000 seeds; CI runs the default (its
 //! `SPRIG_SIM_SEEDS`). Regression cases in `tests/regressions/snapshot/` run
@@ -61,6 +65,56 @@ fn bank_reads_see_whole_transfers_under_skew() {
         assert!(s.restarts > 0, "no node was ever killed: {s:?}");
         // Today's paths have no uncertainty window.
         assert_eq!(s.uncertainty_restarts, 0, "{s:?}");
+    }
+}
+
+/// SE2140: the same bank while the home merges shards 2 and 3 and then
+/// splits shard 5, under the same faults. A transfer locks both rows,
+/// pauses, then writes them; one whose lock and write straddle a cutover
+/// ends with 39424 rather than writing its old read over a newer commit in
+/// the rows' new shard (found live: M17 step 8's bank summed 64,003 after
+/// a merge). Every invariant holds, and in each account's write order no
+/// two acknowledged transfers share a sequence.
+#[test]
+fn bank_stays_whole_through_a_merge_and_a_split() {
+    let totals = Arc::new(Mutex::new((0u64, SnapshotRunStats::default())));
+    let cfg = SnapshotSimConfig {
+        reshard: true,
+        // Few accounts and a pause between a transfer's read and its write:
+        // cutovers land inside transfers that others race on the same rows.
+        accounts: 8,
+        writers: 5,
+        write_pause_ms: 20,
+        workload: Duration::from_secs(12),
+        ..SnapshotSimConfig::default()
+    };
+    let plan_cfg = cfg.clone();
+    let t = Arc::clone(&totals);
+    Sim::new("snapshot_reshard")
+        .seeds(200)
+        .max_time(Duration::from_secs(600))
+        .run_with_faults(
+            move |rng| SnapshotCluster::plan(rng, &plan_cfg),
+            move |world, plan| body(world, plan, cfg.clone(), Some(Arc::clone(&t))),
+        );
+    let t = totals.lock().unwrap();
+    eprintln!("sim snapshot_reshard: {} runs, totals {:?}", t.0, t.1);
+    if t.0 >= 10 {
+        let s = &t.1;
+        assert!(
+            s.acked_cross > 0 && s.reads > 0 && s.reads_overlapped > 0,
+            "a part of the workload never ran: {s:?}"
+        );
+        // Most runs carry both jobs through despite the faults. (Commits
+        // across units here are queued whole on the one ordered log, so a
+        // cutover never meets a prepare record: `cutover_waits` stays 0;
+        // the replicated path's wait is the live bank's.)
+        assert!(
+            s.reshards >= t.0,
+            "jobs cut over {} in {} runs",
+            s.reshards,
+            t.0
+        );
     }
 }
 
@@ -145,6 +199,88 @@ fn remote_participant_transfers_across_owners_stay_whole() {
         );
     let t = totals.lock().unwrap();
     eprintln!("sim snapshot s2: {} runs, totals {:?}", t.0, t.1);
+    if t.0 >= 10 {
+        let s = &t.1;
+        assert!(
+            s.acked_remote > 0 && s.reads > 0 && s.reads_overlapped > 0,
+            "a part of the workload never ran: {s:?}"
+        );
+        assert!(s.restarts > 0, "no node was ever killed: {s:?}");
+    }
+}
+
+/// S2 with two shards owned by one remote node (owners n1, n2, n2, n3): a
+/// transfer between them, coordinated on the home, prepares both units on
+/// n2, which keeps one participant entry for the two (each unit's proxy
+/// holding its locks). Before SE1628's fix the second prepare was refused.
+#[test]
+fn remote_participant_two_shards_on_one_owner_stay_whole() {
+    let totals = Arc::new(Mutex::new((0u64, SnapshotRunStats::default())));
+    let cfg = SnapshotSimConfig {
+        spread: true,
+        global_snapshot: true,
+        remote_participant: true,
+        two_on_one: true,
+        skew_ms: 100,
+        drift_ppm: 500,
+        beyond_bound: 0.0,
+        ..SnapshotSimConfig::default()
+    };
+    let plan_cfg = SnapshotSimConfig {
+        max_offset_ms: 200,
+        ..cfg.clone()
+    };
+    let t = Arc::clone(&totals);
+    Sim::new("snapshot_s2_two")
+        .seeds(200)
+        .max_time(Duration::from_secs(600))
+        .run_with_faults(
+            move |rng| SnapshotCluster::plan(rng, &plan_cfg),
+            move |world, plan| body(world, plan, cfg.clone(), Some(Arc::clone(&t))),
+        );
+    let t = totals.lock().unwrap();
+    eprintln!("sim snapshot s2 two-on-one: {} runs, totals {:?}", t.0, t.1);
+    if t.0 >= 10 {
+        let s = &t.1;
+        assert!(
+            s.acked_remote > 0 && s.reads > 0,
+            "a part of the workload never ran: {s:?}"
+        );
+    }
+}
+
+/// Sessions on any node (N2P-10, SE1628): S2's transfers and the reads run
+/// on the client's own node, which may own none of the shards it touches;
+/// the owner of the busiest shard then coordinates the commit from there,
+/// preparing the other on its owner. Kills, pauses and partitions as in
+/// S2's suite; every invariant holds.
+#[test]
+fn sessions_anywhere_transfers_from_every_node_stay_whole() {
+    let totals = Arc::new(Mutex::new((0u64, SnapshotRunStats::default())));
+    let cfg = SnapshotSimConfig {
+        spread: true,
+        global_snapshot: true,
+        remote_participant: true,
+        sessions_anywhere: true,
+        skew_ms: 100,
+        drift_ppm: 500,
+        beyond_bound: 0.0,
+        ..SnapshotSimConfig::default()
+    };
+    let plan_cfg = SnapshotSimConfig {
+        max_offset_ms: 200,
+        ..cfg.clone()
+    };
+    let t = Arc::clone(&totals);
+    Sim::new("snapshot_anywhere")
+        .seeds(200)
+        .max_time(Duration::from_secs(600))
+        .run_with_faults(
+            move |rng| SnapshotCluster::plan(rng, &plan_cfg),
+            move |world, plan| body(world, plan, cfg.clone(), Some(Arc::clone(&t))),
+        );
+    let t = totals.lock().unwrap();
+    eprintln!("sim snapshot anywhere: {} runs, totals {:?}", t.0, t.1);
     if t.0 >= 10 {
         let s = &t.1;
         assert!(

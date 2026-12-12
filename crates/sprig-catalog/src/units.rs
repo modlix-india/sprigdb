@@ -1,8 +1,27 @@
 //! Where each tenant's engine unit lives across nodes: unit descriptors.
 //!
 //! ```text
-//! /sprig/dc/<dc_id>/units/<tenant_id>/<unit_id>   {voters, learners, home, generation}
+//! /sprig/dc/<dc_id>/units/<tenant_id>/<unit_id>           {voters, learners, standby, home, generation}
+//! /sprig/dc/<dc_id>/standby-units/<tenant_id>/<unit_id>   a copy of a unit homed in another DC (N3)
+//! /sprig/dc/<dc_id>/nodes/<raft id>                        this DC's nodes ({dc, failure_domain, state, ...})
+//! /sprig/g/nodes/<raft id>                                 every DC's nodes, short ({dc, raft_addr, http, state})
+//! /sprig/g/ids/raft_node                                   the highest Raft id handed out or claimed
 //! ```
+//!
+//! **Several data centres (N3, SE2100, SE2101).** Raft ids are unique per
+//! installation: a node claims its id in the global tier
+//! ([`claim_raft_id`]) and two nodes with one id don't both start. Each node
+//! mirrors a short record into the global tier ([`GlobalNode`]), from which
+//! nodes in other DCs learn its Raft address and clock endpoint. A unit's
+//! descriptor lives in its home DC's tier; a DC that holds one of its
+//! replicas without being its home (a standby, a read copy in another DC)
+//! keeps a copy under `standby-units/` carrying the home's generation
+//! ([`put_standby_copy`]), so it can find the unit with the home DC gone
+//! and its nodes never sweep the replicas they hold for it. Every field
+//! the N3 milestones share (a node's `dc` and `region`; a descriptor's
+//! `standby`, `learner_dcs`, `dcs`, `region`) is here, additive: records
+//! written before them decode with the fields empty, and this build keeps
+//! fields it doesn't know when it rewrites a record.
 //!
 //! The controller, as the placement driver, writes a tenant's descriptor
 //! once (guarded by `Missing`) before anything is written to the unit, so
@@ -33,7 +52,7 @@ use sprig_common::{CancellationToken, Result, SprigCode, SprigError};
 use sprig_meta::{Cmp, Consistency, Key, ListOpts, MetaStore, Op, Record, Versioned, WatchEvent};
 
 /// A unit's placement.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnitDescriptor {
     /// The tenant.
     pub tenant: u64,
@@ -58,6 +77,57 @@ pub struct UnitDescriptor {
     /// back to the node it left.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_move: Option<UnitMove>,
+    /// Standby learners in other DCs (N3 M18, SE2101): Raft learners the
+    /// home DC's standby loop keeps, one per standby DC, apart from the
+    /// read copies in `learners`. Re-replication never takes one as a
+    /// voter, and the read copies' reconciler never counts or removes one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub standby: Vec<ReplicaDc>,
+    /// The DCs of the learners in `learners` that live outside the home DC
+    /// (read copies placed by `placement.read_copy_dcs`, SE2101); a learner
+    /// not listed here is in the home DC.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub learner_dcs: Vec<ReplicaDc>,
+    /// The DCs the unit's voters must be in, in order (N3 M19's D3); empty:
+    /// its tenant's home DC, as before N3.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dcs: Vec<String>,
+    /// The unit's region (N3 M20); empty until M20 fills it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub region: String,
+}
+
+/// A replica outside the home DC: its node and that node's DC.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplicaDc {
+    /// The node (Raft id).
+    pub node: u64,
+    /// Its DC.
+    pub dc: String,
+}
+
+impl UnitDescriptor {
+    /// Whether `node` holds a replica the descriptor lists: a voter, a read
+    /// copy (learner) or a standby.
+    #[must_use]
+    pub fn holds(&self, node: u64) -> bool {
+        self.voters.contains(&node) || self.learners.contains(&node) || self.is_standby(node)
+    }
+
+    /// Whether `node` is one of the unit's standby learners.
+    #[must_use]
+    pub fn is_standby(&self, node: u64) -> bool {
+        self.standby.iter().any(|s| s.node == node)
+    }
+
+    /// The DC of learner `node` when it lives outside the home DC.
+    #[must_use]
+    pub fn learner_dc(&self, node: u64) -> Option<&str> {
+        self.learner_dcs
+            .iter()
+            .find(|l| l.node == node)
+            .map(|l| l.dc.as_str())
+    }
 }
 
 impl Versioned for UnitDescriptor {
@@ -85,7 +155,7 @@ pub struct UnitMove {
 /// A node of the DC's engine cluster: `/sprig/dc/<dc_id>/nodes/<raft id>`,
 /// written by the node when it starts. Placement takes nodes that have
 /// this record and a ready gateway registration with the same Raft id.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeRecord {
     /// Its Raft id.
     pub id: u64,
@@ -124,6 +194,13 @@ pub struct NodeRecord {
     /// record without one is a node of an older build.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub raft_features: Vec<String>,
+    /// Its data centre: the DC tier it registers in, written by the node
+    /// (N3, SE2100). Empty: a record from a build before N3 (its tier's DC).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub dc: String,
+    /// Its region (N3 M20: its DC's `region` tag); empty until M20 fills it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub region: String,
 }
 
 /// The node takes unit snapshots in chunks ahead of their message. Leaders
@@ -157,6 +234,20 @@ impl NodeRecord {
     #[must_use]
     pub fn is_lost(&self) -> bool {
         self.state == NODE_DEAD || self.state == NODE_REMOVED
+    }
+}
+
+/// `body` as a record that keeps the fields `stored` (the value it
+/// replaces) has and this build doesn't know (a newer build's), so a
+/// mixed-version cluster loses none of them; a fresh record when there is
+/// none or this build can't write its schema version.
+fn keeping<T: Versioned>(stored: Option<&[u8]>, body: T) -> Record<T> {
+    match stored.and_then(|b| Record::<T>::decode(b).ok()) {
+        Some(mut r) if r.writable() => {
+            r.body = body;
+            r
+        }
+        _ => Record::new(body),
     }
 }
 
@@ -216,12 +307,13 @@ pub async fn register_starting_node(store: &dyn MetaStore, n: &NodeRecord) -> Re
         } else {
             Cmp::Missing(key.clone())
         };
+        let value = keeping(old.as_ref().map(|kv| kv.value.as_slice()), rec.clone()).encode()?;
         let r = store
             .txn(sprig_meta::Txn {
                 when: vec![guard],
                 then: vec![Op::Put {
                     key: key.clone(),
-                    value: Record::new(rec.clone()).encode()?,
+                    value,
                     lease: None,
                 }],
                 otherwise: Vec::new(),
@@ -263,12 +355,13 @@ pub async fn set_node_state(
         rec.state = to.to_owned();
         rec.reason = reason.to_owned();
         rec.since_ms = now_ms();
+        let value = keeping(Some(kv.value.as_slice()), rec.clone()).encode()?;
         let r = store
             .txn(sprig_meta::Txn {
                 when: vec![Cmp::ModRev(key.clone(), kv.mod_revision)],
                 then: vec![Op::Put {
                     key: key.clone(),
-                    value: Record::new(rec.clone()).encode()?,
+                    value,
                     lease: None,
                 }],
                 otherwise: Vec::new(),
@@ -319,12 +412,13 @@ pub async fn update_unit(
             return Ok(Some(d));
         }
         d.generation += 1;
+        let value = keeping(Some(kv.value.as_slice()), d.clone()).encode()?;
         let r = store
             .txn(sprig_meta::Txn {
                 when: vec![Cmp::ModRev(key.clone(), kv.mod_revision)],
                 then: vec![Op::Put {
                     key: key.clone(),
-                    value: Record::new(d.clone()).encode()?,
+                    value,
                     lease: None,
                 }],
                 otherwise: Vec::new(),
@@ -1016,9 +1110,28 @@ impl UnitDirectory {
     /// lists them, then watches from the listing's revision, listing again
     /// after a compaction or an error.
     pub async fn follow(self: Arc<Self>, store: Arc<dyn MetaStore>, stop: CancellationToken) {
+        self.follow_prefix(store, "units/", stop).await;
+    }
+
+    /// [`UnitDirectory::follow`] for the copies this DC keeps of units
+    /// homed in other DCs (`standby-units/`, [`put_standby_copy`]).
+    pub async fn follow_standby(
+        self: Arc<Self>,
+        store: Arc<dyn MetaStore>,
+        stop: CancellationToken,
+    ) {
+        self.follow_prefix(store, STANDBY_UNITS, stop).await;
+    }
+
+    async fn follow_prefix(
+        self: Arc<Self>,
+        store: Arc<dyn MetaStore>,
+        rel: &'static str,
+        stop: CancellationToken,
+    ) {
         let mut backoff = Duration::from_millis(100);
         while !stop.is_cancelled() {
-            match self.follow_once(store.as_ref(), &stop).await {
+            match self.follow_once(store.as_ref(), rel, &stop).await {
                 Ok(()) => return,
                 Err(e) => {
                     tracing::warn!(error = %e, "unit descriptors: watch failed; listing again");
@@ -1032,8 +1145,13 @@ impl UnitDirectory {
         }
     }
 
-    async fn follow_once(&self, store: &dyn MetaStore, stop: &CancellationToken) -> Result<()> {
-        let prefix = all_prefix(store)?;
+    async fn follow_once(
+        &self,
+        store: &dyn MetaStore,
+        rel: &str,
+        stop: &CancellationToken,
+    ) -> Result<()> {
+        let prefix = store.tier().key(rel)?;
         let mut all = Vec::new();
         let mut opts = ListOpts {
             limit: 5_000,
@@ -1085,6 +1203,422 @@ impl UnitDirectory {
     }
 }
 
+/// The prefix, in a DC tier, of the copies of descriptors of units homed in
+/// another DC that this DC holds replicas of (N3, SE2101).
+pub const STANDBY_UNITS: &str = "standby-units/";
+
+/// The key of the copy of `tenant`'s unit `unit` in `store`'s DC tier.
+///
+/// # Errors
+/// The tier's key error.
+pub fn standby_key(store: &dyn MetaStore, tenant: u64, unit: u64) -> Result<Key> {
+    store.tier().key(&format!("{STANDBY_UNITS}{tenant}/{unit}"))
+}
+
+/// Writes `d` (the home DC's descriptor, as stored there) as this DC's copy
+/// (`store`: the DC tier of a DC that holds one of its replicas outside
+/// the home), unless the copy held already has `d`'s generation or a
+/// higher one: the newest generation wins, so copies written late or twice
+/// never go back. Returns whether it wrote.
+///
+/// # Errors
+/// The store's.
+pub async fn put_standby_copy(store: &dyn MetaStore, d: &UnitDescriptor) -> Result<bool> {
+    let key = standby_key(store, d.tenant, d.unit)?;
+    for _ in 0..20 {
+        let old = store.get(&key, Consistency::Linearizable).await?;
+        let guard = match &old {
+            Some(kv) => {
+                if decode(&kv.value).is_ok_and(|o| o.generation >= d.generation) {
+                    return Ok(false);
+                }
+                Cmp::ModRev(key.clone(), kv.mod_revision)
+            }
+            None => Cmp::Missing(key.clone()),
+        };
+        let value = keeping(old.as_ref().map(|kv| kv.value.as_slice()), d.clone()).encode()?;
+        let r = store
+            .txn(sprig_meta::Txn {
+                when: vec![guard],
+                then: vec![Op::Put {
+                    key: key.clone(),
+                    value,
+                    lease: None,
+                }],
+                otherwise: Vec::new(),
+            })
+            .await?;
+        if r.succeeded {
+            return Ok(true);
+        }
+    }
+    Err(SprigError::new(
+        SprigCode::MetaUnavailable,
+        "the unit's standby copy kept changing while it was written",
+    ))
+}
+
+/// This DC's copy of `tenant`'s unit `unit`, if it holds one.
+///
+/// # Errors
+/// The store's.
+pub async fn read_standby_copy(
+    store: &dyn MetaStore,
+    tenant: u64,
+    unit: u64,
+) -> Result<Option<UnitDescriptor>> {
+    match store
+        .get(
+            &standby_key(store, tenant, unit)?,
+            Consistency::Linearizable,
+        )
+        .await?
+    {
+        Some(kv) => decode(&kv.value).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Whether this DC holds any copy of `tenant`'s units (read linearizably).
+///
+/// # Errors
+/// The store's.
+pub async fn has_standby_copies(store: &dyn MetaStore, tenant: u64) -> Result<bool> {
+    let prefix = store.tier().key(&format!("{STANDBY_UNITS}{tenant}/"))?;
+    let page = store
+        .list(
+            &prefix,
+            ListOpts {
+                limit: 1,
+                ..ListOpts::default()
+            },
+        )
+        .await?;
+    Ok(!page.kvs.is_empty())
+}
+
+/// Deletes this DC's copy of `tenant`'s unit `unit` (its replica here left).
+///
+/// # Errors
+/// The store's.
+pub async fn remove_standby_copy(store: &dyn MetaStore, tenant: u64, unit: u64) -> Result<()> {
+    store
+        .txn(sprig_meta::Txn {
+            when: Vec::new(),
+            then: vec![Op::Delete(standby_key(store, tenant, unit)?)],
+            otherwise: Vec::new(),
+        })
+        .await
+        .map(|_| ())
+}
+
+/// A node's short record in the global tier, `/sprig/g/nodes/<raft id>`
+/// (N3, SE2100): mirrored by the node from its DC record, so nodes in other
+/// DCs learn its Raft address and clock endpoint. Its presence is also the
+/// node's claim on its Raft id across the installation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlobalNode {
+    /// Its Raft id.
+    pub id: u64,
+    /// Its DC.
+    pub dc: String,
+    /// The gateway process running it (`[node] id`).
+    pub gateway_id: String,
+    /// The host other nodes reach it at.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub addr: String,
+    /// Where other nodes reach its Raft traffic (`host:port`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub raft_addr: String,
+    /// Its HTTP listener (`host:port`): the clock probe's endpoint.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub http: String,
+    /// Its state, as in its DC record (`active`, `draining`, `dead`,
+    /// `removed`).
+    pub state: String,
+    /// When the record last changed (Unix milliseconds).
+    #[serde(default)]
+    pub since_ms: u64,
+    /// Its region (N3 M20); empty until M20 fills it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub region: String,
+}
+
+impl Versioned for GlobalNode {
+    const V: u32 = 1;
+}
+
+/// The global counter of Raft ids: the highest id handed out
+/// ([`next_raft_id`]) or claimed ([`claim_raft_id`]).
+pub const RAFT_ID_COUNTER: &str = "ids/raft_node";
+
+/// The counter's value.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct RaftIdCounter {
+    last: u64,
+}
+
+impl Versioned for RaftIdCounter {
+    const V: u32 = 1;
+}
+
+fn global_node_key(global: &dyn MetaStore, id: u64) -> Result<Key> {
+    global.tier().key(&format!("nodes/{id}"))
+}
+
+/// Claims Raft id `id` for the node `gateway_id` in DC `dc`, installation
+/// wide: writes its global record (state `active`) unless another node
+/// holds the id, and raises the id counter past it. A record of the same
+/// node (same DC and gateway) is its own claim from an earlier start and
+/// is kept. Returns the record stored.
+///
+/// # Errors
+/// 39998 naming both nodes when another node (another DC, or another
+/// gateway) holds the id: two nodes with one Raft id must not both run;
+/// the store's.
+pub async fn claim_raft_id(
+    global: &dyn MetaStore,
+    id: u64,
+    dc: &str,
+    gateway_id: &str,
+) -> Result<GlobalNode> {
+    let key = global_node_key(global, id)?;
+    let counter = global.tier().key(RAFT_ID_COUNTER)?;
+    for _ in 0..20 {
+        let old = global.get(&key, Consistency::Linearizable).await?;
+        let mut when = Vec::new();
+        let mut then = Vec::new();
+        let rec = if let Some(kv) = &old {
+            let held = Record::<GlobalNode>::decode(&kv.value)?.body;
+            if held.dc != dc || held.gateway_id != gateway_id {
+                return Err(duplicate_id(id, &held, dc, gateway_id));
+            }
+            when.push(Cmp::ModRev(key.clone(), kv.mod_revision));
+            held
+        } else {
+            let rec = GlobalNode {
+                id,
+                dc: dc.to_owned(),
+                gateway_id: gateway_id.to_owned(),
+                state: NODE_ACTIVE.to_owned(),
+                since_ms: now_ms(),
+                ..GlobalNode::default()
+            };
+            when.push(Cmp::Missing(key.clone()));
+            then.push(Op::Put {
+                key: key.clone(),
+                value: Record::new(rec.clone()).encode()?,
+                lease: None,
+            });
+            rec
+        };
+        let c = global.get(&counter, Consistency::Linearizable).await?;
+        if let Some(kv) = &c {
+            let last = Record::<RaftIdCounter>::decode(&kv.value)?.body.last;
+            when.push(Cmp::ModRev(counter.clone(), kv.mod_revision));
+            if last < id {
+                then.push(Op::Put {
+                    key: counter.clone(),
+                    value: keeping(Some(kv.value.as_slice()), RaftIdCounter { last: id })
+                        .encode()?,
+                    lease: None,
+                });
+            }
+        } else {
+            when.push(Cmp::Missing(counter.clone()));
+            then.push(Op::Put {
+                key: counter.clone(),
+                value: Record::new(RaftIdCounter { last: id }).encode()?,
+                lease: None,
+            });
+        }
+        if then.is_empty() {
+            return Ok(rec);
+        }
+        let r = global
+            .txn(sprig_meta::Txn {
+                when,
+                then,
+                otherwise: Vec::new(),
+            })
+            .await?;
+        if r.succeeded {
+            return Ok(rec);
+        }
+    }
+    Err(SprigError::new(
+        SprigCode::MetaUnavailable,
+        "the node's Raft id claim kept changing while it was written",
+    ))
+}
+
+fn duplicate_id(id: u64, held: &GlobalNode, dc: &str, gateway_id: &str) -> SprigError {
+    SprigError::new(
+        SprigCode::ConfigInvalid,
+        format!(
+            "Raft id {id} is already node {} in DC {}; this node ({gateway_id} in DC {dc}) can't \
+             start with it: Raft ids are unique across the installation, so give it another \
+             SPRIGDB_ENGINE_RAFT_ID (or delete /sprig/g/nodes/{id} if that node is gone for good)",
+            held.gateway_id, held.dc
+        ),
+    )
+}
+
+/// Hands out a new Raft id, unique across the installation: the counter
+/// raised by one (past any id already claimed).
+///
+/// # Errors
+/// The store's.
+pub async fn next_raft_id(global: &dyn MetaStore) -> Result<u64> {
+    let counter = global.tier().key(RAFT_ID_COUNTER)?;
+    for _ in 0..20 {
+        let c = global.get(&counter, Consistency::Linearizable).await?;
+        let (mut next, guard, old) = match &c {
+            Some(kv) => (
+                Record::<RaftIdCounter>::decode(&kv.value)?.body.last + 1,
+                Cmp::ModRev(counter.clone(), kv.mod_revision),
+                Some(kv.value.as_slice()),
+            ),
+            None => (1, Cmp::Missing(counter.clone()), None),
+        };
+        while global
+            .get(&global_node_key(global, next)?, Consistency::Linearizable)
+            .await?
+            .is_some()
+        {
+            next += 1;
+        }
+        let r = global
+            .txn(sprig_meta::Txn {
+                when: vec![guard],
+                then: vec![Op::Put {
+                    key: counter.clone(),
+                    value: keeping(old, RaftIdCounter { last: next }).encode()?,
+                    lease: None,
+                }],
+                otherwise: Vec::new(),
+            })
+            .await?;
+        if r.succeeded {
+            return Ok(next);
+        }
+    }
+    Err(SprigError::new(
+        SprigCode::MetaUnavailable,
+        "the Raft id counter kept changing while it was raised",
+    ))
+}
+
+/// Writes node `n`'s global record when it differs from the stored one
+/// (kept fields it doesn't know). Refuses to overwrite another node's
+/// claim on the id. Returns whether it wrote.
+///
+/// # Errors
+/// 39998 when another node holds the id; the store's.
+pub async fn mirror_global_node(global: &dyn MetaStore, n: &GlobalNode) -> Result<bool> {
+    let key = global_node_key(global, n.id)?;
+    for _ in 0..20 {
+        let old = global.get(&key, Consistency::Linearizable).await?;
+        let guard = match &old {
+            Some(kv) => {
+                let held = Record::<GlobalNode>::decode(&kv.value)?.body;
+                if held.dc != n.dc || held.gateway_id != n.gateway_id {
+                    return Err(duplicate_id(n.id, &held, &n.dc, &n.gateway_id));
+                }
+                let mut same = n.clone();
+                same.since_ms = held.since_ms;
+                if same == held {
+                    return Ok(false);
+                }
+                Cmp::ModRev(key.clone(), kv.mod_revision)
+            }
+            None => Cmp::Missing(key.clone()),
+        };
+        let value = keeping(old.as_ref().map(|kv| kv.value.as_slice()), n.clone()).encode()?;
+        let r = global
+            .txn(sprig_meta::Txn {
+                when: vec![guard],
+                then: vec![Op::Put {
+                    key: key.clone(),
+                    value,
+                    lease: None,
+                }],
+                otherwise: Vec::new(),
+            })
+            .await?;
+        if r.succeeded {
+            return Ok(true);
+        }
+    }
+    Err(SprigError::new(
+        SprigCode::MetaUnavailable,
+        "the node's global record kept changing while it was written",
+    ))
+}
+
+/// Sets the state of node `id`'s global record when it has one (a node of
+/// a cluster that spans DCs): what its DC's controller decided (`dead`,
+/// `removed`) reaches the other DCs, even with the node down. Does nothing
+/// without a record. Returns whether it wrote.
+///
+/// # Errors
+/// The store's.
+pub async fn set_global_node_state(global: &dyn MetaStore, id: u64, state: &str) -> Result<bool> {
+    let key = global_node_key(global, id)?;
+    for _ in 0..20 {
+        let Some(kv) = global.get(&key, Consistency::Linearizable).await? else {
+            return Ok(false);
+        };
+        let mut rec = Record::<GlobalNode>::decode(&kv.value)?;
+        if rec.body.state == state {
+            return Ok(false);
+        }
+        state.clone_into(&mut rec.body.state);
+        rec.body.since_ms = now_ms();
+        let r = global
+            .txn(sprig_meta::Txn {
+                when: vec![Cmp::ModRev(key.clone(), kv.mod_revision)],
+                then: vec![Op::Put {
+                    key: key.clone(),
+                    value: rec.encode()?,
+                    lease: None,
+                }],
+                otherwise: Vec::new(),
+            })
+            .await?;
+        if r.succeeded {
+            return Ok(true);
+        }
+    }
+    Err(SprigError::new(
+        SprigCode::MetaUnavailable,
+        "the node's global record kept changing while its state was set",
+    ))
+}
+
+/// Every node's global record, every DC's.
+///
+/// # Errors
+/// The store's.
+pub async fn global_nodes(global: &dyn MetaStore) -> Result<Vec<GlobalNode>> {
+    let prefix = global.tier().key("nodes/")?;
+    let page = global
+        .list(
+            &prefix,
+            ListOpts {
+                limit: 10_000,
+                ..ListOpts::default()
+            },
+        )
+        .await?;
+    Ok(page
+        .kvs
+        .iter()
+        .filter_map(|kv| Record::<GlobalNode>::decode(&kv.value).ok())
+        .map(|r| r.body)
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1105,7 +1639,205 @@ mod tests {
             generation: 0,
             moving: None,
             last_move: None,
+            ..UnitDescriptor::default()
         }
+    }
+
+    #[test]
+    fn records_from_before_n3_decode_with_the_n3_fields_empty() {
+        // As builds before N3 wrote them (SE2100, SE2101).
+        let d = Record::<UnitDescriptor>::decode(
+            br#"{"v":1,"tenant":7,"unit":7,"voters":[1,2,3],"learners":[4],"home":1,"generation":5}"#,
+        )
+        .unwrap()
+        .body;
+        assert_eq!(d.voters, vec![1, 2, 3]);
+        assert!(d.standby.is_empty() && d.learner_dcs.is_empty() && d.dcs.is_empty());
+        assert!(d.region.is_empty());
+        assert!(d.holds(4) && !d.is_standby(4) && d.learner_dc(4).is_none());
+        let n = Record::<NodeRecord>::decode(
+            br#"{"v":1,"id":3,"gateway_id":"gw3","addr":"h","state":"active"}"#,
+        )
+        .unwrap()
+        .body;
+        assert!(n.dc.is_empty() && n.region.is_empty());
+        // Empty N3 fields aren't written: an older build reads exactly what
+        // it wrote.
+        let bytes = Record::new(d.clone()).encode().unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        for f in ["standby", "learner_dcs", "dcs", "region"] {
+            assert!(!text.contains(f), "{f} in {text}");
+        }
+        // And the fields round-trip once set.
+        let mut d2 = d;
+        d2.standby = vec![ReplicaDc {
+            node: 9,
+            dc: "dc-b".into(),
+        }];
+        d2.learner_dcs = vec![ReplicaDc {
+            node: 4,
+            dc: "dc-c".into(),
+        }];
+        d2.dcs = vec!["dc-a".into(), "dc-b".into(), "dc-c".into()];
+        d2.region = "eu".into();
+        let back = Record::<UnitDescriptor>::decode(&Record::new(d2.clone()).encode().unwrap())
+            .unwrap()
+            .body;
+        assert_eq!(back, d2);
+        assert!(back.holds(9) && back.is_standby(9) && !back.is_standby(4));
+        assert_eq!(back.learner_dc(4), Some("dc-c"));
+    }
+
+    #[tokio::test]
+    async fn rewrites_keep_fields_a_newer_build_added() {
+        let s = store();
+        let key = unit_key(s.as_ref(), 30, 30).unwrap();
+        s.txn(sprig_meta::Txn {
+            when: Vec::new(),
+            then: vec![Op::Put {
+                key: key.clone(),
+                value: br#"{"v":1,"tenant":30,"unit":30,"voters":[1,2,3],"home":1,"generation":1,"from_a_newer_build":{"x":1}}"#.to_vec(),
+                lease: None,
+            }],
+            otherwise: Vec::new(),
+        })
+        .await
+        .unwrap();
+        set_home(s.as_ref(), 30, 2).await.unwrap();
+        let kv = s
+            .get(&key, Consistency::Linearizable)
+            .await
+            .unwrap()
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&kv.value).unwrap();
+        assert_eq!(v["home"], 2);
+        assert_eq!(v["from_a_newer_build"]["x"], 1);
+    }
+
+    #[tokio::test]
+    async fn a_raft_id_is_one_nodes_across_the_installation() {
+        let gt: Arc<dyn MetaStore> = Arc::new(MemStore::new(Tier::Global));
+        let first = claim_raft_id(gt.as_ref(), 3, "dc-a", "gw-a3")
+            .await
+            .unwrap();
+        assert_eq!(
+            (first.id, first.dc.as_str(), first.state.as_str()),
+            (3, "dc-a", NODE_ACTIVE)
+        );
+        // The same node starting again keeps its claim.
+        claim_raft_id(gt.as_ref(), 3, "dc-a", "gw-a3")
+            .await
+            .unwrap();
+        // Another DC's node with the same id is refused, naming both.
+        let err = claim_raft_id(gt.as_ref(), 3, "dc-b", "gw-b1")
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Some(SprigCode::ConfigInvalid));
+        for part in ["Raft id 3", "gw-a3", "dc-a", "gw-b1", "dc-b"] {
+            assert!(err.message.contains(part), "{part}: {}", err.message);
+        }
+        // So is another gateway of the same DC.
+        assert!(
+            claim_raft_id(gt.as_ref(), 3, "dc-a", "gw-a9")
+                .await
+                .is_err()
+        );
+        // The counter is past every claim; new ids skip claimed ones.
+        claim_raft_id(gt.as_ref(), 7, "dc-b", "gw-b7")
+            .await
+            .unwrap();
+        let next = next_raft_id(gt.as_ref()).await.unwrap();
+        assert_eq!(next, 8);
+        claim_raft_id(gt.as_ref(), 9, "dc-b", "gw-b9")
+            .await
+            .unwrap();
+        // 9 is claimed past the counter's 9: the next is 10.
+        assert_eq!(next_raft_id(gt.as_ref()).await.unwrap(), 10);
+        // The mirror refuses another node's id and writes only changes.
+        let mut rec = GlobalNode {
+            id: 3,
+            dc: "dc-a".into(),
+            gateway_id: "gw-a3".into(),
+            raft_addr: "10.0.0.3:7000".into(),
+            http: "10.0.0.3:8080".into(),
+            state: NODE_ACTIVE.into(),
+            ..GlobalNode::default()
+        };
+        assert!(mirror_global_node(gt.as_ref(), &rec).await.unwrap());
+        assert!(!mirror_global_node(gt.as_ref(), &rec).await.unwrap());
+        rec.gateway_id = "gw-x".into();
+        assert!(mirror_global_node(gt.as_ref(), &rec).await.is_err());
+        // A DC controller's verdict reaches the record; no record, no write.
+        assert!(
+            set_global_node_state(gt.as_ref(), 3, NODE_DEAD)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !set_global_node_state(gt.as_ref(), 44, NODE_DEAD)
+                .await
+                .unwrap()
+        );
+        let all = global_nodes(gt.as_ref()).await.unwrap();
+        assert_eq!(all.len(), 3);
+        let three = all.iter().find(|n| n.id == 3).unwrap();
+        assert_eq!(
+            (three.state.as_str(), three.raft_addr.as_str()),
+            (NODE_DEAD, "10.0.0.3:7000")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_standby_copy_keeps_the_newest_generation() {
+        let b: Arc<dyn MetaStore> = Arc::new(MemStore::new(Tier::Dc(DcId::new("dc-b").unwrap())));
+        let mut d = desc(40, &[1, 2, 3]);
+        d.generation = 4;
+        d.standby = vec![ReplicaDc {
+            node: 11,
+            dc: "dc-b".into(),
+        }];
+        assert!(!has_standby_copies(b.as_ref(), 40).await.unwrap());
+        assert!(put_standby_copy(b.as_ref(), &d).await.unwrap());
+        assert!(has_standby_copies(b.as_ref(), 40).await.unwrap());
+        // An older generation (a late or repeated write) never goes back.
+        let mut old = d.clone();
+        old.generation = 3;
+        old.voters = vec![1, 2, 9];
+        assert!(!put_standby_copy(b.as_ref(), &old).await.unwrap());
+        assert!(!put_standby_copy(b.as_ref(), &d).await.unwrap());
+        let mut newer = d.clone();
+        newer.generation = 6;
+        newer.home = 2;
+        assert!(put_standby_copy(b.as_ref(), &newer).await.unwrap());
+        assert_eq!(
+            read_standby_copy(b.as_ref(), 40, 40).await.unwrap(),
+            Some(newer.clone())
+        );
+        // Copies aren't the DC's own descriptors.
+        assert_eq!(read(b.as_ref(), 40).await.unwrap(), None);
+        assert!(list(b.as_ref()).await.unwrap().is_empty());
+        // A directory follows them by their own prefix.
+        let dir = UnitDirectory::new();
+        let stop = CancellationToken::new();
+        let task = tokio::spawn(Arc::clone(&dir).follow_standby(Arc::clone(&b), stop.clone()));
+        for _ in 0..500 {
+            if dir.is_ready() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(dir.get(40), Some(newer));
+        remove_standby_copy(b.as_ref(), 40, 40).await.unwrap();
+        for _ in 0..500 {
+            if dir.get(40).is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(dir.get(40).is_none());
+        assert!(!has_standby_copies(b.as_ref(), 40).await.unwrap());
+        stop.cancel();
+        task.await.unwrap();
     }
 
     #[tokio::test]

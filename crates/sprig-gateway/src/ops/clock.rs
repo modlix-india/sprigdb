@@ -11,6 +11,12 @@
 //! above 50% of replication.max_offset_ms: warn (ClockOffsetHigh alert)
 //! above 80% against a majority of the peers: lead nothing (hand every
 //!   unit away, never ask for leadership) until back under 50%
+//! across DCs (SPRIGDB_ENGINE_MULTI_DC, SE2100): the peers are every DC's
+//!   running nodes from their global records, not this DC's registrations;
+//!   per peer DC, the median of its nodes' offsets is
+//!   sprig_node_clock_offset_dc_seconds{dc, peer_dc}, and the warning names
+//!   the DC pair (SprigClockOffsetHighAcrossDcs); the stop below still
+//!   counts a majority of all peers, every DC's
 //! out of bounds (as above) while replication.global_snapshot is on:
 //!   also serve nothing (sprig_node_clock_not_serving 1) until back under
 //!   50% or the setting is off; looked at every round, even one with no
@@ -276,8 +282,10 @@ pub fn judge(peer_offsets: &[i64], bad_us: i64) -> (i64, bool) {
     (mine, beyond * 2 > peer_offsets.len())
 }
 
-/// Other nodes' HTTP endpoints from their ready registrations.
-async fn peers(dc: &dyn MetaStore) -> sprig_common::Result<BTreeMap<u64, String>> {
+/// Other nodes' HTTP endpoints and DCs: every DC's running nodes from their
+/// global records with the cluster across DCs, else this DC's ready
+/// registrations.
+async fn peers(dc: &dyn MetaStore) -> sprig_common::Result<BTreeMap<u64, (String, String)>> {
     #[derive(serde::Serialize, serde::Deserialize)]
     struct Gw {
         state: String,
@@ -291,6 +299,13 @@ async fn peers(dc: &dyn MetaStore) -> sprig_common::Result<BTreeMap<u64, String>
     impl Versioned for Gw {
         const V: u32 = 1;
     }
+    if super::dcs::on() {
+        return Ok(super::dcs::clock_peers(nodes::me(), CLOCK_PATH)
+            .into_iter()
+            .map(|(id, url, dc)| (id, (url, dc)))
+            .collect());
+    }
+    let here = super::dcs::dc_of(dc);
     let me = nodes::me();
     let prefix = dc.tier().key("gateways/")?;
     let page = dc
@@ -310,7 +325,15 @@ async fn peers(dc: &dyn MetaStore) -> sprig_common::Result<BTreeMap<u64, String>
         .filter_map(|g| {
             let id = g.body.raft_node?;
             let port = g.body.listeners.get("http")?;
-            (id != me).then(|| (id, format!("http://{}:{port}{CLOCK_PATH}", g.body.addr)))
+            (id != me).then(|| {
+                (
+                    id,
+                    (
+                        format!("http://{}:{port}{CLOCK_PATH}", g.body.addr),
+                        here.clone(),
+                    ),
+                )
+            })
         })
         .collect())
 }
@@ -347,9 +370,11 @@ pub(super) fn start(dc: std::sync::Arc<dyn MetaStore>, stop: sprig_common::Cance
         let mut http = HttpConnector::new();
         http.set_connect_timeout(Some(Duration::from_secs(1)));
         let client: HttpClient = Client::builder(TokioExecutor::new()).build(http);
-        let mut endpoints: BTreeMap<u64, String> = BTreeMap::new();
+        let mut endpoints: BTreeMap<u64, (String, String)> = BTreeMap::new();
+        let here = super::dcs::dc_of(dc.as_ref());
         let mut listed: Option<Instant> = None;
         let mut warned: Option<Instant> = None;
+        let mut warned_dcs: BTreeMap<String, Instant> = BTreeMap::new();
         let mut last_us = 0i64;
         loop {
             tokio::select! {
@@ -363,7 +388,8 @@ pub(super) fn start(dc: std::sync::Arc<dyn MetaStore>, stop: sprig_common::Cance
                 listed = Some(Instant::now());
             }
             let mut offsets = Vec::new();
-            for (id, url) in &endpoints {
+            let mut by_dc: BTreeMap<&str, Vec<i64>> = BTreeMap::new();
+            for (id, (url, peer_dc)) in &endpoints {
                 let Some(o) = probe(&client, url).await else {
                     continue;
                 };
@@ -376,9 +402,13 @@ pub(super) fn start(dc: std::sync::Arc<dyn MetaStore>, stop: sprig_common::Cance
                 let mut v: Vec<i64> = q.iter().copied().collect();
                 if let Some(m) = median(&mut v) {
                     offsets.push(m);
+                    by_dc.entry(peer_dc.as_str()).or_default().push(m);
                 }
             }
             let max_us = i64::try_from(super::setting(&MAX_OFFSET_MS)).unwrap_or(250) * 1000;
+            if super::dcs::on() {
+                judge_dcs(&here, &by_dc, max_us, &mut warned_dcs);
+            }
             if !offsets.is_empty() {
                 last_us = judge_round(&offsets, max_us, &mut warned);
             }
@@ -388,6 +418,49 @@ pub(super) fn start(dc: std::sync::Arc<dyn MetaStore>, stop: sprig_common::Cance
             set_not_serving(stop, last_us, max_us);
         }
     });
+}
+
+/// Per peer DC, this node's offset against that DC's nodes (µs): the median
+/// of their offsets, negated as in [`judge`].
+#[must_use]
+pub fn offsets_by_dc(by_dc: &BTreeMap<&str, Vec<i64>>) -> BTreeMap<String, i64> {
+    by_dc
+        .iter()
+        .filter_map(|(dc, v)| {
+            let mut v = v.clone();
+            median(&mut v).map(|m| ((*dc).to_owned(), -m))
+        })
+        .collect()
+}
+
+/// Across DCs: the gauge per DC pair, and a warning naming the pair whose
+/// offset is above half the bound (at most once a minute per pair).
+fn judge_dcs(
+    here: &str,
+    by_dc: &BTreeMap<&str, Vec<i64>>,
+    max_us: i64,
+    warned: &mut BTreeMap<String, Instant>,
+) {
+    for (peer_dc, mine) in offsets_by_dc(by_dc) {
+        #[allow(clippy::cast_precision_loss)]
+        let secs = mine.abs() as f64 / 1e6;
+        metrics::gauge!("sprig_node_clock_offset_dc_seconds", "dc" => here.to_owned(), "peer_dc" => peer_dc.clone())
+            .set(secs);
+        if mine.abs() * 2 > max_us
+            && warned
+                .get(&peer_dc)
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
+        {
+            warned.insert(peer_dc.clone(), Instant::now());
+            tracing::warn!(
+                dc = here,
+                peer_dc = %peer_dc,
+                offset_ms = mine / 1000,
+                max_offset_ms = max_us / 1000,
+                "this node's clock is off from another DC's nodes by more than half the allowed offset; check time sync between the two DCs"
+            );
+        }
+    }
 }
 
 /// One round with answers: the gauge, the warning, and whether the node is
@@ -455,6 +528,25 @@ mod tests {
 
     /// The default bound, 250 ms, in µs: 80% is 200 ms, half 125 ms.
     const MAX: i64 = 250_000;
+
+    #[test]
+    fn offsets_are_judged_per_dc_and_the_stop_counts_every_dcs_peers() {
+        // Peers' offsets (their time minus ours), by their DC: this node is
+        // 150 ms behind dc-b's nodes and on time with dc-a's.
+        let by_dc: BTreeMap<&str, Vec<i64>> = BTreeMap::from([
+            ("dc-a", vec![1_000, -2_000]),
+            ("dc-b", vec![150_000, 140_000, 160_000]),
+        ]);
+        let per = offsets_by_dc(&by_dc);
+        assert_eq!(per["dc-b"], -150_000);
+        assert!(per["dc-a"].abs() <= 2_000);
+        // SE1610's stop counts a majority of all peers: 3 of 5 beyond 80%
+        // of a 150 ms bound (120 ms) is a majority across both DCs.
+        let all: Vec<i64> = by_dc.values().flatten().copied().collect();
+        assert!(judge(&all, 120_000).1);
+        // dc-b alone (3 of 5) decides; two of five would not.
+        assert!(!judge(&[1_000, -2_000, 1_500, 150_000, 140_000], 120_000).1);
+    }
 
     #[test]
     fn a_node_stops_beyond_80_percent_against_a_majority() {

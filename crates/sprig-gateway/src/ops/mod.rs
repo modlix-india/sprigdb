@@ -10,12 +10,19 @@
 //! - [`moves`]: on each unit's leader, a planned replica move written
 //!   into the unit's descriptor (by the balancer or an operator) is
 //!   carried out;
-//! - [`peers`]: nodes added later are learned from the node registry;
+//! - [`peers`]: nodes added later are learned from the node registry
+//!   (and, with the cluster across DCs, from every DC's global records);
+//! - [`dcs`]: one cluster across data centres (N3, off by default): the
+//!   Raft id claimed installation-wide, the node mirrored into the global
+//!   tier, every DC's nodes read back;
 //! - [`drain`]: a draining node hands every unit it leads to another
 //!   voter (`POST /admin/v1/engine/drain`, also at the start of a
 //!   graceful stop);
 //! - [`clock`]: the clock offset to the other nodes, and stepping down
 //!   from leadership when it is out of bounds;
+//! - [`groups`]: on a tenant's leader, its partition groups get
+//!   descriptors of their own (`SPRIGDB_ENGINE_STREAM_GROUP_PLACEMENT=own`,
+//!   SE1652);
 //! - [`splits`]: on the node leading a table's shards, its splits and
 //!   merges are carried out (`POST /admin/v1/engine/shards:<action>`);
 //! - [`report`]: the node's unit and replication gauges.
@@ -24,7 +31,9 @@
 //! per tenant; on a one-node engine [`start`] does nothing.
 
 pub mod clock;
+pub mod dcs;
 pub mod drain;
+pub mod groups;
 pub mod moves;
 pub mod nodes;
 pub mod peers;
@@ -86,6 +95,7 @@ pub fn start(id: u64, dc: &Arc<dyn sprig_meta::MetaStore>, stop: sprig_common::C
     nodes::start(id, Arc::clone(dc), stop.clone());
     replicate::start(dc, stop.clone());
     moves::start(dc, stop.clone());
+    groups::start(dc, stop.clone());
     peers::start(stop.clone());
     drain::start(stop.clone());
     clock::start(Arc::clone(dc), stop.clone());

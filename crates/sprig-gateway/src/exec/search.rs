@@ -796,6 +796,18 @@ impl PassSession {
             .catalog()
             .db_id(cat, &def.db)
             .ok_or_else(|| unknown_db(&def.db))?;
+        // SE1654: a split table (or one being split) gets no search index:
+        // its files stay beside the tenant's unit.
+        if let Ok(object) = u32::try_from(def.object_id)
+            && object != 0
+            && let Ok(e) = crate::node_engine::engine()
+            && crate::ops::splits::sharded_or_splitting(&e, tenant.0, object)
+        {
+            return Err(crate::ops::splits::index_files_refusal(
+                &format!("'{}' is split into shard units and", def.object),
+                "can't get a search index",
+            ));
+        }
         let Some(v) = svc
             .catalog()
             .create(

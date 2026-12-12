@@ -134,7 +134,10 @@ async fn admin(h: &Http, n: u64, path: &str, body: &Value) -> (u16, Value) {
 }
 
 /// SQL through gateway `n`'s REST API as `user`, retried while the answer
-/// is retryable (a leadership settling), up to two minutes.
+/// is retryable (a leadership settling; a deadlock or lock wait, 1213 and
+/// 1205, rolled back; a moved leader, 39110; a busy shard, 39470; a shard
+/// map changed by a split or merge cutover, 39424: refused before anything
+/// was written, as SE1600 clients retry them), up to two minutes.
 async fn sql_as(h: &Http, n: u64, user: &str, db: &str, sql: &str) -> (u16, Value) {
     let p = var("SPRIG_LIVE_PASSWORD");
     let deadline = Instant::now() + Duration::from_secs(120);
@@ -147,7 +150,12 @@ async fn sql_as(h: &Http, n: u64, user: &str, db: &str, sql: &str) -> (u16, Valu
             &json!({"sql": sql, "max_rows": 100_000}),
         )
         .await;
-        let retry = matches!(r.0, 0 | 429 | 503) || r.1.to_string().contains("39502");
+        let body = r.1.to_string();
+        let retry = matches!(r.0, 0 | 429 | 503)
+            || body.contains("39502")
+            || ["1213", "1205", "39110", "39470", "39424"]
+                .iter()
+                .any(|c| body.contains(&format!("\"code\":{c}")));
         if !retry || Instant::now() > deadline {
             return r;
         }
@@ -933,6 +941,7 @@ async fn a_bank_across_shards_restores_whole_at_moments_mid_commit() {
     );
     // Ten moments across the bank, the last restore killed part way.
     let pid = std::process::id() % 10_000;
+    let mut restored = Vec::new();
     for (i, m) in moments
         .iter()
         .step_by((moments.len() / 10).max(1))
@@ -940,14 +949,26 @@ async fn a_bank_across_shards_restores_whole_at_moments_mid_commit() {
         .enumerate()
     {
         let kill = (i == 9).then_some(300);
-        let (sum, n) = restore_bank(&h, tenant, &format!("{name}bk{pid}x{i}"), *m, kill).await;
+        let as_name = format!("{name}bk{pid}x{i}");
+        let (sum, n) = restore_bank(&h, tenant, &as_name, *m, kill).await;
         println!("moment {i} ({m}): sum {sum}, accounts {n}");
         assert_eq!(
             (sum, n),
             (ACCOUNTS * 1000, ACCOUNTS),
             "moment {i} ({m}): a commit across shards came back half"
         );
+        restored.push(as_name);
     }
+    // The restore finished just before gw1 was killed (the 9th) reads on
+    // gw1 too after its restart (SE2150).
+    readable_everywhere(
+        &h,
+        &restored,
+        "nbk_db",
+        "SELECT COUNT(*) FROM acct",
+        ACCOUNTS.unsigned_abs(),
+    )
+    .await;
 }
 
 /// What [`bank_stream`] read: the events (not heartbeats) in order, and how
@@ -1872,5 +1893,184 @@ async fn a_backup_now_across_a_split_with_writes_in_flight_restores_at_one_cut()
     assert!(
         off.is_empty(),
         "shards restored at another cut than {cut}: {off:?}"
+    );
+}
+
+/// Gateway `n`'s view of `unit` from its units route (leader, applied
+/// index, role), for the report.
+async fn unit_view(h: &Http, n: u64, unit: u64) -> String {
+    let (st, v) = call(
+        h,
+        "GET",
+        &format!("{}/admin/v1/engine/units", http_of(n)),
+        None,
+        &Value::Null,
+    )
+    .await;
+    let u = v["units"]
+        .as_array()
+        .and_then(|a| a.iter().find(|u| u["unit"].as_u64() == Some(unit)).cloned());
+    format!(
+        "gw{n} ({st}): {}",
+        u.map_or_else(|| "not held".into(), |u| u.to_string())
+    )
+}
+
+/// Restores the newest state of `tenant` into `into` on gateway 1,
+/// retrying while refused as retryable (up to three minutes).
+async fn restore_newest(h: &Http, tenant: u64, into: u64) {
+    let body = json!({"tenant": tenant, "into": into, "replace": true});
+    let deadline = Instant::now() + Duration::from_secs(180);
+    loop {
+        let (st, v) = admin(h, 1, "/admin/v1/engine/backups:restore", &body).await;
+        if st == 200 {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline
+                && (st == 0 || v["retryable"] == true || v.to_string().contains("retry")),
+            "restore into {into}: {st} {v}"
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// A tenant restored just before the gateway that restored it is killed
+/// reads its catalog on every gateway after the restart, and the archive
+/// passes read its settings (SE2150: once, gw1's archive pass after such a
+/// kill failed the restored tenant with 39301/39070 "catalog format isn't
+/// in its catalog records").
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "live: needs `stack.sh up 1|3` with SPRIG_LIVE_BACKUP_DIR, and SPRIG_LIVE_PORT, SPRIG_LIVE_TENANT, SPRIG_LIVE_USER, SPRIG_LIVE_PASSWORD, SPRIG_LIVE_ADMIN, SPRIG_LIVE_BIN, SPRIG_LIVE_STACK; tools/live/README.md"]
+async fn a_tenant_restored_just_before_a_kill_reads_its_catalog_everywhere() {
+    let h = http();
+    let name = var("SPRIG_LIVE_TENANT");
+    let tenant = tenant_id(&name);
+    let home = leader_of(&h, tenant).await;
+    sql(&h, home, "-", "DROP DATABASE IF EXISTS nrk_db").await;
+    sql(&h, home, "-", "CREATE DATABASE nrk_db").await;
+    sql(
+        &h,
+        home,
+        "nrk_db",
+        "CREATE TABLE t (id BIGINT NOT NULL PRIMARY KEY, v BIGINT NOT NULL)",
+    )
+    .await;
+    sql(
+        &h,
+        home,
+        "nrk_db",
+        "INSERT INTO t (id, v) VALUES (1, 1), (2, 2), (3, 3)",
+    )
+    .await;
+    let (st, v) = admin(
+        &h,
+        home,
+        "/admin/v1/engine/backups:take",
+        &json!({"tenant": tenant}),
+    )
+    .await;
+    assert_eq!(st, 200, "backup: {v}");
+    let pid = std::process::id() % 10_000;
+    let rounds: u64 = std::env::var("SPRIG_LIVE_RK_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3);
+    let mut restored = Vec::new();
+    for r in 0..rounds {
+        // One restore finished just before the kill, one under way at it.
+        let a = format!("{name}rk{pid}a{r}");
+        assert!(stack(&["tenant", &a]), "stack.sh tenant {a}");
+        restore_newest(&h, tenant, tenant_id(&a)).await;
+        let b = format!("{name}rk{pid}b{r}");
+        assert!(stack(&["tenant", &b]), "stack.sh tenant {b}");
+        let body = json!({"tenant": tenant, "into": tenant_id(&b), "replace": true});
+        let run = {
+            let h = h.clone();
+            tokio::spawn(
+                async move { admin(&h, 1, "/admin/v1/engine/backups:restore", &body).await },
+            )
+        };
+        let kill_ms = [300, 0, 800, 1500][(r % 4) as usize];
+        tokio::time::sleep(Duration::from_millis(kill_ms)).await;
+        assert!(stack(&["kill", "gw1"]), "kill gw1");
+        let (st, _) = run.await.unwrap_or((0, Value::Null));
+        assert!(stack(&["start", "gw1"]), "start gw1");
+        let deadline = Instant::now() + Duration::from_secs(90);
+        while !answers(&h, 1).await {
+            assert!(Instant::now() < deadline, "gw1 didn't come back");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        println!("round {r}: gw1 killed {kill_ms} ms into the restore into {b} ({st})");
+        if st != 200 {
+            restore_newest(&h, tenant, tenant_id(&b)).await;
+        }
+        restored.push(a);
+        restored.push(b);
+    }
+    readable_everywhere(&h, &restored, "nrk_db", "SELECT COUNT(*) FROM t", 3).await;
+}
+
+/// The tenants of `restored` that don't answer `count_sql` (a count) with
+/// `want` on gateway `n`, with every gateway's view of their units.
+async fn unreadable(
+    h: &Http,
+    n: u64,
+    restored: &[String],
+    db: &str,
+    count_sql: &str,
+    want: u64,
+) -> Vec<String> {
+    let mut bad = Vec::new();
+    for t in restored {
+        let unit = tenant_id(t);
+        let (st, v) = sql_as(h, n, &format!("{t}.app"), db, count_sql).await;
+        if st != 200 || rows(&v).first().map(|r| num(&r[0])) != Some(want) {
+            let mut views = Vec::new();
+            for m in 1..=gateways() {
+                views.push(unit_view(h, m, unit).await);
+            }
+            bad.push(format!("{t} ({unit}) on gw{n}: {st} {v}; units: {views:?}"));
+        }
+    }
+    bad
+}
+
+/// Every tenant of `restored` answers `count_sql` (a count) with `want` on
+/// every gateway, and every gateway's archive pass reads their settings.
+/// Then the other gateways are drained, so gateway 1 (the one the tests
+/// kill) leads every unit and reads its own copy of each (its catalog
+/// records and rows): a copy that lost what was applied before a kill
+/// shows here, not only once a later failover hands it a unit.
+async fn readable_everywhere(h: &Http, restored: &[String], db: &str, count_sql: &str, want: u64) {
+    let mut bad = Vec::new();
+    for n in 1..=gateways() {
+        bad.extend(unreadable(h, n, restored, db, count_sql, want).await);
+    }
+    let mut archive = archive_failures(h).await;
+    if gateways() > 1 {
+        let drain = json!({"deadline_seconds": 30, "reason": "backup_units_live: gw1 leads all"});
+        for n in 2..=gateways() {
+            let (st, v) = admin(h, n, "/admin/v1/engine/drain", &drain).await;
+            println!("drain gw{n}: {st} {v}");
+        }
+        for t in restored {
+            let unit = tenant_id(t);
+            println!("gw1 leads: {}", unit_view(h, 1, unit).await);
+        }
+        bad.extend(unreadable(h, 1, restored, db, count_sql, want).await);
+        let (st, v) = admin(h, 1, "/admin/v1/engine/backups:archive", &json!({})).await;
+        println!("archive pass on gw1 leading all: {st} {v}");
+        if v["failed"].as_array().is_some_and(|f| !f.is_empty()) {
+            archive.push(format!("gw1 leading all: {v}"));
+        }
+        for n in 2..=gateways() {
+            let (st, _) = admin(h, n, "/admin/v1/engine/undrain", &json!({})).await;
+            assert_eq!(st, 200, "undrain gw{n}");
+        }
+    }
+    assert!(
+        bad.is_empty() && archive.is_empty(),
+        "restored tenants unreadable: {bad:#?}; archive passes failed: {archive:#?}"
     );
 }

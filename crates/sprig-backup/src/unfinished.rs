@@ -595,12 +595,20 @@ pub fn cancel(engine: &Engine, into: u64) -> Result<Cancelled> {
     for r in [&data, &splits] {
         w.delete_range(&r.start, r.end.as_deref().unwrap_or_default());
     }
+    // At a timestamp of now, above the restored versions the range delete
+    // covers: version GC keeps them (SE2152, `crate::restore::Restamp`).
+    let at = engine.txn_shared().now();
+    let mut stamp = crate::restore::Restamp::new(at);
     for (k, v) in &saved {
-        w.put(&k[kept.start.len()..], v)?;
+        if let Some(sk) = stamp.key(&k[kept.start.len()..], v) {
+            w.put(&sk, v)?;
+        }
     }
     w.delete_range(&kept.start, &kept_end);
     w.delete(&unit_key(into));
     w.flush()?;
+    // Read views opened from now on see the records put back.
+    engine.txn_shared().observe(at);
     if read(engine, &node_key(into))?.is_some() {
         let mut b = StoreBatch::new();
         b.delete(Cf::Data, node_key(into));

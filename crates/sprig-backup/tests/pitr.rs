@@ -276,6 +276,54 @@ fn restore_replaces_an_existing_tenant_through_its_log() {
     }
 }
 
+/// A restore through the target's log removes what the target held and
+/// puts the source's keys. Where the target held newer versions of the same
+/// keys (a tenant created for the restore holds its bootstrap's catalog
+/// records), version GC in a compaction must still keep each restored key's
+/// newest version: once, a replica lost a restored tenant's catalog format
+/// record this way (SE2152).
+#[test]
+fn a_restore_over_newer_versions_of_its_keys_survives_version_gc() {
+    let d = Dir::new("gcover");
+    let mut cfg = common::engine_cfg(&d.0.join("engine"), StoreKind::Rocks);
+    // Every version below now is collectable.
+    cfg.txn.min_retention_ms = 0;
+    let e = sprig_engine::Engine::open(cfg).unwrap();
+    for i in 0..50u32 {
+        commit(&e, &[(key(7, i), Some(format!("src{i}")))]);
+    }
+    settle(&e, 7);
+    let svc = BackupService::open(e.clone(), backup_cfg(&d), Arc::new(common::TestKeys)).unwrap();
+    svc.backup_now(7).unwrap();
+    // The target writes the same keys later (newer versions), into the
+    // store's files.
+    for i in 0..50u32 {
+        commit(&e, &[(key(11, i), Some(format!("own{i}")))]);
+    }
+    settle(&e, 11);
+    e.checkpoint().unwrap();
+    let r = svc.restore(7, None, 11, true).unwrap();
+    assert_eq!(r.mode, "log");
+    for i in 0..50u32 {
+        assert_eq!(
+            get(&e, &key(11, i)).as_deref(),
+            Some(format!("src{i}").as_bytes()),
+            "key {i} after the restore"
+        );
+    }
+    // The restored keys and the target's covered versions in one
+    // compaction, with version GC at a watermark above both.
+    e.checkpoint().unwrap();
+    e.store().compact_all().unwrap();
+    for i in 0..50u32 {
+        assert_eq!(
+            get(&e, &key(11, i)).as_deref(),
+            Some(format!("src{i}").as_bytes()),
+            "key {i} after a compaction"
+        );
+    }
+}
+
 #[test]
 fn a_tenant_with_nothing_here_is_refused() {
     let d = Dir::new("none");

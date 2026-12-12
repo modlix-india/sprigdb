@@ -25,6 +25,7 @@
 pub mod ctr;
 pub mod file;
 pub mod keyring;
+pub mod plain_cache;
 pub mod provider;
 
 pub use ctr::Ctr;

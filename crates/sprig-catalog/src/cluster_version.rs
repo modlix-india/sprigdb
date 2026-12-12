@@ -188,6 +188,7 @@ mod tests {
             since_ms: 0,
             reason: String::new(),
             raft_features: Vec::new(),
+            ..Default::default()
         }
     }
 

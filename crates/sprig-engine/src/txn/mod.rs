@@ -402,6 +402,11 @@ pub trait CommitPath: Send + Sync {
     fn place_range(&self, _range: &crate::keys::KeyRange) -> Option<Vec<crate::keys::KeyRange>> {
         None
     }
+    /// The epoch of the shard map `(tenant, object)`'s keys are placed by
+    /// here; 0 while the object isn't sharded (SE2140).
+    fn map_epoch(&self, _tenant: u64, _object: u32) -> u64 {
+        0
+    }
     /// The highest commit timestamp recovered from the log, if this path
     /// leaves raising the clock to the transaction layer.
     fn recovered_max_ts(&self) -> Option<Ts> {
@@ -437,6 +442,12 @@ pub trait CommitPath: Send + Sync {
         let _ = unit;
         None
     }
+    /// Whether sessions run on any node (SE1628): locks and writes of the
+    /// tenant's own unit led elsewhere go to its participant too. Asked
+    /// once per transaction and unit.
+    fn sessions_anywhere(&self) -> bool {
+        false
+    }
 }
 
 impl CommitPath for Engine {
@@ -454,6 +465,12 @@ impl CommitPath for Engine {
 
     fn place_range(&self, range: &crate::keys::KeyRange) -> Option<Vec<crate::keys::KeyRange>> {
         self.shards().place_range(range)
+    }
+
+    fn map_epoch(&self, tenant: u64, object: u32) -> u64 {
+        self.shards()
+            .object_map(tenant, object)
+            .map_or(0, |m| m.epoch)
     }
 
     fn shared(&self) -> &TxnShared {
@@ -530,7 +547,14 @@ impl CommitPath for Engine {
 
     fn settle(&self, ticket: &DurableTicket) -> Result<()> {
         if !self.config().log.manual {
-            return ticket.wait();
+            // A wait for other units' entries (a read of their pending
+            // versions, a commit across units) lasts until they apply: on a
+            // runtime's worker it leaves the worker first, so a store write
+            // stall doesn't hold the worker's other sessions (SE2123).
+            if ticket.is_durable() {
+                return Ok(());
+            }
+            return mvcc::off_worker(|| ticket.wait());
         }
         // A stepped log: write, then sync, until the ticket is durable.
         while !ticket.is_durable() {
@@ -570,6 +594,10 @@ impl CommitPath for Engine {
 
     fn unit_participant(&self, unit: u64) -> Option<std::sync::Arc<dyn UnitParticipant>> {
         self.unit_participant_for(unit)
+    }
+
+    fn sessions_anywhere(&self) -> bool {
+        Engine::sessions_anywhere(self)
     }
 
     fn max_offset_ms(&self) -> u64 {

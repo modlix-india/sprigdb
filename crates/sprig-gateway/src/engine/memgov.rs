@@ -89,6 +89,34 @@ num!(
     "The longest a large commit (copies of 32 MiB or more) waits for the node to have its memory free before it is refused with 39003 and rolled back, ms; it holds its row locks meanwhile"
 );
 
+num!(
+    PLAIN_CACHE_MB,
+    "stream.plain_cache_mb",
+    64,
+    0,
+    1_048_576,
+    "With encryption at rest, the decrypted bytes of stream segments, note blobs and change-log segments a node keeps in memory, MiB (0: off): reads of the same stream bytes decrypt them once"
+);
+
+/// Applies `stream.plain_cache_mb` to the sealed files' plaintext cache
+/// (SE2077) and exports its counts.
+#[allow(clippy::cast_precision_loss)]
+fn plain_cache(live: &LiveSettings, dc: &DcId) {
+    use sprig_engine::crypt::plain_cache;
+    let want = live
+        .get(&PLAIN_CACHE_MB, &SettingCtx::process(dc))
+        .saturating_mul(1 << 20);
+    if want != plain_cache::capacity() {
+        tracing::info!(mb = want >> 20, "stream.plain_cache_mb");
+        plain_cache::set_capacity(want);
+    }
+    let s = plain_cache::stats();
+    metrics::gauge!("sprig_stream_plain_cache_bytes").set(s.used as f64);
+    metrics::counter!("sprig_stream_plain_cache_hits_total").absolute(s.hits);
+    metrics::counter!("sprig_stream_plain_cache_misses_total").absolute(s.misses);
+    metrics::counter!("sprig_stream_plain_cache_evictions_total").absolute(s.evictions);
+}
+
 /// `memory.shrink_order`.
 pub(crate) static SHRINK_ORDER: Setting<Cow<'static, str>> = Setting {
     key: "memory.shrink_order",
@@ -264,7 +292,8 @@ fn report(eng: &sprig_engine::Engine) {
 static FOLLOWING: OnceLock<()> = OnceLock::new();
 
 /// Re-reads the `memory.*` settings into the governor every few seconds
-/// (once per process; the tenant registry's start calls it).
+/// (once per process; the tenant registry's start calls it), and
+/// `stream.plain_cache_mb` into the plaintext cache.
 pub(crate) fn follow(live: &LiveSettings) {
     if FOLLOWING.set(()).is_err() {
         return;
@@ -282,6 +311,7 @@ pub(crate) fn follow(live: &LiveSettings) {
                         g.set_config(c);
                     }
                 }
+                plain_cache(&live, &dc);
                 std::thread::sleep(FOLLOW_EVERY);
             }
         });

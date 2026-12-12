@@ -161,6 +161,13 @@ groups:
         annotations:
           summary: A node's clock is more than half the allowed offset from the others'
           runbook: "Check NTP (chronyc tracking) on the node. Past 80% of replication.max_offset_ms (250 ms) the node leads no units until its clock is back"
+      - alert: SprigClockOffsetHighAcrossDcs
+        expr: max by (instance, dc, peer_dc) (sprig_node_clock_offset_dc_seconds) > 0.125
+        for: 2m
+        labels: { severity: ticket }
+        annotations:
+          summary: A node's clock is more than half the allowed offset from another data centre's nodes
+          runbook: "The dc and peer_dc labels name the pair (a cluster across data centres). Check NTP (chronyc tracking) in both DCs: one DC's time source is usually off. Past 80% of replication.max_offset_ms (250 ms) against a majority of all nodes, a node leads no units until its clock is back"
       - alert: SprigNodeDeclaredDead
         expr: sum(increase(sprig_controller_nodes_declared_dead_total[15m])) > 0
         labels: { severity: ticket }

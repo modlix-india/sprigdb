@@ -179,6 +179,13 @@ start() {
         role=gateway cfg=$S/$name.toml
         local n=${name#gw} peers
         peers=$(for i in $(seq 1 "$(gateways)"); do printf '%s=127.0.0.1:%s,' "$i" "$(port "$i" raft)"; done)
+        # engine-N may link to a volume of its own (m10follow's capped volumes):
+        # a link whose target is gone (an unmounted volume) is reported, and
+        # the gateway isn't started on some other disk instead (SE2122).
+        if [[ -L $S/engine-$n && ! -d $S/engine-$n ]]; then
+            echo "stack: WARNING engine-$n links to $(readlink "$S/engine-$n"), which is gone: not starting $name" >&2
+            return 1
+        fi
         mkdir -p "$S/engine-$n"
         : >>"$S/cut-$n"
         extra=(SPRIGDB_GATEWAY_ADVERTISE_ADDR=127.0.0.1 "SPRIGDB_ENGINE_DIR=$S/engine-$n"
@@ -259,7 +266,14 @@ up() {
         local old
         for old in "$S"/engine-*; do
             [[ -d $old ]] || continue
-            rm -rf "$old"
+            # A linked engine dir (its own volume) is emptied and the link
+            # kept: removing the link put the engine on this machine's disk
+            # (SE2122).
+            if [[ -L $old ]]; then
+                find "$old/" -mindepth 1 -delete
+            else
+                rm -rf "$old"
+            fi
             say "cleared $(basename "$old"): its meta store went with the old etcd"
         done
         rm -f "$S/tenants"

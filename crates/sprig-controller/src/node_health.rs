@@ -212,6 +212,8 @@ impl Reconciler for NodeHealthLoop {
                     .await?
                         && r.state == NODE_DEAD
                     {
+                        // A cluster across DCs: the other DCs see it too (SE2100).
+                        mirror_state(cx, id, NODE_DEAD).await;
                         metrics::counter!("sprig_controller_nodes_declared_dead_total")
                             .increment(1);
                         tracing::warn!(event = "decision", component = "controller", kind = "node.dead",
@@ -230,6 +232,7 @@ impl Reconciler for NodeHealthLoop {
                     .await?
                         && r.state == NODE_ACTIVE
                     {
+                        mirror_state(cx, id, NODE_ACTIVE).await;
                         tracing::info!(event = "decision", component = "controller", kind = "node.alive",
                             node = id, gateway = %r.gateway_id,
                             "a dead engine node is back; it drops the units others took over");
@@ -239,6 +242,15 @@ impl Reconciler for NodeHealthLoop {
             }
         }
         Ok(Outcome::RequeueAfter(Duration::from_secs(5)))
+    }
+}
+
+/// Copies node `id`'s new state into its global record when it has one (a
+/// cluster across DCs, SE2100): other DCs then see a node that is down,
+/// which can't say so itself. Nothing without a record (one DC).
+async fn mirror_state(cx: &LoopCx, id: u64, state: &str) {
+    if let Err(e) = units::set_global_node_state(cx.global.as_ref(), id, state).await {
+        tracing::warn!(node = id, error = %e, "a node's state wasn't copied into its global record now");
     }
 }
 

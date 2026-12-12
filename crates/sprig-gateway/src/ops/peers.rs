@@ -6,7 +6,8 @@
 //!   each node record with a Raft address (`raft_addr`) this node's
 //!   transport doesn't have yet → the transport learns it (so this node
 //!   reaches a node that wasn't in SPRIGDB_ENGINE_RAFT_PEERS when it
-//!   started)
+//!   started); with the cluster across DCs (`ops::dcs`), the global node
+//!   records too, so nodes of other DCs are learned
 //!   on the leader of unit 0 (data no tenant owns, on every node): one
 //!   active node whose gateway is registered ready and that holds no copy
 //!   of it joins it as a learner; none while a replacement of unit 0 runs
@@ -74,12 +75,20 @@ fn learn() {
         return;
     };
     let me = nodes::me();
-    let records: Vec<(u64, String)> = dir
+    let mut records: Vec<(u64, String)> = dir
         .all()
         .into_values()
         .filter(|n| !n.raft_addr.is_empty())
         .map(|n| (n.id, n.raft_addr))
         .collect();
+    // Across DCs: the other DCs' nodes, from their global records (SE2100).
+    if super::dcs::on() {
+        for n in super::dcs::global_nodes() {
+            if !n.raft_addr.is_empty() && !records.iter().any(|(id, _)| *id == n.id) {
+                records.push((n.id, n.raft_addr));
+            }
+        }
+    }
     let mut g = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
     let known = g.get_or_insert_with(|| node_engine::raft_peers().into_iter().collect());
     for (id, addr) in new_addresses(me, &records, known) {

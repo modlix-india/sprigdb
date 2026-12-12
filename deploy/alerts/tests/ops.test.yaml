@@ -204,6 +204,10 @@ tests:
         values: '0.15x10'
       - series: 'sprig_node_clock_offset_seconds{instance="n1"}'
         values: '0.01x10'
+      - series: 'sprig_node_clock_offset_dc_seconds{instance="n4",dc="dc-a",peer_dc="dc-b"}'
+        values: '0.15x10'
+      - series: 'sprig_node_clock_offset_dc_seconds{instance="n4",dc="dc-a",peer_dc="dc-a"}'
+        values: '0.01x10'
     alert_rule_test:
       - eval_time: 10m
         alertname: SprigUnitUnderReplicated
@@ -229,3 +233,10 @@ tests:
             exp_annotations:
               summary: A node's clock is more than half the allowed offset from the others'
               runbook: "Check NTP (chronyc tracking) on the node. Past 80% of replication.max_offset_ms (250 ms) the node leads no units until its clock is back"
+      - eval_time: 5m
+        alertname: SprigClockOffsetHighAcrossDcs
+        exp_alerts:
+          - exp_labels: { severity: ticket, instance: n4, dc: dc-a, peer_dc: dc-b }
+            exp_annotations:
+              summary: A node's clock is more than half the allowed offset from another data centre's nodes
+              runbook: "The dc and peer_dc labels name the pair (a cluster across data centres). Check NTP (chronyc tracking) in both DCs: one DC's time source is usually off. Past 80% of replication.max_offset_ms (250 ms) against a majority of all nodes, a node leads no units until its clock is back"

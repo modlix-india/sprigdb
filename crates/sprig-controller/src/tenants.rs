@@ -881,6 +881,7 @@ where
             generation: 0,
             moving: None,
             last_move: None,
+            ..Default::default()
         };
         let stored = units::place_once(&*self.dc_store, &desc, guard).await?;
         if let Some(dir) = &dir {

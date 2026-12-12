@@ -181,7 +181,11 @@ pub fn start(sessions: Arc<SessionTable>, stop: CancellationToken) {
                 if !gone {
                     continue;
                 }
-                let n = sessions.close_moved(TenantId(t));
+                // SQL sessions of a tenant served on any node stay (SE1628);
+                // a node cut off from the others still sends them away.
+                let keep_sql = !super::leaderless_here(t)
+                    && super::anywhere(t, crate::frontend::Protocol::MySql84);
+                let n = sessions.close_moved_but(TenantId(t), keep_sql);
                 let mut m = 0;
                 for (_, c) in open.iter().filter(|(ot, _)| *ot == t) {
                     c.cancel();

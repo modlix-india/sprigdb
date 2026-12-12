@@ -576,6 +576,10 @@ pub(crate) fn build(name: &str, args: &[Expr], env: Env<'_>) -> Result<Node> {
             let [a] = take(name, nodes)?;
             Ok(datetime::name_of(name, a, env))
         }
+        "GET_FORMAT" => {
+            let [k, f] = take(name, nodes)?;
+            Ok(datetime::get_format(k, f, env))
+        }
         "SUBSTRING_INDEX" => {
             let [s, d, n] = take(name, nodes)?;
             strtail::substring_index(s, d, n, env)

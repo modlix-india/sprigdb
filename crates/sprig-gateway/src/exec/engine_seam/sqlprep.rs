@@ -556,7 +556,7 @@ impl PassSession {
             return Err(e);
         }
         let bound = match self
-            .engine_bind(cat, current, &reading)
+            .engine_bind_for(cat, current, &reading, Some(text))
             .map_err(|e| super::unparsed::or_unparsed(e, text, self.persona))
         {
             // A publish into a stream or a queue (`INSERT INTO <stream>`):

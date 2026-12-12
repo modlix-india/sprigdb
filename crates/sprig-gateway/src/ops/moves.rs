@@ -915,6 +915,7 @@ mod tests {
             generation: 3,
             moving: None,
             last_move: None,
+            ..Default::default()
         };
         assert_eq!(follow_descriptor(&d, &[2, 3, 4], &[6]), (None, None));
         assert_eq!(follow_descriptor(&d, &[2, 3, 4], &[5]), (Some(5), None));

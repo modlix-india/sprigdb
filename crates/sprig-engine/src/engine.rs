@@ -574,6 +574,10 @@ struct Inner {
     sm: Arc<StoreMachine>,
     /// Observers' log floors, by unit and name ([`crate::observe`]).
     floors: Mutex<std::collections::BTreeMap<(UnitId, String), u64>>,
+    /// Held by a change of the floors through its synced store write, so
+    /// changes apply in order while readers of `floors` never wait behind
+    /// the store (a write stall, SE2123).
+    floor_writes: Mutex<()>,
     store: Arc<dyn SortedStore>,
     rocks: Option<Arc<RocksStore>>,
     log: Arc<LocalLog>,
@@ -833,6 +837,7 @@ impl Engine {
             inner: Arc::new(Inner {
                 sm: Arc::clone(&sm),
                 floors: Mutex::new(floors),
+                floor_writes: Mutex::new(()),
                 txn: txn_shared,
                 store,
                 rocks,
@@ -1073,20 +1078,25 @@ impl Engine {
             return Ok(());
         }
         let deadline = std::time::Instant::now() + CROSS_READ_WAIT;
-        loop {
-            self.resolve_cross_unit();
-            if !shared.cross_unfinished_on(unit.0) {
-                return Ok(());
+        // The wait (up to CROSS_READ_WAIT) leaves the runtime's worker: a
+        // session's read here must not stall the node's other sessions.
+        txn::mvcc::off_worker(|| {
+            loop {
+                self.resolve_cross_unit();
+                if !shared.cross_unfinished_on(unit.0) {
+                    return Ok(());
+                }
+                if std::time::Instant::now() >= deadline {
+                    tracing::warn!(unit = unit.0, entries = %shared.describe_prepared(unit.0), "a read on the leader waited out a commit across units left unfinished");
+                    return Err(SprigError::new(
+                        sprig_common::SprigCode::ShardMoved,
+                        "a commit across units an earlier leader left unfinished on this data has \
+                         no outcome here yet; retry",
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
             }
-            if std::time::Instant::now() >= deadline {
-                return Err(SprigError::new(
-                    sprig_common::SprigCode::ShardMoved,
-                    "a commit across units an earlier leader left unfinished on this data has no \
-                     outcome here yet; retry",
-                ));
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        })
     }
 
     /// The highest version timestamp applied to `unit` since the engine
@@ -1409,9 +1419,9 @@ impl Engine {
         if floors_at.is_empty() {
             return Ok(());
         }
-        let mut floors = self
+        let _writing = self
             .inner
-            .floors
+            .floor_writes
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let mut b = StoreBatch::new();
@@ -1419,6 +1429,11 @@ impl Engine {
             b.put(Cf::Local, floor_key(*unit, name), index.to_be_bytes());
         }
         self.inner.store.write(&b, WalMode::Sync)?;
+        let mut floors = self
+            .inner
+            .floors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         for (unit, index) in floors_at {
             floors.insert((*unit, name.to_owned()), *index);
         }
@@ -1431,13 +1446,20 @@ impl Engine {
     /// # Errors
     /// The store failed.
     pub fn forget_log_floors_of(&self, unit: UnitId) -> Result<()> {
-        let mut floors = self
+        let _writing = self
+            .inner
+            .floor_writes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let gone: Vec<(UnitId, String)> = self
             .inner
             .floors
             .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let gone: Vec<(UnitId, String)> =
-            floors.keys().filter(|(u, _)| *u == unit).cloned().collect();
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .filter(|(u, _)| *u == unit)
+            .cloned()
+            .collect();
         if gone.is_empty() {
             return Ok(());
         }
@@ -1446,6 +1468,11 @@ impl Engine {
             b.delete(Cf::Local, floor_key(*u, n));
         }
         self.inner.store.write(&b, WalMode::Sync)?;
+        let mut floors = self
+            .inner
+            .floors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         for k in gone {
             floors.remove(&k);
         }
@@ -1458,18 +1485,30 @@ impl Engine {
     /// # Errors
     /// The store failed.
     pub fn clear_log_floor(&self, name: &str) -> Result<()> {
+        let _writing = self
+            .inner
+            .floor_writes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let gone: Vec<(UnitId, String)> = self
+            .inner
+            .floors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .filter(|(_, n)| n == name)
+            .cloned()
+            .collect();
+        let mut b = StoreBatch::new();
+        for (u, n) in &gone {
+            b.delete(Cf::Local, floor_key(*u, n));
+        }
+        self.inner.store.write(&b, WalMode::Sync)?;
         let mut floors = self
             .inner
             .floors
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let mut b = StoreBatch::new();
-        let gone: Vec<(UnitId, String)> =
-            floors.keys().filter(|(_, n)| n == name).cloned().collect();
-        for (u, n) in &gone {
-            b.delete(Cf::Local, floor_key(*u, n));
-        }
-        self.inner.store.write(&b, WalMode::Sync)?;
         for k in gone {
             floors.remove(&k);
         }

@@ -329,7 +329,9 @@ fn write_paged(f: &SealedFile, buf: &[u8], at: u64) -> io::Result<()> {
         Some(c) => {
             let mut b = buf.to_vec();
             c.apply(at, &mut b);
-            write_paged_raw(f.file(), &b, at + f.base())
+            write_paged_raw(f.file(), &b, at + f.base())?;
+            f.wrote_at(buf, at);
+            Ok(())
         }
     }
 }
@@ -522,7 +524,8 @@ impl NoteBlobs {
             .into_iter()
             .map(|(id, (f, path))| {
                 let file = match SealedFile::attach(f, keyring.as_deref()) {
-                    Ok(f) => f,
+                    // Read again by blob segments: the plaintext cache (SE2077).
+                    Ok(f) => f.cache_plain(),
                     // The file being written at a crash, its header page
                     // torn: none of its records was synced. (A sound
                     // header whose key isn't here is an error.)
@@ -699,7 +702,7 @@ impl NoteBlobs {
             Some(k) => Some(k.writer_key(Purpose::Node).map_err(io::Error::other)?),
             None => None,
         };
-        let w = SealedFile::init_paged(w, key.as_deref(), 1)?;
+        let w = SealedFile::init_paged(w, key.as_deref(), 1)?.cache_plain();
         if self.sync == SyncMode::Full
             && let Ok(d) = File::open(&self.dir)
         {
@@ -1240,62 +1243,91 @@ impl NoteBlobs {
 
 /// The pool writer (a thread of its own, [`NoteBlobs::set_pool`]): while
 /// no note has been taken out for a while, writes pool files of zeros, a
-/// piece at a time at the configured pace, until the pool holds its
-/// files to write ahead. Pauses (keeping the part written) while notes are
-/// taken out; ends when the blobs go away.
+/// piece at a time, until the pool holds its files to write ahead. Pauses
+/// (keeping the part written) while notes are taken out; ends when the
+/// blobs go away.
+///
+/// It writes like the node's other background writers (SE2121): through a
+/// [`sprig_common::diskpace::Pacer`] at most at the configured pace and
+/// within the process's background-write budget, syncing each piece after
+/// letting a running Raft log sync end, and slowing down when the log's
+/// syncs are delayed. Before, a whole 64 MiB file went to the disk at its
+/// one sync: on a fresh node (2 GiB written ahead at 32 MiB/s, about a
+/// minute) every Raft log sync queued behind 64 MiB every 2 s, and a node
+/// joining a unit's group stalled its writers 117-147 ms every ~2 s (OCI,
+/// 11 Dec 2026).
 fn fill_pool(w: &Weak<NoteBlobs>, dir: &Path) {
     let zeros = vec![0u8; FILL_CHUNK];
     let mut cur: Option<(u64, File, u64)> = None;
-    let mut paced = Instant::now();
+    let mut pacer: Option<sprig_common::diskpace::Pacer> = None;
     loop {
-        let Some(b) = w.upgrade() else {
+        let Some(blobs) = w.upgrade() else {
             if let Some((id, ..)) = cur {
                 let _ = fs::remove_file(dir.join(pool_tmp_name(id)));
             }
             return;
         };
-        let cfg = *lock(&b.pool_cfg);
-        let can = cfg.ahead_files > 0 && b.takes() && b.idle();
+        let cfg = *lock(&blobs.pool_cfg);
+        let can = cfg.ahead_files > 0 && blobs.takes() && blobs.idle();
         if !can {
-            drop(b);
+            // Starts again slowly after a pause.
+            pacer = None;
+            drop(blobs);
             std::thread::sleep(FILL_TICK);
             continue;
         }
         if cur.is_none() {
-            cur = b.start_fill().map(|(id, f)| (id, f, 0));
-            paced = Instant::now();
+            cur = blobs.start_fill().map(|(id, file)| (id, file, 0));
             if cur.is_none() {
-                drop(b);
+                drop(blobs);
                 std::thread::sleep(FILL_TICK);
                 continue;
             }
         }
-        let Some((id, f, len)) = cur.as_mut() else {
+        let Some((id, file, len)) = cur.as_mut() else {
             continue;
         };
-        let n = usize::try_from(b.fill_bytes() - *len).map_or(FILL_CHUNK, |l| l.min(FILL_CHUNK));
-        if let Err(e) = write_paged_raw(f, &zeros[..n], *len) {
+        let synced = blobs.sync == SyncMode::Full && !super::syncs_simulated();
+        let pace = pacer.get_or_insert_with(|| {
+            sprig_common::diskpace::Pacer::new(
+                Arc::clone(sprig_common::diskpace::log_syncs()),
+                cfg.mb_per_sec.max(1) << 20,
+            )
+        });
+        let piece =
+            usize::try_from(blobs.fill_bytes() - *len).map_or(FILL_CHUNK, |l| l.min(FILL_CHUNK));
+        let wrote = write_paged_raw(file, &zeros[..piece], *len).and_then(|()| {
+            if !synced {
+                return Ok(());
+            }
+            // Each piece synced on its own (a STEP), after a running log
+            // sync: no piece queues ahead of the log's next sync.
+            pace.yield_to_log();
+            let began = Instant::now();
+            file.sync_data()?;
+            pace.stepped(began.elapsed());
+            Ok(())
+        });
+        if let Err(e) = wrote {
             tracing::warn!(error = %e, "note blobs: writing a pool file ahead failed");
-            b.abandon_fill(*id);
+            blobs.abandon_fill(*id);
             cur = None;
-            drop(b);
+            drop(blobs);
             std::thread::sleep(FILL_TICK * 20);
             continue;
         }
-        *len += n as u64;
-        if *len >= b.fill_bytes() {
-            let (id, f, len) = (*id, &*f, *len);
-            if let Err(e) = b.end_fill(id, f, len) {
+        *len += piece as u64;
+        if *len >= blobs.fill_bytes() {
+            let (id, file, len) = (*id, &*file, *len);
+            if let Err(e) = blobs.end_fill(id, file, len) {
                 tracing::warn!(error = %e, "note blobs: a pool file written ahead couldn't be kept");
             }
             cur = None;
         }
-        drop(b);
-        // The pace: the next piece no sooner than the bytes so far allow.
-        let per_sec = cfg.mb_per_sec.max(1) << 20;
-        let due = Duration::from_micros(n as u64 * 1_000_000 / per_sec);
-        std::thread::sleep(due.saturating_sub(paced.elapsed()));
-        paced = Instant::now();
+        drop(blobs);
+        // The pace (and the background-write budget): the next piece no
+        // sooner than the rate allows.
+        pace.wait(piece);
     }
 }
 

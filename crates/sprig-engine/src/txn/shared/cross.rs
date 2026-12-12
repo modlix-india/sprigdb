@@ -206,6 +206,9 @@ impl Share {
 struct Cross {
     /// The lock owner.
     txn: TxnId,
+    /// More lock owners: a participant entry for several units of one
+    /// transaction prepared here, each by its own proxy (SE1628).
+    also: Vec<TxnId>,
     outcome: Outcome,
     units: Vec<u64>,
     /// Participants not yet resolved (or, after an abort, whose prepare
@@ -902,7 +905,23 @@ impl TxnShared {
         self.cross.open.load(Ordering::Acquire) > 0
             && lock_or_recover(&self.cross.map)
                 .values()
-                .any(|c| c.txn == txn && !c.released)
+                .any(|c| (c.txn == txn || c.also.contains(&txn)) && !c.released)
+    }
+
+    /// Releases every lock owner of `c` now.
+    fn release_cross(&self, c: &Cross) {
+        self.locks.release_all(c.txn);
+        for t in &c.also {
+            self.locks.release_all(*t);
+        }
+    }
+
+    /// Releases every lock owner of `c` once `ticket` is durable.
+    fn hold_cross(&self, ticket: &DurableTicket, c: &Cross) {
+        self.hold_until_durable(ticket.clone(), c.txn);
+        for t in &c.also {
+            self.hold_until_durable(ticket.clone(), *t);
+        }
     }
 
     // ----- the coordinator ------------------------------------------------------
@@ -931,7 +950,12 @@ impl TxnShared {
             .filter(|u| path.leader_epoch_of(*u) == 0 && !remote.contains_key(u))
             .collect();
         if !away.is_empty() {
-            if away.len() < shares.len() {
+            // With sessions on any node (SE1628) leaderships stay where
+            // they are: a unit that changed leaders under the transaction
+            // (or the tenant's unit that anchored it) is served through its
+            // participant on the retry. Asking for it here had every node
+            // pull the tenant's unit back and forth.
+            if away.len() < shares.len() && !path.sessions_anywhere() {
                 for u in &away {
                     path.request_lead(*u);
                 }
@@ -1001,6 +1025,7 @@ impl TxnShared {
             key,
             Cross {
                 txn,
+                also: Vec::new(),
                 outcome: Outcome::Pending,
                 units,
                 unresolved: others.clone(),
@@ -1557,6 +1582,10 @@ impl TxnShared {
             return;
         }
         let now_ms = now;
+        // S2: a participant's unit whose leadership moved to this node
+        // since is finished here like a local one (no participant
+        // elsewhere would take the call any more, SE2030).
+        c.remote.retain(|u| path.unit_participant(*u).is_some());
         match c.outcome {
             Outcome::Pending => return,
             Outcome::Committed(cts) => {
@@ -1618,9 +1647,9 @@ impl TxnShared {
             if !c.released {
                 c.released = true;
                 if aborted || self.early_lock_release() {
-                    self.locks.release_all(c.txn);
+                    self.release_cross(c);
                 } else {
-                    self.hold_until_durable(DurableTicket::all(c.finished.clone()), c.txn);
+                    self.hold_cross(&DurableTicket::all(c.finished.clone()), c);
                 }
             }
         }
@@ -1907,9 +1936,9 @@ impl TxnShared {
             if matches!(c.outcome, Outcome::Committed(_)) && !self.early_lock_release() {
                 let waits: Vec<DurableTicket> =
                     c.resolving.values().map(|(_, t)| t.clone()).collect();
-                self.hold_until_durable(DurableTicket::all(waits), c.txn);
+                self.hold_cross(&DurableTicket::all(waits), c);
             } else {
-                self.locks.release_all(c.txn);
+                self.release_cross(c);
             }
         }
 
@@ -1949,7 +1978,7 @@ impl TxnShared {
         let far_waiting = anchor_epoch > 0 && !far.is_empty();
         if !led_waiting && c.resolving.is_empty() && !in_flight && !deciding && !far_waiting {
             if !c.released {
-                self.locks.release_all(c.txn);
+                self.release_cross(c);
             }
             m.remove(&key);
             self.cross.open.fetch_sub(1, Ordering::AcqRel);
@@ -2012,6 +2041,7 @@ impl TxnShared {
         }
         let fresh = |s: &Self, units: Vec<u64>, has_record: bool| Cross {
             txn: s.fresh_txn_id(),
+            also: Vec::new(),
             outcome: Outcome::Pending,
             units,
             unresolved: BTreeMap::new(),
@@ -2200,19 +2230,35 @@ impl TxnShared {
             }
         }
         let record = encode_prepare(&share);
+        let mut share = Some(share);
+        let mut merged = false;
         {
             let mut m = lock_or_recover(&self.cross.map);
-            if m.contains_key(&key) {
-                return Err(SprigError::internal(
-                    "a remote participant's prepare met a transaction record it doesn't own",
-                ));
+            if let Some(c) = m.get_mut(&key) {
+                // Another unit of the same transaction prepared here (two of
+                // its units led by this node): one participant entry for
+                // both, each unit's proxy keeping its locks (SE1628).
+                if !c.part || c.outcome != Outcome::Pending || c.unresolved.contains_key(&unit) {
+                    return Err(refused_prepare(key, unit, c));
+                }
+                if let Some(sh) = share.take() {
+                    c.unresolved.insert(unit, sh);
+                }
+                c.also.push(owner);
+                merged = true;
             }
+        }
+        if !merged {
+            let mut m = lock_or_recover(&self.cross.map);
             let mut unresolved = BTreeMap::new();
-            unresolved.insert(unit, share);
+            if let Some(sh) = share.take() {
+                unresolved.insert(unit, sh);
+            }
             m.insert(
                 key,
                 Cross {
                     txn: owner,
+                    also: Vec::new(),
                     outcome: Outcome::Pending,
                     units,
                     unresolved,
@@ -2246,19 +2292,46 @@ impl TxnShared {
         )
         .and_then(|t| path.settle(&t));
         if let Err(e) = landed {
-            let mut m = lock_or_recover(&self.cross.map);
-            if m.remove(&key).is_some() {
-                self.cross.open.fetch_sub(1, Ordering::AcqRel);
-            }
+            self.part_prepare_failed(key, unit, owner, merged);
             return Err(e);
         }
         // The prepare timestamp: above every read this node served of the
-        // unit (each moved its clock), below the commit's (SE1608).
+        // unit (each moved its clock), below the commit's (SE1608). With
+        // several units the earliest stands for all (reads wait more, never
+        // less).
         let ts = self.hlc.now();
-        if let Some(c) = lock_or_recover(&self.cross.map).get_mut(&key) {
+        if let Some(c) = lock_or_recover(&self.cross.map).get_mut(&key)
+            && (c.prepared_at == Ts(0) || ts < c.prepared_at)
+        {
             c.prepared_at = ts;
         }
         Ok(ts)
+    }
+
+    /// Undoes [`Self::part_prepare`]'s entry for `unit` after its record
+    /// failed to land: a merged unit leaves the entry; the entry's first
+    /// unit removes it, unless another unit merged in meanwhile (its share
+    /// landed: its proxy's locks become the entry's owner).
+    fn part_prepare_failed(&self, key: (u64, u64), unit: u64, owner: TxnId, merged: bool) {
+        let mut m = lock_or_recover(&self.cross.map);
+        if merged {
+            if let Some(c) = m.get_mut(&key) {
+                c.unresolved.remove(&unit);
+                c.also.retain(|t| *t != owner);
+            }
+            return;
+        }
+        let kept = m.get_mut(&key).is_some_and(|c| {
+            if c.also.is_empty() {
+                return false;
+            }
+            c.unresolved.remove(&unit);
+            c.txn = c.also.remove(0);
+            true
+        });
+        if !kept && m.remove(&key).is_some() {
+            self.cross.open.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 
     /// Whether a read of `unit` at `ts` must wait for a commit across
@@ -2273,6 +2346,44 @@ impl TxnShared {
                     && c.unresolved.contains_key(&unit)
                     && (c.prepared_at == Ts(0) || c.prepared_at <= ts)
             })
+    }
+
+    /// The entries keeping reads of `unit` waiting, for a log line.
+    pub(crate) fn describe_prepared(&self, unit: u64) -> String {
+        self.describe_entries(|c| c.loaded && c.unresolved.contains_key(&unit))
+    }
+
+    /// Every commit across units still open here, for a test's or a log's
+    /// message.
+    #[must_use]
+    pub fn describe_cross_open(&self) -> String {
+        self.describe_entries(|_| true)
+    }
+
+    fn describe_entries(&self, keep: impl Fn(&Cross) -> bool) -> String {
+        lock_or_recover(&self.cross.map)
+            .iter()
+            .filter(|(_, c)| keep(c))
+            .map(|(k, c)| {
+                format!(
+                    "{k:?}: part {} sure {} record {} loaded {} pushed {:?} outcome {:?} units {:?} unresolved {:?} remote {:?} also {} coordinated {} resolving {:?} age {} ms",
+                    c.part,
+                    c.sure,
+                    c.has_record,
+                    c.loaded,
+                    c.pushed,
+                    c.outcome,
+                    c.units,
+                    c.unresolved.keys().collect::<Vec<_>>(),
+                    c.remote,
+                    c.also.len(),
+                    c.coordinated,
+                    c.resolving.keys().collect::<Vec<_>>(),
+                    self.hlc.physical_ms().saturating_sub(c.started_ms),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
     }
 
     /// Whether this node has an entry for `key` (S2's resolution looks).
@@ -2419,16 +2530,16 @@ impl TxnShared {
             if matches!(c.outcome, Outcome::Committed(_)) && !self.early_lock_release() {
                 let waits: Vec<DurableTicket> =
                     c.resolving.values().map(|(_, t)| t.clone()).collect();
-                self.hold_until_durable(DurableTicket::all(waits), c.txn);
+                self.hold_cross(&DurableTicket::all(waits), c);
             } else {
-                self.locks.release_all(c.txn);
+                self.release_cross(c);
             }
         }
         // 5. Nothing left here: the entry goes (a unit's next leader reads
         // its prepare record back).
         if !led_waiting && c.resolving.is_empty() {
             if !c.released {
-                self.locks.release_all(c.txn);
+                self.release_cross(c);
             }
             m.remove(&key);
             self.cross.open.fetch_sub(1, Ordering::AcqRel);
@@ -2492,6 +2603,7 @@ impl TxnShared {
         if let std::collections::btree_map::Entry::Vacant(v) = m.entry(key) {
             v.insert(Cross {
                 txn: self.fresh_txn_id(),
+                also: Vec::new(),
                 outcome: Outcome::Aborted,
                 units,
                 unresolved: BTreeMap::new(),
@@ -2585,6 +2697,7 @@ impl TxnShared {
         let mut found: BTreeMap<(u64, u64), Cross> = BTreeMap::new();
         let fresh = |s: &Self, outcome: Outcome, units: Vec<u64>, has_record: bool| Cross {
             txn: s.fresh_txn_id(),
+            also: Vec::new(),
             outcome,
             units,
             unresolved: BTreeMap::new(),
@@ -2692,6 +2805,35 @@ impl TxnShared {
         for ts in committed_ts {
             self.observe(ts);
         }
+    }
+}
+
+/// The refusal of a participant prepare that met an entry it can't join:
+/// this node's own coordinator record (the unit's proxy stands where the
+/// commit runs: leaderships moved under the transaction; retryable, the
+/// retry serves the unit locally), a decided entry, or the unit prepared
+/// already.
+fn refused_prepare(key: (u64, u64), unit: u64, c: &Cross) -> SprigError {
+    let why = if !c.part {
+        "this node coordinates it"
+    } else if c.outcome != Outcome::Pending {
+        "it is decided here"
+    } else {
+        "the unit is prepared already"
+    };
+    tracing::warn!(
+        anchor = key.0,
+        txid = key.1,
+        unit,
+        why,
+        "a remote participant's prepare met a transaction record it doesn't own"
+    );
+    let msg =
+        format!("a remote participant's prepare met a transaction record it doesn't own ({why})");
+    if c.part {
+        SprigError::internal(msg)
+    } else {
+        SprigError::new(sprig_common::SprigCode::ShardMoved, format!("{msg}; retry"))
     }
 }
 

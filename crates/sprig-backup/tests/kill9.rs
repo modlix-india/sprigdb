@@ -31,6 +31,23 @@ const STARTED: &str = "restore-writing";
 /// machine: as it starts, inside the ingest or the replace, late (SE1941).
 const KILL_AFTER_START_MS: [u64; 5] = [0, 3, 10, 30, 90];
 const DIR: &str = "NBACKUP_KILL9_DIR";
+/// The file a backing-up child writes after each backup it finished.
+const BACKED_UP: &str = "backup-done";
+/// How long a round waits for the child's first finished backup: under
+/// load (a build VM at load 35-40) the child's start, the recovery of
+/// earlier rounds and its first pass take longer than the kill window.
+const FIRST_BACKUP_WAIT: Duration = Duration::from_secs(120);
+
+/// Where a round's kill window starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KillFrom {
+    /// The child's start.
+    Spawn,
+    /// The child's restore starting to write its target ([`STARTED`]).
+    Restore,
+    /// The child's first finished backup ([`BACKED_UP`]).
+    FirstBackup,
+}
 
 /// The child: `backup` takes backups forever; `restore:<into>:<replace>`
 /// restores tenant 7 into `<into>` once, then waits to be killed.
@@ -44,9 +61,11 @@ fn kill9_child() {
     let e = open_engine(&dir.join("engine"), StoreKind::Rocks);
     let svc = BackupService::open(e.clone(), backup_cfg_at(&dir), Arc::new(TestKeys)).unwrap();
     if what == "backup" {
+        let done = dir.join(BACKED_UP);
         loop {
             svc.archive_pass(true).unwrap();
             svc.backup_now(7).unwrap();
+            let _ = std::fs::write(&done, b"1");
         }
     }
     let mut parts = what.split(':');
@@ -64,10 +83,12 @@ fn kill9_child() {
     }
 }
 
-/// Runs the child and kills it `kill_after` after it starts, or, with
-/// `from_restore`, that long after its restore starts.
-fn run_child(dir: &Path, what: &str, kill_after: Duration, from_restore: bool) {
+/// Runs the child and kills it `kill_after` after `from`: its start, its
+/// restore starting to write, or its first finished backup (waited for up
+/// to [`FIRST_BACKUP_WAIT`]).
+fn run_child(dir: &Path, what: &str, kill_after: Duration, from: KillFrom) {
     let _ = std::fs::remove_file(dir.join(STARTED));
+    let _ = std::fs::remove_file(dir.join(BACKED_UP));
     let mut c = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -82,10 +103,28 @@ fn run_child(dir: &Path, what: &str, kill_after: Duration, from_restore: bool) {
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
-    if from_restore {
-        let until = std::time::Instant::now() + Duration::from_secs(60);
-        while !dir.join(STARTED).exists() && std::time::Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(1));
+    match from {
+        KillFrom::Spawn => {}
+        KillFrom::Restore => {
+            let until = std::time::Instant::now() + Duration::from_secs(60);
+            while !dir.join(STARTED).exists() && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        KillFrom::FirstBackup => {
+            let until = std::time::Instant::now() + FIRST_BACKUP_WAIT;
+            while !dir.join(BACKED_UP).exists() {
+                let exited = c.try_wait().unwrap();
+                if exited.is_some() || std::time::Instant::now() >= until {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                    panic!(
+                        "the backing-up child finished no backup within {FIRST_BACKUP_WAIT:?} \
+                         (exited: {exited:?})"
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
     }
     std::thread::sleep(kill_after);
@@ -132,12 +171,22 @@ fn kill9_during_backups_leaves_only_whole_backups() {
     let d = Dir::new("k9b");
     let want = fill(&d.0);
     let mut rng = Rng(0xDEAD_BEEF_1234_5678);
-    for _ in 0..15 {
+    for round in 0..15 {
+        // Even rounds kill after the child's first finished backup, inside
+        // a later pass or backup, so backups finish however loaded the
+        // machine is (killed from its start, a loaded VM's children never
+        // got that far); odd rounds still kill from the start, inside the
+        // child's start-up or its first pass or backup.
+        let from = if round % 2 == 0 {
+            KillFrom::FirstBackup
+        } else {
+            KillFrom::Spawn
+        };
         run_child(
             &d.0,
             "backup",
             Duration::from_millis(150 + rng.below(900)),
-            false,
+            from,
         );
     }
     let e = open_engine(&d.0.join("engine"), StoreKind::Rocks);
@@ -193,7 +242,7 @@ fn kill9_during_restores_leaves_all_or_nothing() {
             Duration::from_millis(
                 KILL_AFTER_START_MS[((round / 2) as usize) % KILL_AFTER_START_MS.len()],
             ),
-            true,
+            KillFrom::Restore,
         );
         let e = open_engine(&d.0.join("engine"), StoreKind::Rocks);
         let svc = BackupService::open(e.clone(), backup_cfg_at(&d.0), Arc::new(TestKeys)).unwrap();

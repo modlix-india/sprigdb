@@ -122,8 +122,11 @@ mod valuesubq;
 // `INSERT INTO GRAPH` and the other graph writes in SQL (SE1930).
 mod graph_dml;
 // What text nothing reads answers: 1064, or 39960 for SQL the engine
-// doesn't run yet (SE2010).
+// doesn't run yet (SE2010); what the parser reads and the server doesn't
+// (SE2090, SE2091).
 pub(crate) mod unparsed;
+// The servers' built-in functions, black-box (SE2092).
+mod builtins;
 
 /// What the session's variables say, as the engine path needs it. Worked
 /// out once and kept while only prepared engine statements run (they
@@ -488,6 +491,7 @@ fn bare_values(text: &str) -> Option<SprigError> {
 /// `LIMIT` and `OFFSET` take a number or a `?` only (a stored program's
 /// variable too): an expression there (`LIMIT 1+1`, `LIMIT (2)`) is both
 /// servers' 1064 near the token that doesn't fit (SE1376).
+#[allow(clippy::too_many_lines)] // one pass over the clause's tokens
 fn limit_syntax(text: &str, mysql: bool) -> Option<SprigError> {
     use sprig_sql::lex::{LexOptions, TokenKind, lex};
     let b = text.as_bytes();
@@ -513,12 +517,56 @@ fn limit_syntax(text: &str, mysql: bool) -> Option<SprigError> {
         toks.get(i)
             .is_some_and(|t| t.kind == TokenKind::Word && t.bytes(b).eq_ignore_ascii_case(w))
     };
+    // A name as the value: both servers' 1327 (`LIMIT a`, `` LIMIT `a` ``;
+    // MariaDB: `LIMIT a.b` names `a`), MySQL's 1064 at the `.` of `a.b`.
+    let undeclared = |j: usize| -> Option<Result<SprigError, usize>> {
+        let t = toks.get(j)?;
+        // A reserved word (`NULL`, `TRUE`, `DEFAULT`) is no variable's name.
+        let reserved = t.kind == TokenKind::Word
+            && sprig_sql::compat::keywords::MYSQL84
+                .iter()
+                .any(|(w, r)| *r && w.as_bytes().eq_ignore_ascii_case(t.bytes(b)));
+        if reserved {
+            return Some(Err(t.start as usize));
+        }
+        if !matches!(t.kind, TokenKind::Word | TokenKind::QuotedIdent) {
+            return None;
+        }
+        let dot = toks
+            .get(j + 1)
+            .filter(|n| n.kind == TokenKind::Punct && n.bytes(b) == b".");
+        if let Some(d) = dot
+            && mysql
+        {
+            return Some(Err(d.start as usize));
+        }
+        let name = sprig_sql::lex::ident_value(t.bytes(b));
+        Some(Ok(SprigError::standard(
+            1327,
+            *b"42000",
+            format!("Undeclared variable: {}", String::from_utf8_lossy(&name)),
+        )))
+    };
     let mut bad = None;
     for i in 0..toks.len() {
         if !(word(i, b"LIMIT") || word(i, b"OFFSET")) {
             continue;
         }
         let mut j = i + 1;
+        let comma = word(i, b"LIMIT") && toks.get(j + 1).is_some_and(|t| t.bytes(b) == b",");
+        for k in [j, j + 2].into_iter().take(if comma { 2 } else { 1 }) {
+            match undeclared(k) {
+                Some(Ok(e)) => return Some(e),
+                Some(Err(at)) => {
+                    bad = Some(at);
+                    break;
+                }
+                None => {}
+            }
+        }
+        if bad.is_some() {
+            break;
+        }
         if !value(j) {
             bad = toks.get(j).map(|t| t.start as usize);
             break;
@@ -1519,12 +1567,26 @@ impl PassSession {
     }
 
     /// Binds `text`: a plan when it is one engine table's statement.
-    #[allow(clippy::too_many_lines)] // one pass over the binders, in order
     fn engine_bind(
         &self,
         cat: &TenantCatalog,
         current: Option<DbId>,
         text: &[u8],
+    ) -> Result<Bound> {
+        self.engine_bind_for(cat, current, text, self.eng.entry.as_deref())
+    }
+
+    /// [`Self::engine_bind`] with the client's own text of the statement
+    /// (`client`: a prepare's text, where the session's last text
+    /// statement is another; `None`: `text` itself), which the checks
+    /// that quote the client read.
+    #[allow(clippy::too_many_lines)] // one pass over the binders, in order
+    fn engine_bind_for(
+        &self,
+        cat: &TenantCatalog,
+        current: Option<DbId>,
+        text: &[u8],
+        client: Option<&[u8]>,
     ) -> Result<Bound> {
         let Some(eng) =
             catalog::of(cat).or_else(|| self.no_database_no_maria(cat).then(catalog::empty))
@@ -1610,6 +1672,14 @@ impl PassSession {
                 })
             };
         };
+        // What the parser took and the port's server refuses: the server's
+        // error, placed in the client's text (SE2090, SE2091).
+        if let Some(e) = client
+            .or(whole.map(str::as_bytes))
+            .and_then(|t| unparsed::refused(&stmt, t, self.persona))
+        {
+            return Err(e);
+        }
         // A write through a view: the same write on its table.
         let (stmt, view_check) = crate::engine::view::rewrite_write(
             &cx,
@@ -1626,10 +1696,7 @@ impl PassSession {
         if matches!(
             stmt,
             Statement::Query(_) | Statement::Update(_) | Statement::Delete(_)
-        ) && let Some(e) = self
-            .eng
-            .entry
-            .as_deref()
+        ) && let Some(e) = client
             .and_then(|t| std::str::from_utf8(t).ok())
             .or(whole)
             .and_then(|t| limit_syntax(t, self.persona == sprig_proto_mysql::Persona::MySql84))
@@ -1640,10 +1707,7 @@ impl PassSession {
         // client's text.
         if self.persona != sprig_proto_mysql::Persona::MySql84
             && matches!(stmt, Statement::Query(_))
-            && let Some(e) = self
-                .eng
-                .entry
-                .as_deref()
+            && let Some(e) = client
                 .and_then(|t| std::str::from_utf8(t).ok())
                 .or(whole)
                 .and_then(lateral_syntax)
@@ -1662,7 +1726,7 @@ impl PassSession {
         // `VALUE(c)`; MySQL's errors for it are read off the client's text.
         if self.persona == sprig_proto_mysql::Persona::MySql84
             && matches!(stmt, Statement::Insert(_))
-            && let Some(entry) = self.eng.entry.as_deref()
+            && let Some(entry) = client
             && entry.windows(2).any(|w| w.eq_ignore_ascii_case(b"AS"))
             && let Ok(t) = std::str::from_utf8(entry)
             && let Ok(mut v) = Parser::parse_sql(&sprig_plan::dialect::SprigMySql, t)
@@ -3710,7 +3774,7 @@ impl PassSession {
             return Ok(Some(self.write_prepare(&marked, results, &[])));
         }
         let plan = match self
-            .engine_bind(&cat, current, rewritten)
+            .engine_bind_for(&cat, current, rewritten, Some(client))
             .map_err(|e| unparsed::or_unparsed(e, client, self.persona))?
         {
             Bound::Engine(plan) => plan,
@@ -4625,6 +4689,31 @@ mod limit_syntax_tests {
         let e = limit_syntax("select 1 limit 2, 1+0", true).expect("refused");
         assert!(e.message.contains("near '+0'"), "{}", e.message);
         assert!(limit_syntax("select 1 limit 2 offset 1+0", true).is_some());
+        // A name: both servers' 1327; MySQL's 1064 at the `.` of `a.b`.
+        for (text, mysql, want) in [
+            ("SELECT * FROM t LIMIT a", true, "Undeclared variable: a"),
+            ("SELECT * FROM t LIMIT `a`", false, "Undeclared variable: a"),
+            (
+                "SELECT * FROM t LIMIT 1 OFFSET b",
+                true,
+                "Undeclared variable: b",
+            ),
+            (
+                "SELECT * FROM t LIMIT 1, c",
+                false,
+                "Undeclared variable: c",
+            ),
+            ("DELETE FROM t LIMIT d", true, "Undeclared variable: d"),
+            ("SELECT * FROM t LIMIT a.b", false, "Undeclared variable: a"),
+        ] {
+            let e = limit_syntax(text, mysql).expect(text);
+            assert_eq!(e.protocol().mysql_errno, 1327, "{text}");
+            assert_eq!(e.message, want, "{text}");
+        }
+        let e = limit_syntax("SELECT * FROM t LIMIT NULL", false).expect("refused");
+        assert!(e.message.contains("near 'NULL' at line 1"), "{}", e.message);
+        let e = limit_syntax("SELECT * FROM t LIMIT a.b", true).expect("refused");
+        assert!(e.message.contains("near '.b' at line 1"), "{}", e.message);
         for ok in [
             "select 1 limit 3",
             "select 1 limit ?, ?",
@@ -4715,7 +4804,16 @@ mod analyze_tests {
 /// <n>", as MariaDB (or MySQL, on the MySQL port) words it. Stopped at the
 /// end of the text, it is `near ''` on the last line, as both servers
 /// answer (SE2010).
+#[cfg(test)]
 pub(crate) fn syntax_error(text: &[u8], mysql: bool) -> Option<SprigError> {
+    let (t, at) = syntax_stop(text, mysql)?;
+    Some(unparsed::near_error(t.as_bytes(), at, mysql))
+}
+
+/// Where the port's server stops on `text` when the parser can't read it:
+/// the text as judged (trimmed, without its `;`) and the byte (`None`: its
+/// end). `None` when the parser reads it.
+pub(crate) fn syntax_stop(text: &[u8], mysql: bool) -> Option<(String, Option<usize>)> {
     let t = String::from_utf8_lossy(text);
     let t = t.trim().trim_end_matches(';').trim_end();
     let err = match Parser::parse_sql(&sprig_plan::dialect::SprigMySql, t) {
@@ -4749,7 +4847,12 @@ pub(crate) fn syntax_error(text: &[u8], mysql: bool) -> Option<SprigError> {
         }
         _ => Some(0),
     };
-    Some(unparsed::near_error(t.as_bytes(), at, mysql))
+    let at = if mysql {
+        at
+    } else {
+        unparsed::maria_stop(t.as_bytes(), at)
+    };
+    Some((t.to_owned(), at))
 }
 
 #[cfg(test)]

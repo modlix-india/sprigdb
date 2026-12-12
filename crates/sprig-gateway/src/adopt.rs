@@ -96,6 +96,7 @@ pub(crate) fn descriptor_here(
         generation: 0,
         moving: None,
         last_move: None,
+        ..Default::default()
     }
 }
 

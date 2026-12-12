@@ -19,8 +19,9 @@
 //!   whose catalog bootstrap wrote into it; `replace` must be set): the
 //!   rebuilt keys go through the target unit's own commit log, as entries
 //!   of raw store writes: the first removes the target's data range, the
-//!   rest put every key with its versions as rebuilt. The unit's log and
-//!   applied index stay its own. Stream files are not carried this way.
+//!   rest put each key's newest version as rebuilt, at the restore's own
+//!   timestamp ([`Restamp`], SE2152). The unit's log and applied index stay
+//!   its own. Stream files are not carried this way.
 //!
 //! A marker file names the target while either runs; after a crash,
 //! [`recover`] empties the half-restored target before anything else uses
@@ -1134,14 +1135,15 @@ pub fn restore_into(
             .iter()
             .map(|u| Ok((*u, built.engine.unit_checksum(*u)?)))
             .collect::<Result<_>>()?;
+        let mut puts = Vec::new();
         if empty {
             ingest_files(engine, built, &export)?;
         } else {
-            write_through_logs(engine, &built)?;
+            puts = write_through_logs(engine, &built)?;
             drop(built);
         }
         let _ = std::fs::remove_dir_all(&scratch);
-        check_written(engine, &want, empty, into)?;
+        check_written(engine, &want, empty, into, &puts)?;
         crate::unfinished::finish(engine, into)?;
         report.took_ms += u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         Ok(report)
@@ -1196,20 +1198,23 @@ fn check_covered(
 }
 
 /// Checks each written unit against the rebuilt state: equal after an
-/// ingest; after the log form at most what was rebuilt (GC may already
-/// have dropped old versions the rebuild kept).
+/// ingest; after the log form at most what was rebuilt (one version of
+/// each key it kept, [`Restamp`]), and something wherever the log form put
+/// something (`puts`, per unit).
 fn check_written(
     engine: &Engine,
     want: &[(UnitId, SpanChecksum)],
     empty: bool,
     into: u64,
+    puts: &[(UnitId, u64)],
 ) -> Result<()> {
     for (u, w) in want {
         let live = engine.unit_checksum(*u)?;
         let same = if empty {
             (live.entries, live.bytes, live.crc) == (w.entries, w.bytes, w.crc)
         } else {
-            live.entries <= w.entries && live.entries > 0 || w.entries == 0
+            let put = puts.iter().find(|(p, _)| p == u).map_or(0, |(_, n)| *n);
+            live.entries <= w.entries && (live.entries > 0 || put == 0)
         };
         if !same {
             return Err(err(format!(
@@ -1332,16 +1337,84 @@ fn prepare_parts(
 /// records (moved to the target tenant, carried by each part through the
 /// unit's log at the offsets they had), then the tenant's own unit last, so
 /// its consumer-group offsets land after the records they point into.
-fn write_through_logs(engine: &Engine, built: &Rebuilt) -> Result<()> {
+/// Every unit's keys go at one timestamp taken here, above every version
+/// the units hold ([`Restamp`]); once they are in, the node's read views
+/// move to it. Returns how many keys each unit got.
+fn write_through_logs(engine: &Engine, built: &Rebuilt) -> Result<Vec<(UnitId, u64)>> {
+    let at = engine.txn_shared().now();
+    let mut puts = Vec::new();
     for (u, _) in &built.units {
         if *u != built.unit {
-            replace_through_log(engine, built, *u)?;
+            puts.push((*u, replace_through_log(engine, built, *u, at)?));
         }
     }
     for (u, parts) in &built.units {
         engine.carry_parts(parts, *u)?;
     }
-    replace_through_log(engine, built, built.unit)
+    puts.push((
+        built.unit,
+        replace_through_log(engine, built, built.unit, at)?,
+    ));
+    // Read views opened from now on are at or above `at`, so they see the
+    // restored keys (raw log writes move no read view by themselves).
+    engine.txn_shared().observe(at);
+    Ok(puts)
+}
+
+/// Writes restored keys at the restore's own timestamp (SE2152): the newest
+/// version of each logical key as rebuilt goes under one timestamp `at`,
+/// taken above every version the target holds; older versions, and keys
+/// deleted at the moment restored, are left out; unversioned keys go as
+/// they are.
+///
+/// The versions as rebuilt (the source's commit timestamps) could sit below
+/// a version of the same key the target held before (a tenant created for
+/// the restore holds its bootstrap's catalog records, the newer ones). The
+/// restore removes those with a range delete, but RocksDB runs the version
+/// GC's compaction filter on keys a range delete covers too: the filter
+/// took the covered version as the newest one at its watermark and dropped
+/// the restored ones below it, so a replica lost the key (a restored
+/// tenant's `sprig.catalog_format`: 39070 on loading its catalog there).
+/// Above everything the target held, a restored version is always the one
+/// GC keeps. Its history before the moment restored isn't kept: readers of
+/// the target read it as of the restore.
+pub(crate) struct Restamp {
+    at: Ts,
+    last: Vec<u8>,
+    seen: bool,
+}
+
+impl Restamp {
+    /// Versions at `at`.
+    pub(crate) fn new(at: Ts) -> Self {
+        Self {
+            at,
+            last: Vec::new(),
+            seen: false,
+        }
+    }
+
+    /// The stored key to write for the stored entry `k`, `v`, or `None` to
+    /// leave it out. Entries come in stored-key order: each logical key's
+    /// newest version first.
+    pub(crate) fn key(&mut self, k: &[u8], v: &[u8]) -> Option<Vec<u8>> {
+        if keys::is_unversioned(k) {
+            return Some(k.to_vec());
+        }
+        let Some((logical, _)) = keys::split_version(k) else {
+            return Some(k.to_vec());
+        };
+        if self.seen && self.last == logical {
+            return None;
+        }
+        self.last.clear();
+        self.last.extend_from_slice(logical);
+        self.seen = true;
+        if sprig_engine::txn::mvcc::is_tombstone(v) {
+            return None;
+        }
+        Some(keys::versioned(logical, self.at))
+    }
 }
 
 /// The one-step form: export the rebuilt unit as files, put the backup's
@@ -1404,6 +1477,8 @@ struct LogWriter<'a> {
     first: bool,
     tickets: Vec<sprig_engine::log::Ticket>,
     error: Option<SprigError>,
+    stamp: Restamp,
+    puts: u64,
 }
 
 impl LogWriter<'_> {
@@ -1492,9 +1567,12 @@ impl LogWriter<'_> {
             let (k, v) = (&rest[4..4 + kl], &rest[8 + kl..8 + kl + vl]);
             // Bookkeeping stays behind, but a split that cut over carries
             // its state: the sharded table's map comes from it (SE1685).
-            if !k.starts_with(&self.meta) || sprig_engine::shards::restore_carries(self.unit, k, v)
+            if (!k.starts_with(&self.meta)
+                || sprig_engine::shards::restore_carries(self.unit, k, v))
+                && let Some(sk) = self.stamp.key(k, v)
             {
-                self.payload.put(Cf::Data, k, v);
+                self.payload.put(Cf::Data, &sk, v);
+                self.puts += 1;
             }
             at += 8 + kl + vl;
             if self.payload.len() >= ENTRY_BYTES {
@@ -1533,8 +1611,9 @@ impl std::io::Write for LogWriter<'_> {
     }
 }
 
-/// The replacing form: unit `unit`'s rebuilt keys through its own log.
-fn replace_through_log(engine: &Engine, built: &Rebuilt, unit: UnitId) -> Result<()> {
+/// The replacing form: unit `unit`'s rebuilt keys through its own log, at
+/// `at` ([`Restamp`]). Returns how many keys it put.
+fn replace_through_log(engine: &Engine, built: &Rebuilt, unit: UnitId, at: Ts) -> Result<u64> {
     let mut w = LogWriter {
         engine,
         unit,
@@ -1546,6 +1625,8 @@ fn replace_through_log(engine: &Engine, built: &Rebuilt, unit: UnitId) -> Result
         first: true,
         tickets: Vec::new(),
         error: None,
+        stamp: Restamp::new(at),
+        puts: 0,
     };
     let r = built.engine.export_unit_to(unit, &mut w);
     if let Some(e) = w.error.take() {
@@ -1557,7 +1638,7 @@ fn replace_through_log(engine: &Engine, built: &Rebuilt, unit: UnitId) -> Result
     for t in w.tickets.drain(..) {
         t.wait_applied()?;
     }
-    Ok(())
+    Ok(w.puts)
 }
 
 /// Empties a half-restored target: raw for a target that held nothing

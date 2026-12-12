@@ -95,11 +95,12 @@ async fn must(c: &mut Conn, q: &str) {
 
 /// Whether `e` is a refusal a client retries: 39110 (the data's unit is led
 /// elsewhere: with shard leaders spread a write pulls them home and is
-/// retried, SE1600), 1213, 1205, 39470 (a split of the table is still
+/// retried, SE1600), 39424 (a cutover moved rows the transaction had
+/// locked, SE2140), 1213, 1205, 39470 (a split of the table is still
 /// finishing) or 39071 (an earlier attempt's schema change is still being
 /// finished or rolled back).
 fn retryable(e: &mysql_async::Error) -> bool {
-    matches!(e, mysql_async::Error::Server(s) if matches!(s.code, 39110 | 1213 | 1205 | 39470 | 39071))
+    matches!(e, mysql_async::Error::Server(s) if matches!(s.code, 39110 | 39424 | 1213 | 1205 | 39470 | 39071))
 }
 
 /// [`must`], retrying retryable refusals for up to two minutes; the

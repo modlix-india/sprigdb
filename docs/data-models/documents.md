@@ -544,7 +544,7 @@ See [REST and gRPC](../connect/rest-and-grpc.md) and the [REST API reference](..
 | `sprigCreatePolicy`, `sprigDropPolicy`, `sprigRowSecurity` | Row-level security policies on a collection, with MongoDB filters; see [Row-level security](../security/row-level-security.md) |
 | `sprigCall` | Calls a logic function exposed to MongoDB: `db.runCommand({sprigCall: "quote", args: [7, 3]})`. Inside a transaction the call joins it; a failed validation answers 121. See [Logic](logic.md) |
 | `setQuerySettings`, `removeQuerySettings` | MongoDB's query settings, such as `reject` and `indexHints` |
-| `shardCollection`, `enableSharding` | Answer `ok` and change nothing; collections aren't split into shards on the storage engine yet. Ignore the reply's `note` ("SprigDB shards collections itself"): collections aren't split yet |
+| `shardCollection`, `enableSharding` | `shardCollection` with key `{_id: "hashed"}` (or `{_id: 1}`, taken as hashed) splits the collection into 4 shards (2 to 4 with `numInitialChunks`); a collection with a `text`, search or vector index can't be sharded (20). `enableSharding` answers `ok` and changes nothing. `sh.status()`, `listShards` and the `config` database show the shards. See [MongoDB](../connect/mongodb.md#sharded-collections) |
 
 ### Explain `findAndModify`
 

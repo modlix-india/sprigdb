@@ -272,6 +272,24 @@ fn apply_note(note: &[u8]) {
     }
 }
 
+/// Whether `tenant`'s unit is led by another node while sessions run on
+/// any node (SE1628): a commit coordinated here can't carry a note for
+/// that unit (it would have to pull the unit's leadership here), so its
+/// row-change figures are counted on this node only ([`count_here`]).
+pub(crate) fn home_elsewhere(tenant: u64) -> bool {
+    crate::node_engine::engine().is_ok_and(|e| {
+        let u = sprig_engine::Engine::unit_of_tenant(tenant);
+        e.sessions_anywhere() && e.is_replicated_unit(u) && e.leader_epoch(u) == 0
+    })
+}
+
+/// Counts a commit's row-change note on this node only (see
+/// [`home_elsewhere`]); the other nodes' figures miss it until their next
+/// statistics refresh.
+pub(crate) fn count_here(note: &[u8]) {
+    apply_note(note);
+}
+
 /// Counts the notes of every entry the engine applies.
 struct Observer;
 

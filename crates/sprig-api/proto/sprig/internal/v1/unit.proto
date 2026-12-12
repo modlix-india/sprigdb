@@ -349,6 +349,17 @@ message UnitPrepareRequest {
   // The unit's writes, in key order.
   repeated UnitWrite writes = 5;
   bool one_phase = 6;
+  // With `one_phase`: the commit's other units, which this node prepares
+  // on their proxies and resolves as the commit's coordinator (the
+  // session's node leads none of the commit's units; SE1628). Empty: the
+  // share is committed alone.
+  repeated UnitPrepareShare others = 7;
+}
+
+// Another unit's share of a commit a participant coordinates.
+message UnitPrepareShare {
+  UnitPartRef part = 1;
+  repeated UnitWrite writes = 2;
 }
 
 message UnitPrepareReply {

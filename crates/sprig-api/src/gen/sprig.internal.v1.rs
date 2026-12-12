@@ -4888,6 +4888,21 @@ pub struct UnitPrepareRequest {
     pub writes: ::prost::alloc::vec::Vec<UnitWrite>,
     #[prost(bool, tag = "6")]
     pub one_phase: bool,
+    /// With `one_phase`: the commit's other units, which this node prepares
+    /// on their proxies and resolves as the commit's coordinator (the
+    /// session's node leads none of the commit's units; SE1628). Empty: the
+    /// share is committed alone.
+    #[prost(message, repeated, tag = "7")]
+    pub others: ::prost::alloc::vec::Vec<UnitPrepareShare>,
+}
+/// Another unit's share of a commit a participant coordinates.
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct UnitPrepareShare {
+    #[prost(message, optional, tag = "1")]
+    pub part: ::core::option::Option<UnitPartRef>,
+    #[prost(message, repeated, tag = "2")]
+    pub writes: ::prost::alloc::vec::Vec<UnitWrite>,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
