@@ -44,6 +44,18 @@ pub fn deadlock() -> SprigError {
     )
 }
 
+/// 1213 for a read that met a version inside its view's uncertainty window
+/// (SE1613): the code and SQLSTATE of a deadlock, so clients retry it as
+/// one, and a message that says what happened (SE2261).
+#[must_use]
+pub fn uncertain() -> SprigError {
+    SprigError::standard(
+        ER_LOCK_DEADLOCK,
+        *b"40001",
+        "Deadlock found when trying to get lock; try restarting transaction (a read met a newer version inside the nodes' clock uncertainty window, not a lock cycle; retrying the transaction succeeds)",
+    )
+}
+
 /// 1020: the row changed since the transaction's snapshot. `table` is the
 /// client-facing table name, or empty when the caller has none.
 #[must_use]

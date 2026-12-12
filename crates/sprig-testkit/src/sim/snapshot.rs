@@ -1558,6 +1558,9 @@ impl SnapshotCluster {
             max_offset_ms: self.cfg.max_offset_ms.unsigned_abs(),
         });
         let mut t = Txn::begin_on(path, TxnOptions::default());
+        // One statement the loop below restarts itself (its reads would
+        // otherwise restart on their own, SE2260, waiting real time).
+        t.begin_statement();
         loop {
             match self.read_in(coord, e, inc, style, rng, &mut t).await {
                 Ok(seen) => {

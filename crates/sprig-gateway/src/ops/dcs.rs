@@ -13,6 +13,16 @@
 //!     its offset against every DC (clock)
 //! ```
 //!
+//! Replicas outside the home DC (seam D2, SE2101): a DC holding a replica
+//! of a unit homed elsewhere keeps a copy of its descriptor
+//! (`standby-units/`), followed here ([`node_engine::standby_directory`]),
+//! so the sweeps never drop a replica this node holds for another DC. The
+//! per-unit residency check ([`allows`], over
+//! `sprig_shard::residency::unit_allows`) is read by re-replication, moves
+//! and the read copies' reconciler; a node refuses to create a replica its
+//! tenant doesn't allow in its DC ([`admits`], on the Raft thread: 39507
+//! in its log, `sprig_node_residency_refusals_total`).
+//!
 //! A node's DC is the DC tier it registers in; its DC record carries it too
 //! (`NodeRecord::dc`). The DC controller's verdicts (`dead`, `removed`)
 //! reach the global record through the controller (`node_health`), so other
@@ -91,6 +101,175 @@ pub async fn claim(
 
 /// Every DC's nodes as last read from the global tier.
 static GLOBAL: RwLock<Vec<GlobalNode>> = RwLock::new(Vec::new());
+/// The global tier and this node's DC, once [`start`] ran.
+static STORES: OnceLock<(Arc<dyn MetaStore>, String)> = OnceLock::new();
+
+/// This node's DC, once placement started.
+#[must_use]
+pub fn here() -> Option<String> {
+    STORES.get().map(|(_, dc)| dc.clone())
+}
+
+/// The per-unit residency check (SE2101) where this node places a replica:
+/// whether `tenant`'s units may live in `dc`. With the cluster in one DC
+/// (the switch off) every replica stays in the tenant's home DC, which
+/// residency always allows (a policy that excludes it is refused when
+/// applied), so nothing is read. A global tier that can't be read and has
+/// never answered for the tenant: `false` (nothing is placed now).
+pub async fn allows(tenant: u64, dc: &str) -> bool {
+    if !on() {
+        return true;
+    }
+    let Some((global, _)) = STORES.get() else {
+        return false;
+    };
+    match sprig_shard::residency::unit_allows(global.as_ref(), tenant, dc).await {
+        Ok(ok) => {
+            if !ok {
+                tracing::info!(
+                    tenant,
+                    dc,
+                    code = 39507,
+                    "residency: the tenant's data may not live in this DC; no replica placed there"
+                );
+            }
+            ok
+        }
+        Err(e) => {
+            tracing::debug!(tenant, dc, error = %e, "residency: not readable now; no replica placed");
+            false
+        }
+    }
+}
+
+/// Whether the N3 record fields (`standby`, `learner_dcs`, `dcs`, `region`)
+/// may be written in `dc`'s tier: only once its cluster version reaches this
+/// build's (SE2100's rule), since a node of an older build drops them when it
+/// rewrites a descriptor. `false` when it can't be read.
+pub async fn fields_writable(dc: &dyn MetaStore) -> bool {
+    match sprig_catalog::cluster_version::read(dc).await {
+        Ok(Some(cv)) => {
+            sprig_catalog::cluster_version::compare(&cv.version, env!("CARGO_PKG_VERSION"))
+                != std::cmp::Ordering::Less
+        }
+        Ok(None) | Err(_) => false,
+    }
+}
+
+/// When this node last refused each unit, and asked for each tenant's
+/// residency (so the Raft thread logs, counts and reads at most once a
+/// minute per unit, and every 2 s per tenant).
+static REFUSED: std::sync::Mutex<Option<std::collections::HashMap<u64, std::time::Instant>>> =
+    std::sync::Mutex::new(None);
+static ASKED: std::sync::Mutex<Option<std::collections::HashMap<u64, std::time::Instant>>> =
+    std::sync::Mutex::new(None);
+
+fn due(
+    m: &std::sync::Mutex<Option<std::collections::HashMap<u64, std::time::Instant>>>,
+    k: u64,
+    every: Duration,
+) -> bool {
+    let mut g = m.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let map = g.get_or_insert_with(std::collections::HashMap::new);
+    let now = std::time::Instant::now();
+    if map.get(&k).is_some_and(|t| now.duration_since(*t) < every) {
+        return false;
+    }
+    if map.len() > 10_000 {
+        map.retain(|_, t| now.duration_since(*t) < every);
+    }
+    map.insert(k, now);
+    true
+}
+
+/// The Raft thread's admission of a replica of `unit` on this node (the
+/// joining node's refusal, SE2101): from memory only. A tenant whose
+/// residency isn't known here yet is read in the background (on `rt`) and
+/// refused meanwhile: the unit's leader keeps sending, and the next message
+/// after the read is admitted. Units of no tenant are always admitted.
+pub fn admits(unit: u64, rt: &tokio::runtime::Handle) -> bool {
+    if unit >= sprig_engine::NODE_UNIT.0 {
+        return true;
+    }
+    let tenant = node_engine::tenant_of_unit(unit);
+    if tenant == 0 {
+        return true;
+    }
+    let Some((global, dc)) = STORES.get() else {
+        // Placement hasn't started: this node's DC isn't known yet.
+        return false;
+    };
+    let answer = sprig_shard::residency::unit_allows_cached(tenant, dc);
+    if (answer.is_none() || sprig_shard::residency::refresh_due(tenant))
+        && due(&ASKED, tenant, Duration::from_secs(2))
+    {
+        let global = Arc::clone(global);
+        rt.spawn(async move {
+            if let Err(e) = sprig_shard::residency::refresh(global.as_ref(), tenant).await {
+                tracing::debug!(tenant, error = %e, "residency: not readable now");
+            }
+        });
+    }
+    match answer {
+        Some(true) => true,
+        Some(false) => {
+            if due(&REFUSED, unit, Duration::from_secs(60)) {
+                metrics::counter!("sprig_node_residency_refusals_total").increment(1);
+                let e = sprig_common::SprigError::new(
+                    sprig_common::SprigCode::ResidencyUnsatisfiable,
+                    format!(
+                        "tenant {tenant}'s residency doesn't allow its data in DC {dc}: this node refuses a replica of unit {unit}"
+                    ),
+                );
+                tracing::warn!(unit, tenant, dc = %dc, code = 39507, error = %e, "residency: a replica refused on this node");
+            }
+            false
+        }
+        None => false,
+    }
+}
+
+/// Writes `d`'s copy into the DC tier of each DC other than this one that
+/// holds a replica of it (a standby, or a read copy placed there), and
+/// deletes the copy from DCs in `dropped` (that no longer hold one), so
+/// those DCs find the unit and keep their replicas (SE2101). Through this
+/// node's own etcd connection: a DC tier other than this node's is
+/// reachable only where one etcd serves every tier (single-etcd mode, as
+/// `TierView` notes); separate DC tiers need the relay, which the standby
+/// loop (N3 M18 step 3) brings for standbys and read copies alike.
+pub async fn copy_to_dcs(dc: &Arc<dyn MetaStore>, d: &units::UnitDescriptor, dropped: &[String]) {
+    let here = dc_of(dc.as_ref());
+    let mut to: Vec<&str> = d
+        .standby
+        .iter()
+        .chain(&d.learner_dcs)
+        .map(|r| r.dc.as_str())
+        .filter(|x| !x.is_empty() && *x != here)
+        .collect();
+    to.sort_unstable();
+    to.dedup();
+    for x in to {
+        let Ok(id) = sprig_common::ids::DcId::new(x) else {
+            continue;
+        };
+        let tier = sprig_meta::TierView::over(dc, Tier::Dc(id));
+        if let Err(e) = units::put_standby_copy(tier.as_ref(), d).await {
+            tracing::debug!(unit = d.unit, dc = x, error = %e, "a unit's descriptor copy wasn't written in another DC now");
+        }
+    }
+    for x in dropped {
+        if *x == here || d.standby.iter().chain(&d.learner_dcs).any(|r| r.dc == *x) {
+            continue;
+        }
+        let Ok(id) = sprig_common::ids::DcId::new(x.as_str()) else {
+            continue;
+        };
+        let tier = sprig_meta::TierView::over(dc, Tier::Dc(id));
+        if let Err(e) = units::remove_standby_copy(tier.as_ref(), d.tenant, d.unit).await {
+            tracing::debug!(unit = d.unit, dc = %x, error = %e, "a unit's descriptor copy wasn't removed from another DC now");
+        }
+    }
+}
 
 /// Every DC's nodes as last read from the global tier (empty when off).
 #[must_use]
@@ -131,8 +310,13 @@ pub fn start(
     gateway_id: String,
     stop: sprig_common::CancellationToken,
 ) {
+    let _ = STORES.set((Arc::clone(global), dc_of(dc.as_ref())));
     if !on() {
         return;
+    }
+    // The copies this DC keeps of units homed elsewhere (SE2101).
+    if let Some(sdir) = node_engine::standby_directory() {
+        tokio::spawn(sdir.follow_standby(Arc::clone(dc), stop.clone()));
     }
     let (dc, global) = (Arc::clone(dc), Arc::clone(global));
     tokio::spawn(async move {
@@ -243,6 +427,38 @@ mod tests {
         assert!(!on_from(|_| Some("maybe".into())));
         assert!(on_from(|_| Some(" true ".into())));
         assert!(on_from(|_| Some("1".into())));
+    }
+
+    #[tokio::test]
+    async fn a_joining_node_refuses_a_replica_its_tenants_residency_forbids() {
+        let global: Arc<dyn MetaStore> = Arc::new(sprig_meta::MemStore::new(Tier::Global));
+        let _ = STORES.set((global, "dc-a".to_owned()));
+        let dc = STORES.get().map(|(_, d)| d.clone()).unwrap();
+        let rt = tokio::runtime::Handle::current();
+        let other = if dc == "dc-a" { "dc-b" } else { "dc-a" };
+        // Allowed only elsewhere: refused (39507 in the log, counted).
+        sprig_shard::residency::remember(
+            880_001,
+            Some(std::iter::once(other.to_owned()).collect()),
+        );
+        assert!(!admits(880_001, &rt));
+        // Allowed here, or no residency: admitted.
+        sprig_shard::residency::remember(880_002, Some(std::iter::once(dc.clone()).collect()));
+        assert!(admits(880_002, &rt));
+        sprig_shard::residency::remember(880_003, None);
+        assert!(admits(880_003, &rt));
+        // Not known yet: refused until read (no entry: then admitted).
+        assert!(!admits(880_004, &rt));
+        for _ in 0..200 {
+            if sprig_shard::residency::unit_allows_cached(880_004, &dc).is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(admits(880_004, &rt));
+        // Units of no tenant: always.
+        assert!(admits(0, &rt));
+        assert!(admits(sprig_engine::NODE_UNIT.0, &rt));
     }
 
     #[test]

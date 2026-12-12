@@ -9,7 +9,7 @@ source: the settings registry (sprig-settings)
 
 Every setting SprigDB declares, with its default, the scopes that may set it, hard bounds and when a change applies. Settings resolve from the most specific scope: object, database, tenant and its ancestors, cluster, data center, global, then the built-in default. Read them with `SHOW SPRIG SETTINGS`, change them with `ALTER TENANT|DATABASE|TABLE … SPRIG SET (key = value)` or `sprigctl settings`.
 
-587 settings in 57 groups.
+588 settings in 57 groups.
 
 ## `advisor`
 
@@ -610,6 +610,7 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 | `placement.least_busy_weights` | text | `storage=0.4,cpu=0.4,connections=0.2` | dc, global (operator only) | - | live | Spare-capacity weights when no cluster clearly wins (also across DCs) |
 | `placement.presplit` | int | `0` | tenant, dc, global | 0 to 4 | live | Shards each new SQL table or graph of the tenant is split into when it is created, and its queues when a durable queue is declared while they aren't split (0 or 1: none); for running test suites over shards |
 | `placement.read_copies` | int | `0` | tenant, dc, global | 0 to 16 | live | Extra read-only copies (non-voting learners) of each of the tenant's units, serving reads from copies |
+| `placement.read_copy_dcs` | text | `` | tenant, dc, global | - | live | Data centres the tenant's read copies (placement.read_copies) go in, comma-separated and filled in turn; empty: the home DC. Needs the engine cluster across DCs (SPRIGDB_ENGINE_MULTI_DC); a DC the tenant's residency doesn't allow gets none |
 
 ## `queue`
 

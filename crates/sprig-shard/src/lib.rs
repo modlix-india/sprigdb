@@ -29,6 +29,7 @@ pub mod key;
 pub mod lookup;
 pub mod normalize;
 pub mod pins;
+pub mod residency;
 
 pub use collation::{Charset, Collation, CollationId};
 pub use hash::{hash_key, routing_hash};

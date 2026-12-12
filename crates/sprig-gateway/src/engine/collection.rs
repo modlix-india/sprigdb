@@ -245,31 +245,41 @@ pub(crate) fn find(
     lower_case: bool,
 ) -> Option<Arc<CollTable>> {
     let mut t = eng.begin(sprig_engine::txn::TxnOptions::default()).ok()?;
-    let mut found = t
-        .get_snapshot(&layout::coll_record(tenant, db_name, name))
+    // Two reads: an uncertainty conflict restarts both (`Txn::restarting`,
+    // SE2260) instead of reading as "no collection".
+    let found = t
+        .restarting(|t| {
+            let mut found = match t.get_snapshot(&layout::coll_record(tenant, db_name, name)) {
+                Ok(v) => v.map(|v| (name.to_owned(), v)),
+                Err(e) if t.restart_pending() => return Err(e),
+                Err(_) => None,
+            };
+            if found.is_none() && lower_case {
+                let p = layout::coll_records(tenant, Some(db_name));
+                let r = sprig_engine::keys::KeyRange::new(p.clone(), layout::after_prefix(&p));
+                let rows = match t.scan(
+                    &r,
+                    sprig_engine::txn::Dir::Forward,
+                    10_000,
+                    sprig_engine::txn::ReadMode::Snapshot,
+                ) {
+                    Ok(rows) => rows,
+                    Err(e) if t.restart_pending() => return Err(e),
+                    Err(_) => Vec::new(),
+                };
+                let mut hits = rows.into_iter().filter_map(|(k, v)| {
+                    let (c, _) = layout::take_str(k.get(p.len()..)?)?;
+                    let c = String::from_utf8(c).ok()?;
+                    c.eq_ignore_ascii_case(name).then_some((c, v))
+                });
+                if let (Some(h), None) = (hits.next(), hits.next()) {
+                    found = Some(h);
+                }
+            }
+            Ok(found)
+        })
         .ok()
-        .flatten()
-        .map(|v| (name.to_owned(), v));
-    if found.is_none() && lower_case {
-        let p = layout::coll_records(tenant, Some(db_name));
-        let r = sprig_engine::keys::KeyRange::new(p.clone(), layout::after_prefix(&p));
-        let rows = t
-            .scan(
-                &r,
-                sprig_engine::txn::Dir::Forward,
-                10_000,
-                sprig_engine::txn::ReadMode::Snapshot,
-            )
-            .unwrap_or_default();
-        let mut hits = rows.into_iter().filter_map(|(k, v)| {
-            let (c, _) = layout::take_str(k.get(p.len()..)?)?;
-            let c = String::from_utf8(c).ok()?;
-            c.eq_ignore_ascii_case(name).then_some((c, v))
-        });
-        if let (Some(h), None) = (hits.next(), hits.next()) {
-            found = Some(h);
-        }
-    }
+        .flatten();
     t.rollback();
     let (coll, v) = found?;
     let n = record_n(&v)?;

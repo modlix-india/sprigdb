@@ -2629,6 +2629,16 @@ impl Node {
     /// them, or the unit's placement isn't known here.
     #[must_use]
     pub fn start_voters(&self, group: GroupId) -> Option<Vec<NodeId>> {
+        // Never a replica this node may not hold (SE2101).
+        if self
+            .inner
+            .cfg
+            .admit
+            .as_ref()
+            .is_some_and(|a| !a.allows(group))
+        {
+            return None;
+        }
         self.inner.cfg.start_voters(self.inner.id, group)
     }
 
@@ -4547,6 +4557,13 @@ impl Node {
     fn cell_or_create(&self, gid: GroupId, m: &Message, sender_applied: u64) -> Option<Arc<Cell>> {
         if let Some(c) = self.cell(gid) {
             return Some(c);
+        }
+        // A replica this node may not hold (its tenant's residency,
+        // SE2101): nothing is created; its leader's messages are dropped.
+        if let Some(admit) = &self.inner.cfg.admit
+            && !admit.allows(gid)
+        {
+            return None;
         }
         if let Some(voters) = self.inner.cfg.start_voters(self.inner.id, gid)
             && !lock(&self.inner.tombstones).contains_key(&gid)

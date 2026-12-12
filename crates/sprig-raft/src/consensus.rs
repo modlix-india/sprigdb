@@ -683,6 +683,12 @@ impl RaftConsensus {
         if self.node.status(unit.0).is_some() {
             return Ok(false);
         }
+        // Never a group this node isn't a voter of (a learner, a standby or
+        // a read copy outside the voters, SE2101): it would campaign, and a
+        // win outside its own configuration panics in raft-rs.
+        if !voters.contains(&self.node.id()) {
+            return Ok(false);
+        }
         self.node.create_group(unit.0, voters)?;
         // The proposer's node asks first: its clients are here.
         let _ = self.node.campaign(unit.0);
@@ -723,6 +729,8 @@ impl RaftConsensus {
                 }
                 let voters = self.voters.clone();
                 if !voters.is_empty() {
+                    // Not one of the fixed voters: the unit's replicas are
+                    // elsewhere (start_unit starts nothing then).
                     self.start_unit(unit, &voters)?;
                     return Err(RaftError::NotLeader { leader: None }.into());
                 }

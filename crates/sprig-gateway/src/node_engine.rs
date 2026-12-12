@@ -524,6 +524,23 @@ pub fn unit_directory() -> Option<Arc<sprig_catalog::units::UnitDirectory>> {
     UNITS.get().cloned()
 }
 
+/// The copies this node's DC keeps of descriptors of units homed in other
+/// DCs (`standby-units/`, SE2101), with the cluster across DCs and units
+/// placed per tenant; followed by `ops::dcs`.
+static STANDBY_UNITS: OnceLock<Arc<sprig_catalog::units::UnitDirectory>> = OnceLock::new();
+
+/// The copies of descriptors of units homed in other DCs that this DC
+/// keeps (`None` unless the cluster spans DCs and units are placed).
+#[must_use]
+pub fn standby_directory() -> Option<Arc<sprig_catalog::units::UnitDirectory>> {
+    if !crate::ops::dcs::on() || UNITS.get().is_none() {
+        return None;
+    }
+    Some(Arc::clone(
+        STANDBY_UNITS.get_or_init(sprig_catalog::units::UnitDirectory::new),
+    ))
+}
+
 /// On one replica of several: records this node in the DC tier's node
 /// registry (`nodes/<raft id>`, retried until it lands), and with units
 /// placed per tenant keeps this node's unit descriptors equal to the DC
@@ -856,13 +873,26 @@ async fn sweep_deleted(
         .into_iter()
         .filter(|g| *g < sprig_engine::NODE_UNIT.0)
         .map(tenant_of_unit)
-        .filter(|t| *t != 0 && dir.get(*t).is_none())
+        .filter(|t| {
+            *t != 0
+                && dir.get(*t).is_none()
+                && standby_directory().is_none_or(|s| s.get(*t).is_none())
+        })
         .collect();
     for t in tenants {
         // Both read again, linearizably: a tenant being created has its
         // directory entry before its descriptor, and its descriptor
         // before any write to its unit.
         if !matches!(sprig_catalog::units::read(dc.as_ref(), t).await, Ok(None)) {
+            continue;
+        }
+        // A replica this node holds for another DC (a standby, a read copy
+        // placed here): kept while this DC keeps a copy of its descriptor
+        // (SE2101).
+        if !matches!(
+            sprig_catalog::units::has_standby_copies(dc.as_ref(), t).await,
+            Ok(false)
+        ) {
             continue;
         }
         let Ok(key) = global.tier().key(&format!("tenants/{t}")) else {
@@ -1633,12 +1663,19 @@ fn start_raft(engine: &Engine, r: &RaftSetup, dir: PathBuf) -> Result<()> {
     } else {
         None
     };
+    // Across DCs: no replica of a tenant whose residency doesn't allow this
+    // node's DC (SE2101).
+    let admit = crate::ops::dcs::on().then(|| {
+        let rt = rt.handle().clone();
+        sprig_raft::AdmitLookup::new(move |g| crate::ops::dcs::admits(g, &rt))
+    });
     let node = sprig_raft::EngineNode::open(
         engine,
         sprig_raft::EngineNodeOptions {
             id: r.id,
             config: sprig_raft::RaftConfig {
                 placement,
+                admit,
                 // A replacement starts no unit itself: each comes from its
                 // leader when the operator replaces the lost replica.
                 static_voters: if r.join {

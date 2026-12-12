@@ -318,19 +318,26 @@ fn namespace(tenant: u64, db: DbId, name: &str, lower_case: bool) -> Option<Arc<
     }
     let eng = crate::node_engine::engine().ok()?;
     let mut t = eng.begin(sprig_engine::txn::TxnOptions::default()).ok()?;
-    let mut hit = None;
-    for (base, rel) in candidates {
-        let key = kvdir::entry_key(tenant, u64::from(db.0), &base);
-        if let Some(object) = t
-            .get_snapshot(&key)
-            .ok()
-            .flatten()
-            .and_then(|v| kvdir::active_object(&v))
-        {
-            hit = Some((object, rel));
-            break;
-        }
-    }
+    // Several reads: an uncertainty conflict restarts them all
+    // (`Txn::restarting`, SE2260) instead of reading as "no namespace".
+    let hit = t
+        .restarting(|t| {
+            for (base, rel) in &candidates {
+                let key = kvdir::entry_key(tenant, u64::from(db.0), base);
+                match t.get_snapshot(&key) {
+                    Ok(v) => {
+                        if let Some(object) = v.and_then(|v| kvdir::active_object(&v)) {
+                            return Ok(Some((object, *rel)));
+                        }
+                    }
+                    Err(e) if t.restart_pending() => return Err(e),
+                    Err(_) => {}
+                }
+            }
+            Ok(None)
+        })
+        .ok()
+        .flatten();
     t.rollback();
     let (object, rel) = hit?;
     let i = u64::from(object.checked_sub(kvdir::NAMESPACE_BASE)?);

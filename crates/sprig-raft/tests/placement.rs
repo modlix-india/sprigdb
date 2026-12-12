@@ -11,7 +11,7 @@
     clippy::many_single_char_names
 )]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -24,8 +24,8 @@ use sprig_engine::log::SyncMode;
 use sprig_engine::txn::TxnOptions;
 use sprig_engine::{Engine, EngineConfig, StoreKind, UnitId};
 use sprig_raft::{
-    EngineLogStore, EngineNode, EngineNodeOptions, MemNetwork, PlacementLookup, RaftConfig,
-    UnitPlacement,
+    AdmitLookup, EngineLogStore, EngineNode, EngineNodeOptions, MemNetwork, PlacementLookup,
+    RaftConfig, UnitPlacement,
 };
 
 const NODES: [u64; 5] = [1, 2, 3, 4, 5];
@@ -33,9 +33,13 @@ const WAIT: Duration = Duration::from_secs(20);
 
 /// The placements every node sees (as a directory watch would fill it).
 type Placements = Arc<RwLock<HashMap<u64, Vec<u64>>>>;
+/// `(node, unit)` pairs a node's admission lookup refuses (a tenant's
+/// residency, SE2101).
+type Refused = Arc<RwLock<HashSet<(u64, u64)>>>;
 
-fn config(placements: &Placements) -> RaftConfig {
+fn config(placements: &Placements, id: u64, refused: &Refused) -> RaftConfig {
     let p = Arc::clone(placements);
+    let r = Arc::clone(refused);
     RaftConfig {
         tick: Duration::from_millis(10),
         lease: Duration::from_millis(90),
@@ -49,6 +53,9 @@ fn config(placements: &Placements) -> RaftConfig {
                 .unwrap()
                 .get(&g)
                 .map_or(UnitPlacement::Unknown, |v| UnitPlacement::Voters(v.clone()))
+        })),
+        admit: Some(AdmitLookup::new(move |g| {
+            !r.read().unwrap().contains(&(id, g))
         })),
         ..RaftConfig::default()
     }
@@ -77,6 +84,7 @@ struct Cluster {
     dir: PathBuf,
     net: Arc<MemNetwork>,
     placements: Placements,
+    refused: Refused,
     replicas: BTreeMap<u64, Replica>,
 }
 
@@ -99,6 +107,7 @@ impl Cluster {
             dir,
             net: MemNetwork::new(),
             placements: Arc::new(RwLock::new(HashMap::new())),
+            refused: Arc::new(RwLock::new(HashSet::new())),
             replicas: BTreeMap::new(),
         };
         for id in NODES {
@@ -127,7 +136,7 @@ impl Cluster {
             &engine,
             EngineNodeOptions {
                 id,
-                config: config(&self.placements),
+                config: config(&self.placements, id, &self.refused),
                 store,
                 transport: self.net.transport(id),
                 clock: Arc::new(SystemClock),
@@ -242,6 +251,27 @@ fn units_start_only_on_the_nodes_they_are_placed_on() {
     for id in [1, 2] {
         assert_eq!(c.replicas[&id].engine.unit_checksum(ub).unwrap().entries, 0);
     }
+}
+
+#[test]
+fn a_node_whose_admission_refuses_a_unit_never_holds_it_until_allowed() {
+    let c = Cluster::new("admit");
+    let unit = Engine::unit_of_tenant(A);
+    // Node 3 may not hold A (its tenant's residency doesn't allow its DC).
+    c.refused.write().unwrap().insert((3, unit.0));
+    c.place(A, &ON_A);
+    for i in 0..20u64 {
+        c.put(&[1, 2], &key(A, i), format!("a{i}").as_bytes());
+    }
+    assert_eq!(c.converged(unit, &[1, 2]).entries, 20);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!c.holds(3, unit), "node 3 created a replica it refuses");
+    assert!(c.put_on(3, &key(A, 99), b"no").is_err());
+    // Allowed again: it takes its place from the leader's next messages.
+    c.refused.write().unwrap().clear();
+    c.put(&[1, 2], &key(A, 20), b"a20");
+    assert_eq!(c.converged(unit, &ON_A).entries, 21);
+    assert!(c.holds(3, unit));
 }
 
 #[test]

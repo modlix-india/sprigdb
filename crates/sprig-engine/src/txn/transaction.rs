@@ -418,6 +418,11 @@ fn range_between(lo: &Pos, hi: &Pos) -> Option<KeyRange> {
 /// version; a `None` value: a delete).
 pub(crate) type VersionAt = Option<(Ts, Option<Bytes>)>;
 
+/// [`Txn`]'s `own` bit: a snapshot read's result went back (SE2260).
+const SERVED: u8 = 1;
+/// [`Txn`]'s `own` bit: the transaction runs statements (SE2260).
+const STATEMENTS: u8 = 2;
+
 /// One transaction on one unit.
 // Independent per-transaction flags (follower reads, remote reads, pinned,
 // block-cache fill).
@@ -488,6 +493,12 @@ pub struct Txn {
     restart_at: Option<Ts>,
     /// Restarts of the current statement ([`MAX_UNCERTAIN_RESTARTS`]).
     restarts: u32,
+    /// What stops a read restarting itself ([`Txn::own_restart`], SE2260),
+    /// as bits (one byte, so the transaction doesn't grow): [`SERVED`], a
+    /// snapshot read's result went back to the caller; [`STATEMENTS`],
+    /// [`Txn::begin_statement`] was called (the caller restarts its
+    /// statements itself, SE1613).
+    own: u8,
     /// A read-only transaction pinned at one timestamp
     /// (`Engine::begin_at`): writes and locks are refused.
     pinned: bool,
@@ -751,6 +762,7 @@ impl Txn {
             view_read: 0,
             restart_at: None,
             restarts: 0,
+            own: 0,
             pinned: false,
             charge: None,
             admitted_seq: 0,
@@ -1345,9 +1357,10 @@ impl Txn {
     pub fn begin_statement(&mut self) {
         if self.restart_at.is_some() {
             // The last statement's uncertainty conflict wasn't restarted.
-            self.give_up_uncertain(super::errors::deadlock());
+            self.give_up_uncertain(super::errors::uncertain());
         }
         self.restarts = 0;
+        self.own |= STATEMENTS;
         self.stmt_mark = self.writes.mark();
         self.stmt_notes = self.notes.len();
         self.stmt_seq = self.stmt_seq.wrapping_add(1).max(1);
@@ -1374,7 +1387,7 @@ impl Txn {
         if self.restart_at.is_some() {
             // An uncertainty conflict the caller didn't restart from: the
             // transaction ends, as after a deadlock (SE1613).
-            self.give_up_uncertain(super::errors::deadlock());
+            self.give_up_uncertain(super::errors::uncertain());
             return;
         }
         self.writes.rollback_to(self.stmt_mark);
@@ -1757,7 +1770,7 @@ impl Txn {
     }
 
     /// A remote read's rows; an uncertainty conflict as its typed error
-    /// (`super::remote::uncertain_error`), after [`Txn::uncertain`].
+    /// (`super::errors::uncertain`), after [`Txn::uncertain`].
     fn remote_rows<T>(&mut self, i: usize, r: RemoteRead<T>) -> Result<T> {
         let u = &mut self.remote[i];
         u.observed = u.observed.max(r.observed);
@@ -1780,7 +1793,9 @@ impl Txn {
             && (self.view_read == 0 || self.view_read == self.stmt_seq)
             && self.restarts < super::remote::MAX_UNCERTAIN_RESTARTS;
         let ts = u.ts;
-        let e = super::remote::uncertain_error(u);
+        // The leader's answer carries a deadlock's text; the client sees
+        // one that names the uncertainty (SE2261).
+        let e = super::errors::uncertain().with_source(u);
         if may_restart {
             self.restart_at = Some(self.restart_at.map_or(ts, |t| t.max(ts)));
             e
@@ -1828,7 +1843,7 @@ impl Txn {
     /// 1213 when an uncertainty conflict is pending.
     pub(super) fn check_uncertain(&mut self) -> Result<()> {
         if self.restart_at.is_some() {
-            return Err(self.give_up_uncertain(super::errors::deadlock()));
+            return Err(self.give_up_uncertain(super::errors::uncertain()));
         }
         Ok(())
     }
@@ -1884,6 +1899,67 @@ impl Txn {
         Ok(Some(ts))
     }
 
+    /// Runs `read`, snapshot reads whose results go nowhere until it
+    /// returns, and restarts it ([`Txn::restart_statement`]) after each
+    /// uncertainty conflict it may restart from, as the gateway restarts a
+    /// SQL statement (SE1613, SE2260). For the server's own reads in a
+    /// transaction of their own (catalog and stream records): without it
+    /// such a read of a unit led elsewhere, just after a write on a node
+    /// whose clock is ahead, fails with 1213 that nothing retries. Writes
+    /// of the current statement are undone at a restart, so `read` writes
+    /// nothing. The error once the conflict can't restart any more.
+    ///
+    /// # Errors
+    /// `read`'s; 39110 from [`Txn::restart_statement`].
+    pub fn restarting<T>(&mut self, mut read: impl FnMut(&mut Self) -> Result<T>) -> Result<T> {
+        let escaped = self.own & SERVED != 0;
+        loop {
+            match read(self) {
+                Err(e) if self.restart_pending() && !escaped && self.unwritten() => {
+                    if self.restart_statement()?.is_none() {
+                        return Err(e);
+                    }
+                }
+                r => return r,
+            }
+        }
+    }
+
+    /// Nothing written yet: no write and no note (a restart would undo
+    /// them).
+    fn unwritten(&self) -> bool {
+        self.writes.is_empty() && self.notes.is_empty()
+    }
+
+    /// One snapshot read (`read`) that restarts itself after an uncertainty
+    /// conflict it may restart from while the transaction has written
+    /// nothing and no read's result has gone back to its caller (SE2260):
+    /// nothing was read at the old view, so the read runs again at the
+    /// conflicting version's timestamp, at most
+    /// [`super::remote::MAX_UNCERTAIN_RESTARTS`] times, counted in
+    /// `TxnStats::uncertain_restarts` (and a give-up in `uncertain_aborts`).
+    /// Every transaction that runs no statements ([`Txn::begin_statement`])
+    /// gets it: the server's own reads (catalog, stream, document and graph
+    /// records, sequences, sizes). A statement's caller restarts the
+    /// statement itself; otherwise the conflict stays pending for the
+    /// caller ([`Txn::restart_statement`], [`Txn::restarting`]) as before.
+    fn own_restart<T>(&mut self, mut read: impl FnMut(&mut Self) -> Result<T>) -> Result<T> {
+        loop {
+            match read(self) {
+                Ok(v) => {
+                    self.own |= SERVED;
+                    return Ok(v);
+                }
+                Err(e) if self.restart_pending() && self.own == 0 && self.unwritten() => {
+                    if self.restart_statement()?.is_none() {
+                        return Err(e);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     /// Snapshot reads of `keys` (all of `remote[i]`'s unit) on its leader.
     fn get_remote(&mut self, i: usize, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
         let rts = self.read_ts_checked()?;
@@ -1936,6 +2012,10 @@ impl Txn {
     /// The transaction is not active, or the store failed.
     pub fn get_snapshot(&mut self, key: &[u8]) -> Result<Option<Bytes>> {
         let _engine = sprig_common::telemetry::engine::call();
+        self.own_restart(|t| t.get_snapshot_once(key))
+    }
+
+    fn get_snapshot_once(&mut self, key: &[u8]) -> Result<Option<Bytes>> {
         let key = &*self.phys(key);
         self.ensure_active()?;
         if let Some(v) = self.writes.get(key) {
@@ -1972,6 +2052,10 @@ impl Txn {
     /// The transaction is not active, or the store failed.
     pub fn get_snapshot_many(&mut self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
         let _engine = sprig_common::telemetry::engine::call();
+        self.own_restart(|t| t.get_snapshot_many_once(keys))
+    }
+
+    fn get_snapshot_many_once(&mut self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
         let placed: Vec<std::borrow::Cow<'_, [u8]>> = keys.iter().map(|k| self.phys(k)).collect();
         let placed_refs: Vec<&[u8]> = placed.iter().map(AsRef::as_ref).collect();
         let keys = placed_refs.as_slice();
@@ -2081,6 +2165,19 @@ impl Txn {
         mode: ReadMode,
     ) -> Result<Vec<(Vec<u8>, Bytes)>> {
         let _engine = sprig_common::telemetry::engine::call();
+        if LockRequest::for_mode(mode).is_none() {
+            return self.own_restart(|t| t.scan_once(range, dir, limit, mode));
+        }
+        self.scan_once(range, dir, limit, mode)
+    }
+
+    fn scan_once(
+        &mut self,
+        range: &KeyRange,
+        dir: Dir,
+        limit: usize,
+        mode: ReadMode,
+    ) -> Result<Vec<(Vec<u8>, Bytes)>> {
         let rows = match LockRequest::for_mode(mode) {
             None => {
                 // A range of a unit read on its leader elsewhere needs no
@@ -2111,6 +2208,15 @@ impl Txn {
         limit: usize,
     ) -> Result<Vec<Vec<(Bytes, Bytes)>>> {
         let _engine = sprig_common::telemetry::engine::call();
+        self.own_restart(|t| t.scan_many_once(ranges, outer, limit))
+    }
+
+    fn scan_many_once(
+        &mut self,
+        ranges: &[KeyRange],
+        outer: &KeyRange,
+        limit: usize,
+    ) -> Result<Vec<Vec<(Bytes, Bytes)>>> {
         self.ensure_active()?;
         if self.path.place_range(outer).is_some() {
             let rts = self.read_ts_checked()?;

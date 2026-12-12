@@ -9,7 +9,7 @@ source: the metric macros in the source tree, and docs/metrics-help.toml
 
 Every metric SprigDB records, as exported on each process's telemetry port (`/metrics`, Prometheus text) and through OTLP. Counters end in `_total`; durations are histograms in seconds.
 
-461 metrics in 55 groups.
+462 metrics in 55 groups.
 
 ## `sprig_advisor_*`
 
@@ -489,6 +489,7 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_node_replication_lag_entries` | gauge | - | sprig-gateway | The largest gap, over the units this node leads, between the commit index and a voter's matched index. Unit: entries. |
 | `sprig_node_rereplication_seconds` | histogram | - | sprig-gateway | How long one re-replication took on the unit's leader: the new copy added as a learner, sent a snapshot and the log, and made a voter in place of the lost one. Unit: seconds. |
 | `sprig_node_rereplications_total` | counter | `result` | sprig-gateway | Units whose copy on a dead or removed node this node (their leader) replaced on another node; `result` is `ok` or `failed` (retried). Unit: count. |
+| `sprig_node_residency_refusals_total` | counter | - | sprig-gateway | Replicas this node refused to create because their tenant's residency (`residency.allowed_dcs`) doesn't allow this node's DC (the cluster across data centres, SPRIGDB_ENGINE_MULTI_DC): counted at most once a minute per unit, each with 39507 in the node's log. The unit's leader keeps sending; a placement that puts a replica here is the thing to fix. Unit: count. |
 | `sprig_node_sessions_closed_clock_total` | counter | - | sprig-gateway | Sessions this node asked to close at their next statement (MySQL, MariaDB and Bolt sessions; MongoDB and Redis connections are closed, and AMQP connections served here get CONNECTION_FORCED) because it stopped serving: its clock is beyond the allowed offset with replication.global_snapshot on. Unit: count. |
 | `sprig_node_sessions_moved_total` | counter | - | sprig-gateway | Sessions marked to close at their next safe point because another node now leads their tenant's unit (39502 ER_SPRIG_SESSION_MOVED; clients reconnect). Unit: count. |
 | `sprig_node_snapshot_bytes_received_total` | counter | - | sprig-gateway | Unit snapshot bytes this node received in chunks (a new or lagging copy of a unit it holds). Unit: bytes. |

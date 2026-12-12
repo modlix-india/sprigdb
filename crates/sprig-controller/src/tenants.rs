@@ -827,6 +827,23 @@ where
         if let Some(d) = units::read(&*self.dc_store, tenant).await? {
             return Ok(Some(d));
         }
+        // The per-unit residency check (SE2101): the unit's first copies go
+        // in this DC only if the tenant's residency allows it.
+        if !sprig_shard::residency::unit_allows(
+            self.directory.store().as_ref(),
+            tenant,
+            self.dc.as_str(),
+        )
+        .await?
+        {
+            return Err(SprigError::new(
+                SprigCode::ResidencyUnsatisfiable,
+                format!(
+                    "tenant {}'s residency doesn't allow its data in DC {}: its unit isn't placed here",
+                    b.tenant_id, self.dc
+                ),
+            ));
+        }
         let nodes: Vec<units::NodeRecord> = units::nodes(&*self.dc_store)
             .await?
             .into_iter()

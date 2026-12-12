@@ -407,3 +407,47 @@ fn groups_share_one_sync_per_pass() {
         );
     }
 }
+
+/// A node outside a unit's fixed voters (a learner, standby or read copy
+/// elsewhere, SE2101) never starts the unit's group on a proposal: it would
+/// campaign, and a win outside its own configuration panics in raft-rs.
+#[test]
+fn a_node_outside_the_fixed_voters_starts_no_group() {
+    let dir = std::env::temp_dir().join(format!("sprig-raft-outside-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let net = MemNetwork::new();
+    let engine = Arc::new(ToyEngine::default());
+    let store = EngineLogStore::open(dir.join("n4"), SyncMode::Full, None).expect("log store");
+    let e = Arc::clone(&engine);
+    let node = Node::open(NodeOptions {
+        id: 4,
+        config: fast(),
+        store,
+        transport: net.transport(4),
+        clock: Arc::new(SystemClock),
+        machines: Arc::new(move |g| {
+            let sm: Arc<dyn StateMachine> = Arc::clone(&e) as Arc<dyn StateMachine>;
+            let snaps: Arc<dyn UnitSnapshots> = Arc::clone(&e) as Arc<dyn UnitSnapshots>;
+            Box::new(UnitMachine::new(UnitId(g), sm, snaps)) as Box<dyn sprig_raft::StateMachine>
+        }),
+        observer: None,
+        seed: 4,
+    })
+    .expect("open");
+    net.register(&node);
+    let thread = node.spawn().expect("spawn");
+    let c = RaftConsensus::with_voters(node.clone(), vec![1, 2, 3]);
+    let Err(err) = c.propose(UnitId(9), b"x".to_vec(), Durability::Strict) else {
+        panic!("a node outside the voters can't take a proposal");
+    };
+    assert!(err.retryable, "{err}");
+    assert!(
+        node.status(9).is_none(),
+        "a group was started on a non-voter"
+    );
+    assert!(!c.start_unit(UnitId(9), &[1, 2, 3]).unwrap());
+    assert!(node.status(9).is_none());
+    node.close();
+    thread.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -344,8 +344,24 @@ impl Reconciler for UnitBalanceLoop {
         metrics::histogram!("sprig_balancer_plan_duration_seconds")
             .record(started.elapsed().as_secs_f64());
         let apply = k.mode == "auto";
+        let here = match cx.dc.tier() {
+            sprig_meta::Tier::Dc(dc) => dc.to_string(),
+            sprig_meta::Tier::Global => String::new(),
+        };
         for a in &actions {
             let p = PlannedAction::from(a);
+            // The per-unit residency check (SE2101): a replica moves only to
+            // a DC its tenant's residency allows (this DC's nodes here).
+            if let Action::Move { tenant, .. } = a
+                && !matches!(
+                    sprig_shard::residency::unit_allows(cx.global.as_ref(), *tenant, &here).await,
+                    Ok(true)
+                )
+            {
+                tracing::info!(tenant = p.tenant, unit = p.unit, to = p.to, dc = %here, code = 39507,
+                    "balancer: the tenant's residency doesn't allow the target's DC; not moved");
+                continue;
+            }
             let outcome = if apply {
                 match act(cx.dc.as_ref(), a).await {
                     Ok(()) => "scheduled",

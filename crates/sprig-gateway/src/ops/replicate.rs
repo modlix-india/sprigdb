@@ -13,6 +13,9 @@
 //!     3. descriptor: voters := Raft's voters, learners -= new,
 //!        home := this node if the home was lost        (generation + 1)
 //!   a learner on a lost node → removed from the group
+//!   never a standby (another DC's copy, SE2101) or a read copy placed in
+//!   another DC as the new voter, never a node of another DC, and only
+//!   where the tenant's residency allows (`ops::dcs::allows`)
 //! a unit without a descriptor of its own (a partition group, a shard
 //! placed with its tenant) takes the replacement the descriptor it follows
 //! names (no descriptor writes of its own); a shard unit placed on its own
@@ -20,8 +23,10 @@
 //! at most REBUILDS units at once per node
 //!
 //! every 10 s: a unit held here whose descriptor (generation > 0) lists
-//! this node neither as voter nor learner leaves this node (tombstone,
-//! keys cleared): a node that was dead or removed while its units moved
+//! this node neither as voter nor learner nor standby leaves this node
+//! (tombstone, keys cleared): a node that was dead or removed while its
+//! units moved; a unit homed in another DC, by this DC's copy of its
+//! descriptor (`standby-units/`, SE2101)
 //! ```
 //!
 //! The descriptor is written after Raft's change, never before it, so a
@@ -305,6 +310,29 @@ fn mix(a: u64, b: u64) -> u64 {
     x
 }
 
+/// Whether `n` is a copy of `d`'s unit in its home DC: not one of its
+/// standbys, nor a read copy placed in another DC (SE2101).
+#[must_use]
+pub fn home_copy(d: &UnitDescriptor, n: u64) -> bool {
+    !d.is_standby(n) && d.learner_dc(n).is_none()
+}
+
+/// The descriptor's read copy that replaces a lost voter of a unit with a
+/// descriptor of its own: a learner `usable` here that isn't a voter
+/// (`voters`, Raft's), and never a standby or a read copy placed in
+/// another DC (SE2101): a voter never leaves the home DC this way.
+#[must_use]
+pub fn learner_replacement(
+    d: &UnitDescriptor,
+    voters: &[u64],
+    usable: impl Fn(u64) -> bool,
+) -> Option<u64> {
+    d.learners
+        .iter()
+        .copied()
+        .find(|n| !voters.contains(n) && home_copy(d, *n) && usable(*n))
+}
+
 /// Chooses the node that replaces a lost voter of `unit`: among
 /// `candidates` (already usable and not members), one in a failure domain
 /// none of `kept_domains` has (if any such exists, else any), with the
@@ -333,6 +361,7 @@ pub fn choose(unit: u64, candidates: &[Candidate], kept_domains: &[String]) -> O
         .map(|c| c.id)
 }
 
+#[allow(clippy::too_many_lines)] // one pass: who is usable, then each unit's replacement
 async fn pass(dc: &Arc<dyn MetaStore>) -> sprig_common::Result<()> {
     let work = tokio::task::spawn_blocking(work).await.unwrap_or_default();
     if work.is_empty() {
@@ -344,6 +373,13 @@ async fn pass(dc: &Arc<dyn MetaStore>) -> sprig_common::Result<()> {
     let ready = ready_nodes(dc.as_ref()).await?;
     let all = ndir.all();
     let counts = udir.counts();
+    // Voters stay in this DC (SE2101): a node of another DC (by its record)
+    // is never a replacement.
+    let here = super::dcs::dc_of(dc.as_ref());
+    let in_dc = |id: u64| {
+        all.get(&id)
+            .is_some_and(|n| n.dc.is_empty() || n.dc == here)
+    };
     let domain_of = |id: u64| {
         all.get(&id).map_or_else(
             || format!("\u{0}node-{id}"),
@@ -358,6 +394,7 @@ async fn pass(dc: &Arc<dyn MetaStore>) -> sprig_common::Result<()> {
     };
     let usable = |id: u64| {
         ready.contains(&id)
+            && in_dc(id)
             && all
                 .get(&id)
                 .is_some_and(|n| n.state == NODE_ACTIVE && n.placement)
@@ -384,13 +421,9 @@ async fn pass(dc: &Arc<dyn MetaStore>) -> sprig_common::Result<()> {
                     .iter()
                     .chain(&desc.learners)
                     .copied()
-                    .find(|n| !w.voters.contains(n) && !nodes::is_lost(*n))
+                    .find(|n| !w.voters.contains(n) && !nodes::is_lost(*n) && home_copy(&desc, *n))
             }
-            Some(_) => desc
-                .learners
-                .iter()
-                .copied()
-                .find(|n| !w.voters.contains(n) && usable(*n) && !avoided(w.unit, *n))
+            Some(_) => learner_replacement(&desc, &w.voters, |n| usable(n) && !avoided(w.unit, n))
                 .or_else(|| {
                     let kept: Vec<String> = w
                         .voters
@@ -401,7 +434,10 @@ async fn pass(dc: &Arc<dyn MetaStore>) -> sprig_common::Result<()> {
                     let cands: Vec<Candidate> = all
                         .values()
                         .filter(|n| {
-                            usable(n.id) && !members.contains(&n.id) && !avoided(w.unit, n.id)
+                            usable(n.id)
+                                && !members.contains(&n.id)
+                                && !avoided(w.unit, n.id)
+                                && !desc.is_standby(n.id)
                         })
                         .map(|n| Candidate {
                             id: n.id,
@@ -412,6 +448,12 @@ async fn pass(dc: &Arc<dyn MetaStore>) -> sprig_common::Result<()> {
                     choose(w.unit, &cands, &kept)
                 }),
         };
+        // The per-unit residency check (SE2101): no new copy in a DC the
+        // tenant doesn't allow.
+        if new.is_some() && !super::dcs::allows(w.tenant, &here).await {
+            busy().get_or_insert_with(HashSet::new).remove(&w.unit);
+            continue;
+        }
         let dc = Arc::clone(dc);
         tokio::spawn(async move {
             let unit = w.unit;
@@ -854,6 +896,7 @@ pub fn drop_stale() -> usize {
     let snaps = sprig_raft::EngineSnapshots::new(engine);
     let mut dropped = 0;
     let mut by_owner: HashMap<u64, Option<UnitDescriptor>> = HashMap::new();
+    let standby = node_engine::standby_directory();
     for g in node.groups() {
         if g >= sprig_engine::NODE_UNIT.0 {
             continue;
@@ -863,9 +906,16 @@ pub fn drop_stale() -> usize {
             continue;
         }
         let owner = node_engine::placed_by(&dir, g);
-        let d = by_owner.entry(owner).or_insert_with(|| dir.get(owner));
+        let d = by_owner.entry(owner).or_insert_with(|| {
+            // Homed here, else this DC's copy of a unit homed in another DC
+            // (SE2101): its own copy, or its tenant's.
+            dir.get(owner).or_else(|| {
+                let s = standby.as_ref()?;
+                s.get(g).filter(|d| d.unit == g).or_else(|| s.get(tenant))
+            })
+        });
         let Some(d) = d else { continue };
-        if d.generation == 0 || d.voters.contains(&me) || d.learners.contains(&me) {
+        if d.generation == 0 || d.holds(me) {
             continue;
         }
         if node.status(g).is_some_and(|s| s.is_leader) {
@@ -904,7 +954,11 @@ pub fn drop_stale() -> usize {
             }
             let tenant = node_engine::tenant_of_unit(u);
             let placed_here = node_engine::descriptor_of(&dir, u)
-                .is_some_and(|d| d.voters.contains(&me) || d.learners.contains(&me));
+                .or_else(|| {
+                    let s = standby.as_ref()?;
+                    s.get(u).or_else(|| s.get(tenant))
+                })
+                .is_some_and(|d| d.holds(me));
             if tenant != 0 && !placed_here {
                 forget_streams(u);
             }
@@ -939,6 +993,36 @@ mod tests {
             failure_domain: fd.into(),
             units,
         }
+    }
+
+    #[test]
+    fn a_standby_never_becomes_a_voter_of_the_home_dc() {
+        use sprig_catalog::units::ReplicaDc;
+        let d = UnitDescriptor {
+            tenant: 7,
+            unit: 7,
+            voters: vec![1, 2, 3],
+            // 9 is a read copy placed in dc-b; 8 a standby listed (by an
+            // older record) as a learner too; 4 a read copy here.
+            learners: vec![9, 8, 4],
+            home: 1,
+            generation: 3,
+            standby: vec![ReplicaDc {
+                node: 8,
+                dc: "dc-b".into(),
+            }],
+            learner_dcs: vec![ReplicaDc {
+                node: 9,
+                dc: "dc-b".into(),
+            }],
+            ..UnitDescriptor::default()
+        };
+        let voters = [1, 2];
+        assert_eq!(learner_replacement(&d, &voters, |_| true), Some(4));
+        assert_eq!(learner_replacement(&d, &voters, |n| n != 4), None);
+        assert!(home_copy(&d, 4) && !home_copy(&d, 8) && !home_copy(&d, 9));
+        // The standby keeps its replica: the stale sweep's test.
+        assert!(d.holds(8) && d.holds(9) && !d.holds(5));
     }
 
     #[test]

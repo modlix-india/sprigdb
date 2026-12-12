@@ -625,3 +625,139 @@ fn a_view_doomed_by_a_step_down_is_not_restarted() {
         );
     }
 }
+
+fn restarts(p: &Pair) -> u64 {
+    p.a.txn_shared()
+        .stats
+        .uncertain_restarts
+        .load(Ordering::Relaxed)
+}
+
+/// `B`'s clock 100 ms ahead; `x` and `y` written there twice, the second
+/// time just before `A`'s transaction begins: their newest versions are
+/// inside `A`'s window (the second write's timestamp is returned).
+fn own_pair(name: &str) -> (Pair, Ts) {
+    let p = Pair::new(name, 100);
+    put(&p.a, &lkey("mine"), "a0");
+    put(p.b(), &skey("x"), "1");
+    put(p.b(), &skey("y"), "1");
+    p.tick(1);
+    put(p.b(), &skey("x"), "2");
+    let committed = put(p.b(), &skey("y"), "2");
+    p.tick(1);
+    (p, committed)
+}
+
+/// The server's own read (a transaction running no statements, such as a
+/// stream's or a catalog record's lookup) of a shard led elsewhere, just
+/// after a write there on a node whose clock is ahead: the read restarts
+/// itself at the version's timestamp and sees it (SE2260). Before, it
+/// failed with 1213 that nothing retried: a stream's first INSERT.
+#[test]
+fn a_servers_own_read_restarts_itself() {
+    let (p, committed) = own_pair("own-get");
+    let mut t = p.begin(rc());
+    assert_eq!(t.get_snapshot(&skey("y")).unwrap(), Some(b("2")));
+    assert!(t.read_view() >= Some(committed));
+    assert!(!t.restart_pending());
+    assert_eq!(restarts(&p), 1);
+    t.rollback();
+}
+
+/// The same for a snapshot scan (stream outbox rows, a stream's topics, a
+/// document collection's records) and a multi-key read (SE2260).
+#[test]
+fn a_servers_own_scan_and_multi_read_restart_themselves() {
+    let (p, _) = own_pair("own-scan");
+    let mut t = p.begin(rc());
+    let rows = t
+        .scan(
+            &crate::keys::shard_range(TENANT, 2),
+            Dir::Forward,
+            10,
+            ReadMode::Snapshot,
+        )
+        .unwrap();
+    let vals: Vec<Bytes> = rows.into_iter().map(|(_, v)| v).collect();
+    assert_eq!(vals, vec![b("2"), b("2")]);
+    t.rollback();
+    let (p, _) = own_pair("own-many");
+    let mut t = p.begin(rc());
+    let got = t
+        .get_snapshot_many(&[skey("x").as_slice(), skey("y").as_slice()])
+        .unwrap();
+    assert_eq!(got, vec![Some(b("2")), Some(b("2"))]);
+    assert!(restarts(&p) >= 1);
+    t.rollback();
+}
+
+/// Never after a write: an own transaction that wrote gets the 1213 (its
+/// message names the uncertainty, SE2261), its write kept for the caller
+/// to restart or roll back.
+#[test]
+fn an_own_read_after_a_write_does_not_restart_itself() {
+    let (p, _) = own_pair("own-wrote");
+    let mut t = p.begin(rc());
+    t.put(lkey("w"), b("1")).unwrap();
+    let err = t.get_snapshot(&skey("y")).unwrap_err();
+    assert!(is_1213(&err), "{err}");
+    assert!(
+        err.message.contains("uncertainty window"),
+        "{}",
+        err.message
+    );
+    assert!(t.restart_pending());
+    assert_eq!(restarts(&p), 0);
+    t.rollback();
+}
+
+/// Nor once a read's result went back to the caller: that result was read
+/// at the old view. [`Txn::restarting`] runs the whole read again instead.
+#[test]
+fn an_own_read_after_a_served_read_restarts_only_through_restarting() {
+    let (p, _) = own_pair("own-served");
+    let mut t = p.begin(rc());
+    assert_eq!(t.get_snapshot(&lkey("mine")).unwrap(), Some(b("a0")));
+    let err = t.get_snapshot(&skey("y")).unwrap_err();
+    assert!(is_1213(&err), "{err}");
+    assert_eq!(restarts(&p), 0);
+    t.rollback();
+    let mut t = p.begin(rc());
+    let mut runs = 0;
+    let v = t
+        .restarting(|t| {
+            runs += 1;
+            let mine = t.get_snapshot(&lkey("mine"))?;
+            Ok((mine, t.get_snapshot(&skey("y"))?))
+        })
+        .unwrap();
+    assert_eq!(v, (Some(b("a0")), Some(b("2"))));
+    assert_eq!(runs, 2, "one restart of the whole read");
+    assert_eq!(restarts(&p), 1);
+    t.rollback();
+}
+
+/// A conflict the transaction can't restart from (an earlier statement read
+/// at the view, REPEATABLE READ) ends it with 1213 through
+/// [`Txn::restarting`] too, the message naming the uncertainty (SE2261).
+#[test]
+fn restarting_gives_up_where_a_statement_could_not_restart() {
+    let p = Pair::new("unc-own-rr", 100);
+    put(&p.a, &lkey("mine"), "a0");
+    put(p.b(), &skey("x"), "1");
+    p.tick(1);
+    put(p.b(), &skey("x"), "2");
+    p.tick(1);
+    let mut t = p.begin(TxnOptions::mariadb());
+    t.begin_statement();
+    assert_eq!(t.get_snapshot(&lkey("mine")).unwrap(), Some(b("a0")));
+    t.begin_statement();
+    let err = t.restarting(|t| t.get_snapshot(&skey("x"))).unwrap_err();
+    assert!(is_1213(&err), "{err}");
+    assert!(
+        err.message.contains("uncertainty window"),
+        "{}",
+        err.message
+    );
+    assert!(!t.state().is_open);
+}

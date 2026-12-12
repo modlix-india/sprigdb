@@ -729,6 +729,9 @@ fn an_uncertain_remote_read_is_a_typed_error() {
         reader: Arc::new(Unsure),
     });
     let mut t = Txn::begin_on(path, TxnOptions::mariadb());
+    // A statement's reads: the caller restarts them (a transaction that
+    // runs none restarts its first read itself, SE2260).
+    t.begin_statement();
     let rts = t.read_ts();
     let err = t.get_snapshot(&key("a")).unwrap_err();
     assert_eq!(uncertain_of(&err).map(|u| u.ts), Some(Ts(rts.0 + 5)));

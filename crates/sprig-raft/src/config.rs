@@ -91,6 +91,12 @@ pub struct RaftConfig {
     /// first write), as every listed member would; a node it doesn't list
     /// creates nothing that way.
     pub placement: Option<PlacementLookup>,
+    /// Which units this node may hold a replica of, asked only when a
+    /// message (or the placement) would create one here (N3, SE2101: a
+    /// tenant's residency). `false`: nothing is created and the message is
+    /// dropped (its leader sends again). `None`: every unit. Called on the
+    /// driver's thread, so it answers from memory.
+    pub admit: Option<AdmitLookup>,
     /// Log writes and syncs run on a thread of their own, started by
     /// [`crate::Node::spawn`]: the loop keeps stepping groups (and sending
     /// what doesn't wait for durability) while a sync runs, and writes
@@ -299,6 +305,7 @@ impl Default for RaftConfig {
             auto_create: true,
             static_voters: Vec::new(),
             placement: None,
+            admit: None,
             log_writer_thread: false,
             snapshot_off_driver: true,
             snapshot_dir: None,
@@ -360,6 +367,30 @@ impl PlacementLookup {
 impl std::fmt::Debug for PlacementLookup {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("PlacementLookup")
+    }
+}
+
+/// The admission lookup of [`RaftConfig::admit`]: called on the driver's
+/// thread, so it must answer from memory.
+#[derive(Clone)]
+pub struct AdmitLookup(pub Arc<dyn Fn(crate::GroupId) -> bool + Send + Sync>);
+
+impl AdmitLookup {
+    /// A lookup from `f`.
+    pub fn new(f: impl Fn(crate::GroupId) -> bool + Send + Sync + 'static) -> Self {
+        Self(Arc::new(f))
+    }
+
+    /// Whether this node may create a replica of `group`.
+    #[must_use]
+    pub fn allows(&self, group: crate::GroupId) -> bool {
+        (self.0)(group)
+    }
+}
+
+impl std::fmt::Debug for AdmitLookup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AdmitLookup")
     }
 }
 

@@ -368,29 +368,34 @@ impl StreamRecords {
         }))
     }
 
+    // A read of one page restarts itself after an uncertainty conflict
+    // (SE2260); a later page's conflict restarts the whole scan here
+    // (`Txn::restarting`), since the earlier pages were read at the old view.
     fn scan(&self, r: &KeyRange) -> Result<Vec<(Vec<u8>, Bytes)>> {
         let mut t = self.begin()?;
-        let mut out = Vec::new();
-        let mut from = r.start.clone();
-        loop {
-            let page = t.scan(
-                &KeyRange {
-                    start: from.clone(),
-                    end: r.end.clone(),
-                },
-                Dir::Forward,
-                512,
-                ReadMode::Snapshot,
-            )?;
-            let n = page.len();
-            if let Some((k, _)) = page.last() {
-                from = after(k);
+        let out = t.restarting(|t| {
+            let mut out = Vec::new();
+            let mut from = r.start.clone();
+            loop {
+                let page = t.scan(
+                    &KeyRange {
+                        start: from.clone(),
+                        end: r.end.clone(),
+                    },
+                    Dir::Forward,
+                    512,
+                    ReadMode::Snapshot,
+                )?;
+                let n = page.len();
+                if let Some((k, _)) = page.last() {
+                    from = after(k);
+                }
+                out.extend(page);
+                if n < 512 {
+                    return Ok(out);
+                }
             }
-            out.extend(page);
-            if n < 512 {
-                break;
-            }
-        }
+        })?;
         t.rollback();
         Ok(out)
     }

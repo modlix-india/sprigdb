@@ -31,6 +31,8 @@
 //!                                           snapshot and the log, then one
 //!                                           joint change puts it in `from`'s
 //!                                           place
+//! before `to` gets a copy: the tenant's residency must allow `to`'s DC
+//! (`ops::dcs::allows`, SE2101), else the move is given up
 //! giving up: learner `to` leaves the group, the descriptor drops the move
 //! and `to` (and gets its old home back); `to` is avoided for that unit
 //! for a while
@@ -385,10 +387,9 @@ pub fn follow_descriptor(
     voters: &[u64],
     learners: &[u64],
 ) -> (Option<u64>, Option<u64>) {
-    if let Some(l) = learners
-        .iter()
-        .find(|l| !d.learners.contains(l) && !d.voters.contains(l))
-    {
+    // A standby (another DC's copy, SE2101) is the standby loop's, not a
+    // learner to remove.
+    if let Some(l) = learners.iter().find(|l| !d.holds(**l)) {
         return (Some(*l), None);
     }
     let extra: Vec<u64> = voters
@@ -534,6 +535,24 @@ async fn pass(dc: &Arc<dyn MetaStore>) {
                 let Some(m) = w.desc.moving.clone() else {
                     continue;
                 };
+                // The per-unit residency check (SE2101) before `to` gets a
+                // copy.
+                if !matches!(s, Step::Remove) {
+                    let to_dc = super::dcs::dc_of_node(m.to)
+                        .unwrap_or_else(|| super::dcs::dc_of(dc.as_ref()));
+                    if !super::dcs::allows(w.tenant, &to_dc).await {
+                        if w.own {
+                            abandon(
+                                dc,
+                                &w,
+                                &m,
+                                "the tenant's residency doesn't allow the target's DC",
+                            )
+                            .await;
+                        }
+                        continue;
+                    }
+                }
                 if !claim(w.unit) {
                     continue;
                 }
@@ -987,6 +1006,15 @@ mod tests {
         assert_eq!(follow_descriptor(&d, &[1, 2, 3], &[]), (Some(1), Some(4)));
         // Two voters off: left to re-replication and moves.
         assert_eq!(follow_descriptor(&d, &[1, 5, 3], &[]), (None, None));
+        // A standby learner (another DC's copy, SE2101) stays.
+        let with = UnitDescriptor {
+            standby: vec![sprig_catalog::units::ReplicaDc {
+                node: 9,
+                dc: "dc-b".into(),
+            }],
+            ..d
+        };
+        assert_eq!(follow_descriptor(&with, &[2, 3, 4], &[6, 9]), (None, None));
     }
 
     /// SE2186 (readcopy's gap 3): a unit that follows its tenant's

@@ -168,24 +168,21 @@ fn read_rows(
     );
     sync_scope(policy, || {
         let mut tx = eng.begin(TxnOptions::default())?;
-        let stats = tx
-            .get_snapshot(&super::stats::record_key(tenant, object))
-            .map(|r| r.and_then(|raw| TableStats::decode(&raw)));
-        let stats = match stats {
-            Ok(s) => s,
-            Err(e) => {
-                tx.rollback();
-                return Err(e);
+        // Two reads: an uncertainty conflict of the second restarts both
+        // (`Txn::restarting`, SE2260).
+        let r = tx.restarting(|tx| {
+            let stats = tx
+                .get_snapshot(&super::stats::record_key(tenant, object))?
+                .and_then(|raw| TableStats::decode(&raw));
+            if stats.is_some() || !probe {
+                return Ok((stats, None));
             }
-        };
-        if stats.is_some() || !probe {
-            tx.rollback();
-            return Ok((stats, None));
-        }
-        let r = KeyRange::prefix(&rows_prefix(tenant, 0, object));
-        let n = tx.scan(&r, Dir::Forward, PROBE_ROWS + 1, txn::ReadMode::Snapshot);
+            let r = KeyRange::prefix(&rows_prefix(tenant, 0, object));
+            let n = tx.scan(&r, Dir::Forward, PROBE_ROWS + 1, txn::ReadMode::Snapshot)?;
+            Ok((None, Some(n.len())))
+        });
         tx.rollback();
-        Ok((None, Some(n?.len())))
+        r
     })
 }
 
