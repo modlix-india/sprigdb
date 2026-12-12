@@ -508,7 +508,7 @@ fn slow_apply(
 }
 
 /// The `local` key holding an observer's log floor.
-fn floor_key(unit: UnitId, name: &str) -> Vec<u8> {
+pub(crate) fn floor_key(unit: UnitId, name: &str) -> Vec<u8> {
     let mut f = b"floor/".to_vec();
     f.extend_from_slice(name.as_bytes());
     keys::unit_meta_key(unit.0, &f)
@@ -787,6 +787,7 @@ impl Engine {
         // sources' writes are mirrored as they apply.
         let shards = Arc::new(crate::shards::Shards::default());
         shards.set_no_wait(cfg.log.manual);
+        shards.set_hold_born(cfg.hold_born_logs);
         shards.load(store.as_ref(), None)?;
         let sm = Arc::new(StoreMachine {
             store: Arc::clone(&store),
@@ -813,7 +814,7 @@ impl Engine {
         let _ = std::fs::remove_dir_all(crate::snapshot::spool_dir(&cfg.data_dir));
         // A restore's staged files that were never switched in.
         let _ = std::fs::remove_dir_all(crate::snapshot::stage_dir(&cfg.data_dir));
-        let floors = load_all_floors(store.as_ref())?;
+        let floors = born_holds_at_open(store.as_ref(), load_all_floors(store.as_ref())?, &cfg)?;
         let stop = Arc::new(Stop {
             stopped: Mutex::new(false),
             cv: Condvar::new(),
@@ -880,6 +881,19 @@ impl Engine {
                 }
             });
         engine.shards().on_born(&observe);
+        if engine.inner.cfg.hold_born_logs {
+            // A birth wrote its unit's floor with the cutover (SE2225):
+            // the checkpoint's caps see it from now on. A birth the
+            // replay told is in the floors read above already.
+            let weak = Arc::downgrade(&engine.inner);
+            let hold: Arc<dyn Fn(&crate::shards::Born) + Send + Sync> =
+                Arc::new(move |b: &crate::shards::Born| {
+                    if let Some(i) = weak.upgrade() {
+                        hold_born_floor(&i, b.unit);
+                    }
+                });
+            engine.shards().on_born(&hold);
+        }
         // Prepared transactions come back, and commits across units a crash
         // left unfinished are resolved, before anything reads.
         engine.inner.txn.recover_once(&engine);
@@ -1234,6 +1248,53 @@ impl Engine {
         let mut u = self.inner.router.applied();
         u.sort_unstable();
         u
+    }
+
+    /// The engine's own floor on a unit born at a split's cutover here
+    /// (SE2225): written with the birth when
+    /// [`EngineConfig::hold_born_logs`] is on, so its log is kept from its
+    /// birth until an archiver holds it and calls
+    /// [`Engine::release_born_hold`].
+    pub const BORN_FLOOR: &'static str = "born";
+
+    /// The units whose log the engine holds from their birth
+    /// ([`Engine::BORN_FLOOR`]), with the floor.
+    #[must_use]
+    pub fn born_holds(&self) -> Vec<(UnitId, u64)> {
+        self.log_floors(Self::BORN_FLOOR)
+    }
+
+    /// Releases the engine's hold on a born unit's log (SE2225): the
+    /// archiver holds it with a floor of its own now, or nothing here
+    /// archives it. Synced before it returns; nothing to do without one.
+    ///
+    /// # Errors
+    /// The store failed.
+    pub fn release_born_hold(&self, unit: UnitId) -> Result<()> {
+        let _writing = self
+            .inner
+            .floor_writes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let k = (unit, Self::BORN_FLOOR.to_owned());
+        if !self
+            .inner
+            .floors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&k)
+        {
+            return Ok(());
+        }
+        let mut b = StoreBatch::new();
+        b.delete(Cf::Local, floor_key(unit, Self::BORN_FLOOR));
+        self.inner.store.write(&b, WalMode::Sync)?;
+        self.inner
+            .floors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&k);
+        Ok(())
     }
 
     /// Splits and merges known here.
@@ -1745,6 +1806,65 @@ impl Engine {
 }
 
 /// Every observer floor stored, by unit and name.
+/// The floors an open starts with: with [`EngineConfig::hold_born_logs`]
+/// off, the engine's own holds on born units ([`Engine::BORN_FLOOR`]) are
+/// dropped from the store, since nothing would release them (SE2225).
+fn born_holds_at_open(
+    store: &dyn SortedStore,
+    mut floors: std::collections::BTreeMap<(UnitId, String), u64>,
+    cfg: &EngineConfig,
+) -> Result<std::collections::BTreeMap<(UnitId, String), u64>> {
+    if cfg.hold_born_logs {
+        return Ok(floors);
+    }
+    let gone: Vec<(UnitId, String)> = floors
+        .keys()
+        .filter(|(_, n)| n == Engine::BORN_FLOOR)
+        .cloned()
+        .collect();
+    if gone.is_empty() {
+        return Ok(floors);
+    }
+    let mut b = StoreBatch::new();
+    for (u, n) in &gone {
+        b.delete(Cf::Local, floor_key(*u, n));
+    }
+    store.write(&b, WalMode::Sync)?;
+    for k in gone {
+        floors.remove(&k);
+    }
+    Ok(floors)
+}
+
+/// Puts a live birth's floor, which its cutover's batch wrote, into the
+/// floors the checkpoint caps the log by (SE2225). Under the floor latch,
+/// so a release that runs meanwhile isn't undone.
+fn hold_born_floor(i: &Inner, unit: UnitId) {
+    let _writing = i
+        .floor_writes
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let key = floor_key(unit, Engine::BORN_FLOOR);
+    let held = match i.store.get(Cf::Local, &key, crate::store::ReadTier::All) {
+        Ok(r) => r.expect_ready(),
+        Err(e) => Err(e),
+    };
+    match held {
+        Ok(Some(v)) => {
+            if let Ok(v) = <[u8; 8]>::try_from(&v[..]) {
+                i.floors
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert((unit, Engine::BORN_FLOOR.to_owned()), u64::from_be_bytes(v));
+            }
+        }
+        Ok(None) => {}
+        Err(e) => {
+            tracing::warn!(unit = unit.0, error = %e, "a born unit's log floor couldn't be read; its log isn't held from its birth");
+        }
+    }
+}
+
 fn load_all_floors(
     store: &dyn SortedStore,
 ) -> Result<std::collections::BTreeMap<(UnitId, String), u64>> {

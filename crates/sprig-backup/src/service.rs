@@ -205,6 +205,20 @@ impl BackupService {
             }
         });
         engine.on_unit_born(&born);
+        // Units an earlier run gave birth to that the engine still holds
+        // (SE2225: the birth was in the store before a crash, so no replay
+        // tells it again): the archive takes them over now.
+        for (u, _) in engine.born_holds() {
+            let took = if is_tenant_unit(u) {
+                Archiver::hold_born(&engine, u)
+            } else {
+                engine.release_born_hold(u)
+            };
+            if let Err(err) = took {
+                tracing::warn!(unit = u.0, error = %err,
+                    "archive: taking over a born unit's log hold failed; the archive's next pass takes it");
+            }
+        }
         Ok(BackupService {
             inner: Arc::new(Inner {
                 archiver: Archiver::new(cfg.archive.clone()),

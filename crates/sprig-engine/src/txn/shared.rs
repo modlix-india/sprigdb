@@ -678,6 +678,7 @@ impl TxnShared {
     /// session's next read view sees the commit.
     fn commit_elsewhere(
         &self,
+        txn: TxnId,
         parts: BTreeMap<u64, UnitPart<'_>>,
         far: &Remotes,
         durability: Option<Durability>,
@@ -720,6 +721,11 @@ impl TxnShared {
         };
         let cts = h.commit(at, &req, &others).map_err(|e| e.error)?;
         self.observe(cts);
+        // The commit is durable on the units' leaders: the locks this
+        // node's table holds for the transaction (rows of units led here
+        // that it locked but didn't write, such as a foreign key's parent)
+        // go now, as a local commit's do (SE2035).
+        self.locks.release_all(txn);
         crate::reads::note_commit(cts.0);
         self.stats.commits.fetch_add(1, Ordering::Relaxed);
         Ok(Committed {
@@ -829,6 +835,9 @@ impl TxnShared {
                 let cts = h.prepare(at, &req).map_err(|e| e.error)?;
                 // The session's next read view sees it.
                 self.observe(cts);
+                // Durable there: this node's own locks of the transaction
+                // go too (SE2035).
+                self.locks.release_all(txn);
                 crate::reads::note_commit(cts.0);
                 self.stats.commits.fetch_add(1, Ordering::Relaxed);
                 return Ok(Committed {
@@ -851,7 +860,7 @@ impl TxnShared {
                     // This node leads none of the tenant's units (a session
                     // on any node, SE1628): the leader of the unit with most
                     // writes coordinates the commit from there.
-                    return self.commit_elsewhere(parts, &far, durability);
+                    return self.commit_elsewhere(txn, parts, &far, durability);
                 }
                 parts.entry(home).or_default();
             }

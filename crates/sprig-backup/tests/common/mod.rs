@@ -62,6 +62,8 @@ pub fn engine_cfg(dir: &Path, store: StoreKind) -> EngineConfig {
     c.checkpoint_interval = Duration::ZERO;
     c.log.sync = SyncMode::Off;
     c.budget.engine_mb = 64;
+    // As on a node whose backups are on (SE2225).
+    c.hold_born_logs = true;
     c
 }
 

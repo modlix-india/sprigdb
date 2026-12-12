@@ -86,6 +86,13 @@ impl NodeBarrier {
 
 #[async_trait::async_trait]
 impl VersionBarrier for NodeBarrier {
+    async fn ready(&self, tenant: TenantId, version: u64) -> Result<bool> {
+        if version == 0 {
+            return Ok(true);
+        }
+        self.all_hold(tenant, version).await
+    }
+
     async fn hold(&self, tenant: TenantId, version: u64) -> Result<()> {
         if version == 0 || self.all_hold(tenant, version).await.unwrap_or(false) {
             return Ok(());

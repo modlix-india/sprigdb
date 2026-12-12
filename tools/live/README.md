@@ -22,7 +22,8 @@ tools/live/stack.sh tenant live             # tenant live, login live.app / spri
 tools/live/stack.sh env live                # the addresses, as VAR=value lines
 tools/live/stack.sh pause gw2               # SIGSTOP one gateway: stopped, not dead (it keeps its sockets)
 tools/live/stack.sh cont gw2                # SIGCONT: it runs on from where it stopped
-tools/live/stack.sh down                    # stop; `purge` also deletes target/live-stack
+tools/live/stack.sh down                    # stop and remove etcd (the next `up` starts the engines empty, logs kept)
+tools/live/stack.sh purge                   # down, and delete target/live-stack too
 ```
 
 `pause` and `cont` are for failover tests: a paused leader keeps its lease
@@ -48,6 +49,33 @@ matter most:
   `target/live-stack/` (`SPRIG_LIVE_STATE`), one file per process.
 - `SPRIG_LIVE_PLACEMENT=off` makes every node hold every tenant's unit;
   unset, the product's default (placement on) applies.
+- `SPRIG_LIVE_RAFT_TLS=issued` runs Raft over mutual TLS with issued node
+  certificates, as the chart's issued mode does: each gateway makes its key
+  in `$S/raft-tls-<n>` and the controller's internal CA (its key made by the
+  script) signs it (SE2130).
+- The gateways start with `SPRIGDB_KEK_DEV=allow`, since their key-encryption
+  key is the development one inside each engine directory, which a node
+  otherwise refuses (SE2029). `SPRIGDB_KEK_DEV=` (empty) tests the refusal.
+
+### Several data centres on one machine
+
+```sh
+tools/live/stack.sh up --dcs a:3,b:3,w:1 --wan a-b=30,a-w=60,b-w=80
+tools/live/stack.sh wan a-b=50,a-w=60,b-w=80   # rewrite every gateway's delays from round trips
+tools/live/stack.sh link gw1 gw4 100          # an extra round trip between two gateways (off clears it)
+tools/live/stack.sh delays                    # print the delay files
+tools/live/stack.sh ctlat b node finalize     # sprigctl against DC b's controller
+```
+
+`up --dcs` starts DCs `dc-a`, `dc-b`, `dc-w` (2 to 4 DCs, 9 gateways at most,
+numbered in that order), an etcd per DC tier plus the global one, and a
+controller per DC: the first DC's bootstraps, the others are registered
+with `sprigctl dc register`. `--wan` gives round trips in ms between DCs,
+half each way. The delays come from each gateway's link delay file
+(`SPRIGDB_TEST_LINK_DELAY_FILE`), which a node reads only on a test
+cluster, so the gateways get `SPRIGDB_ENGINE_INSECURE_CLUSTER=true`.
+Gateways 6 to 9 use ports from `B`+520 (below `B`+600); the script's header
+lists them. `run.sh dc-smoke` runs this layout and checks it (SE2109).
 
 ## Suites
 
@@ -65,6 +93,7 @@ tools/live/run.sh rls              # the gateway suite's stack: row-level securi
 tools/live/run.sh gateway3         # three gateways: the ones that need a second gateway (a forwarded Studio cursor, a drain)
 tools/live/run.sh soak             # soak_live for SPRIG_SOAK_SECONDS (default 600): rebinds, certificate rotation, live settings under load
 tools/live/run.sh logins-notls     # MySQL/MariaDB logins without TLS: mysql 8.4/8.0, mariadb, sysbench, Connector/J (SPRIG_LIVE_GATEWAYS=3: three gateways)
+tools/live/run.sh dc-smoke        # three DCs on this machine (stack.sh up --dcs): the DCs and their controllers, every delay file, SQL through gateway 1, a commit's extra round trip while its DC is 100 ms away, a clean shutdown
 ```
 
 `logins-notls` runs `logins_notls.sh` against tenant `notls`: the RSA
@@ -126,6 +155,14 @@ leaves them). Its containers and the stack's etcd are named from
 default `<agent>-live` on the build VM, else `sprig-live-$USER`), so two
 agents' runs on one machine don't remove each other's; give each run its
 own `SPRIG_LIVE_PORT` and `SPRIG_LIVE_REF_PORT` too.
+
+`shard_split_live` checks that nothing was lost by reading the table in
+primary-key ranges of `SPRIG_SPLIT_CHECK_CHUNK` rows (default 50,000), so a
+20M-row table never needs one result that large (39003, SE2046).
+
+Moves on emulated cloud volumes (Linux, sudo; each gateway's engine on a
+volume of its own with capped I/O) have their own harness,
+`tools/live/m10follow/` (see its README.md; SE2122).
 
 The engine-only stack also runs `sprig-gateway`'s `engine_only_live` and
 `engine_live` with the stack's variables (`stack.sh env live`, plus

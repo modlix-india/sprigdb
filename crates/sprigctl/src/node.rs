@@ -11,7 +11,9 @@
 //!   `POST /admin/v1/cluster-version`);
 //! - `rollout`: a rolling upgrade, one node at a time: drain, restart hook,
 //!   health gate, undrain; a node that fails its gate is rolled back with
-//!   the rollback hook and the rollout stops.
+//!   the rollback hook and the rollout stops;
+//! - `keys list|rotate|rewrap|sweep`: the node's data keys, on its own
+//!   gateway ([`crate::keys`]).
 
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
@@ -37,6 +39,7 @@ pub(crate) fn group() -> Command {
         .subcommand_required(true)
         .arg_required_else_help(true)
         .subcommand(Command::new("list").about("List the DC's engine nodes"))
+        .subcommand(crate::keys::command())
         .subcommand(Command::new("show").about("Show one engine node").arg(id()))
         .subcommand(
             Command::new("drain")
@@ -310,6 +313,7 @@ pub(crate) async fn run(c: &AdminClient, group: &ArgMatches, out: Output) -> Res
             });
         }
         "rollout" => return rollout(c, sub).await,
+        "keys" => crate::keys::run(c, sub, out).await?,
         other => return Err(Failed(format!("unknown subcommand {other}"))),
     }
     Ok(true)

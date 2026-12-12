@@ -10,6 +10,7 @@
 //! ([`Health::watch_config`]). Not here yet: OTLP
 //! export of metrics and logs, and log redaction.
 
+pub mod engine;
 pub mod trace;
 
 use std::collections::BTreeMap;
@@ -114,6 +115,9 @@ pub const SLI_BUCKETS: &[f64] = &[
 pub const SLI_HISTOGRAMS: &[&str] = &[
     "sprig_gateway_query_duration_seconds",
     "sprig_gateway_overhead_seconds",
+    // Beside the overhead: the statement's time is the two together
+    // (SE2132).
+    "sprig_gateway_engine_seconds",
     "sprig_gateway_admission_wait_seconds",
 ];
 

@@ -238,8 +238,11 @@ impl TenantSession {
         // This gateway's acknowledgement lease lapsed (it was paused, or
         // fenced by a lookup job): a lookup state change may have gone by
         // without it, so the tenant's catalog comes from the writer first.
+        // A reload that didn't happen fails the statement: another
+        // gateway's change may have gone on on this gateway's stale
+        // acknowledgement (`mongo::publish::ack_unloaded`).
         if let Some(lapse) = crate::mongo::publish::stale(self.tenant) {
-            self.reload_after_lapse(lapse).await;
+            self.reload_after_lapse(lapse).await?;
         }
         let cat = self.svc.cache.get(self.tenant, fresh).await?;
         self.install(&cat);
@@ -255,26 +258,41 @@ impl TenantSession {
     /// A writer load of the tenant's catalog after the gateway's lease
     /// lapsed (`mongo::publish::stale`); a load another session asked for
     /// within the last second counts once it is done.
-    async fn reload_after_lapse(&mut self, lapse: u64) {
+    ///
+    /// # Errors
+    /// The reload failed, or didn't finish in four tries: the statement
+    /// fails (retryable) rather than plan on a catalog that may be older
+    /// than the two versions in use (SE2172).
+    async fn reload_after_lapse(&mut self, lapse: u64) -> Result<()> {
         for _ in 0..4 {
             match self.svc.cache.reload_after_miss(self.tenant).await {
                 Ok(Some(_)) => {
                     crate::mongo::publish::reloaded(self.tenant, lapse);
                     tracing::info!(tenant = %self.tenant, lapse, "catalog reloaded after the gateway's lease lapsed");
-                    return;
+                    return Ok(());
                 }
                 Ok(None) => {
                     if crate::mongo::publish::stale(self.tenant).is_none() {
-                        return;
+                        return Ok(());
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
                 }
                 Err(e) => {
                     tracing::warn!(tenant = %self.tenant, error = %e, "catalog reload after a lapsed lease failed");
-                    return;
+                    return Err(e);
                 }
             }
         }
+        if crate::mongo::publish::stale(self.tenant).is_none() {
+            return Ok(());
+        }
+        Err(sprig_common::SprigError::new(
+            sprig_common::SprigCode::CatalogUnavailable,
+            format!(
+                "catalog unavailable: tenant {}'s catalog wasn't reloaded after this gateway's lease lapsed; retry",
+                self.tenant
+            ),
+        ))
     }
 
     /// After a name miss: one writer load (at most once a second per

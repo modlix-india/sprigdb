@@ -253,6 +253,7 @@ impl DurableTicket {
     /// The log failed first: the outcome is lost and must not be reported
     /// as success.
     pub fn wait(&self) -> Result<()> {
+        let _engine = sprig_common::telemetry::engine::call();
         match self {
             DurableTicket::Ready => Ok(()),
             DurableTicket::Log(t) => t.wait().map_err(lost_or_unknown),
@@ -266,6 +267,7 @@ impl DurableTicket {
     /// # Errors
     /// As for [`DurableTicket::wait`].
     pub async fn wait_async(&self) -> Result<()> {
+        let _engine = sprig_common::telemetry::engine::call();
         match self {
             DurableTicket::Ready => Ok(()),
             DurableTicket::Log(t) => {

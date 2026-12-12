@@ -127,6 +127,26 @@ pub fn stale(tenant: TenantId) -> Option<u64> {
     fence(|f| (f.seq > 0 && f.reloaded.get(&tenant.0).is_none_or(|r| *r < f.seq)).then_some(f.seq))
 }
 
+/// What a gateway that couldn't load `tenant`'s catalog to `version`
+/// acknowledges: `version` when the tenant is [`stale`] here (this
+/// gateway's lease lapsed since its last reload), because no statement of
+/// the tenant runs here before a reload from the writer, which brings
+/// `version` or newer (the session layer fails the statement when that
+/// reload fails). `None` otherwise: no acknowledgement.
+///
+/// A gateway fenced once, whose own replica stays behind its leader,
+/// otherwise failed every later load and was fenced again for each
+/// catalog version, 15 s each, with the version row locked (OCI 11 Dec:
+/// concurrent CREATE INDEXes of a prepare failed 39071, SE2172).
+#[must_use]
+pub fn ack_unloaded(tenant: TenantId, version: u64) -> Option<u64> {
+    let lapse = stale(tenant)?;
+    metrics::counter!("sprig_gateway_stale_acks_total").increment(1);
+    tracing::info!(%tenant, version, lapse,
+        "catalog not loadable here; acknowledged as stale (reloaded from the writer before the next statement)");
+    Some(version)
+}
+
 /// `tenant`'s catalog was reloaded after lapse `seq`.
 pub fn reloaded(tenant: TenantId, seq: u64) {
     fence(|f| {
@@ -283,10 +303,15 @@ impl Publisher {
             {
                 Ok(c) => c.version.max(version),
                 Err(e) => {
-                    // No acknowledgement: the writer waits, then fails
-                    // with 39664 rather than risk a stale plan here.
-                    tracing::warn!(%t, version, error = %e, "catalog load for a document publication failed");
-                    return;
+                    // Stale since a lapse: the tenant's next statement here
+                    // reloads from the writer first, or fails.
+                    let Some(v) = ack_unloaded(t, version) else {
+                        // No acknowledgement: the writer waits, then fails
+                        // with 39664 rather than risk a stale plan here.
+                        tracing::warn!(%t, version, error = %e, "catalog load for a document publication failed");
+                        return;
+                    };
+                    v
                 }
             }
         } else {
@@ -502,8 +527,12 @@ mod tests {
         assert_eq!(sprig_shard::lookup::publish::decode(&encode(7)), Some(7));
     }
 
+    /// The tests below move the process's one lease state.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
     #[test]
     fn a_lapsed_lease_makes_each_tenant_stale_until_reloaded() {
+        let _one = lock(&SERIAL);
         let (t1, t2) = (TenantId(901), TenantId(902));
         // Renewed just now: nothing stale (lapses before this test are
         // reloaded first).
@@ -531,5 +560,30 @@ mod tests {
         assert_eq!(stale(t2), Some(s));
         reloaded(t2, s);
         assert_eq!(stale(t2), None);
+    }
+
+    /// SE2172: a gateway that can't load a tenant's catalog acknowledges a
+    /// request only while the tenant is stale here (it reloads from the
+    /// writer before its next statement of the tenant).
+    #[test]
+    fn an_unloadable_catalog_is_acknowledged_only_while_stale() {
+        let _one = lock(&SERIAL);
+        let t = TenantId(903);
+        renewed(Instant::now());
+        if let Some(s) = stale(t) {
+            reloaded(t, s);
+        }
+        assert_eq!(ack_unloaded(t, 18), None, "fresh: no acknowledgement");
+        renewed(
+            Instant::now()
+                .checked_sub(LEASE_TTL)
+                .unwrap_or_else(Instant::now),
+        );
+        let s = stale(t).unwrap_or_else(|| unreachable!("lapsed"));
+        assert_eq!(ack_unloaded(t, 18), Some(18));
+        assert_eq!(ack_unloaded(t, 19), Some(19));
+        reloaded(t, s);
+        renewed(Instant::now());
+        assert_eq!(ack_unloaded(t, 20), None, "reloaded: loads again");
     }
 }

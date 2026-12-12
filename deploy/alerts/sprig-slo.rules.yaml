@@ -37,7 +37,7 @@ groups:
           sum by (dc) (rate(sprig_gateway_statements_total{result=~"sprig|backend"}[3d]))
           / sum by (dc) (rate(sprig_gateway_statements_total[3d]))
       # Gateway overhead: the share of statements with 2 ms or more in the
-      # gateway itself (time not spent waiting on MariaDB).
+      # gateway itself (time outside the storage engine, SE2132).
       - record: sprig:overhead_slow:ratio_rate5m
         expr: |
           1 - sum by (dc) (rate(sprig_gateway_overhead_seconds_bucket{le="0.002"}[5m]))

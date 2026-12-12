@@ -407,6 +407,17 @@ pub trait VersionBackend: Send + Sync + 'static {
     /// times out; 39072 if the catalog isn't bootstrapped.
     async fn begin_locked(&self, tenant: TenantId, kind: VersionKind) -> Result<(Self::Tx, u64)>;
 
+    /// The committed version of `kind`, read without locking its row, or
+    /// `None` when the backend can't tell that way. A catalog change
+    /// waits for the DDL barrier at this version before it locks the row
+    /// (SE2172).
+    ///
+    /// # Errors
+    /// The backend's.
+    async fn committed(&self, _tenant: TenantId, _kind: VersionKind) -> Result<Option<u64>> {
+        Ok(None)
+    }
+
     /// Sets the version row to `version` and commits.
     ///
     /// # Errors
@@ -453,7 +464,23 @@ pub trait VersionBarrier: Send + Sync + 'static {
     /// The implementation's; the change is then refused (nothing is
     /// allocated) and may be retried.
     async fn hold(&self, tenant: TenantId, version: u64) -> Result<()>;
+
+    /// Whether every node serving `tenant` holds `version` or newer right
+    /// now, without waiting (SE2172): a change that finds the row it
+    /// locked moved past the version it waited for lets the row go and
+    /// waits again, instead of waiting with the row locked. By default
+    /// `true` (the change then waits with [`VersionBarrier::hold`]).
+    ///
+    /// # Errors
+    /// The implementation's.
+    async fn ready(&self, _tenant: TenantId, _version: u64) -> Result<bool> {
+        Ok(true)
+    }
 }
+
+/// How many times [`Versioner::lock`] lets the version row go to wait for
+/// the barrier at a version committed meanwhile (SE2172).
+const LOCK_TRIES: u32 = 32;
 
 /// Options of one change.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -582,7 +609,37 @@ impl<B: VersionBackend> Versioner<B> {
     /// # Errors
     /// As [`VersionBackend::begin_locked`].
     pub async fn lock(&self, tenant: TenantId, kind: VersionKind) -> Result<Locked<B>> {
-        let (tx, previous) = self.backend.begin_locked(tenant, kind).await?;
+        // The barrier is waited for once before the version row is locked:
+        // a gateway slow to confirm (fenced only after the barrier's
+        // timeout, 15 s with its lease) then holds no other change of the
+        // tenant on the row meanwhile, whose lock wait (10 s) ran out and
+        // failed them 39071 (OCI 11 Dec: concurrent CREATE INDEXes of a
+        // sysbench prepare, SE2172). Under the lock the barrier is asked
+        // again, and holds at once unless a change committed meanwhile.
+        let (tx, previous) = match (kind, &self.barrier) {
+            (VersionKind::Catalog, Some(b)) => {
+                let mut tries = 0;
+                let mut wait_for = self.backend.committed(tenant, kind).await?;
+                loop {
+                    tries += 1;
+                    if let Some(v) = wait_for {
+                        b.hold(tenant, v).await?;
+                    }
+                    let (tx, previous) = self.backend.begin_locked(tenant, kind).await?;
+                    // Another change committed meanwhile (or the backend
+                    // can't read the version unlocked) and some node
+                    // doesn't hold it yet: the row goes, and the wait is
+                    // for the version found (up to LOCK_TRIES times; then
+                    // the wait is made with the row locked, as before).
+                    if tries >= LOCK_TRIES || b.ready(tenant, previous).await.unwrap_or(true) {
+                        break (tx, previous);
+                    }
+                    let _ = self.backend.rollback(tx).await;
+                    wait_for = Some(previous);
+                }
+            }
+            _ => self.backend.begin_locked(tenant, kind).await?,
+        };
         if let Err(e) = self.fail(tenant, kind, Step::Locked) {
             drop(tx);
             return Err(e);
@@ -1070,6 +1127,10 @@ impl VersionBackend for MariaBackend {
 
     async fn rollback(&self, tx: MariaTx) -> Result<()> {
         tx.rec.into_records().rollback().await
+    }
+
+    async fn committed(&self, tenant: TenantId, kind: VersionKind) -> Result<Option<u64>> {
+        self.rec().committed(tenant, kind).await
     }
 }
 

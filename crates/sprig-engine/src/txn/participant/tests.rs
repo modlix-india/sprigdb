@@ -548,7 +548,7 @@ impl UnitParticipant for Router {
     }
 }
 
-/// C (0) owns the tenant's unit, P (1) shards 2 and 3, D (2) none: D's
+/// C (0) owns the tenant's unit, P (1) shards 2 and 3, D (2) shard 4: D's
 /// sessions run there with sessions on any node.
 struct Trio {
     _dirs: Vec<TempDir>,
@@ -562,7 +562,12 @@ fn trio() -> Trio {
         .map(|n| TempDir::new(n))
         .collect();
     let e: Vec<Engine> = dirs.iter().map(open).collect();
-    let owners = vec![(tenant_unit(), 0), (shard_unit(2), 1), (shard_unit(3), 1)];
+    let owners = vec![
+        (tenant_unit(), 0),
+        (shard_unit(2), 1),
+        (shard_unit(3), 1),
+        (shard_unit(4), 2),
+    ];
     let r: Vec<Arc<Router>> = (0..3)
         .map(|me| {
             Arc::new(Router {
@@ -726,5 +731,83 @@ fn a_delegated_commit_that_fails_rolls_every_part_back() {
     settle_trio(&t);
     assert_eq!(latest(c, &a), Some(b("100")));
     assert_eq!(latest(p, &x), Some(b("5")));
+    assert_eq!(c.proxies_open() + p.proxies_open(), 0);
+}
+
+/// A writer of `k` on `e` gets its lock at once (`NOWAIT`), seeing `v`.
+fn lock_free_now(e: &Engine, k: &Bytes, v: &str) {
+    let mut w = e.begin(TxnOptions::mariadb()).unwrap();
+    let nowait = LockRequest {
+        wait: Wait::NoWait,
+        ..LockRequest::for_update()
+    };
+    match w.lock_get_blocking(k, nowait) {
+        Ok(got) => assert_eq!(got, Locked::Row(Some(b(v)))),
+        Err(e) => panic!("the row's lock is still held: {e}"),
+    }
+    w.rollback();
+}
+
+/// SE2035: a transaction that share-locks a row of a unit led here (a
+/// foreign key's parent) and writes only a unit led elsewhere commits there
+/// alone, and its lock here goes with the commit. Before, the coordinator's
+/// own lock stayed for good, and the next writer of the row waited for its
+/// lock wait timeout (1205).
+#[test]
+fn a_one_phase_commit_elsewhere_releases_the_coordinators_own_locks() {
+    let pr = pair();
+    let (parent, child) = (key_in(0, "p"), key_in(2, "c"));
+    seed(&pr.c, &[(parent.clone(), "parent")]);
+    let mut t = pr.c.begin(TxnOptions::mariadb()).unwrap();
+    assert_eq!(
+        t.lock_get_blocking(&parent, LockRequest::for_share())
+            .unwrap(),
+        Locked::Row(Some(b("parent")))
+    );
+    t.put(child.to_vec(), b("child")).unwrap();
+    let id = t.id;
+    assert!(pr.c.txn_shared().locks().held_by(id) > 0);
+    t.commit().unwrap().wait().unwrap();
+    assert_eq!(pr.to_p.count("one_phase"), 1);
+    assert_eq!(latest(&pr.p, &child), Some(b("child")));
+    assert_eq!(
+        pr.c.txn_shared().locks().held_by(id),
+        0,
+        "the committed transaction still holds locks on its coordinator"
+    );
+    lock_free_now(&pr.c, &parent, "parent");
+    assert_eq!(pr.p.proxies_open(), 0);
+}
+
+/// SE2035: the same with sessions on any node, when the coordinator leads
+/// none of the units it writes and the busiest one's leader commits it
+/// (SE1628): the coordinator's lock of a row of its own shard goes too.
+#[test]
+fn a_delegated_commit_releases_the_coordinators_own_locks() {
+    let t = trio();
+    let (c, p, d) = (&t.e[0], &t.e[1], &t.e[2]);
+    let (a, x, parent) = (key_in(0, "a"), key_in(2, "x"), key_in(4, "p"));
+    seed(d, &[(parent.clone(), "parent")]);
+    let mut tx = d.begin(TxnOptions::mariadb()).unwrap();
+    assert_eq!(
+        tx.lock_get_blocking(&parent, LockRequest::for_share())
+            .unwrap(),
+        Locked::Row(Some(b("parent")))
+    );
+    tx.put(a.to_vec(), b("1")).unwrap();
+    tx.put(x.to_vec(), b("2")).unwrap();
+    let id = tx.id;
+    assert!(d.txn_shared().locks().held_by(id) > 0);
+    tx.commit().unwrap().wait().unwrap();
+    assert_eq!(t.r[2].count("commit"), 1);
+    settle_trio(&t);
+    eventually(c, &a, "1");
+    assert_eq!(latest(p, &x), Some(b("2")));
+    assert_eq!(
+        d.txn_shared().locks().held_by(id),
+        0,
+        "the committed transaction still holds locks on its coordinator"
+    );
+    lock_free_now(d, &parent, "parent");
     assert_eq!(c.proxies_open() + p.proxies_open(), 0);
 }

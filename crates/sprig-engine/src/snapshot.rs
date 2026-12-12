@@ -417,6 +417,23 @@ impl Engine {
         Ok((data, meta))
     }
 
+    /// About how many bytes the unit's entries take in the store, writes
+    /// not flushed yet included: what a snapshot of it would weigh. 0 for
+    /// the node unit. The Raft log keeps up to this much for a lagging
+    /// replica (SE2171).
+    #[must_use]
+    pub fn unit_bytes(&self, unit: UnitId) -> u64 {
+        let Ok((datas, meta)) = self.unit_ranges(unit) else {
+            return 0;
+        };
+        let store = self.store();
+        datas
+            .iter()
+            .chain(std::iter::once(&meta))
+            .map(|r| store.approx_size_all(Cf::Data, r))
+            .sum()
+    }
+
     /// Walks the unit's entries (data, then bookkeeping) from one point in
     /// time. Returns the applied index read at that point.
     fn walk_unit(&self, unit: UnitId, f: &mut Visit<'_>) -> Result<u64> {

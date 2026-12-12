@@ -713,3 +713,90 @@ fn a_born_target_with_no_entries_of_its_own_is_in_every_backup() {
     assert!(r.is_ok(), "restore of the newest state: {r:?}");
     moved_rows_restored(&e, 200);
 }
+
+/// A checkpoint between a restart's replay (which told the targets'
+/// births) and the backup service's open, with rows already written into
+/// the targets, trims nothing the archive needs (SE2225): the cutover's
+/// batch wrote the engine's own floor on each target, and the service takes
+/// it over at its open. Before, nothing held a target's log in that window,
+/// so the checkpoint trimmed every entry since its birth and its archive
+/// began after them.
+#[test]
+fn a_checkpoint_before_the_service_opens_trims_nothing_a_born_target_needs() {
+    use sprig_engine::shards::shard_unit;
+    let d = Dir::new("units-window");
+    let dir = d.0.join("engine");
+    {
+        let e = open_engine(&dir, StoreKind::Rocks);
+        for i in 0..200u32 {
+            commit(&e, &[(key(T, i), Some(format!("v{i}")))]);
+        }
+        settle(&e, T);
+        let svc = BackupService::open(e.clone(), backup_cfg(&d), Arc::new(TestKeys)).unwrap();
+        svc.archive_pass(true).unwrap();
+        svc.backup_now(T).unwrap();
+    }
+    // The split with no service open, then a crash: the reopen applies the
+    // cutover again.
+    let mut c = common::engine_cfg(&dir, StoreKind::Rocks);
+    c.rocks.avoid_flush_on_close = true;
+    let init = split_and_cut(&sprig_engine::Engine::open(c).unwrap());
+    let e = open_engine(&dir, StoreKind::Rocks);
+    let (t2, t3) = (shard_unit(T, 2).unwrap(), shard_unit(T, 3).unwrap());
+    // Writes into the targets and a checkpoint, all before the service
+    // opens (a node's Raft start and change log open take this long).
+    for i in 0..20u32 {
+        commit(&e, &[(shard_key(T, 2, 1000 + i), Some(format!("n{i}")))]);
+        commit(&e, &[(shard_key(T, 3, 2000 + i), Some(format!("m{i}")))]);
+    }
+    assert!(e.consensus().applied_index(t2) > init);
+    e.checkpoint().unwrap();
+    assert_eq!(
+        e.log_first_index_of(t2),
+        Some(init + 1),
+        "a checkpoint before the service opened trimmed the target's log"
+    );
+    let svc = BackupService::open(e.clone(), backup_cfg(&d), Arc::new(TestKeys)).unwrap();
+    // The service took the engine's holds over.
+    assert!(e.born_holds().is_empty(), "{:?}", e.born_holds());
+    for t in [t2, t3] {
+        assert!(
+            e.log_floor_of(t, sprig_backup::archive::FLOOR)
+                .is_some_and(|f| f <= init),
+            "unit {} floor {:?}",
+            t.0,
+            e.log_floor_of(t, sprig_backup::archive::FLOOR)
+        );
+    }
+    e.checkpoint().unwrap();
+    let report = svc.archive_pass(true).unwrap();
+    assert!(
+        report.gaps.is_empty(),
+        "the archive found a gap: {report:?}"
+    );
+    for t in [t2, t3] {
+        let first = sprig_backup::archive::segments(&LocalDir::new(d.0.join("backups")), T, t.0)
+            .unwrap()
+            .first()
+            .map(|(f, _, _)| *f);
+        assert_eq!(
+            first,
+            Some(init + 1),
+            "unit {}'s archive starts after its birth",
+            t.0
+        );
+    }
+    let r = svc.restore(T, None, 9, false);
+    assert!(r.is_ok(), "restore of the newest state: {r:?}");
+    moved_rows_restored(&e, 200);
+    for i in 0..20u32 {
+        assert_eq!(
+            common::get(&e, &shard_key(9, 2, 1000 + i)).as_deref(),
+            Some(format!("n{i}").as_bytes())
+        );
+        assert_eq!(
+            common::get(&e, &shard_key(9, 3, 2000 + i)).as_deref(),
+            Some(format!("m{i}").as_bytes())
+        );
+    }
+}

@@ -75,7 +75,7 @@ pub type GroupId = u64;
 /// Raft peer ids are node ids.
 pub type NodeId = u64;
 
-pub use config::{PlacementLookup, RaftConfig, RecoveryCap, UnitPlacement};
+pub use config::{PlacementLookup, RaftConfig, RecoveryCap, UnitBytes, UnitPlacement};
 pub use consensus::{RaftConsensus, UnitMachine, UnitSnapshots};
 pub use engine_node::{EngineNode, EngineNodeOptions};
 pub use engine_snap::EngineSnapshots;

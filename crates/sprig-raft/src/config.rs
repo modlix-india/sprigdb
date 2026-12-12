@@ -187,6 +187,18 @@ pub struct RaftConfig {
     /// a group trimmed at open keeps this much below the store's applied
     /// index (it may lead next).
     pub retain_log_bytes: u64,
+    /// The approximate bytes each group's state holds (what a snapshot of
+    /// it would weigh), asked only when a lagging replica lacks more log
+    /// than `retain_log_bytes` and the newest snapshot's size: a leader
+    /// then keeps up to this much too, since the log costs disk only and
+    /// a replica catches up from it for less than a whole snapshot (a log
+    /// trimmed as a range's log is trimmed only past the range's size).
+    /// A follower that falls a few hundred MB behind during a bulk load
+    /// otherwise needed a snapshot of the whole unit, which a load writing
+    /// faster than the snapshot is built never lets it catch up from
+    /// (OCI 11 Dec: 2.6, 10.7 and 23.4 GB snapshots, SE2171). `None`: no
+    /// estimate.
+    pub unit_bytes: Option<UnitBytes>,
     /// The most bytes of log a leader keeps above a snapshot it is building
     /// or sending to a replica, so the replica can catch up from the log
     /// once the snapshot is installed. Trims stop at the snapshot's index
@@ -218,6 +230,29 @@ pub struct RaftConfig {
     /// log (its own writes count as persisted only later) until the apply
     /// threads are back under it (SE1092).
     pub apply_queue_bytes: u64,
+}
+
+/// [`RaftConfig::unit_bytes`]: a group's approximate state size in bytes.
+#[derive(Clone)]
+pub struct UnitBytes(pub Arc<dyn Fn(crate::GroupId) -> u64 + Send + Sync>);
+
+impl UnitBytes {
+    /// An estimate from `f`.
+    pub fn new(f: impl Fn(crate::GroupId) -> u64 + Send + Sync + 'static) -> Self {
+        Self(Arc::new(f))
+    }
+
+    /// `group`'s approximate state size.
+    #[must_use]
+    pub fn of(&self, group: crate::GroupId) -> u64 {
+        (self.0)(group)
+    }
+}
+
+impl std::fmt::Debug for UnitBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UnitBytes")
+    }
 }
 
 /// [`RaftConfig::recovery_cap`]: `None` for a group means no cap.
@@ -280,6 +315,7 @@ impl Default for RaftConfig {
             max_apply_bytes: 64 << 20,
             recovery_cap: None,
             retain_log_bytes: 64 << 20,
+            unit_bytes: None,
             snapshot_pin_bytes: 256 << 20,
             memory_tail_bytes: 4 << 20,
             apply_off_driver: true,

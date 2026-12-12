@@ -166,6 +166,11 @@ pub async fn handle(core: &Arc<Core>, info: &ConnInfo, req: Request<Incoming>) -
             .await
             .unwrap_or_else(|e| error_response(&e));
     }
+    if method == Method::POST && path.starts_with(crate::keys::ROUTE) {
+        return engine_keys(core, info, req, path)
+            .await
+            .unwrap_or_else(|e| error_response(&e));
+    }
     let Some(m) = routes::find(method.as_str(), &path) else {
         let (status_code, msg) = if routes::path_known(&path) {
             (405, format!("{method} is not allowed on {path}"))
@@ -308,6 +313,25 @@ async fn backups(
     let v = tokio::task::spawn_blocking(move || crate::backup::handle(&path, &body, &caller))
         .await
         .map_err(|e| SprigError::internal(format!("backups: {e}")))??;
+    Ok(json_response(200, &v))
+}
+
+/// `POST /admin/v1/engine/keys:<action>` (this gateway's own engine, not
+/// a controller route): see [`crate::keys`].
+async fn engine_keys(
+    core: &Arc<Core>,
+    info: &ConnInfo,
+    req: Request<Incoming>,
+    path: String,
+) -> Result<Response<Body>, SprigError> {
+    let auth = header(&req, "authorization");
+    core.admin
+        .authorized(auth.as_deref(), relay_client(info, &req))
+        .await?;
+    let body = read_body(req, 64 << 10).await?;
+    let v = tokio::task::spawn_blocking(move || crate::keys::handle(&path, &body))
+        .await
+        .map_err(|e| SprigError::internal(format!("keys: {e}")))??;
     Ok(json_response(200, &v))
 }
 

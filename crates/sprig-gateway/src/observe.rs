@@ -5,9 +5,12 @@
 //!
 //! - **SLIs.** `sprig_gateway_statements_total` (`protocol`, `result`),
 //!   `sprig_gateway_query_duration_seconds` (`protocol`: admission, the
-//!   gateway and MariaDB) and `sprig_gateway_overhead_seconds`
-//!   (`protocol`: the same minus the time spent waiting on MariaDB, which
-//!   the backend layer adds up through [`backend_time`]). `result` is `ok`,
+//!   gateway and the storage engine), `sprig_gateway_engine_seconds`
+//!   (`protocol`: the time inside the storage engine, its reads, writes,
+//!   locks, commits and their replication, as the engine clock of
+//!   [`sprig_common::telemetry::engine`] adds it up; SE2132) and
+//!   `sprig_gateway_overhead_seconds` (`protocol`: the statement's time
+//!   minus its engine time, the gateway's own). `result` is `ok`,
 //!   `client` (errors the application caused), `sprig` (errors SprigDB
 //!   caused) or `backend` (MariaDB unreachable or failed mid-statement);
 //!   see [`classify`]. Silent requests (`COM_STMT_SEND_LONG_DATA`,
@@ -34,11 +37,11 @@
 //! No SQL text and no values go into spans or labels.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use sprig_common::telemetry::engine::{self, EngineClock};
 use sprig_common::telemetry::trace::{self, TARGET};
 use sprig_common::time::poll;
 use sprig_common::{ErrorKind, Result, SprigCode, SprigError};
@@ -51,11 +54,6 @@ use crate::pipeline::{
     RowValues, SessionExec, SharedExecutor, Wire,
 };
 
-tokio::task_local! {
-    /// Nanoseconds the current request spent waiting on MariaDB.
-    static BACKEND_NANOS: Arc<AtomicU64>;
-}
-
 /// Whether requests get their `gateway.request` span: on unless the
 /// gateway's environment has `SPRIGDB_REQUEST_SPANS=off` (for comparisons
 /// of the span's cost; without it no request is traced or logged with
@@ -63,17 +61,6 @@ tokio::task_local! {
 fn request_spans() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("SPRIGDB_REQUEST_SPANS").map_or(true, |v| v != "off"))
-}
-
-/// Adds `d` to the current request's time waiting on MariaDB (the backend
-/// layer calls it around each round trip). Outside a request, nothing.
-pub fn backend_time(d: Duration) {
-    let _ = BACKEND_NANOS.try_with(|n| {
-        n.fetch_add(
-            u64::try_from(d.as_nanos()).unwrap_or(u64::MAX),
-            Ordering::Relaxed,
-        );
-    });
 }
 
 /// Counts a failed request for the administration agent: its code at
@@ -205,7 +192,13 @@ struct Sli {
     /// series.
     duration: [Option<metrics::Histogram>; 2],
     overhead: Option<metrics::Histogram>,
+    engine: Option<metrics::Histogram>,
 }
+
+/// What [`Sli::record`] recorded, for tests: (total, engine, overhead).
+#[cfg(test)]
+pub(crate) static RECORDED: std::sync::Mutex<Vec<(Duration, Duration, Duration)>> =
+    std::sync::Mutex::new(Vec::new());
 
 impl Sli {
     fn record(
@@ -215,8 +208,17 @@ impl Sli {
         busy: bool,
         result: &'static str,
         total: Duration,
-        overhead: Duration,
+        in_engine: Duration,
     ) {
+        // The engine's time can't exceed the statement's (both clocks are
+        // monotonic, read at slightly different moments).
+        let in_engine = in_engine.min(total);
+        let overhead = total.saturating_sub(in_engine);
+        #[cfg(test)]
+        RECORDED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((total, in_engine, overhead));
         let label = || match tenant {
             Some(t) if busy => t.to_string(),
             _ => String::new(),
@@ -241,6 +243,11 @@ impl Sli {
                 || metrics::histogram!("sprig_gateway_overhead_seconds", "protocol" => protocol),
             )
             .record(overhead.as_secs_f64());
+        self.engine
+            .get_or_insert_with(
+                || metrics::histogram!("sprig_gateway_engine_seconds", "protocol" => protocol),
+            )
+            .record(in_engine.as_secs_f64());
     }
 }
 
@@ -265,10 +272,10 @@ impl SessionExec for ObservedSession {
         params: &sprig_proto_mysql::command::ExecuteParams,
     ) -> Result<crate::pipeline::PointRead> {
         let protocol = cx.session.protocol.as_str();
-        let waited = Arc::new(AtomicU64::new(0));
+        let clock = EngineClock::new();
         let started = poll::start();
         let run = Box::pin(self.inner.point_read(cx, stmt, params));
-        let r = BACKEND_NANOS.scope(Arc::clone(&waited), run).await;
+        let r = engine::scope(Arc::clone(&clock), run).await;
         // A fallback is counted by the execute that follows it.
         if matches!(r, Ok(crate::pipeline::PointRead::Fallback)) {
             return r;
@@ -281,18 +288,11 @@ impl SessionExec for ObservedSession {
                 classify(e)
             }
         };
-        let backend = Duration::from_nanos(waited.load(Ordering::Relaxed));
         let busy = self
             .tenant
             .is_some_and(|t| TenantRates::get().busy(t, poll::now()));
-        self.sli.record(
-            protocol,
-            self.tenant,
-            busy,
-            result,
-            total,
-            total.saturating_sub(backend),
-        );
+        self.sli
+            .record(protocol, self.tenant, busy, result, total, clock.elapsed());
         r
     }
 
@@ -343,7 +343,7 @@ impl SessionExec for ObservedSession {
         } else {
             None
         };
-        let waited = Arc::new(AtomicU64::new(0));
+        let clock = EngineClock::new();
         let started = poll::start();
         let mut sink = Watch {
             inner: out,
@@ -352,12 +352,8 @@ impl SessionExec for ObservedSession {
         };
         let run = self.inner.execute(cx, req, &mut sink);
         let r = match &span {
-            Some(sp) => {
-                BACKEND_NANOS
-                    .scope(Arc::clone(&waited), run.instrument(sp.clone()))
-                    .await
-            }
-            None => BACKEND_NANOS.scope(Arc::clone(&waited), run).await,
+            Some(sp) => engine::scope(Arc::clone(&clock), run.instrument(sp.clone())).await,
+            None => engine::scope(Arc::clone(&clock), run).await,
         };
         let total = poll::end().saturating_duration_since(started);
         let result = match &r {
@@ -401,18 +397,11 @@ impl SessionExec for ObservedSession {
                 result != "ok",
             );
         }
-        let backend = Duration::from_nanos(waited.load(Ordering::Relaxed));
         let busy = self
             .tenant
             .is_some_and(|t| TenantRates::get().busy(t, poll::now()));
-        self.sli.record(
-            protocol,
-            self.tenant,
-            busy,
-            result,
-            total,
-            total.saturating_sub(backend),
-        );
+        self.sli
+            .record(protocol, self.tenant, busy, result, total, clock.elapsed());
         r
     }
 

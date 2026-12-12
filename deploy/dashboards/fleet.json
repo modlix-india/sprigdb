@@ -402,7 +402,7 @@
     {
       "type": "timeseries",
       "title": "Gateway overhead",
-      "description": "Time in the gateway itself: admission, parsing, routing; not MariaDB.",
+      "description": "Time in the gateway itself: admission, parsing, routing; not the storage engine (SE2132).",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"

@@ -1495,6 +1495,9 @@ pub fn engine() -> Result<Engine> {
     ENGINE
         .get_or_init(|| {
             let mut cfg = config_from_env().map_err(|e| kept(&e))?;
+            // SE2225: with backups on, a born unit's log is held from its
+            // birth until the archive takes it over.
+            cfg.hold_born_logs = crate::backup::holds_born_logs();
             // SE2029: no key-encryption key inside the engine directory
             // outside development.
             sprig_engine::crypt::check_node_kek(
@@ -1531,6 +1534,8 @@ pub fn engine() -> Result<Engine> {
                     // opened the SQL backend (SE937).
                     crate::engine::fulltext::start(&e);
                     crate::engine::memgov::report_on(&e);
+                    // The daily key sweep (encrypted engines only).
+                    crate::keys::start(&e);
                     // Deadlocks across nodes (SE43): replicated nodes only.
                     crate::deadlock::start(&e, raft.as_ref().map(|r| r.id));
                     Ok(e)

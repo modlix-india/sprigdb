@@ -320,6 +320,7 @@ impl CommitTicket {
     /// # Errors
     /// The log failed first (1213): the commit is lost.
     pub fn wait(&self) -> Result<()> {
+        let _engine = sprig_common::telemetry::engine::call();
         self.ticket.wait()
     }
 
@@ -328,6 +329,7 @@ impl CommitTicket {
     /// # Errors
     /// As for [`CommitTicket::wait`].
     pub async fn wait_async(&self) -> Result<()> {
+        let _engine = sprig_common::telemetry::engine::call();
         self.ticket.wait_async().await
     }
 }
@@ -1914,6 +1916,7 @@ impl Txn {
     /// # Errors
     /// The store failed, or a lock error (see [`Txn::lock`]).
     pub fn get(&mut self, key: &[u8], mode: ReadMode) -> Result<Read<Option<Bytes>>> {
+        let _engine = sprig_common::telemetry::engine::call();
         match LockRequest::for_mode(mode) {
             None => self.get_snapshot(key).map(Read::Ready),
             Some(req) => {
@@ -1932,6 +1935,7 @@ impl Txn {
     /// # Errors
     /// The transaction is not active, or the store failed.
     pub fn get_snapshot(&mut self, key: &[u8]) -> Result<Option<Bytes>> {
+        let _engine = sprig_common::telemetry::engine::call();
         let key = &*self.phys(key);
         self.ensure_active()?;
         if let Some(v) = self.writes.get(key) {
@@ -1967,6 +1971,7 @@ impl Txn {
     /// # Errors
     /// The transaction is not active, or the store failed.
     pub fn get_snapshot_many(&mut self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        let _engine = sprig_common::telemetry::engine::call();
         let placed: Vec<std::borrow::Cow<'_, [u8]>> = keys.iter().map(|k| self.phys(k)).collect();
         let placed_refs: Vec<&[u8]> = placed.iter().map(AsRef::as_ref).collect();
         let keys = placed_refs.as_slice();
@@ -2039,6 +2044,7 @@ impl Txn {
     /// # Errors
     /// The transaction is not active, or the store failed.
     pub fn read_current(&mut self, key: &[u8]) -> Result<Option<Bytes>> {
+        let _engine = sprig_common::telemetry::engine::call();
         let key = &*self.phys(key);
         self.ensure_active()?;
         if let Some(v) = self.writes.get(key) {
@@ -2074,6 +2080,7 @@ impl Txn {
         limit: usize,
         mode: ReadMode,
     ) -> Result<Vec<(Vec<u8>, Bytes)>> {
+        let _engine = sprig_common::telemetry::engine::call();
         let rows = match LockRequest::for_mode(mode) {
             None => {
                 // A range of a unit read on its leader elsewhere needs no
@@ -2103,6 +2110,7 @@ impl Txn {
         outer: &KeyRange,
         limit: usize,
     ) -> Result<Vec<Vec<(Bytes, Bytes)>>> {
+        let _engine = sprig_common::telemetry::engine::call();
         self.ensure_active()?;
         if self.path.place_range(outer).is_some() {
             let rts = self.read_ts_checked()?;
@@ -2145,6 +2153,7 @@ impl Txn {
         dir: Dir,
         limit: usize,
     ) -> Result<Vec<(Bytes, Bytes)>> {
+        let _engine = sprig_common::telemetry::engine::call();
         let rows = self.scan_at(range, dir, limit, Ts::MAX)?;
         self.check_maps()?;
         Ok(rows)
@@ -2861,6 +2870,7 @@ impl Txn {
     /// (interrupted) with the statement rolled back; 1213, 1020 or 1206 with
     /// the whole transaction rolled back.
     pub async fn lock(&mut self, key: &Bytes, req: LockRequest) -> Result<bool> {
+        let _engine = sprig_common::telemetry::engine::call();
         Ok(self.lock_core(key, &req, How::Async).await?.is_some())
     }
 
@@ -2869,6 +2879,7 @@ impl Txn {
     /// # Errors
     /// As for [`Txn::lock`].
     pub fn lock_blocking(&mut self, key: &Bytes, req: LockRequest) -> Result<bool> {
+        let _engine = sprig_common::telemetry::engine::call();
         Ok(run_now(self.lock_core(key, &req, How::Blocking))?.is_some())
     }
 
@@ -2944,6 +2955,7 @@ impl Txn {
     /// # Errors
     /// As for [`Txn::lock`].
     pub async fn lock_get(&mut self, key: &Bytes, req: LockRequest) -> Result<Locked> {
+        let _engine = sprig_common::telemetry::engine::call();
         self.lock_get_core(key, &req, How::Async).await
     }
 
@@ -2952,6 +2964,7 @@ impl Txn {
     /// # Errors
     /// As for [`Txn::lock`].
     pub fn lock_get_blocking(&mut self, key: &Bytes, req: LockRequest) -> Result<Locked> {
+        let _engine = sprig_common::telemetry::engine::call();
         run_now(self.lock_get_core(key, &req, How::Blocking))
     }
 
@@ -2960,6 +2973,7 @@ impl Txn {
     /// it and the transaction hasn't written the row. At other isolation
     /// levels, and for locks from earlier statements, it does nothing.
     pub fn unlock(&mut self, key: &Bytes) {
+        let _engine = sprig_common::telemetry::engine::call();
         let placed = self.phys_bytes(key);
         let key = &placed;
         if self.opts.isolation != Isolation::ReadCommitted || self.writes.get(key).is_some() {
@@ -2990,6 +3004,7 @@ impl Txn {
     /// # Errors
     /// 1206 with the whole transaction rolled back.
     pub fn lock_gap(&mut self, range: &KeyRange) -> Result<()> {
+        let _engine = sprig_common::telemetry::engine::call();
         self.ensure_active()?;
         self.ensure_writable()?;
         if !self.gap_locks() {
@@ -3049,6 +3064,7 @@ impl Txn {
         limit: usize,
         req: LockRequest,
     ) -> Result<Vec<(Bytes, Bytes)>> {
+        let _engine = sprig_common::telemetry::engine::call();
         self.scan_lock_placed(range, dir, limit, req, None, false, How::Async)
             .await
     }
@@ -3064,6 +3080,7 @@ impl Txn {
         limit: usize,
         req: LockRequest,
     ) -> Result<Vec<(Bytes, Bytes)>> {
+        let _engine = sprig_common::telemetry::engine::call();
         run_now(self.scan_lock_placed(range, dir, limit, req, None, false, How::Blocking))
     }
 
@@ -3098,6 +3115,7 @@ impl Txn {
     where
         F: FnMut(&[u8], &[u8]) -> bool + Send,
     {
+        let _engine = sprig_common::telemetry::engine::call();
         let keep: RowPred<'_> = &mut keep;
         self.scan_lock_placed(
             range,
@@ -3127,6 +3145,7 @@ impl Txn {
     where
         F: FnMut(&[u8], &[u8]) -> bool + Send,
     {
+        let _engine = sprig_common::telemetry::engine::call();
         let keep: RowPred<'_> = &mut keep;
         run_now(self.scan_lock_placed(
             range,
@@ -3581,6 +3600,7 @@ impl Txn {
     /// # Errors
     /// As for [`Txn::lock`].
     pub async fn lock_insert(&mut self, key: &Bytes, how: InsertLock) -> Result<InsertProbe> {
+        let _engine = sprig_common::telemetry::engine::call();
         self.lock_insert_core(key, how, How::Async).await
     }
 
@@ -3589,6 +3609,7 @@ impl Txn {
     /// # Errors
     /// As for [`Txn::lock`].
     pub fn lock_insert_blocking(&mut self, key: &Bytes, how: InsertLock) -> Result<InsertProbe> {
+        let _engine = sprig_common::telemetry::engine::call();
         run_now(self.lock_insert_core(key, how, How::Blocking))
     }
 
@@ -3709,6 +3730,7 @@ impl Txn {
     /// # Errors
     /// Not active, a lock error, or the transaction is too big.
     pub fn put(&mut self, key: impl Into<Vec<u8>>, value: impl Into<Bytes>) -> Result<()> {
+        let _engine = sprig_common::telemetry::engine::call();
         self.write_entry(Bytes::from(key.into()), Some(value.into()))
     }
 
@@ -3717,6 +3739,7 @@ impl Txn {
     /// # Errors
     /// As for [`Txn::put`].
     pub fn delete(&mut self, key: impl Into<Vec<u8>>) -> Result<()> {
+        let _engine = sprig_common::telemetry::engine::call();
         self.write_entry(Bytes::from(key.into()), None)
     }
 
@@ -3824,6 +3847,7 @@ impl Txn {
     /// The transaction is not active, or the log refused the entry (the
     /// transaction is then rolled back).
     pub fn commit(mut self) -> Result<CommitTicket> {
+        let _engine = sprig_common::telemetry::engine::call();
         self.ensure_active()?;
         self.check_doomed()?;
         self.check_uncertain()?;
@@ -3917,6 +3941,7 @@ impl Txn {
 
     /// Rolls back: drops the writes and releases every lock.
     pub fn rollback(mut self) {
+        let _engine = sprig_common::telemetry::engine::call();
         if self.phase == Phase::Active {
             self.rollback_inner();
             self.finish(Phase::Done);

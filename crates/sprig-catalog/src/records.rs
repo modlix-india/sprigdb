@@ -590,6 +590,16 @@ impl VersionBackend for RecBackend {
         Ok((RecTx { tx, tenant }, v))
     }
 
+    async fn committed(&self, tenant: TenantId, kind: VersionKind) -> Result<Option<u64>> {
+        let mut tx = self.store.begin(tenant).await?;
+        let found = get_current(&mut *tx, &version_key(kind), false).await;
+        let _ = tx.rollback().await;
+        match found? {
+            Some(raw) => Ok(Some(be_u64(&raw).ok_or_else(|| bad_record("version"))?)),
+            None => Ok(Some(0)),
+        }
+    }
+
     async fn commit(&self, mut tx: RecTx, kind: VersionKind, version: u64) -> Result<()> {
         let micros = self
             .clock

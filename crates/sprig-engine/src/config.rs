@@ -68,6 +68,13 @@ pub struct EngineConfig {
     /// engine's copy ([`crate::Engine::config`]) is `With` the keyring in
     /// use, or `Off`.
     pub encryption: crate::crypt::Choice,
+    /// A unit born at a split's cutover has its log held from its birth by
+    /// a floor of the engine's own ([`crate::Engine::BORN_FLOOR`]), written
+    /// with the birth, until an archiver takes it over and releases it
+    /// ([`crate::Engine::release_born_hold`], SE2225). On for a node whose
+    /// backups are on; off (the default), the engine holds nothing and
+    /// forgets such floors at its open.
+    pub hold_born_logs: bool,
 }
 
 /// The clock an engine takes its commit timestamps from.
@@ -99,6 +106,7 @@ impl EngineConfig {
             txn: crate::txn::UnitConfig::default(),
             governor: None,
             encryption: crate::crypt::Choice::Env,
+            hold_born_logs: false,
         }
     }
 }

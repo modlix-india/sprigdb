@@ -9,8 +9,10 @@
 # "install" needs the release it leaves behind):
 #   lint      helm lint and helm template: the defaults, every listener and
 #             clientTls on, values-smoke.yaml (engine nodes in place of the
-#             gateway Deployment), and the render-time refusals; with
-#             three nodes also the issued Raft certificates (CA key on the
+#             gateway Deployment), and the render-time refusals; the
+#             key-encryption key: values-smoke.yaml's devKek, and a
+#             kekSecret mounted read-only in place of it; with three
+#             nodes also the issued Raft certificates (CA key on the
 #             controllers only) and the refusal without a CA key.
 #   install   kind cluster, image, certificates (the node's Raft
 #             certificate too; with three nodes the internal CA's key),
@@ -35,6 +37,17 @@
 #             the unit is deleted: writes resume within SMOKE_RAFT3_GAP
 #             seconds (60), every acknowledged row is read back, and the pod
 #             comes back with the same key and rejoins.
+#   hardkill  (SMOKE_NODES=3 only) the same writer while the sprigdb
+#             process of the node leading the unit is killed with SIGKILL
+#             inside its kind node (crictl finds the container's pid; no
+#             graceful stop, so no handover): the container restarts and
+#             the pod is Ready within SMOKE_HARDKILL_READY seconds (120),
+#             writes resume within SMOKE_RAFT3_GAP seconds, every
+#             acknowledged row is read back, the node rejoins (voters
+#             1,2,3, one leader, its committed = applied) with the same
+#             key. raft-engine's "Truncating log file due to broken batch"
+#             after the restart is expected (the zero-filled tail the log
+#             allocates ahead) and only counted.
 #   mtls      helm upgrade with a client CA and client_cert required on the
 #             MySQL port: with a client certificate a login works, without
 #             one it is refused; a hand-set client_cert survives an upgrade
@@ -78,7 +91,9 @@
 #                   the node image's preloaded images. Deleted with the
 #                   cluster.
 #   SMOKE_RAFT3_GAP longest pause in acknowledged writes the leader kill
-#                   may cause, seconds (60).
+#                   (raft3) or hard kill (hardkill) may cause, seconds (60).
+#   SMOKE_HARDKILL_READY seconds from the SIGKILL until the pod is Ready
+#                   again (120).
 #   SMOKE_WORK      work directory (a new temporary one).
 #   KIND, HELM, KUBECTL  the binaries (from PATH).
 #
@@ -94,7 +109,7 @@ KUBECTL=${KUBECTL:-kubectl}
 nodes=${SMOKE_NODES:-1}
 if [[ $nodes == 3 ]]; then
     cluster=${SMOKE_CLUSTER:-sprigdb-smoke3}
-    phases=${SMOKE_PHASES:-lint install admin clients mtls metrics raft3}
+    phases=${SMOKE_PHASES:-lint install admin clients raft3 hardkill mtls metrics}
 else
     cluster=${SMOKE_CLUSTER:-sprigdb-smoke}
     phases=${SMOKE_PHASES:-lint install admin clients mtls metrics}
@@ -220,9 +235,11 @@ EOF
         [[ -n $sts ]] || why+=("no StatefulSet sprigdb-node")
         grep -q 'name: client-tls' <<<"$sts" || why+=("node pods without client-tls")
         [[ -z $(rendered "$work/smoke.out" Deployment sprigdb-gateway) ]] || why+=("a gateway Deployment")
-        [[ $nsvc == 10 ]] || why+=("Service sprigdb-node has $nsvc ports (want 10)")
+        # The native listener (54726) is on by default (SE1816).
+        [[ $nsvc == 11 ]] || why+=("Service sprigdb-node has $nsvc ports (want 11)")
+        grep -q 'port: 54726' <<<"$(rendered "$work/smoke.out" Service sprigdb-node)" || why+=("Service sprigdb-node without native 54726")
         grep -q "\*.sprigdb-node-pods.$ns.svc" <<<"$cert" || why+=("no Certificate sprigdb-node-tls naming *.sprigdb-node-pods")
-        if [[ ${#why[@]} == 0 ]]; then pass "helm template (values-smoke.yaml)" "node StatefulSet, 10 Service ports, node certificate, no gateway Deployment"
+        if [[ ${#why[@]} == 0 ]]; then pass "helm template (values-smoke.yaml)" "node StatefulSet, 11 Service ports (native too), node certificate, no gateway Deployment"
         else bad "helm template (values-smoke.yaml)" "$(printf '%s; ' "${why[@]}")"; fi
     else bad "helm template (values-smoke.yaml)" "$(cat "$work/smoke.out")"; fi
     if out=$("$HELM" template t "$chart" -n "$ns" --set tls.enabled=false 2>&1); then
@@ -237,7 +254,40 @@ EOF
     out=$(printf 'gateway: {clientTls: {clientCert: {default: off}}}\n' | "$HELM" template t "$chart" -n "$ns" -f - 2>&1)
     if [[ $? == 0 ]] && ! grep -q client_cert <<<"$out"; then pass "a bare off renders as off" "no client_cert settings without clientCa"
     else bad "a bare off renders as off" "$(tail -3 <<<"$out")"; fi
+    lint_kek
     if [[ $nodes == 3 ]]; then lint_issued; fi
+}
+
+# The key-encryption key (SE2029): values-smoke.yaml's devKek sets
+# SPRIGDB_KEK_DEV on the nodes and mounts nothing; a kekSecret install
+# mounts that Secret read-only at /etc/sprigdb/kek, names the file with
+# SPRIGDB_KEK_FILE and drops devKek; the defaults set neither (a node then
+# refuses to start).
+lint_kek() {
+    local sts why=() out
+    sts=$(rendered "$work/smoke.out" StatefulSet sprigdb-node)
+    grep -q 'name: SPRIGDB_KEK_DEV, value: allow' <<<"$sts" || why+=("nodes without SPRIGDB_KEK_DEV=allow")
+    grep -q 'SPRIGDB_KEK_FILE\|name: kek' <<<"$sts" && why+=("a KEK mount without kekSecret")
+    if [[ ${#why[@]} == 0 ]]; then pass "helm template (devKek)" "SPRIGDB_KEK_DEV=allow, no KEK mount"
+    else bad "helm template (devKek)" "$(printf '%s; ' "${why[@]}")"; fi
+    why=()
+    if out=$("$HELM" template sprigdb "$chart" -n "$ns" "${values[@]}" --set node.encryption.kekSecret=smoke-kek 2>&1); then
+        sts=$(rendered <(printf '%s\n' "$out") StatefulSet sprigdb-node)
+        grep -q 'name: SPRIGDB_KEK_FILE, value: "/etc/sprigdb/kek/kek"' <<<"$sts" || why+=("no SPRIGDB_KEK_FILE=/etc/sprigdb/kek/kek")
+        grep -q '{name: kek, mountPath: /etc/sprigdb/kek, readOnly: true}' <<<"$sts" || why+=("no read-only kek mount at /etc/sprigdb/kek")
+        grep -q 'secret: {secretName: smoke-kek, defaultMode: 0400}' <<<"$sts" || why+=("no kek volume from Secret smoke-kek (mode 0400)")
+        grep -q 'SPRIGDB_KEK_DEV' <<<"$sts" && why+=("SPRIGDB_KEK_DEV still set beside kekSecret")
+        grep -q 'smoke-kek' <<<"$(rendered <(printf '%s\n' "$out") StatefulSet sprigdb-controller)" && why+=("controllers mount the KEK")
+        if [[ ${#why[@]} == 0 ]]; then pass "helm template (kekSecret)" "Secret mounted read-only at /etc/sprigdb/kek, SPRIGDB_KEK_FILE, no devKek"
+        else bad "helm template (kekSecret)" "$(printf '%s; ' "${why[@]}")"; fi
+    else bad "helm template (kekSecret)" "$(tail -3 <<<"$out")"; fi
+    # One replica: with more and TLS on, the chart wants a CA key.
+    if out=$("$HELM" template t "$chart" -n "$ns" --set node.enabled=true --set node.replicas=1 2>&1); then
+        sts=$(rendered <(printf '%s\n' "$out") StatefulSet sprigdb-node)
+        if [[ -n $sts ]] && ! grep -q 'SPRIGDB_KEK_DEV\|SPRIGDB_KEK_FILE\|name: kek' <<<"$sts"; then
+            pass "helm template (node.enabled, no KEK values)" "neither SPRIGDB_KEK_DEV nor a KEK mount (the node refuses to start)"
+        else bad "helm template (node.enabled, no KEK values)" "$([[ -z $sts ]] && echo 'no node StatefulSet' || echo 'a KEK setting')"; fi
+    else bad "helm template (node.enabled, no KEK values)" "$(tail -3 <<<"$out")"; fi
 }
 
 # Three nodes: issued Raft certificates (node.raftTls auto with 3 replicas).
@@ -557,6 +607,15 @@ phase_admin() {
     if [[ $kind == sprigdb-node-pods/$nodes/$nodes ]]; then pass "node StatefulSet" "serviceName sprigdb-node-pods, $nodes/$nodes ready"
     else bad "node StatefulSet" "$kind"; fi
     if k get deployment sprigdb-gateway >/dev/null 2>&1; then bad "no gateway Deployment" "still there"; else pass "no gateway Deployment"; fi
+    # devKek (SE2029): each node started with its KEK beside the data and
+    # said so (development only).
+    local p n=0
+    for p in $(k get pods -l app.kubernetes.io/component=node -o jsonpath='{.items[*].metadata.name}'); do
+        # grep -c, not -q: under pipefail an early exit fails the pipe.
+        [[ $(k logs "$p" -c node 2>/dev/null | grep -c 'SPRIGDB_KEK_DEV=allow') -gt 0 ]] && n=$((n + 1))
+    done
+    if [[ $n == "$nodes" ]]; then pass "nodes start with devKek" "$n of $nodes logged the development KEK (SPRIGDB_KEK_DEV=allow)"
+    else bad "nodes start with devKek" "$n of $nodes logged SPRIGDB_KEK_DEV=allow"; fi
     # Each node registers for placement and reports ready.
     local ok id
     for id in $(seq 1 "$nodes"); do
@@ -607,11 +666,11 @@ phase_clients() {
 
     say "node Service ports and the other protocols"
     out=$(k get svc sprigdb-node -o jsonpath='{range .spec.ports[*]}{.name}={.port} {end}')
-    if [[ $out == "mysql=3306 mariadb=3307 http=8080 https=8443 mongo=27017 redis=6379 bolt=7687 kafka=9092 amqp=5672 amqps=5671 " ]]; then
+    if [[ $out == "mysql=3306 mariadb=3307 http=8080 https=8443 mongo=27017 redis=6379 bolt=7687 kafka=9092 amqp=5672 amqps=5671 native=54726 " ]]; then
         pass "node Service publishes every toggle" "$out"
     else bad "node Service publishes every toggle" "$out"; fi
     out=$(k get statefulset sprigdb-node -o jsonpath='{range .spec.template.spec.containers[0].ports[*]}{.name}={.containerPort} {end}')
-    [[ $out == *"amqps=5671"* && $out == *"bolt=7687"* && $out == *"raft=7404"* ]] && pass "node pod ports" "$out" || bad "node pod ports" "$out"
+    [[ $out == *"amqps=5671"* && $out == *"bolt=7687"* && $out == *"native=54726"* && $out == *"raft=7404"* ]] && pass "node pod ports" "$out" || bad "node pod ports" "$out"
     out=$(in_js node /js/smoke.mjs "$svc" /ca/ca.crt "$login" "$(cat "$pw_file")" \
         '{"https":8443,"redis":6379,"bolt":7687,"kafka":9092,"amqps":5671}' 2>&1)
     printf '%s\n' "$out" | sed 's/^/      /'
@@ -811,19 +870,20 @@ key_matches() {
     echo "$n"
 }
 
-# The writer: inserts rows 1, 2, ... into smoke_db.w through the node
-# Service, one connection each, until /tmp/w.stop exists. /tmp/w.log has
+# The writer: inserts rows 1, 2, ... into smoke_db.<table> (its fourth
+# argument, w by default) through the node Service, one connection each,
+# until /tmp/w.stop exists. /tmp/w.log has
 # "ok <id> <sent ms> <acked ms>" per acknowledged row and "err <id> <sent
 # ms> <ms> <message>" per failed one (its row may or may not be there).
 writer_script() {
     cat <<'EOF'
-h=$1 u=$2 p=$3 i=0
+h=$1 u=$2 p=$3 tb=${4:-w} i=0
 rm -f /tmp/w.stop /tmp/w.log
 while [ ! -f /tmp/w.stop ]; do
     i=$((i + 1))
     t0=$(date +%s%3N)
     if out=$(timeout 20 mariadb -h "$h" -P 3306 -u "$u" "-p$p" --ssl --ssl-ca=/ca/ca.crt --ssl-verify-server-cert \
-        --connect-timeout=5 -N -B -e "INSERT INTO smoke_db.w VALUES ($i, $t0)" 2>&1); then
+        --connect-timeout=5 -N -B -e "INSERT INTO smoke_db.$tb VALUES ($i, $t0)" 2>&1); then
         echo "ok $i $t0 $(date +%s%3N)" >>/tmp/w.log
     else
         echo "err $i $t0 $(date +%s%3N) $(printf '%s' "$out" | tr -s '\n' ' ' | cut -c1-160)" >>/tmp/w.log
@@ -999,6 +1059,174 @@ phase_raft3() {
     else bad "CA key in no log or event after the kill" "$n matching lines"; fi
 }
 
+# --- hardkill ---------------------------------------------------------------------
+
+# A pod's container "node" as its kind node's containerd runs it: "<kind
+# node> <container id> <pid>" (the pid in the kind node's pid namespace).
+node_container() { # <pod>
+    local kn cid pid
+    kn=$(k get pod "$1" -o jsonpath='{.spec.nodeName}') && [[ -n $kn ]] || return 1
+    cid=$(docker exec "$kn" crictl ps -q --state running --name '^node$' \
+        --label "io.kubernetes.pod.name=$1" --label "io.kubernetes.pod.namespace=$ns" 2>/dev/null | head -1)
+    [[ -n $cid ]] || return 1
+    pid=$(docker exec "$kn" crictl inspect -o go-template --template '{{.info.pid}}' "$cid" 2>/dev/null)
+    [[ $pid =~ ^[0-9]+$ ]] || return 1
+    echo "$kn $cid $pid"
+}
+
+phase_hardkill() {
+    [[ $nodes == 3 ]] || { bad "hardkill" "needs SMOKE_NODES=3"; return 1; }
+    local r=$work/hardkill out got i ok n c tid leader pod f fp kn cid pid comm r0 uid0 uid
+    local t_kill t_ready t_join limit=${SMOKE_HARDKILL_READY:-120}
+    mkdir -p "$r"
+    [[ -d $work/raft3 ]] || mkdir -p "$work/raft3"
+
+    say "hard kill: the unit's leader, SIGKILL under a writer"
+    out=$(sprigctl -o json tenant show "$tenant" 2>&1)
+    tid=$(jq -r '[.tenant_id | .. | numbers][0] // (.tenant_id | tonumber?) // empty' <<<"$out" 2>/dev/null)
+    [[ $tid =~ ^[0-9]+$ ]] || { bad "tenant $tenant's id" "${out:0:300}"; return 1; }
+    ok=0
+    for i in $(seq 1 60); do
+        got=$(unit_agreed "$tid") && { ok=1; break; }
+        sleep 2
+    done
+    if [[ $ok != 1 ]]; then bad "unit $tid before the hard kill: 3 voters, a leader" "$got"; return 1; fi
+    leader=${got#* }
+    pod=sprigdb-node-$((leader - 1))
+    pass "unit $tid before the hard kill: 3 voters, a leader" "voters ${got% *}, leader node $leader ($pod)"
+    # Its key before (node.pem only, never node-key.pem).
+    f=$(node_pem "$pod" .hk-before) && fp=$(pubkey_fp "$f") || { bad "$pod node.pem before the kill" "not readable"; return 1; }
+
+    out=$(sql 3306 -e "CREATE DATABASE IF NOT EXISTS smoke_db; DROP TABLE IF EXISTS smoke_db.k; CREATE TABLE smoke_db.k (id INT PRIMARY KEY, t BIGINT); SELECT 1")
+    [[ $(tail -1 <<<"$out") == 1 ]] || { bad "table smoke_db.k" "${out:0:300}"; return 1; }
+    writer_script | k exec -i smoke-sql -- sh -c 'cat >/tmp/writer.sh'
+    in_sql sh -c "nohup bash /tmp/writer.sh $svc $login $(cat "$pw_file") k >/dev/null 2>&1 &"
+    ok=0
+    for i in $(seq 1 60); do
+        n=$(in_sql sh -c 'grep -c "^ok" /tmp/w.log 2>/dev/null')
+        [[ ${n:-0} -ge 20 ]] && { ok=1; break; }
+        sleep 1
+    done
+    if [[ $ok != 1 ]]; then
+        bad "writer started (table k)" "$(in_sql tail -3 /tmp/w.log 2>&1)"
+        in_sql touch /tmp/w.stop
+        return 1
+    fi
+
+    # The leader's sprigdb process, found inside its kind node.
+    if ! read -r kn cid pid <<<"$(node_container "$pod")" || [[ -z $pid ]]; then
+        bad "$pod: its container's pid (crictl)" "not found"
+        in_sql touch /tmp/w.stop
+        return 1
+    fi
+    comm=$(docker exec "$kn" cat "/proc/$pid/comm" 2>/dev/null)
+    if [[ $comm != sprigdb ]]; then
+        bad "$pod: its container's pid (crictl)" "pid $pid on $kn is '$comm', not sprigdb"
+        in_sql touch /tmp/w.stop
+        return 1
+    fi
+    r0=$(k get pod "$pod" -o jsonpath='{.status.containerStatuses[?(@.name=="node")].restartCount}')
+    uid0=$(k get pod "$pod" -o jsonpath='{.metadata.uid}')
+    t_kill=$(date +%s%3N)
+    if ! docker exec "$kn" kill -9 "$pid"; then
+        bad "SIGKILL $pod's sprigdb" "kill -9 $pid on $kn failed"
+        in_sql touch /tmp/w.stop
+        return 1
+    fi
+    pass "SIGKILL $pod's sprigdb" "pid $pid in container ${cid:0:13} on $kn (restarts before: ${r0:-0})"
+    # Back: the container restarted in the same pod, and the pod is Ready.
+    ok=0
+    for i in $(seq 1 $((limit + 60))); do
+        n=$(k get pod "$pod" -o jsonpath='{.status.containerStatuses[?(@.name=="node")].restartCount}' 2>/dev/null)
+        if [[ ${n:-0} -gt ${r0:-0} && $(k get pod "$pod" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null) == True ]]; then
+            ok=1
+            break
+        fi
+        sleep 1
+    done
+    t_ready=$(date +%s%3N)
+    uid=$(k get pod "$pod" -o jsonpath='{.metadata.uid}' 2>/dev/null)
+    hk_ready_ms=$((t_ready - t_kill))
+    if [[ $ok == 1 && $hk_ready_ms -le $((limit * 1000)) ]]; then
+        pass "$pod restarted and Ready" "$((hk_ready_ms / 1000)).$(printf '%03d' $((hk_ready_ms % 1000))) s after the SIGKILL (limit $limit s); restarts $r0 -> $n, $([[ $uid == "$uid0" ]] && echo 'same pod' || echo 'a new pod')"
+    else
+        bad "$pod restarted and Ready" "ready=$ok after $((hk_ready_ms / 1000)) s (limit $limit s), restarts ${r0:-0} -> ${n:-?}"
+        k get pods -o wide
+    fi
+    # It rejoins: all three agree on the unit (voters 1,2,3, one leader)
+    # and it has applied all it knows committed.
+    ok=0
+    for i in $(seq 1 90); do
+        if got=$(unit_agreed "$tid"); then
+            out=$(unit_at "$(node_ep $((leader - 1)))" "$tid")
+            [[ $(jq -r '.committed > 0 and .applied == .committed' <<<"$out" 2>/dev/null) == true ]] && { ok=1; break; }
+        fi
+        sleep 2
+    done
+    t_join=$(date +%s%3N)
+    if [[ $ok == 1 ]]; then pass "node $leader rejoins the unit" "$(((t_join - t_kill) / 1000)) s after the SIGKILL; voters ${got% *}, leader now node ${got#* }; node $leader at $(jq -c '{committed, applied}' <<<"$out")"
+    else bad "node $leader rejoins the unit" "$got ${out:0:200}"; fi
+    sleep 5
+    in_sql touch /tmp/w.stop
+    for i in $(seq 1 30); do in_sql sh -c 'tail -1 /tmp/w.log' | grep -qx 'done' && break; sleep 1; done
+    in_sql cat /tmp/w.log >"$r/writer.log"
+    # With the writes stopped: the node has applied what the leader
+    # committed, and committed = applied on it.
+    local lo
+    ok=0
+    for i in $(seq 1 15); do
+        if got=$(unit_agreed "$tid"); then
+            out=$(unit_at "$(node_ep $((leader - 1)))" "$tid")
+            lo=$(unit_at "$(node_ep $((${got#* } - 1)))" "$tid")
+            [[ $(jq -r '.applied == .committed' <<<"$out" 2>/dev/null) == true &&
+                $(jq -r .applied <<<"$out") == $(jq -r .committed <<<"$lo") ]] && { ok=1; break; }
+        fi
+        sleep 2
+    done
+    if [[ $ok == 1 ]]; then pass "node $leader caught up after the writes" "node $leader $(jq -c '{committed, applied}' <<<"$out"), leader node ${got#* } $(jq -c '{committed, applied}' <<<"$lo")"
+    else bad "node $leader caught up after the writes" "$got; node $leader ${out:0:120}; leader ${lo:0:120}"; fi
+
+    local acked errs gap after
+    read -r acked errs gap after <<<"$(awk -v k="$t_kill" '
+        $1 == "ok" { n++; if ($4 > k) { a++; if (p && $4 - p > g) g = $4 - p } p = $4 }
+        $1 == "err" && $4 > k { e++ }
+        END { printf "%d %d %d %d\n", n, e, g, a }' "$r/writer.log")"
+    if [[ $after -gt 0 && $gap -le $((${SMOKE_RAFT3_GAP:-60} * 1000)) ]]; then
+        pass "writes resume after the SIGKILL" "longest pause ${gap} ms; $after acked after the kill, $errs failed attempts"
+    else bad "writes resume after the SIGKILL" "longest pause ${gap} ms, $after acked after the kill, $errs failed (limit ${SMOKE_RAFT3_GAP:-60} s)"; fi
+    awk '$1 == "ok" {print $2}' "$r/writer.log" | sort >"$r/acked.txt"
+    ok=0
+    for i in $(seq 1 10); do
+        out=$(sql 3306 -e "SELECT id FROM smoke_db.k")
+        grep -qvE '^[0-9]+$' <<<"$out" || { ok=1; break; }
+        sleep 3
+    done
+    printf '%s\n' "$out" | sort >"$r/read.txt"
+    n=$(comm -23 "$r/acked.txt" "$r/read.txt" | wc -l | tr -d ' ')
+    c=$(comm -13 "$r/acked.txt" "$r/read.txt" | wc -l | tr -d ' ')
+    if [[ $ok == 1 && $n == 0 && $acked -gt 0 ]]; then
+        pass "every acknowledged row read back (hard kill)" "$acked acknowledged, $(wc -l <"$r/read.txt" | tr -d ' ') read ($c from failed attempts), 0 missing"
+    else bad "every acknowledged row read back (hard kill)" "$acked acknowledged, $n missing: $(comm -23 "$r/acked.txt" "$r/read.txt" | head -5 | tr '\n' ' ') ${out:0:200}"; fi
+    # The same key: node-key.pem stayed on the pod's volume.
+    if f=$(node_pem "$pod" .hk-after); then
+        got=$(pubkey_fp "$f")
+        if [[ $got == "$fp" ]]; then pass "$pod back with the same key (hard kill)" "public key sha256 ${got:0:16}... before and after"
+        else bad "$pod back with the same key (hard kill)" "before ${fp:0:16}, after ${got:0:16}"; fi
+    else bad "$pod back with the same key (hard kill)" "node.pem not readable"; fi
+    # Logs: the killed run's and the restarted one's. raft-engine's
+    # "Truncating log file due to broken batch" is expected after a restart
+    # (the zero-filled tail it allocates ahead): counted, not a failure.
+    k logs "$pod" -c node --previous >"$r/$pod.killed.log" 2>&1
+    k logs "$pod" -c node >"$r/$pod.restarted.log" 2>&1
+    n=$(grep -c 'Truncating log file due to broken batch' "$r/$pod.restarted.log")
+    c=$(grep -c ' ERROR ' "$r/$pod.restarted.log")
+    pass "$pod restarted log" "$(wc -l <"$r/$pod.restarted.log" | tr -d ' ') lines; raft-engine tail truncation (expected): $n; ERROR lines: $c"
+    save_logs "$r/logs-after"
+    n=$(key_matches "$r/logs-after"/* "$r/$pod.killed.log")
+    if [[ $n == 0 ]]; then pass "CA key in no log or event after the hard kill" "0 matches"
+    else bad "CA key in no log or event after the hard kill" "$n matching lines"; fi
+}
+
 # --- run --------------------------------------------------------------------------
 
 cleanup() {
@@ -1018,7 +1246,7 @@ image_values=(--set "image.repository=${image%:*}" --set "image.tag=${image##*:}
 if [[ " $phases " != *" install "* ]] && [[ $phases != lint ]]; then
     "$KIND" get kubeconfig --name "$cluster" >"$kcfg" 2>/dev/null || die "no kind cluster $cluster (run the install phase)"
 fi
-for p in lint install admin clients raft3 mtls metrics; do
+for p in lint install admin clients raft3 hardkill mtls metrics; do
     want "$p" || continue
     "phase_$p" || fail=1
 done

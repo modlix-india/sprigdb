@@ -1,0 +1,6 @@
+suite = "snapshot_parent_locks"
+seed = 625968323
+failure = "locks are still held after every transaction ended (node, keys, gaps): [(1, (1, 0)), (2, (2, 0))]"
+
+[plan]
+faults = []

@@ -221,7 +221,7 @@ fn daily_hour() -> u64 {
 pub(crate) fn open_on(e: &Engine) {
     // Marks of unfinished restores are enforced with backups off too.
     crate::restore_guard::set_engine(e);
-    SERVICE.get_or_init(|| {
+    let opened = SERVICE.get_or_init(|| {
         if std::env::var(OFF_VAR).is_ok_and(|v| v.eq_ignore_ascii_case("off")) {
             // An archive an earlier run kept must not hold the log now.
             if let Err(err) = e.clear_log_floor(sprig_backup::archive::FLOOR) {
@@ -304,6 +304,36 @@ pub(crate) fn open_on(e: &Engine) {
             }
         }
     });
+    if opened.is_none() {
+        no_archiver(e);
+    }
+}
+
+/// Whether the node's engine holds a born unit's log from its birth
+/// (SE2225, `EngineConfig::hold_born_logs`): when backups are on, so the
+/// archive takes each hold over at the service's open.
+pub(crate) fn holds_born_logs() -> bool {
+    !std::env::var(OFF_VAR).is_ok_and(|v| v.eq_ignore_ascii_case("off"))
+}
+
+/// No archive runs here (backups off, or the service failed to open): the
+/// engine's holds on born units' logs (SE2225) are released, now and at
+/// every later birth, so nothing keeps those logs.
+fn no_archiver(e: &Engine) {
+    for (u, _) in e.born_holds() {
+        if let Err(err) = e.release_born_hold(u) {
+            tracing::warn!(unit = u.0, error = %err, "releasing a born unit's log hold failed");
+        }
+    }
+    let weak = e.downgrade();
+    let release: sprig_engine::shards::BornListener = Arc::new(move |b| {
+        if let Some(e) = weak.upgrade()
+            && let Err(err) = e.release_born_hold(b.unit)
+        {
+            tracing::warn!(unit = b.unit.0, error = %err, "releasing a born unit's log hold failed");
+        }
+    });
+    e.on_unit_born(&release);
 }
 
 /// Exports `sprig_backup_last_success_timestamp_seconds{cluster, kind="full"}`

@@ -2693,8 +2693,37 @@ impl Node {
         let Some(cell) = self.cell(group) else {
             return false;
         };
-        let mut g = lock(&cell.g);
-        let mut up_to = up_to;
+        let asked_up_to = up_to;
+        // The unit's size, once a lagging replica turns out to need more
+        // than the other bounds keep: asked without the group's lock (the
+        // estimate reads the state machine's store).
+        let mut unit_bytes: Option<u64> = None;
+        let mut g = loop {
+            let g = lock(&cell.g);
+            if g.raw.raft.state != StateRole::Leader || unit_bytes.is_some() {
+                break g;
+            }
+            let Some(f) = &self.inner.cfg.unit_bytes else {
+                break g;
+            };
+            let keep = self.inner.cfg.retain_log_bytes.max(g.snap_bytes);
+            let me = self.inner.id;
+            let short = g
+                .raw
+                .raft
+                .prs()
+                .iter()
+                .filter(|(id, _)| **id != me)
+                .map(|(_, p)| p.matched)
+                .min()
+                .is_some_and(|low| low < up_to && g.raw.store().bytes_between(low, up_to) > keep);
+            if !short {
+                break g;
+            }
+            drop(g);
+            unit_bytes = Some(f.of(group));
+        };
+        let mut up_to = asked_up_to;
         // A leader keeps the entries a lagging replica still needs (one
         // that was stopped a moment, or missed the last few), as long as
         // they come to at most `retain_log_bytes`: past that the
@@ -2715,8 +2744,15 @@ impl Node {
             // the target of a large move installs it after minutes and then
             // catches up from the log written meanwhile; trimmed at
             // `retain_log_bytes` (64 MiB) it needed a second whole snapshot
-            // (m10stall's 10 GB move, SE1520).
-            let keep = self.inner.cfg.retain_log_bytes.max(g.snap_bytes);
+            // (m10stall's 10 GB move, SE1520). And up to the unit's own
+            // size: a snapshot now would weigh about that, so the log is
+            // never the dearer catch-up (SE2171).
+            let keep = self
+                .inner
+                .cfg
+                .retain_log_bytes
+                .max(g.snap_bytes)
+                .max(unit_bytes.unwrap_or(0));
             if let Some(low) = lowest
                 && low < up_to
                 && g.raw.store().bytes_between(low, up_to) <= keep

@@ -1362,6 +1362,9 @@ pub(crate) struct Shards {
     /// Never block a thread on a fence (a stepped engine, the simulator):
     /// refuse as retryable instead.
     no_wait: std::sync::atomic::AtomicBool,
+    /// A birth writes a log floor of its own for the new unit in the
+    /// cutover's batch (SE2225, [`crate::EngineConfig::hold_born_logs`]).
+    hold_born: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for Shards {
@@ -1431,6 +1434,11 @@ impl Shards {
     /// whose threads the caller steps).
     pub(crate) fn set_no_wait(&self, on: bool) {
         self.no_wait.store(on, Ordering::Release);
+    }
+
+    /// Whether a birth holds its unit's log from its birth (SE2225).
+    pub(crate) fn set_hold_born(&self, on: bool) {
+        self.hold_born.store(on, Ordering::Release);
     }
 
     /// Records `st` as `unit`'s state of its job (replacing an older one of
@@ -2206,6 +2214,18 @@ impl Shards {
                         let ts_key = keys::unit_meta_key(t.0, b"max_ts");
                         let top = read_u64(store, &ts_key)?.max(max_ts);
                         batch.put(Cf::Data, ts_key, top.to_be_bytes());
+                        // The new unit's log is held from its birth in the
+                        // same batch, so no checkpoint trims an entry
+                        // before an archiver holds it, even one between a
+                        // restart's replay and the backup service's open
+                        // (SE2225). The archiver releases it.
+                        if self.hold_born.load(Ordering::Acquire) {
+                            batch.put(
+                                Cf::Local,
+                                crate::engine::floor_key(t, crate::Engine::BORN_FLOOR),
+                                rec.init_index.to_be_bytes(),
+                            );
+                        }
                         born.push(Born {
                             unit: t,
                             voters: rec.voters.clone(),

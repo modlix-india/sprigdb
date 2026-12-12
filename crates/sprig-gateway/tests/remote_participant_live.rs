@@ -1892,3 +1892,265 @@ async fn a_merge_of_shards_led_away_from_the_home_gathers_them_there() {
         assert_eq!((sum, count), (b.total, rows), "gateway {g} after the merge");
     }
 }
+
+/// Runs `q` through `c`, retrying retryable refusals (reconnecting after a
+/// lost session); the final result.
+async fn exec_retrying(c: &mut Conn, opts: &OptsBuilder, q: &str) -> mysql_async::Result<()> {
+    let mut tries = 0;
+    loop {
+        match c.query_drop(q).await {
+            Err(e) if retryable(&e) && !matches!(code(&e), Some(1213 | 1205)) && tries < 200 => {
+                tries += 1;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if code(&e).is_none()
+                    && let Ok(n) = Conn::new(opts.clone()).await
+                {
+                    *c = n;
+                }
+            }
+            r => return r,
+        }
+    }
+}
+
+/// N2 M13 step 7 (N2P-11): unique and foreign keys of tables split four ways
+/// with their shard leaders spread, through every gateway. A unique entry
+/// and a parent row live in the shard their own key hashes to, often led by
+/// another gateway, and their checks lock there through S2: a duplicate is
+/// 1062 from any gateway (one of two racing inserts of a new value), a
+/// child of a missing parent is 1452, a parent with children under
+/// `RESTRICT` is 1451, `ON DELETE CASCADE` removes children in every shard,
+/// and an insert of a child waits for a delete of its parent and then fails.
+#[tokio::test]
+#[ignore = "live: tools/live/stack.sh up 3 with placement on, SPRIGDB_ENGINE_SHARD_LEADERS=spread, SPRIGDB_ENGINE_GLOBAL_SNAPSHOT=on and SPRIGDB_ENGINE_REMOTE_PARTICIPANT=on"]
+async fn unique_and_foreign_keys_across_shards_hold() {
+    let db = "ns2_fk";
+    let parents = 200u64;
+    let b = bank(db, 64).await;
+    let env = &b.env;
+    let opts = env.opts(1, Some(db));
+    let mut c = Conn::new(opts.clone()).await.unwrap();
+    for q in [
+        "CREATE TABLE par (id BIGINT NOT NULL PRIMARY KEY, code VARCHAR(20) NOT NULL, \
+         UNIQUE KEY uc (code)) SHARDS = 4",
+        "CREATE TABLE kid (id BIGINT NOT NULL PRIMARY KEY, pid BIGINT NOT NULL, KEY kp (pid), \
+         CONSTRAINT fk_kid FOREIGN KEY (pid) REFERENCES par (id) ON DELETE CASCADE) SHARDS = 4",
+        "CREATE TABLE pin (id BIGINT NOT NULL PRIMARY KEY, pid BIGINT NOT NULL, KEY kp (pid), \
+         CONSTRAINT fk_pin FOREIGN KEY (pid) REFERENCES par (id)) SHARDS = 4",
+    ] {
+        exec_retrying(&mut c, &opts, q).await.unwrap();
+    }
+    let tenant = env.tenant_id().await;
+    let mut watch: BTreeSet<u64> = BTreeSet::new();
+    for s in 0..64u32 {
+        if let Some(u) = sprig_engine::shards::shard_unit(tenant, s) {
+            watch.insert(u.0);
+        }
+    }
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let lead = env.leaders(&watch).await;
+    println!("shard leaders after the presplits: {lead:?}");
+    let mut q = String::from("INSERT INTO par (id, code) VALUES ");
+    for i in 0..parents {
+        if i > 0 {
+            q.push(',');
+        }
+        q.push_str(&format!("({i}, 'c{i}')"));
+    }
+    exec_retrying(&mut c, &opts, &q).await.unwrap();
+
+    // 1. Children through every gateway: a missing parent is 1452.
+    let mut kid_id = 0u64;
+    for n in 1..=3u64 {
+        let o = env.opts(n, Some(db));
+        let mut g = Conn::new(o.clone()).await.unwrap();
+        for i in 0..40u64 {
+            let pid = (i * 37 + n * 11) % parents;
+            exec_retrying(
+                &mut g,
+                &o,
+                &format!("INSERT INTO kid (id, pid) VALUES ({kid_id}, {pid})"),
+            )
+            .await
+            .unwrap();
+            kid_id += 1;
+            exec_retrying(
+                &mut g,
+                &o,
+                &format!("INSERT INTO pin (id, pid) VALUES ({kid_id}, {pid})"),
+            )
+            .await
+            .unwrap();
+            kid_id += 1;
+        }
+        let e = exec_retrying(
+            &mut g,
+            &o,
+            &format!(
+                "INSERT INTO kid (id, pid) VALUES ({}, {})",
+                9_000 + n,
+                5_000 + n
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            code(&e),
+            Some(1452),
+            "gateway {n}: a child of a missing parent: {e}"
+        );
+        // 2. A duplicate unique value, from any gateway.
+        let e = exec_retrying(
+            &mut g,
+            &o,
+            &format!(
+                "INSERT INTO par (id, code) VALUES ({}, 'c{}')",
+                10_000 + n,
+                n * 7
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(code(&e), Some(1062), "gateway {n}: a duplicate code: {e}");
+    }
+
+    // 3. Racing inserts of one new value through two gateways: one wins.
+    let mut won = 0;
+    let mut dup = 0;
+    for r in 0..20u64 {
+        let (o2, o3) = (env.opts(2, Some(db)), env.opts(3, Some(db)));
+        let (mut g2, mut g3) = (
+            Conn::new(o2.clone()).await.unwrap(),
+            Conn::new(o3.clone()).await.unwrap(),
+        );
+        let q2 = format!(
+            "INSERT INTO par (id, code) VALUES ({}, 'race{r}')",
+            20_000 + 2 * r
+        );
+        let q3 = format!(
+            "INSERT INTO par (id, code) VALUES ({}, 'race{r}')",
+            20_001 + 2 * r
+        );
+        let (a, b2) = tokio::join!(
+            exec_retrying(&mut g2, &o2, &q2),
+            exec_retrying(&mut g3, &o3, &q3),
+        );
+        for x in [a, b2] {
+            match x {
+                Ok(()) => won += 1,
+                Err(e) if matches!(code(&e), Some(1062 | 1213)) => dup += 1,
+                Err(e) => panic!("race {r}: {e}"),
+            }
+        }
+    }
+    assert_eq!(
+        won, 20,
+        "exactly one insert of each raced value commits ({dup} refused)"
+    );
+    let (all, distinct): (u64, u64) = c
+        .query_first("SELECT COUNT(*), COUNT(DISTINCT code) FROM par")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(all, distinct, "a unique value was stored twice");
+
+    // 4. RESTRICT and CASCADE across shards.
+    let pinned: Vec<u64> = c
+        .query("SELECT DISTINCT pid FROM pin ORDER BY pid")
+        .await
+        .unwrap();
+    let free: Vec<u64> = c
+        .query("SELECT id FROM par WHERE id < 200 AND id NOT IN (SELECT pid FROM pin) ORDER BY id")
+        .await
+        .unwrap();
+    let o3 = env.opts(3, Some(db));
+    let mut g3 = Conn::new(o3.clone()).await.unwrap();
+    let e = exec_retrying(
+        &mut g3,
+        &o3,
+        &format!("DELETE FROM par WHERE id = {}", pinned[0]),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(code(&e), Some(1451), "a parent with RESTRICT children: {e}");
+    // Children of the parents about to be deleted, through every gateway
+    // (kid and pin above share their parents).
+    for (i, p) in free.iter().take(10).enumerate() {
+        for n in 1..=3u64 {
+            let o = env.opts(n, Some(db));
+            let mut g = Conn::new(o.clone()).await.unwrap();
+            let id = 50_000 + i as u64 * 3 + n;
+            exec_retrying(
+                &mut g,
+                &o,
+                &format!("INSERT INTO kid (id, pid) VALUES ({id}, {p})"),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("gateway {n}: kid {id} of free parent {p}: {e}"));
+        }
+    }
+    let mut cascaded = 0;
+    for p in free.iter().take(10) {
+        let before: u64 = c
+            .query_first(format!("SELECT COUNT(*) FROM kid WHERE pid = {p}"))
+            .await
+            .unwrap()
+            .unwrap();
+        exec_retrying(&mut g3, &o3, &format!("DELETE FROM par WHERE id = {p}"))
+            .await
+            .unwrap_or_else(|e| panic!("gateway 3: cascade delete of parent {p}: {e}"));
+        cascaded += before;
+        for n in 1..=3u64 {
+            let mut g = Conn::new(env.opts(n, Some(db))).await.unwrap();
+            let left: u64 = g
+                .query_first(format!("SELECT COUNT(*) FROM kid WHERE pid = {p}"))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                left, 0,
+                "gateway {n}: children of deleted parent {p} are left"
+            );
+        }
+    }
+
+    assert!(
+        cascaded >= 30,
+        "the deleted parents had {cascaded} children"
+    );
+
+    // 5. A child's insert waits for its parent's delete, then fails.
+    let victim = free[10];
+    let o1 = env.opts(1, Some(db));
+    let o2 = env.opts(2, Some(db));
+    let mut d = Conn::new(o1).await.unwrap();
+    let mut ins = Conn::new(o2).await.unwrap();
+    d.query_drop("BEGIN").await.unwrap();
+    d.query_drop(format!("DELETE FROM par WHERE id = {victim}"))
+        .await
+        .unwrap();
+    let t0 = Instant::now();
+    let (r, ()) = tokio::join!(
+        ins.query_drop(format!(
+            "INSERT INTO kid (id, pid) VALUES (99999, {victim})"
+        )),
+        async {
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            d.query_drop("COMMIT").await.unwrap();
+        }
+    );
+    let waited = t0.elapsed();
+    let e = r.unwrap_err();
+    assert_eq!(
+        code(&e),
+        Some(1452),
+        "the child of a parent deleted meanwhile: {e}"
+    );
+    assert!(
+        waited >= Duration::from_millis(700),
+        "the insert didn't wait: {waited:?}"
+    );
+    println!(
+        "unique/FK across shards: {kid_id} children, 20 races (20 won, {dup} refused), {cascaded} children cascaded, wait {waited:?}"
+    );
+}

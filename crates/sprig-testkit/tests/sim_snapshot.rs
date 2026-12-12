@@ -291,6 +291,49 @@ fn sessions_anywhere_transfers_from_every_node_stay_whole() {
     }
 }
 
+/// SE2035: transfers that also share-lock a third account they don't write
+/// (a foreign key's parent row), with sessions on every node. A coordinator
+/// that holds such a lock in its own table while every unit it writes is
+/// led elsewhere (a one-phase commit there, or a commit the busiest unit's
+/// leader coordinates) gives the lock back with the commit: after healing
+/// no node holds a lock. Every invariant of the bank holds too.
+#[test]
+fn parent_locks_go_with_their_transactions() {
+    let totals = Arc::new(Mutex::new((0u64, SnapshotRunStats::default())));
+    let cfg = SnapshotSimConfig {
+        spread: true,
+        global_snapshot: true,
+        remote_participant: true,
+        sessions_anywhere: true,
+        parent_locks: true,
+        skew_ms: 100,
+        drift_ppm: 500,
+        beyond_bound: 0.0,
+        ..SnapshotSimConfig::default()
+    };
+    let plan_cfg = SnapshotSimConfig {
+        max_offset_ms: 200,
+        ..cfg.clone()
+    };
+    let t = Arc::clone(&totals);
+    Sim::new("snapshot_parent_locks")
+        .seeds(200)
+        .max_time(Duration::from_secs(600))
+        .run_with_faults(
+            move |rng| SnapshotCluster::plan(rng, &plan_cfg),
+            move |world, plan| body(world, plan, cfg.clone(), Some(Arc::clone(&t))),
+        );
+    let t = totals.lock().unwrap();
+    eprintln!("sim snapshot parent locks: {} runs, totals {:?}", t.0, t.1);
+    if t.0 >= 10 {
+        let s = &t.1;
+        assert!(
+            s.acked_remote > 0 && s.parent_locks > 0 && s.reads > 0,
+            "a part of the workload never ran: {s:?}"
+        );
+    }
+}
+
 /// The window has teeth: with no bound (`max_offset_ms` 0, so a view's
 /// limit is the home's own clock) a read on the home misses transfers that
 /// owners with clocks ahead acknowledged before it started.

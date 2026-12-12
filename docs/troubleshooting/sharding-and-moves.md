@@ -21,7 +21,7 @@ sprigctl --endpoint https://node1.example.com:8443 shard list 42   # jobs and ea
 |---|---|---|
 | 39471 `ER_SPRIG_SPLIT_NOT_ALLOWED` | The object isn't a table, the table is split already (split one of its shards), or the two shards aren't neighbours of one table | Read the message; pick the right object or shards |
 | 39470 `ER_SPRIG_SHARD_BUSY` when starting | Another split or merge holds that shard | Wait for it to end (`shard list`) |
-| 39110 `ER_SPRIG_SHARD_MOVED` from the split command | The node at `--endpoint` doesn't lead every source shard | Run it against the tenant's home gateway |
+| 39110 `ER_SPRIG_SHARD_MOVED` from the split or merge command | The node at `--endpoint` doesn't lead every source shard | Run it against the tenant's home gateway. With shard leaders spread over nodes, the home first gathers the merge's shards and answers 39110 for a second or two: retry there, and the merge starts |
 | Writes fail with 39110 for a moment | They met the cut-over, which retires the old range in one commit | Retry; drivers' retry on SQLSTATE 40001 or a reconnect covers it |
 | A split takes long | The copy runs in small slices, paced so the leader keeps answering | Wait; a new leader carries on a job its predecessor started |
 

@@ -190,6 +190,11 @@ pub struct SnapshotSimConfig {
     /// A transfer pauses up to this long between locking its rows and
     /// writing them (0: none), so cutovers land inside the window.
     pub write_pause_ms: u64,
+    /// A transfer also share-locks a third account it doesn't write, as an
+    /// insert of a child locks its parent row for a foreign key (SE2035):
+    /// with S2 the coordinator may hold that lock in its own table while
+    /// every unit it writes is led elsewhere.
+    pub parent_locks: bool,
 }
 
 impl Default for SnapshotSimConfig {
@@ -215,6 +220,7 @@ impl Default for SnapshotSimConfig {
             torn_reads: false,
             reshard: false,
             write_pause_ms: 0,
+            parent_locks: false,
         }
     }
 }
@@ -275,6 +281,8 @@ pub struct SnapshotRunStats {
     /// `reshard`: lock audits checked (the view opened after a share lock
     /// showed the row locked, SE2190).
     pub lock_audits: u64,
+    /// `parent_locks`: third accounts share-locked by transfers.
+    pub parent_locks: u64,
 }
 
 impl SnapshotRunStats {
@@ -303,6 +311,7 @@ impl SnapshotRunStats {
         self.cutover_waits += o.cutover_waits;
         self.err_map_changed += o.err_map_changed;
         self.lock_audits += o.lock_audits;
+        self.parent_locks += o.parent_locks;
     }
 }
 
@@ -1339,7 +1348,11 @@ impl SnapshotCluster {
     /// The transfer's transaction on its coordinator. `Ok(Some)`: durable;
     /// `Ok(None)`: committed but its durability never confirmed (the node
     /// went away); `Err`: refused, or failed before its commit.
-    #[allow(clippy::too_many_arguments, clippy::many_single_char_names)]
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::many_single_char_names,
+        clippy::too_many_lines
+    )]
     async fn transfer_on(
         &self,
         coord: usize,
@@ -1356,12 +1369,30 @@ impl SnapshotCluster {
             lock_wait_timeout: Some(Duration::from_secs(2)),
             ..TxnOptions::default()
         })?;
-        // Lock both rows in key order (no deadlocks among transfers).
+        // Lock both rows in key order (no deadlocks among transfers), and
+        // with `parent_locks` a third account in share mode, in the same
+        // order.
         let (first, second) = if a < b { (a, b) } else { (b, a) };
+        let parent = if self.cfg.parent_locks {
+            let c = rng.below(self.cfg.accounts.max(3));
+            (c != a && c != b).then_some(c)
+        } else {
+            None
+        };
+        let mut order = vec![first, second];
+        if let Some(c) = parent {
+            order.push(c);
+            order.sort_unstable();
+        }
         let mut rows = BTreeMap::new();
-        for acct in [first, second] {
+        for acct in order {
             self.step_on(coord, inc).await?;
             let key = account_key(acct).into();
+            if Some(acct) == parent {
+                t.lock_get(&key, LockRequest::for_share()).await?;
+                lock(&self.stats).parent_locks += 1;
+                continue;
+            }
             let got = t.lock_get(&key, LockRequest::for_update()).await?;
             let row = match got {
                 Locked::Row(Some(v)) => Row::decode(&v),
@@ -1771,6 +1802,7 @@ impl SnapshotCluster {
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        self.check_no_locks(&engines).await?;
         let mut coords: Vec<usize> = self.owners.clone();
         coords.sort_unstable();
         coords.dedup();
@@ -1828,6 +1860,34 @@ impl SnapshotCluster {
         let s = lock(&self.stats).clone();
         self.world.record(format!("snapshot stats {s:?}"));
         Ok(s)
+    }
+
+    /// After healing, every transaction has ended: no node's lock table
+    /// holds anything (S2 runs; SE2035: a commit whose written units were
+    /// all led elsewhere left the coordinator's own locks behind).
+    async fn check_no_locks(&self, engines: &[Engine]) -> Result<(), String> {
+        if !self.cfg.remote_participant {
+            return Ok(());
+        }
+        let mut left = Vec::new();
+        for _ in 0..400 {
+            left = engines
+                .iter()
+                .enumerate()
+                .filter_map(|(i, e)| {
+                    let l = e.txn_shared().locks();
+                    let n = (l.key_count(), l.gap_count());
+                    (n != (0, 0)).then_some((i, n))
+                })
+                .collect();
+            if left.is_empty() {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        Err(format!(
+            "locks are still held after every transaction ended (node, keys, gaps): {left:?}"
+        ))
     }
 
     /// Removes the run's files.

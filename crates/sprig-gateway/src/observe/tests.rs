@@ -56,11 +56,6 @@ fn errors_are_classified_by_who_caused_them() {
     assert_eq!(classify(&SprigError::internal("x")), "sprig");
 }
 
-#[test]
-fn backend_time_outside_a_request_is_ignored() {
-    backend_time(Duration::from_millis(5));
-}
-
 /// The MySQL front end with the canned executor behind [`observed`]: each
 /// statement makes one `gateway.request` root, failures are kept by tail
 /// sampling with `result` and `error` recorded.
@@ -72,41 +67,7 @@ async fn every_statement_gets_a_root_span_with_its_result() {
     );
     let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
 
-    let dir = TempDir::new();
-    let path = dir.path().join("accounts.toml");
-    let mut toml = String::new();
-    // A native verifier: a full caching_sha2 login needs TLS.
-    let native = NativeVerifier::create(PW.as_bytes()).to_string();
-    let _ = writeln!(
-        toml,
-        "[[account]]\nuser = \"app\"\nmysql_native_password = \"{native}\"\ncluster = \"dc-a-c1\"\nbackend_user = \"root\"\nbackend_credentials = \"env:SPRIG_TEST_BACKEND\"\n"
-    );
-    std::fs::write(&path, toml).unwrap();
-    let clock = Arc::new(SystemClock);
-    let login = Arc::new(LoginDeps::new(
-        sprig_auth::LoginSource::File(FileAccounts::open(&path).unwrap()),
-        Arc::new(FastCache::new(
-            clock.clone(),
-            sprig_auth::fast_cache::DEFAULT_TTL,
-        )),
-    ));
-    let fe = Arc::new(MySqlFrontend::new(MySqlConfig {
-        persona: Persona::MySql84,
-        settings: SettingsSource::Fixed(FrontendSettings::default()),
-        login,
-        executor: observed(Arc::new(CannedExecutor)),
-        hooks: ListenerHooks::new(),
-        hostname: "gw-test".to_owned(),
-    }));
-    let ctx = Arc::new(GatewayContext::new(clock));
-    let mgr = ListenerManager::new(Frontends::new().with(fe), ctx);
-    let mut s = spec("mysql", Protocol::MySql84);
-    s.tls = TlsMode::Off;
-    let report = mgr
-        .apply(resolution(vec![s], Duration::from_secs(60)))
-        .await;
-    assert!(report.rejected.is_empty(), "{:?}", report.rejected);
-    let addr = mgr.local_addr("mysql").await.unwrap();
+    let (_dir, mgr, addr) = mysql_frontend(observed(Arc::new(CannedExecutor))).await;
 
     let mut c = Conn::new(
         OptsBuilder::default()
@@ -151,5 +112,129 @@ async fn every_statement_gets_a_root_span_with_its_result() {
                 assert!(!v.contains("nowhere"), "{s:?}");
             }
         }
+    }
+}
+
+/// The MySQL front end on a free port with `executor` behind it, and one
+/// account, `app`.
+async fn mysql_frontend(
+    executor: SharedExecutor,
+) -> (TempDir, ListenerManager, std::net::SocketAddr) {
+    let dir = TempDir::new();
+    let path = dir.path().join("accounts.toml");
+    let mut toml = String::new();
+    // A native verifier: a full caching_sha2 login needs TLS.
+    let native = NativeVerifier::create(PW.as_bytes()).to_string();
+    let _ = writeln!(
+        toml,
+        "[[account]]\nuser = \"app\"\nmysql_native_password = \"{native}\"\ncluster = \"dc-a-c1\"\nbackend_user = \"root\"\nbackend_credentials = \"env:SPRIG_TEST_BACKEND\"\n"
+    );
+    std::fs::write(&path, toml).unwrap();
+    let clock = Arc::new(SystemClock);
+    let login = Arc::new(LoginDeps::new(
+        sprig_auth::LoginSource::File(FileAccounts::open(&path).unwrap()),
+        Arc::new(FastCache::new(
+            clock.clone(),
+            sprig_auth::fast_cache::DEFAULT_TTL,
+        )),
+    ));
+    let fe = Arc::new(MySqlFrontend::new(MySqlConfig {
+        persona: Persona::MySql84,
+        settings: SettingsSource::Fixed(FrontendSettings::default()),
+        login,
+        executor,
+        hooks: ListenerHooks::new(),
+        hostname: "gw-test".to_owned(),
+    }));
+    let ctx = Arc::new(GatewayContext::new(clock));
+    let mgr = ListenerManager::new(Frontends::new().with(fe), ctx);
+    let mut s = spec("mysql", Protocol::MySql84);
+    s.tls = TlsMode::Off;
+    let report = mgr
+        .apply(resolution(vec![s], Duration::from_secs(60)))
+        .await;
+    assert!(report.rejected.is_empty(), "{:?}", report.rejected);
+    let addr = mgr.local_addr("mysql").await.unwrap();
+    (dir, mgr, addr)
+}
+
+/// An executor that spends 20 ms inside an engine call on every query (an
+/// engine's read or commit) and runs the canned answer otherwise.
+struct EngineBound;
+
+impl Executor for EngineBound {
+    fn open(&self, login: &LoginInfo) -> Box<dyn SessionExec> {
+        Box::new(EngineBoundSession(CannedExecutor.open(login)))
+    }
+}
+
+struct EngineBoundSession(Box<dyn SessionExec>);
+
+#[async_trait]
+impl SessionExec for EngineBoundSession {
+    async fn execute(
+        &mut self,
+        cx: &mut ExecCtx<'_>,
+        req: Request,
+        out: &mut dyn ResultSink,
+    ) -> Result<ExecSummary> {
+        {
+            let _in_engine = sprig_common::telemetry::engine::call();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        self.0.execute(cx, req, out).await
+    }
+
+    async fn init_db(&mut self, cx: &mut ExecCtx<'_>, schema: &str) -> Result<()> {
+        self.0.init_db(cx, schema).await
+    }
+
+    async fn reset(&mut self, cx: &mut ExecCtx<'_>) -> Result<()> {
+        self.0.reset(cx).await
+    }
+}
+
+/// The overhead SLI is the statement's time minus its engine time (SE2132):
+/// a statement that spends 20 ms in the engine and little else records an
+/// overhead well under those 20 ms (it was all of them before), and the
+/// engine time beside it.
+#[tokio::test]
+async fn overhead_leaves_out_the_time_inside_the_engine() {
+    let (_dir, mgr, addr) = mysql_frontend(observed(Arc::new(EngineBound))).await;
+    let mut c = Conn::new(
+        OptsBuilder::default()
+            .ip_or_hostname("127.0.0.1")
+            .tcp_port(addr.port())
+            .user(Some("app"))
+            .pass(Some(PW))
+            .prefer_socket(false),
+    )
+    .await
+    .unwrap();
+    for _ in 0..3 {
+        let one: Option<i64> = c.query_first("SELECT 41").await.unwrap();
+        assert_eq!(one, Some(41));
+    }
+    c.disconnect().await.unwrap();
+    mgr.shutdown(Duration::from_secs(1)).await;
+    // Other tests record too: ours are the statements of 20 ms or more.
+    let ours: Vec<_> = RECORDED
+        .lock()
+        .unwrap()
+        .iter()
+        .copied()
+        .filter(|(total, _, _)| *total >= Duration::from_millis(20))
+        .collect();
+    assert!(ours.len() >= 3, "{ours:?}");
+    for (total, in_engine, overhead) in ours {
+        assert!(
+            in_engine >= Duration::from_millis(20),
+            "{total:?} {in_engine:?}"
+        );
+        assert!(
+            overhead < Duration::from_millis(20),
+            "{total:?} {overhead:?}"
+        );
+        assert_eq!(total, in_engine + overhead);
     }
 }

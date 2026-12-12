@@ -160,7 +160,7 @@ def fleet():
     b.panel("Gateway overhead", [
         (f'histogram_quantile(0.5, sum by (le) (rate(sprig_gateway_overhead_seconds_bucket{{{sel}}}[5m])))', "p50"),
         (f'histogram_quantile(0.99, sum by (le) (rate(sprig_gateway_overhead_seconds_bucket{{{sel}}}[5m])))', "p99"),
-    ], unit="s", description="Time in the gateway itself: admission, parsing, routing; not MariaDB.")
+    ], unit="s", description="Time in the gateway itself: admission, parsing, routing; not the storage engine (SE2132).")
     b.panel("Busiest tenants", [(
         f'topk(10, sum by (tenant) (rate(sprig_gateway_statements_total{{{sel},tenant!=""}}[5m])))',
         "tenant {{tenant}}")], unit="ops",

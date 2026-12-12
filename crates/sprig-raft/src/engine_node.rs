@@ -272,6 +272,7 @@ impl EngineNode {
             tx,
         });
         let sm = engine.state_machine();
+        let sized = weak.clone();
         let snaps: Arc<dyn UnitSnapshots> = Arc::new(WeakSnapshots(weak));
         let voters = opts.config.static_voters.clone();
         let mut config = opts.config;
@@ -287,6 +288,12 @@ impl EngineNode {
             let caps = engine.log_caps();
             config.recovery_cap = Some(crate::RecoveryCap::new(move |g| {
                 caps.get(&UnitId(g)).copied()
+            }));
+        }
+        // A lagging replica's log is kept up to its unit's size (SE2171).
+        if config.unit_bytes.is_none() {
+            config.unit_bytes = Some(crate::UnitBytes::new(move |g| {
+                sized.upgrade().map_or(0, |e| e.unit_bytes(UnitId(g)))
             }));
         }
         let node = Node::open(NodeOptions {

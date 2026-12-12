@@ -21,7 +21,9 @@ use sprig_engine::keys::{KeyPrefix, kind};
 use sprig_engine::log::SyncMode;
 use sprig_engine::txn::{CrossFault, CrossStage, TxnOptions};
 use sprig_engine::{Engine, EngineConfig, StoreKind, UnitId};
-use sprig_raft::{EngineLogStore, EngineNode, EngineNodeOptions, MemNetwork, RaftConfig};
+use sprig_raft::{
+    EngineLogStore, EngineNode, EngineNodeOptions, MemNetwork, RaftConfig, UnitBytes,
+};
 
 const TENANT: u64 = 4242;
 const VOTERS: [u64; 3] = [1, 2, 3];
@@ -2091,6 +2093,78 @@ fn a_replica_back_from_a_short_stop_catches_up_from_the_log() {
     );
 }
 
+/// SE2171: a replica that falls further behind than `retain_log_bytes`
+/// but by less than its unit holds (a follower on a slow disk during a
+/// bulk load) catches up from the log, not from a snapshot of the whole
+/// unit: a snapshot would weigh more than the log it replaces. Before, the
+/// leader trimmed at `retain_log_bytes` and sent the unit (OCI 11 Dec: a
+/// follower 320 MB behind 80 s into a prepare got snapshots of 2.6, 10.7
+/// and 23.4 GB while the load went on, and never caught up).
+#[test]
+fn a_replica_behind_by_less_than_its_unit_catches_up_from_the_log() {
+    let mut c = Cluster::with_config("behind-unit", |_| RaftConfig {
+        retain_log_bytes: 64 << 10,
+        ..fast()
+    });
+    let tenant = TENANT + 36;
+    let unit = Engine::unit_of_tenant(tenant);
+    c.replicas[&1].node.start_unit(unit, &VOTERS).unwrap();
+    // A 4 MB unit of values that don't compress (the estimate is the
+    // store's size on disk, compressed).
+    let mut x = 0x9E37_79B9_7F4A_7C15u64;
+    for batch in 0..4u64 {
+        until("a filling commit", || {
+            let l = c.leader(unit);
+            let e = &c.replicas[&l].engine;
+            let mut t = e.begin(TxnOptions::default()).ok()?;
+            for i in 0..256 {
+                let v: Vec<u8> = (0..4096)
+                    .map(|_| {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        x.to_le_bytes()[0]
+                    })
+                    .collect();
+                t.put(key(tenant, batch * 256 + i), Bytes::from(v)).ok()?;
+            }
+            t.commit().ok()?.wait().ok()
+        });
+    }
+    c.converged(unit);
+    let leader = c.leader(unit);
+    let away = VOTERS.into_iter().find(|id| *id != leader).unwrap();
+    for r in c.replicas.values() {
+        r.engine.checkpoint().unwrap();
+    }
+    let size = c.replicas[&leader].engine.unit_bytes(unit);
+    assert!(size > 1 << 20, "the unit's estimate: {size} bytes");
+    c.kill(away);
+    // 400 KiB missed: past what the leader keeps by `retain_log_bytes`
+    // (64 KiB), far below the unit's 4 MB.
+    for i in 0..400u64 {
+        c.put(unit, &key(tenant, 1 << 30 | i), &[3u8; 1024]);
+    }
+    for r in c.replicas.values() {
+        r.engine.checkpoint().unwrap();
+    }
+    let built = |c: &Cluster| -> u64 {
+        c.replicas
+            .values()
+            .map(|r| r.node.node().stats().snapshots_built)
+            .sum()
+    };
+    let before = built(&c);
+    c.start(away);
+    c.put(unit, &key(tenant, 1 << 31), b"after");
+    c.converged(unit);
+    assert_eq!(
+        built(&c),
+        before,
+        "the replica got a snapshot of the whole unit instead of the log"
+    );
+}
+
 /// SE682: a snapshot a leader builds for a lagging replica keeps the log
 /// above its index until the replica has it, so the replica installs it
 /// and catches up from the log while writes and checkpoints go on. Before,
@@ -2103,6 +2177,8 @@ fn a_snapshot_for_a_lagging_replica_is_sent_and_used_while_writes_and_trims_go_o
     // Little log kept for replicas, so a stopped replica needs a snapshot.
     let mut c = Cluster::with_config("snap-pin", |_| RaftConfig {
         retain_log_bytes: 64 << 10,
+        // These test the snapshot path: no unit-size estimate (SE2171).
+        unit_bytes: Some(UnitBytes::new(|_| 0)),
         ..fast()
     });
     let tenant = TENANT + 34;
@@ -2189,6 +2265,8 @@ fn a_snapshot_for_a_lagging_replica_is_sent_and_used_while_writes_and_trims_go_o
 fn a_snapshot_slow_to_be_offered_is_the_only_one_built_for_its_replica() {
     let mut c = Cluster::with_config("snap-offer", |_| RaftConfig {
         retain_log_bytes: 64 << 10,
+        // These test the snapshot path: no unit-size estimate (SE2171).
+        unit_bytes: Some(UnitBytes::new(|_| 0)),
         ..fast()
     });
     let tenant = TENANT + 35;
@@ -2255,6 +2333,8 @@ fn a_snapshot_slow_to_be_offered_is_the_only_one_built_for_its_replica() {
 fn slow_restore(name: &str, tenant: u64) -> (bool, u64, u64, u64) {
     let mut c = Cluster::with_config(name, |_| RaftConfig {
         retain_log_bytes: 64 << 10,
+        // These test the snapshot path: no unit-size estimate (SE2171).
+        unit_bytes: Some(UnitBytes::new(|_| 0)),
         snapshot_pin_bytes: 64 << 10,
         ..fast()
     });
@@ -2363,6 +2443,8 @@ fn a_long_restore_keeps_the_log_its_snapshot_needs() {
 fn a_replica_behind_after_its_restore_catches_up_from_the_log() {
     let mut c = Cluster::with_config("after-restore", |_| RaftConfig {
         retain_log_bytes: 64 << 10,
+        // These test the snapshot path: no unit-size estimate (SE2171).
+        unit_bytes: Some(UnitBytes::new(|_| 0)),
         snapshot_pin_bytes: 64 << 10,
         ..fast()
     });

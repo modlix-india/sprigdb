@@ -232,3 +232,142 @@ async fn changes_of_one_tenant_queue_on_the_version_record() {
     let v2 = waiter.await.unwrap();
     assert!(v2 > v1);
 }
+
+/// A DDL barrier with one gateway that never confirms: the first wait
+/// fences it after the timeout and its lease (15 s in production), and
+/// waits begun meanwhile end with it; afterwards the gateway is gone (or,
+/// stale, confirms at once), so later waits hold at once.
+#[derive(Default)]
+struct FenceOnce {
+    fenced: tokio::sync::OnceCell<()>,
+    waits: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl crate::version::VersionBarrier for FenceOnce {
+    async fn hold(&self, _tenant: TenantId, _version: u64) -> Result<()> {
+        self.waits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.fenced
+            .get_or_init(|| tokio::time::sleep(Duration::from_secs(15)))
+            .await;
+        Ok(())
+    }
+}
+
+/// SE2172: concurrent catalog changes of one tenant while a gateway can't
+/// confirm the committed version (OCI 11 Dec: a follower behind its
+/// leader; 8 CREATE INDEXes of a sysbench prepare). Each waits for the
+/// barrier before it locks the version record, so none waits on the
+/// record past its lock wait (10 s) behind a fence (15 s) and fails 39071.
+#[tokio::test(start_paused = true)]
+async fn catalog_changes_behind_a_fencing_barrier_dont_time_out_on_the_version_record() {
+    let (_recs, cat) = setup().await;
+    let barrier = Arc::new(FenceOnce::default());
+    let cat = cat.with_barrier(Arc::clone(&barrier) as Arc<dyn crate::version::VersionBarrier>);
+    let mut changes = Vec::new();
+    for _ in 0..8 {
+        let cat = cat.clone();
+        changes.push(tokio::spawn(async move {
+            let ch = cat.change(T, VersionKind::Catalog).await?;
+            ch.commit().await
+        }));
+    }
+    let mut versions = Vec::new();
+    for c in changes {
+        match c.await.unwrap() {
+            Ok(v) => versions.push(v),
+            Err(e) => panic!("a catalog change failed behind the fence: {e}"),
+        }
+    }
+    versions.sort_unstable();
+    assert_eq!(versions, (1..=8).collect::<Vec<u64>>());
+}
+
+/// A barrier whose every version needs a slow confirmation (15 s) once: a
+/// gateway that loads each new version slowly.
+#[derive(Default)]
+struct SlowPerVersion {
+    done: std::sync::Mutex<std::collections::HashMap<u64, Arc<tokio::sync::OnceCell<()>>>>,
+}
+
+impl SlowPerVersion {
+    fn cell(&self, v: u64) -> Arc<tokio::sync::OnceCell<()>> {
+        Arc::clone(self.done.lock().unwrap().entry(v).or_default())
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::version::VersionBarrier for SlowPerVersion {
+    async fn hold(&self, _tenant: TenantId, version: u64) -> Result<()> {
+        self.cell(version)
+            .get_or_init(|| tokio::time::sleep(Duration::from_secs(15)))
+            .await;
+        Ok(())
+    }
+
+    async fn ready(&self, _tenant: TenantId, version: u64) -> Result<bool> {
+        Ok(self.cell(version).initialized())
+    }
+}
+
+/// SE2172: when each new version is confirmed slowly, a change that finds
+/// the version row moved past the version it waited for lets the row go
+/// and waits again, so no change waits on the row behind another's wait.
+#[tokio::test(start_paused = true)]
+async fn catalog_changes_never_wait_for_the_barrier_with_the_version_record_locked() {
+    let (_recs, cat) = setup().await;
+    let cat = cat.with_barrier(
+        Arc::new(SlowPerVersion::default()) as Arc<dyn crate::version::VersionBarrier>
+    );
+    let mut changes = Vec::new();
+    for _ in 0..6 {
+        let cat = cat.clone();
+        changes.push(tokio::spawn(async move {
+            let ch = cat.change(T, VersionKind::Catalog).await?;
+            ch.commit().await
+        }));
+    }
+    let mut versions = Vec::new();
+    for c in changes {
+        match c.await.unwrap() {
+            Ok(v) => versions.push(v),
+            Err(e) => panic!("a catalog change failed behind slow confirmations: {e}"),
+        }
+    }
+    versions.sort_unstable();
+    assert_eq!(versions, (1..=6).collect::<Vec<u64>>());
+}
+
+/// SE2172 through the catalog's own backend (`MariaBackend`, what the
+/// gateways use): the version row is never locked while a slow
+/// confirmation is waited for. rlane4 (12 Dec): its versions weren't read
+/// unlocked there, so changes waited with the row locked and failed 39071.
+#[tokio::test(start_paused = true)]
+async fn catalog_backend_changes_never_wait_for_the_barrier_with_the_version_record_locked() {
+    let g = Arc::new(MemStore::new(Tier::Global));
+    seed(&*g, T).await;
+    let recs = MemRecords::new();
+    let alloc = DirectoryAllocator::new(g).with_timeout(Duration::from_millis(300));
+    let cat = crate::version::Versioner::new(
+        crate::version::MariaBackend::records_only(Arc::new(recs.clone())),
+        Arc::new(alloc),
+    )
+    .with_barrier(Arc::new(SlowPerVersion::default()) as Arc<dyn crate::version::VersionBarrier>);
+    let mut changes = Vec::new();
+    for _ in 0..6 {
+        let cat = cat.clone();
+        changes.push(tokio::spawn(async move {
+            let ch = cat.change(T, VersionKind::Catalog).await?;
+            ch.commit().await
+        }));
+    }
+    let mut versions = Vec::new();
+    for c in changes {
+        match c.await.unwrap() {
+            Ok(v) => versions.push(v),
+            Err(e) => panic!("a catalog change failed behind slow confirmations: {e}"),
+        }
+    }
+    versions.sort_unstable();
+    assert_eq!(versions, (1..=6).collect::<Vec<u64>>());
+}

@@ -268,7 +268,7 @@ fn ts_ms(ts: u64) -> u64 {
     ts >> 16
 }
 
-async fn tenant_id(c: &AdminClient, name: &str) -> Result<u64, Failed> {
+pub(crate) async fn tenant_id(c: &AdminClient, name: &str) -> Result<u64, Failed> {
     let v: Value = c.get(&format!("/admin/v1/tenants/{name}")).await?;
     v["tenant_id"]
         .as_u64()

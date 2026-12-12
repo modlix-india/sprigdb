@@ -9,7 +9,7 @@ source: the metric macros in the source tree, and docs/metrics-help.toml
 
 Every metric SprigDB records, as exported on each process's telemetry port (`/metrics`, Prometheus text) and through OTLP. Counters end in `_total`; durations are histograms in seconds.
 
-457 metrics in 54 groups.
+461 metrics in 55 groups.
 
 ## `sprig_advisor_*`
 
@@ -242,6 +242,13 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_docs_search_seconds` | histogram | `mode` | sprig-gateway | Duration of docs searches on this gateway; `mode` is `hybrid` (full-text and embedding), `keyword` (full-text only) or `sql` (a statement on the `sprig_docs` database). Unit: seconds. |
 | `sprig_docs_search_total` | counter | `result` | sprig-gateway | Docs searches and `sprig_docs` statements; `result` is `ok`, `empty`, `invalid`, `refused` (a write), `unavailable` (no docs pack, or SQL over `sprig_docs` on an engine node) or `error`. Unit: count. |
 
+## `sprig_encryption_*`
+
+| Metric | Type | Labels | Recorded by | Description |
+|---|---|---|---|---|
+| `sprig_encryption_files` | gauge | `key_version` | sprig-gateway | Files under this node's engine directory sealed with each data key, by the last key sweep (`sprigctl node keys sweep`, and a daily sweep on an encrypted node); `key_version` is the key's id in hex. A rotated key's count falls as compaction, retention and snapshots rewrite its files; at 0 the key can be forgotten. Unit: files. |
+| `sprig_encryption_plain_files` | gauge | - | sprig-gateway | Files under this node's engine directory without an encryption header (written before encryption was on, or a store's own small files), by the last key sweep. Unit: files. |
+
 ## `sprig_feed_*`
 
 | Metric | Type | Labels | Recorded by | Description |
@@ -261,6 +268,7 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_gateway_connections_rejected_total` | counter | `listener`, `reason` | sprig-gateway | Client connections refused; `listener` is the listener (`any` for tenant limits), `reason` is `max_connections`, `tenant_limit`, `admission` or `accept_error`, among others. Unit: count. |
 | `sprig_gateway_dc_hints_total` | counter | `protocol`, `result` | sprig-gateway | Data-centre hints clients sent with statements; `protocol` is the front end, `result` whether the hint was used, unknown or ignored. Unit: count. |
 | `sprig_gateway_draining` | gauge | - | sprig-gateway | Whether this gateway is draining (shutting down or drained by an operator). Unit: 0 or 1. |
+| `sprig_gateway_engine_seconds` | histogram | `protocol` | sprig-gateway | Time statements spent inside the storage engine: its reads, writes, locks, commits and their replication, counted once however the calls nest; `protocol` is the front end. A statement's `sprig_gateway_query_duration_seconds` is this plus `sprig_gateway_overhead_seconds`. Unit: seconds. |
 | `sprig_gateway_fenced` | gauge | - | sprig-gateway | Whether this gateway refuses writes because its data-centre permit lapsed. Unit: 0 or 1. |
 | `sprig_gateway_fenced_writes_total` | counter | - | sprig-gateway | Writes refused with `ER_SPRIG_DC_FENCED` because the gateway had no valid data-centre permit. Unit: count. |
 | `sprig_gateway_graph_offloaded_total` | counter | - | sprig-gateway | Graph operations run on a blocking thread so they don't hold the gateway's async workers. Unit: count. |
@@ -272,15 +280,16 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_gateway_listener_plaintext_public` | gauge | `listener` | sprig-gateway | Whether a listener accepts plaintext connections on a non-loopback address; `listener` is the listener. Unit: 0 or 1. |
 | `sprig_gateway_long_polls_total` | counter | - | sprig-gateway | Single polls of a request that held an async worker of the gateway for 250 ms or more. Unit: count. |
 | `sprig_gateway_offloaded_steps_total` | counter | - | sprig-common | Large synchronous steps (such as sorting or hashing) moved off the gateway's async workers. Unit: count. |
-| `sprig_gateway_overhead_seconds` | histogram | `protocol` | sprig-gateway | Time statements spent in the gateway itself, excluding time waiting on MariaDB; `protocol` is the front end. Unit: seconds. |
+| `sprig_gateway_overhead_seconds` | histogram | `protocol` | sprig-gateway | Time statements spent in the gateway itself: the statement's time minus its time inside the storage engine (reads, writes, locks, commits and their replication); `protocol` is the front end. The 2 ms overhead SLO is on this. Unit: seconds. |
 | `sprig_gateway_permit_remaining_seconds` | gauge | - | sprig-gateway | Time left on this gateway's data-centre write permit; at 0 it refuses writes. Unit: seconds. |
-| `sprig_gateway_query_duration_seconds` | histogram | `protocol`, `tenant` | sprig-gateway | End-to-end statement duration as the client sees it: admission, gateway and MariaDB; `protocol` is the front end, `tenant` the tenant id for busy tenants (empty otherwise). Unit: seconds. |
+| `sprig_gateway_query_duration_seconds` | histogram | `protocol`, `tenant` | sprig-gateway | End-to-end statement duration as the client sees it: admission, gateway and storage engine; `protocol` is the front end, `tenant` the tenant id for busy tenants (empty otherwise). Unit: seconds. |
 | `sprig_gateway_recovery_fenced_writes_total` | counter | - | sprig-gateway | Writes refused with `ER_SPRIG_RECOVERY_FENCED` because the tenant's copy here is fenced after a failover. Unit: count. |
 | `sprig_gateway_runtime_stalls_total` | counter | - | sprig-gateway | Times the watchdog found the gateway's async runtime stuck for twice `failover.watchdog_ms`. Unit: count. |
 | `sprig_gateway_session_panics_total` | counter | `protocol` | sprig-gateway | Client session tasks that panicked; the gateway logs the panic and closes that connection. `protocol` is `mysql`, `mariadb`, `mongo`, `redis`, `http`, `bolt`, `kafka` or `amqp`. Should stay at 0. Unit: count. |
 | `sprig_gateway_shed_requests_total` | counter | - | sprig-gateway | Requests moved to a blocking thread after using 100 ms of an async worker. Unit: count. |
+| `sprig_gateway_stale_acks_total` | counter | - | sprig-gateway | - |
 | `sprig_gateway_stall_kills_total` | counter | - | sprig-gateway | Statements stopped because they held an async worker while the runtime was stuck. Unit: count. |
-| `sprig_gateway_statements_total` | counter | `protocol`, `result`, `tenant` | sprig-gateway | Statements the gateway finished; `protocol` is the front end, `result` is `ok`, `client` (the application's error), `sprig` (SprigDB's error) or `backend` (MariaDB unreachable or failed), `tenant` the tenant id for busy tenants. Unit: count. |
+| `sprig_gateway_statements_total` | counter | `protocol`, `result`, `tenant` | sprig-gateway | Statements the gateway finished; `protocol` is the front end, `result` is `ok`, `client` (the application's error), `sprig` (SprigDB's error) or `backend` (a backend unreachable or failed), `tenant` the tenant id for busy tenants. Unit: count. |
 | `sprig_gateway_tls_handshakes_total` | counter | `listener`, `outcome`, `version` | sprig-gateway | TLS handshakes on client listeners; `listener` is the listener, `version` the negotiated TLS version (`none` on failure), `outcome` the result. Unit: count. |
 | `sprig_gateway_traffic_reports_total` | counter | `result` | sprig-gateway | Traffic reports this gateway sent to tenants' home data centres for data-centre placement, one per home data centre every `routing.traffic_report_seconds`, with each tenant's reads and writes by client data centre; `result` is `ok`, or `failed` when the counts are kept for the next report. Unit: count. |
 | `sprig_gateway_unacknowledged_writes_total` | counter | - | sprig-gateway | Writes that finished after the gateway's data-centre permit lapsed, answered with `ER_SPRIG_DC_FENCED` instead of OK. Unit: count. |

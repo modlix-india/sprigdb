@@ -88,6 +88,8 @@ pub mod graphs;
 pub mod http;
 pub mod inherited;
 pub mod kafka;
+// The node's data keys: the `/admin/v1/engine/keys` routes.
+pub(crate) mod keys;
 pub mod lifecycle;
 pub mod limits;
 pub mod listener;

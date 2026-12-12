@@ -283,7 +283,14 @@ impl RecordTx for EngineTx {
         let k = self.key(key);
         let t = self.t()?;
         // The record lock first, held even when the record is missing.
-        t.lock(&k, EXCLUSIVE).await.map_err(engine_err)?;
+        t.lock(&k, EXCLUSIVE).await.map_err(|e| {
+            let e = engine_err(e);
+            if e.code() == Some(sprig_common::SprigCode::CatalogConflict) {
+                tracing::warn!(record = %String::from_utf8_lossy(key), error = %e,
+                    "a catalog record's lock wasn't granted in time");
+            }
+            e
+        })?;
         match t.lock_get(&k, EXCLUSIVE).await.map_err(engine_err)? {
             sprig_engine::txn::Locked::Row(v) => Ok(v.map(|v| v.to_vec())),
             sprig_engine::txn::Locked::Skipped => Err(busy()),

@@ -61,6 +61,8 @@ sprigctl unit read-copies acme 2
 
 This sets the tenant's `placement.read_copies` (0 to 16). The unit's leader adds or removes learners to match.
 
+A read copy holds all of the tenant's data: its split tables' shards and its streams' partition groups too, so reader sessions there read split tables and streams. A new read copy takes reader logins only once it holds all of them and has caught up. Kafka clients may connect to a read copy's node; it serves them once the copy has caught up. Read copies count as units held on their node when units are placed and balanced.
+
 ## Settings
 
 | Setting | Type | Default | Meaning |

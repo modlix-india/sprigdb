@@ -550,6 +550,11 @@ impl Archiver {
         released: &dyn Fn(UnitId) -> bool,
     ) -> Result<()> {
         let mut set = Vec::new();
+        // Units whose birth the engine holds (SE2225) and this pass took
+        // over: the archive holds them, or their tenant's backups are off.
+        let mut taken = Vec::new();
+        let born: std::collections::HashSet<UnitId> =
+            engine.born_holds().into_iter().map(|(u, _)| u).collect();
         for (u, applied) in engine.units() {
             if !is_tenant_unit(u) {
                 continue;
@@ -558,15 +563,31 @@ impl Archiver {
             if wanted(u) {
                 if floor.is_none() {
                     let first = engine.log_first_index_of(u).unwrap_or(applied + 1);
+                    // Held from its birth: the archive starts there.
+                    let first = engine
+                        .log_floor_of(u, Engine::BORN_FLOOR)
+                        .map_or(first, |b| first.min(b + 1));
                     set.push((u, first.saturating_sub(1)));
                 }
-            } else if released(u) && floor.is_some_and(|f| f < applied) {
-                // Only a tenant whose backups are off; a tenant whose
-                // storage failed to open keeps its floor.
-                set.push((u, applied));
+                if born.contains(&u) {
+                    taken.push(u);
+                }
+            } else if released(u) {
+                if floor.is_some_and(|f| f < applied) {
+                    // Only a tenant whose backups are off; a tenant whose
+                    // storage failed to open keeps its floor.
+                    set.push((u, applied));
+                }
+                if born.contains(&u) {
+                    taken.push(u);
+                }
             }
         }
-        engine.set_log_floors(FLOOR, &set)
+        engine.set_log_floors(FLOOR, &set)?;
+        for u in taken {
+            engine.release_born_hold(u)?;
+        }
+        Ok(())
     }
 
     /// Holds a unit a split gave birth to from its first entry (SE2042),
@@ -580,12 +601,18 @@ impl Archiver {
     /// The engine failed to read the unit's applied index or to store the
     /// floor.
     pub fn hold_born(engine: &Engine, u: UnitId) -> Result<()> {
-        if engine.log_floor_of(u, FLOOR).is_some() {
-            return Ok(());
+        if engine.log_floor_of(u, FLOOR).is_none() {
+            let applied = engine.state_machine().applied_index(u)?;
+            let first = engine.log_first_index_of(u).unwrap_or(applied + 1);
+            let mut at = first.saturating_sub(1).min(applied);
+            // The engine held it from its birth (SE2225).
+            if let Some(b) = engine.log_floor_of(u, Engine::BORN_FLOOR) {
+                at = at.min(b);
+            }
+            engine.set_log_floors(FLOOR, &[(u, at)])?;
         }
-        let applied = engine.state_machine().applied_index(u)?;
-        let first = engine.log_first_index_of(u).unwrap_or(applied + 1);
-        engine.set_log_floors(FLOOR, &[(u, first.saturating_sub(1).min(applied))])
+        // The archive's floor holds it now: the engine's own goes.
+        engine.release_born_hold(u)
     }
 
     /// One pass: closes and uploads the segments that are due. With

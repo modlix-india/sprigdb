@@ -134,6 +134,7 @@ impl Cluster {
                     // These tests send replicas the log left behind a
                     // snapshot: a leader keeps nothing for them (SE621).
                     retain_log_bytes: 0,
+                    unit_bytes: Some(sprig_raft::UnitBytes::new(|_| 0)),
                     ..RaftConfig::default()
                 },
                 store: {
