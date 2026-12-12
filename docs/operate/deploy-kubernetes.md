@@ -26,8 +26,11 @@ With `node.enabled: true` the chart adds a StatefulSet, `sprigdb-node`, of stora
 | `node.resources` | `{requests: {cpu: "8", memory: 64Gi}}` | Each node's resources |
 | `node.terminationGracePeriodSeconds` | `120` | Long enough for a stopping node to hand the units it leads to other voters and drain its sessions |
 | `node.service` | `{type: LoadBalancer}` | The client Service |
-| `node.raftTlsSecret` | `sprigdb-node-raft-tls` | With `tls.enabled`: the secret with `ca.pem`, `node.pem` and `node-key.pem` for Raft's mutual TLS; each node's certificate names it `node-<raft id>` |
-| `node.encryption.kekSecret` | empty | A Secret holding the key-encryption key (64 hexadecimal characters) under `node.encryption.kekKey` (`kek`). Mounted read-only and named by `SPRIGDB_KEK_FILE`. Empty: each node keeps a development key beside its data and warns |
+| `node.raftTls.mode` | `auto` | With `tls.enabled`, where each node's Raft certificate comes from: `secret` (one shared Secret, so one replica), `issued` (each node's own, from the controllers' internal CA) or `auto` (`secret` for one replica, `issued` for more). See [Raft certificates](#raft-certificates) |
+| `node.raftTls.caKeySecret`, `.caKeyKey` | `""`, `ca-key` | In issued mode: the Secret, and its key, holding the internal CA key (64 hex characters). Required: without it the chart refuses to render |
+| `node.raftTlsSecret` | `sprigdb-node-raft-tls` | In secret mode: the Secret with `ca.pem`, `node.pem` and `node-key.pem`; the certificate names the node `node-<raft id>` |
+| `node.encryption.kekSecret` | empty | A Secret holding the key-encryption key (64 hexadecimal characters) under `node.encryption.kekKey` (`kek`). Mounted read-only and named by `SPRIGDB_KEK_FILE`. Empty: the nodes refuse to start, unless `node.encryption.devKek` |
+| `node.encryption.devKek` | `false` | Without `kekSecret`, nodes refuse to start; `true` lets each keep a development key beside its data (kind and other development clusters only) |
 | `node.encryption.backupKeySecret` | empty | A Secret holding the backup key (64 hexadecimal characters) under `node.encryption.backupKeyKey` (`backup-key`), named by `SPRIGDB_BACKUP_KEY_FILE`. Empty: each node makes its own, and nodes can't restore each other's backups |
 
 ### Encryption keys
@@ -44,9 +47,32 @@ helm upgrade --install sprigdb charts/sprigdb -n sprigdb --reuse-values \
 
 Keep a copy of both keys outside the cluster, apart from the backups: losing the key-encryption key loses every node's data, and losing the backup key loses every backup. Set them before the nodes first start; a node whose data was encrypted with its development key won't open with another one.
 
+### Raft certificates
+
+Raft traffic between engine nodes uses mutual TLS, and a node accepts a peer only for the Raft id its certificate names (`node-<raft id>`). So every node needs a certificate of its own.
+
+With more than one replica the chart uses issued certificates:
+
+- Each node makes its private key (P-256) in `/var/lib/sprigdb/raft-tls` on its own data volume. The key never leaves the volume: the node publishes only the public half.
+- The DC leader's controller signs it with the internal CA. The certificate names `node-<raft id>` and the pod's DNS name, `<pod>.sprigdb-node-pods.<namespace>.svc`. It never signs a name of the form `node-<n>` that a node asks for, so no node can claim another's id.
+- The CA key comes only from `node.raftTls.caKeySecret`, mounted read-only into the controllers. Make it once, for example `kubectl -n sprigdb create secret generic sprigdb-internal-ca-key --from-literal=ca-key=$(openssl rand -hex 32)`, and set `node.raftTls.caKeySecret: sprigdb-internal-ca-key`.
+- **Back the CA key Secret up.** It seals the internal CA's own keys in etcd: without it no node gets a new certificate, and replacing it means re-keying the data centre.
+
+Lifetimes and rotation:
+
+| Certificate | Lifetime | Renewal |
+|---|---|---|
+| Node | 30 days (`SPRIGDB_CA_NODE_CERT_SECONDS`) | Re-issued for the same key when a third of its life is left; the node swaps the files and its Raft connections pick up the new certificate, with no restart |
+| The DC's issuing CA | 2 years | Re-made 90 days before it expires; nodes get certificates from the new one at their next renewal |
+| The root | 10 years | Kept in etcd, sealed under the CA key |
+
+A node removed with `sprigctl node remove` has its certificates revoked: the other nodes drop its connections and refuse it from then on. A restarted pod keeps its key on its volume, so it keeps its certificate. `sprigctl ca show` lists the CAs and every node's certificate; `sprigctl ca renew <node>`, `revoke <node>` and `readmit <node>` act on one node (see [sprigctl](../tools/sprigctl.md)).
+
+With one replica, `auto` keeps the shared Secret, `node.raftTlsSecret`, as before.
+
 Pods are spread over hosts (required) and zones (preferred). The StatefulSet's update strategy is `OnDelete`, so whoever drives an upgrade replaces pods one at a time, for example with `sprigctl node rollout`. A stopping pod hands the units it leads to other voters on `SIGTERM`. A pod gone longer than `replication.dead_node_minutes` has its units copied to the other nodes.
 
-The chart's smoke test covers one engine node; more than one replica with TLS on isn't proven yet (see [What has been tested on a cluster](#what-has-been-tested-on-a-cluster)).
+The chart's smoke test covers one engine node, and three engine nodes with issued Raft certificates (see [What has been tested on a cluster](#what-has-been-tested-on-a-cluster)).
 
 ## Before you install
 
@@ -114,7 +140,7 @@ Every SprigDB pod runs as a non-root user (65532) with a read-only root file sys
 | `gateway.autoscaling.maxReplicas` | int | `30` | |
 | `gateway.autoscaling.targetCPUUtilizationPercentage` | int | `60` | The autoscaler's CPU target |
 | `gateway.service.type` | string | `LoadBalancer` | `LoadBalancer`, `NodePort` or `ClusterIP` |
-| `gateway.listeners.<name>.enabled` | bool | `false` | Turns on an optional client listener: `mongo`, `redis`, `bolt`, `kafka`, `amqp` (without TLS), `amqps` (over TLS) or `native` (the [SprigDB native protocol](../connect/native.md), TLS required). See [Client listeners and TLS](#client-listeners-and-tls) |
+| `gateway.listeners.<name>.enabled` | bool | `false` (`native`: `true`) | Turns on an optional client listener: `mongo`, `redis`, `bolt`, `kafka`, `amqp` (without TLS), `amqps` (over TLS) or `native` (the [SprigDB native protocol](../connect/native.md), TLS required). See [Client listeners and TLS](#client-listeners-and-tls) |
 | `gateway.listeners.<name>.port` | int | 27017, 6379, 7687, 9092, 5672, 5671, 54726 | The listener's port, in the same order |
 | `gateway.clientTls.secretName` | string | `""` | A `kubernetes.io/tls` Secret with the certificate clients see. Empty: nothing is mounted |
 | `gateway.clientTls.mountPath` | string | `/etc/sprigdb/client-tls` | Where that Secret is mounted in the gateways |
@@ -148,9 +174,16 @@ The chart's smoke test, `deploy/kind/smoke.sh`, installs it on a local kind clus
 - a hand-set `listener.<name>.client_cert` value surviving `helm upgrade`, and the node's data kept when its pod is replaced;
 - `/metrics` on the controllers', the node's and the worker's telemetry Services.
 
-Run it with `deploy/kind/smoke.sh`; `SMOKE_PHASES` picks a subset of its phases (`lint`, `install`, `admin`, `clients`, `mtls`, `metrics`), and `SMOKE_KEEP=1` keeps the cluster afterwards. `deploy/kind/image/build.sh` packs Linux `sprigdb` and `sprigctl` binaries into the image it uses.
+With `SMOKE_NODES=3` it uses three kind workers (zones `kind-a`, `kind-b`, `kind-c`), three engine nodes with issued Raft certificates and the CA key from a Secret, and also checks:
 
-Not covered by that test: cert-manager itself (the test uses stand-ins), more than one engine node, and MongoDB clients.
+- `sprigctl ca show` listing a current certificate for each node, each certificate naming only `node-<n>` and its own pod's DNS name, and chaining to the CA;
+- the CA key mounted on the controllers only, and never appearing in a pod log or event;
+- Raft over TLS with each node's own certificate, and one unit with three voters and one leader;
+- the leader's pod deleted under a writer: every acknowledged write read back, the pod rejoining with the same key, and a write pause well under a minute (about 0.1 s in our runs).
+
+Run it with `deploy/kind/smoke.sh`; `SMOKE_PHASES` picks a subset of its phases (`lint`, `install`, `admin`, `clients`, `raft3`, `mtls`, `metrics`; `raft3` runs only with `SMOKE_NODES=3`), and `SMOKE_KEEP=1` keeps the cluster afterwards. `deploy/kind/image/build.sh` packs Linux `sprigdb` and `sprigctl` binaries into the image it uses.
+
+Not covered by that test: cert-manager itself (the test uses stand-ins), a hard kill of an engine node (the test deletes its pod gracefully, so leadership moves first), and MongoDB clients.
 
 ## Install
 

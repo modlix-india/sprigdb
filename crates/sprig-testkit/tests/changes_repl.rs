@@ -530,6 +530,267 @@ fn a_restarted_voters_resolved_timestamp_waits_for_its_replay() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// One voter, crashed and opened again, whose change log's first open
+/// fails after it cut a unit's records back to the store (here a later
+/// unit's segment can't be opened). A gateway tries the open again 200 ms
+/// later, by when the store has replayed past the cut. That try must still
+/// give every record: before, the failed open had cut the files but left
+/// the manifest naming the records it cut, so the retry took the
+/// manifest's place and the cut records never came again (feedfix2,
+/// SE2161: a transfer came half in a stream after a restart whose first
+/// open failed).
+#[test]
+fn an_open_that_failed_after_its_cut_loses_no_record_on_the_next_try() {
+    let dir = std::env::temp_dir().join(format!("sprig-chg-reopen-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let a = Engine::unit_of_tenant(TENANT);
+    let b = Engine::unit_of_tenant(TENANT + 1);
+    assert!(a.0 < b.0, "the open reads unit {} first", a.0);
+    let open = |crash: bool| {
+        let mut cfg = EngineConfig::new(dir.join("engine"));
+        cfg.store = StoreKind::Rocks;
+        cfg.checkpoint_interval = Duration::ZERO;
+        cfg.log.sync = SyncMode::Off;
+        cfg.replicated = true;
+        cfg.rocks.avoid_flush_on_close = crash;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match Engine::open(cfg.clone()) {
+                Ok(e) => break e,
+                Err(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => panic!("engine: {e}"),
+            }
+        }
+    };
+    let node_of = |engine: &Engine, net: &Arc<MemNetwork>| {
+        let store = EngineLogStore::open(dir.join("raft"), SyncMode::Off, None).unwrap();
+        EngineNode::open(
+            engine,
+            EngineNodeOptions {
+                id: 1,
+                config: RaftConfig {
+                    static_voters: vec![1],
+                    ..fast()
+                },
+                store,
+                transport: net.transport(1),
+                clock: Arc::new(SystemClock),
+                seed: 1,
+                observer: None,
+                inline_roles: false,
+            },
+        )
+        .unwrap()
+    };
+    let key_of = |unit: UnitId, i: u64| {
+        let mut k = key(i);
+        if unit == b {
+            k = KeyPrefix {
+                tenant: TENANT + 1,
+                shard: 0,
+                object: 1,
+                kind: kind::PRIMARY,
+                index: 0,
+            }
+            .to_vec();
+            k.extend_from_slice(&i.to_be_bytes());
+        }
+        k
+    };
+    let put = |e: &Engine, unit: UnitId, i: u64| {
+        until("an acknowledged commit", || {
+            if e.leader_epoch(unit) == 0 {
+                return None;
+            }
+            let mut t = e.begin(TxnOptions::default()).ok()?;
+            t.put(key_of(unit, i), b"v".to_vec()).ok()?;
+            let c = t.commit().ok()?;
+            c.wait().ok()?;
+            Some(())
+        });
+    };
+    let net = MemNetwork::new();
+    let engine = open(true);
+    let node = node_of(&engine, &net);
+    let changes = ChangeLog::open(&engine, dir.join("changes"), ChangeConfig::default()).unwrap();
+    net.register(node.node());
+    let thread = node.spawn().unwrap();
+    node.start_unit(a, &[1]).unwrap();
+    node.start_unit(b, &[1]).unwrap();
+    for i in 0..40 {
+        put(&engine, a, i);
+        put(&engine, b, i);
+    }
+    until("every record", || {
+        (Cluster::records_in(&changes, a).len() == 40
+            && Cluster::records_in(&changes, b).len() == 40)
+            .then_some(())
+    });
+    // The manifest names every record; the store holds nothing durable of
+    // the applies since it opened.
+    changes.flush().unwrap();
+    let before = [
+        Cluster::records_in(&changes, a),
+        Cluster::records_in(&changes, b),
+    ];
+    let tops = [engine.last_applied_of(a), engine.last_applied_of(b)];
+    net.unregister(1);
+    node.close();
+    thread.join().unwrap();
+    drop(changes);
+    drop(node);
+    drop(engine);
+    let engine = open(true);
+    let node = node_of(&engine, &net);
+    assert!(
+        engine.last_applied_of(a) < tops[0],
+        "the store came back behind its log (else this tests nothing)"
+    );
+    // The first open cuts unit a's records back to the store, then fails
+    // on unit b: its first segment file is a directory.
+    let b_dir = dir.join("changes").join(format!("u{:020}", b.0));
+    let seg = std::fs::read_dir(&b_dir)
+        .unwrap()
+        .flatten()
+        .map(|d| d.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "chg"))
+        .min()
+        .expect("unit b has a segment");
+    // Kept outside the change log's directory: its open removes files it
+    // doesn't list.
+    let away = dir.join("away.chg");
+    std::fs::rename(&seg, &away).unwrap();
+    std::fs::create_dir(&seg).unwrap();
+    let failed = ChangeLog::open(&engine, dir.join("changes"), ChangeConfig::default());
+    assert!(failed.is_err(), "the first open didn't fail");
+    drop(failed);
+    std::fs::remove_dir(&seg).unwrap();
+    std::fs::rename(&away, &seg).unwrap();
+    // The node runs and the store replays past what the change log held
+    // before the next try.
+    net.register(node.node());
+    let thread = node.spawn().unwrap();
+    until("the replay", || {
+        (engine.last_applied_of(a) >= tops[0] && engine.last_applied_of(b) >= tops[1]).then_some(())
+    });
+    let changes = ChangeLog::open(&engine, dir.join("changes"), ChangeConfig::default()).unwrap();
+    for (i, unit) in [a, b].into_iter().enumerate() {
+        // Every record comes back (the replay may still be handing them).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let after = loop {
+            let r = Cluster::records_in(&changes, unit);
+            if r.len() >= before[i].len() || Instant::now() >= deadline {
+                break r;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(
+            after.len(),
+            before[i].len(),
+            "unit {}: {} of {} records after the retried open",
+            unit.0,
+            after.len(),
+            before[i].len()
+        );
+        assert_eq!(after, before[i], "unit {}: the same records", unit.0);
+    }
+    net.unregister(1);
+    node.close();
+    thread.join().unwrap();
+    drop(changes);
+    drop(node);
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A replicated unit that took writes before this node's change log first
+/// saw it (it was born while the log wasn't open: a failed open tried
+/// again later, a log that wasn't kept) is read from the commit log's
+/// first entry when the log opens, not from the unit's applied index: the
+/// records of its first entries were lost so before (feedfix2, SE2162;
+/// found by `sim_feed`'s `feed-reopen` suite, seed 2786800007: a merge's
+/// target born while a node's change log was closed).
+#[test]
+fn a_unit_written_before_the_change_log_opened_is_read_from_its_commit_log() {
+    let dir = std::env::temp_dir().join(format!("sprig-chg-late-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let unit = Engine::unit_of_tenant(TENANT);
+    let mut cfg = EngineConfig::new(dir.join("engine"));
+    cfg.store = StoreKind::Rocks;
+    cfg.checkpoint_interval = Duration::ZERO;
+    cfg.log.sync = SyncMode::Off;
+    cfg.replicated = true;
+    let engine = Engine::open(cfg).unwrap();
+    let net = MemNetwork::new();
+    let store = EngineLogStore::open(dir.join("raft"), SyncMode::Off, None).unwrap();
+    let node = EngineNode::open(
+        &engine,
+        EngineNodeOptions {
+            id: 1,
+            config: RaftConfig {
+                static_voters: vec![1],
+                ..fast()
+            },
+            store,
+            transport: net.transport(1),
+            clock: Arc::new(SystemClock),
+            seed: 1,
+            observer: None,
+            inline_roles: false,
+        },
+    )
+    .unwrap();
+    net.register(node.node());
+    let thread = node.spawn().unwrap();
+    node.start_unit(unit, &[1]).unwrap();
+    for i in 0..20u64 {
+        until("an acknowledged commit", || {
+            if engine.leader_epoch(unit) == 0 {
+                return None;
+            }
+            let mut t = engine.begin(TxnOptions::default()).ok()?;
+            t.put(key(i), b"v".to_vec()).ok()?;
+            let c = t.commit().ok()?;
+            c.wait().ok()?;
+            Some(())
+        });
+    }
+    // The change log opens only now. A place before the commit log's first
+    // entry is still "history lost" (the log can't tell its unit's creation
+    // from a trim): read from the oldest place it holds.
+    let changes = ChangeLog::open(&engine, dir.join("changes"), ChangeConfig::default()).unwrap();
+    let got = until("the unit's records", || {
+        let mut rd = changes.reader(unit.0, changes.oldest(unit.0), None).ok()?;
+        let mut r: Vec<Record> = Vec::new();
+        loop {
+            let p = rd.read(1 << 20).ok()?;
+            r.extend(
+                p.changes
+                    .into_iter()
+                    .map(|c| (c.index, c.seq, c.cts, c.key, c.value)),
+            );
+            if p.at_end {
+                break;
+            }
+        }
+        (r.len() >= 20).then_some(r)
+    });
+    assert_eq!(got.len(), 20, "{got:?}");
+    let mut keys: Vec<Vec<u8>> = got.iter().map(|r| r.3.clone()).collect();
+    keys.sort();
+    let want: Vec<Vec<u8>> = (0..20u64).map(key).collect();
+    assert_eq!(keys, want);
+    net.unregister(1);
+    node.close();
+    thread.join().unwrap();
+    drop(changes);
+    drop(node);
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 impl Cluster {
     /// Every record of `unit` in a change log.
     fn records_in(changes: &ChangeLog, unit: UnitId) -> Vec<Record> {

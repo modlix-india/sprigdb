@@ -1,0 +1,11 @@
+# Over values-smoke.yaml for SMOKE_NODES=3 (deploy/kind/smoke.sh): three
+# engine nodes, one per kind worker (the node pods' anti-affinity on the
+# hostname is required). With more than one replica node.raftTls.mode auto
+# means issued: each node makes its own key and the controllers' internal
+# CA signs node-<raft id> and the pod's DNS name. smoke.sh makes the
+# CA-key Secret (64 random hex characters); only the controllers mount it.
+node:
+  replicas: 3
+  raftTls:
+    mode: auto
+    caKeySecret: sprigdb-internal-ca-key

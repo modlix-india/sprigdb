@@ -67,6 +67,11 @@ pub struct KeyRequest {
     pub public_key: String,
     /// Published at (Unix seconds).
     pub at: u64,
+    /// DNS names the node asks to have on its certificate besides
+    /// `node-<n>` (its pod's name on Kubernetes). The controller signs only
+    /// names that pass [`dns_names_allowed`]; older nodes send none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dns_names: Vec<String>,
 }
 
 impl Versioned for KeyRequest {
@@ -107,6 +112,10 @@ pub struct NodeCert {
     /// operator readmits it.
     #[serde(default)]
     pub revoked: bool,
+    /// The DNS names on the certificate besides `node-<n>` (from the
+    /// node's [`KeyRequest`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dns_names: Vec<String>,
 }
 
 impl Versioned for NodeCert {
@@ -277,6 +286,50 @@ fn b64_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// At most this many DNS names besides `node-<n>` go on a node's
+/// certificate.
+pub const MAX_DNS_NAMES: usize = 4;
+
+/// Splits the DNS names a node asks for into those that may go on its
+/// certificate and those that may not, in that order (duplicates and
+/// names past [`MAX_DNS_NAMES`] are refused). A name may go when it is a
+/// lowercase DNS name (labels of `a-z`, `0-9` and inner `-`, at most 63
+/// bytes each, 253 in all), isn't an IPv4 address, and isn't `node-<n>`:
+/// Raft names a peer by that SAN, so a node asking for another's would
+/// claim its identity.
+#[must_use]
+pub fn dns_names_allowed(names: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut keep: Vec<String> = Vec::new();
+    let mut refuse = Vec::new();
+    for n in names {
+        if keep.len() < MAX_DNS_NAMES && !keep.contains(n) && dns_name_ok(n) {
+            keep.push(n.clone());
+        } else {
+            refuse.push(n.clone());
+        }
+    }
+    (keep, refuse)
+}
+
+fn dns_name_ok(n: &str) -> bool {
+    let label_ok = |l: &str| {
+        !l.is_empty()
+            && l.len() <= 63
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && l.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
+    let node_id = n
+        .strip_prefix("node-")
+        .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()));
+    !n.is_empty()
+        && n.len() <= 253
+        && n.split('.').all(label_ok)
+        && n.parse::<std::net::Ipv4Addr>().is_err()
+        && !node_id
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -298,5 +351,49 @@ mod tests {
         assert_eq!(first_der(pem).unwrap(), vec![0, 1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(fingerprint("no pem").len(), 0);
         assert_eq!(fingerprint(pem).len(), 64);
+    }
+
+    #[test]
+    fn dns_names_never_claim_a_node_id() {
+        let names: Vec<String> = [
+            "sprigdb-node-0.sprigdb-node-pods.db.svc",
+            "node-3",
+            "node-12",
+            "NODE-4.example",
+            "10.0.0.7",
+            "-bad.example",
+            "ok.example",
+            "ok.example",
+            "node-x.example",
+            "a.b",
+            "c.d",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+        let (keep, refuse) = dns_names_allowed(&names);
+        assert_eq!(
+            keep,
+            [
+                "sprigdb-node-0.sprigdb-node-pods.db.svc",
+                "ok.example",
+                "node-x.example",
+                "a.b"
+            ]
+        );
+        assert_eq!(
+            refuse,
+            [
+                "node-3",
+                "node-12",
+                "NODE-4.example",
+                "10.0.0.7",
+                "-bad.example",
+                "ok.example",
+                "c.d"
+            ]
+        );
+        let long = format!("{}.x", "a".repeat(64));
+        assert!(dns_names_allowed(&[long]).0.is_empty());
     }
 }

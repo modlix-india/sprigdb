@@ -358,7 +358,9 @@ fn sql_write_failure(index: usize, e: &sprig_doc::engine::SqlError) -> Failure {
             code::DOCUMENT_VALIDATION_FAILURE,
             format!("Document failed validation: {}", e.message),
         )),
-        Some(1142 | 1143 | 1044 | 1045 | 1213 | 1020 | 1205) => Failure::Command(sql_failed(e)),
+        Some(1142 | 1143 | 1044 | 1045 | 1213 | 1020 | 1205 | 39424) => {
+            Failure::Command(sql_failed(e))
+        }
         _ => Failure::Write(write_error(
             index,
             code::BAD_VALUE,

@@ -326,7 +326,8 @@ fn a_lean_recovery_holds_only_the_tail_and_reads_the_rest_back() {
     assert_eq!(rg.skipped.sizes.len(), 284);
     assert_eq!(rg.skipped.terms[0], (1, 1));
     let mut g =
-        GroupStorage::recovered_from(rg.hard_state.clone(), &rg.snapshot, &rg.skipped, rg.entries);
+        GroupStorage::recovered_from(rg.hard_state.clone(), &rg.snapshot, &rg.skipped, rg.entries)
+            .unwrap();
     g.read_from(Arc::clone(&s), 7, 1 << 20);
     assert!(g.mem_bytes() < 2 << 20, "{}", g.mem_bytes());
     assert_eq!(g.last(), 300);

@@ -353,9 +353,10 @@ pub trait PeerTransport: Send + Sync + 'static {
 #[async_trait]
 pub trait Placement: Send + Sync + 'static {
     /// The gateways of the tenant's home data center that may own its
-    /// queues (ready, serving the peer service). Empty: no placement; the
-    /// first gateway that needs a queue owns it.
-    async fn candidates(&self, tenant: u64) -> Vec<String>;
+    /// queue `object` (ready, serving the peer service; on replicated
+    /// engines the one where the queue's unit is led, SE1653). Empty: no
+    /// placement; the first gateway that needs a queue owns it.
+    async fn candidates(&self, tenant: u64, object: u64) -> Vec<String>;
     /// The owner a move chose for `object`, and when (epoch ms).
     async fn preferred(&self, tenant: u64, object: u64) -> Option<(String, i64)>;
     /// Records a move of `object` to `gateway`.
@@ -1074,7 +1075,7 @@ impl MemPlacement {
 
 #[async_trait]
 impl Placement for MemPlacement {
-    async fn candidates(&self, _tenant: u64) -> Vec<String> {
+    async fn candidates(&self, _tenant: u64, _object: u64) -> Vec<String> {
         self.peers.live()
     }
     async fn preferred(&self, tenant: u64, object: u64) -> Option<(String, i64)> {

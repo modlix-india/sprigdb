@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use crate::NodeId;
 use crate::node::Node;
 
+pub mod delay;
 pub mod tcp;
 
 /// Sends a node's frames. Best effort: a frame may be lost, and Raft

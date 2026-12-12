@@ -29,7 +29,9 @@
 //! **The forwarder** of each vhost store moves its outbox: dead letters,
 //! due delayed messages and transactional publishes, enqueued with the
 //! outbox row's id as the message id, so a replay after a crash is a
-//! no-op (`uk_msg`). One gateway forwards a store at a time (a lease).
+//! no-op (`uk_msg`). One gateway forwards a store at a time (a lease),
+//! per outbox part: a split queues object's shards each have one, held
+//! where that shard's unit is led (SE1657).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
@@ -170,13 +172,22 @@ pub trait Leases: Send + Sync + 'static {
     async fn release(&self, tenant: u64, object: u64);
     /// Who holds the lease of `object` now, if anyone.
     async fn holder(&self, tenant: u64, object: u64) -> Result<Option<String>, MqError>;
-    /// Whether this gateway may take the leases of `tenant`'s queues from
-    /// another holder before their time runs out: only it can commit the
-    /// queues' writes now (it leads the tenant's replicated unit), so a
+    /// Whether this gateway may take the lease of `tenant`'s queue
+    /// `object` from another holder before its time runs out: only it can
+    /// commit the queue's writes now (it leads the queue's replicated
+    /// unit: the tenant's, or its queue slot's shard unit, SE1653), so a
     /// holder elsewhere is dead or fenced. Default: never.
-    fn may_take_over(&self, tenant: u64) -> bool {
-        let _ = tenant;
+    fn may_take_over(&self, tenant: u64, object: u64) -> bool {
+        let _ = (tenant, object);
         false
+    }
+    /// Whether this gateway may hold the lease of `object` now: not while
+    /// another node is known to lead the unit whose writes it makes (a
+    /// forwarder part's, SE1657: its deletes commit only there). Default:
+    /// always.
+    fn may_hold(&self, tenant: u64, object: u64) -> bool {
+        let _ = (tenant, object);
+        true
     }
 }
 
@@ -444,7 +455,7 @@ impl VShared {
         let Some(pl) = &e.deps.placement else {
             return (None, 0);
         };
-        let cands = pl.candidates(self.r.tenant).await;
+        let cands = pl.candidates(self.r.tenant, object).await;
         if cands.is_empty() {
             return (None, 0);
         }
@@ -460,13 +471,13 @@ impl VShared {
         )
     }
 
-    /// Whether this gateway may own the vhost's queues (it is one of the
+    /// Whether this gateway may own queue `object` (it is one of the
     /// placement's candidates, or there is no placement).
-    async fn may_own_here(&self, e: &Inner) -> bool {
+    async fn may_own_here(&self, e: &Inner, object: u64) -> bool {
         match &e.deps.placement {
             None => true,
             Some(pl) => {
-                let c = pl.candidates(self.r.tenant).await;
+                let c = pl.candidates(self.r.tenant, object).await;
                 c.is_empty() || c.iter().any(|g| g == e.deps.leases.me())
             }
         }
@@ -644,8 +655,8 @@ impl VShared {
                             // commit the queue's writes, so the holder is
                             // gone), own the queue here.
                             if q.temp_on.is_none()
-                                && self.may_own_here(&e).await
-                                && (e.deps.leases.may_take_over(self.r.tenant)
+                                && self.may_own_here(&e, q.id).await
+                                && (e.deps.leases.may_take_over(self.r.tenant, q.id)
                                     || matches!(
                                         e.deps.leases.holder(self.r.tenant, q.id).await,
                                         Ok(None)
@@ -881,6 +892,7 @@ impl VShared {
     async fn forward_store(
         self: &Arc<Self>,
         store: &Arc<dyn MsgStore>,
+        part: u32,
         now_ms: i64,
         release: bool,
         publish_before: Option<crate::store::MsgId>,
@@ -889,6 +901,7 @@ impl VShared {
             tracing::debug!(error = %e, "delayed release failed");
         }
         let rows = match publish_before {
+            _ if part != 0 => store.outbox_part(part, 500).await,
             Some(b) => store.outbox_due(500, b).await,
             None => store.outbox(500).await,
         };
@@ -948,7 +961,7 @@ impl VShared {
         match self.forward(&rows).await {
             Ok(()) => {
                 let ids: Vec<_> = rows.iter().map(|r| r.out_id).collect();
-                if let Err(e) = store.outbox_done(&ids).await {
+                if let Err(e) = store.outbox_part_done(part, &ids).await {
                     tracing::debug!(error = %e, "outbox cleanup failed");
                 }
                 n
@@ -961,15 +974,20 @@ impl VShared {
     }
 
     /// The forwarder: this vhost's memory store always, its durable store
-    /// while holding the forwarder lease.
+    /// while holding a forwarder lease. The durable store's outbox is in
+    /// parts (SE1657: 0 the tenant unit's, one per shard of split queues),
+    /// each with its own lease, held only where the part's unit is led
+    /// ([`Leases::may_hold`]); part 0's holder also releases delayed
+    /// messages. Each part's holder trims that part's forward ledger.
     async fn forwarder(self: Arc<Self>) {
         let Some(e) = self.engine.upgrade() else {
             return;
         };
         let deps = e.deps.clone();
         drop(e);
-        let fwd_object = FORWARDER_OBJECT | u64::from(self.r.db_id);
-        let mut lease: Option<CancellationToken> = None;
+        let tenant = self.r.tenant;
+        let db = self.r.db_id;
+        let mut leases: HashMap<u32, CancellationToken> = HashMap::new();
         let mut next_try = 0i64;
         let mut next_purge = 0i64;
         let mut durable: Option<Arc<dyn MsgStore>> = None;
@@ -992,7 +1010,7 @@ impl VShared {
             let mem: Arc<dyn MsgStore> = Arc::clone(&self.mem) as Arc<dyn MsgStore>;
             let mut moved = 0;
             loop {
-                let n = self.forward_store(&mem, now, true, None).await;
+                let n = self.forward_store(&mem, 0, now, true, None).await;
                 if n == 0 {
                     break;
                 }
@@ -1001,26 +1019,24 @@ impl VShared {
             if moved > 0 {
                 self.touch(now);
             }
-            if lease.as_ref().is_some_and(CancellationToken::is_cancelled) {
-                lease = None;
-            }
+            leases.retain(|_, t| !t.is_cancelled());
             // Unused for `queue.vhost_idle_close_seconds`: close, giving
             // back the leases; the next use opens it again.
             if !woken
                 && moved == 0
                 && now >= next_close_check
-                && (lease.is_none() || durable.is_some())
+                && (leases.is_empty() || durable.is_some())
                 && self.unused()
             {
                 let idle = i64::try_from(deps.catalog.settings(&self.r).vhost_idle_close_ms)
                     .unwrap_or(i64::MAX);
                 if idle > 0 && now.saturating_sub(self.last_used.load(Ordering::Relaxed)) >= idle {
-                    // Only the forwarder lease's holder moves the durable
+                    // Only a forwarder lease's holder moves the durable
                     // store's outbox and delayed messages.
-                    let held = if lease.is_some() {
-                        durable.as_ref()
-                    } else {
+                    let held = if leases.is_empty() {
                         None
+                    } else {
+                        durable.as_ref()
                     };
                     if self.try_close(&deps, held).await {
                         break;
@@ -1028,18 +1044,44 @@ impl VShared {
                     next_close_check = now + crate::idle::RETRY_MS;
                 }
             }
-            if lease.is_none() && now >= next_try {
+            // The parts this gateway forwards: its store's (part 0 alone
+            // until the store is opened).
+            let parts = durable
+                .as_ref()
+                .filter(|s| !s.stale())
+                .map_or_else(|| vec![0u32], |s| s.outbox_parts());
+            if now >= next_try {
                 next_try = now + 2_000;
-                if let Ok(Acquired::Mine(t)) = deps.leases.acquire(self.r.tenant, fwd_object).await
-                {
-                    lease = Some(t);
+                // A part led elsewhere now (or gone from the map) is given
+                // back, so its unit's leader takes it.
+                let gone: Vec<u32> = leases
+                    .keys()
+                    .copied()
+                    .filter(|p| {
+                        !parts.contains(p)
+                            || !deps.leases.may_hold(tenant, forwarder_object(db, *p))
+                    })
+                    .collect();
+                for p in gone {
+                    leases.remove(&p);
+                    deps.leases.release(tenant, forwarder_object(db, p)).await;
+                }
+                for &p in &parts {
+                    let object = forwarder_object(db, p);
+                    if leases.contains_key(&p) || !deps.leases.may_hold(tenant, object) {
+                        continue;
+                    }
+                    if let Ok(Acquired::Mine(t)) = deps.leases.acquire(tenant, object).await {
+                        leases.insert(p, t);
+                    }
                 }
             }
-            // Without the lease, a wake-up (this gateway's owner wrote dead
+            // Without a lease, a wake-up (this gateway's owner wrote dead
             // letters, or a session committed outbox rows) still forwards
-            // at once: the fast path. The lease holder may forward the
-            // same rows; the message ids make the second time a no-op.
-            if lease.is_none() && !woken {
+            // at once the parts this gateway may hold: the fast path. The
+            // lease holder may forward the same rows; the message ids make
+            // the second time a no-op.
+            if leases.is_empty() && !woken {
                 sleep_ms = POLL_MS;
                 continue;
             }
@@ -1049,49 +1091,39 @@ impl VShared {
                 durable = deps.catalog.store(&self.r).await.ok();
             }
             if let Some(s) = &durable {
-                let release = lease.is_some();
                 let qs = deps.catalog.settings(&self.r);
-                let before =
-                    qs.forward_feed.then(|| {
+                let parts = s.outbox_parts();
+                let purge = now >= next_purge;
+                if purge {
+                    next_purge = now + 30_000;
+                }
+                for &part in &parts {
+                    let held = leases.contains_key(&part);
+                    let fast = woken && deps.leases.may_hold(tenant, forwarder_object(db, part));
+                    if !(held || fast) {
+                        continue;
+                    }
+                    let release = held && part == 0;
+                    let before = (part == 0 && qs.forward_feed).then(|| {
                         crate::store::msg_id_floor(now.saturating_sub(
                             i64::try_from(qs.forward_fallback_ms).unwrap_or(i64::MAX),
                         ))
                     });
-                loop {
-                    let n = self.forward_store(s, now, release, before).await;
-                    if n == 0 {
-                        break;
-                    }
-                    moved += n;
-                }
-                // The lease holder trims the forward ledger: rows whose
-                // outbox row is gone, older than the longest a forward
-                // that read the row before its delete may still run; a
-                // change exchange's ids after a day. Up to
-                // `LEDGER_PURGE_ROUNDS` batches a pass, so a busy queue's
-                // ledger doesn't outgrow one batch every 30 s.
-                if release && now >= next_purge {
-                    next_purge = now + 30_000;
-                    let mut trimmed = 0;
-                    for _ in 0..LEDGER_PURGE_ROUNDS {
-                        match s
-                            .purge_ledger(now - LEDGER_KEEP_MS, now - CHANGE_LEDGER_KEEP_MS)
-                            .await
-                        {
-                            Ok(n) => {
-                                trimmed += n;
-                                if n < crate::store::LEDGER_PURGE_BATCH {
-                                    break;
-                                }
-                            }
-                            Err(e) => {
-                                tracing::debug!(error = %e, "forward ledger trim failed");
-                                break;
-                            }
+                    loop {
+                        let n = self.forward_store(s, part, now, release, before).await;
+                        if n == 0 {
+                            break;
                         }
+                        moved += n;
                     }
-                    if trimmed > 0 {
-                        tracing::debug!(rows = trimmed, "forward ledger trimmed");
+                    // The part's lease holder trims its forward ledger: rows
+                    // whose outbox row is gone, older than the longest a
+                    // forward that read the row before its delete may still
+                    // run; a change exchange's ids after a day. Up to
+                    // `LEDGER_PURGE_ROUNDS` batches a pass, so a busy queue's
+                    // ledger doesn't outgrow one batch every 30 s.
+                    if held && purge {
+                        self.trim_ledger(s, part, now).await;
                     }
                 }
                 if moved > 0 {
@@ -1111,8 +1143,33 @@ impl VShared {
                 };
             }
         }
-        if lease.is_some() {
-            deps.leases.release(self.r.tenant, fwd_object).await;
+        for p in leases.into_keys() {
+            deps.leases.release(tenant, forwarder_object(db, p)).await;
+        }
+    }
+
+    /// One trim of outbox part `part`'s forward ledger (its lease holder).
+    async fn trim_ledger(&self, s: &Arc<dyn MsgStore>, part: u32, now: i64) {
+        let mut trimmed = 0;
+        for _ in 0..LEDGER_PURGE_ROUNDS {
+            match s
+                .purge_ledger_part(part, now - LEDGER_KEEP_MS, now - CHANGE_LEDGER_KEEP_MS)
+                .await
+            {
+                Ok(n) => {
+                    trimmed += n;
+                    if n < crate::store::LEDGER_PURGE_BATCH {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    tracing::debug!(part, error = %e, "forward ledger trim failed");
+                    break;
+                }
+            }
+        }
+        if trimmed > 0 {
+            tracing::debug!(part, rows = trimmed, "forward ledger trimmed");
         }
     }
 
@@ -1126,7 +1183,7 @@ impl VShared {
         let (Some(pl), Some(_)) = (&e.deps.placement, &e.deps.peers) else {
             return;
         };
-        if !pl.candidates(self.r.tenant).await.contains(&to) {
+        if !pl.candidates(self.r.tenant, queue).await.contains(&to) {
             return;
         }
         pl.prefer(self.r.tenant, queue, &to, e.deps.clock.now_ms())
@@ -1191,6 +1248,25 @@ enum Plan {
 
 /// The forwarder lease's object id: this bit plus the database id.
 pub const FORWARDER_OBJECT: u64 = 1 << 62;
+
+/// The lease object of database `db`'s forwarder of outbox part `part`
+/// (SE1657): [`FORWARDER_OBJECT`] | part << 32 | db; part 0's is the
+/// vhost's forwarder lease as before.
+#[must_use]
+pub const fn forwarder_object(db: u32, part: u32) -> u64 {
+    FORWARDER_OBJECT | ((part as u64) << 32) | db as u64
+}
+
+/// The outbox part a forwarder lease object names (`None`: not a
+/// forwarder's).
+#[must_use]
+pub const fn forwarder_part(object: u64) -> Option<u32> {
+    if object & (3 << 62) == FORWARDER_OBJECT {
+        Some(((object >> 32) & 0x3FFF_FFFF) as u32)
+    } else {
+        None
+    }
+}
 
 /// How long a forward-ledger row stays after its outbox row is gone: a
 /// forward that read the row before it was deleted finishes (or times

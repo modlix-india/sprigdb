@@ -82,13 +82,43 @@ pub fn owner(unit: UnitId) -> Option<(u64, Extra)> {
 
 /// `tenant`'s units on `engine` other than its own, and whether its own
 /// unit holds a split job (building or cut over).
+///
+/// Besides the units [`Engine::units`] lists, every target of a split cut
+/// over in one of them that was born here (its store holds an applied
+/// index): a target nothing was written to since its birth has no entry in
+/// its own log, so a one-node engine lists it nowhere, nor does a replica
+/// whose Raft group for it hasn't started; yet it holds the rows the split
+/// copied, which its source's export leaves out (SE2222).
 #[must_use]
 pub fn beyond_own(engine: &Engine, tenant: u64) -> (Vec<(UnitId, Extra)>, bool) {
-    let extra = engine
+    let mut extra: Vec<(UnitId, Extra)> = engine
         .units()
         .into_iter()
         .filter_map(|(u, _)| owner(u).filter(|(t, _)| *t == tenant).map(|(_, k)| (u, k)))
         .collect();
+    let own = Engine::unit_of_tenant(tenant);
+    let mut sources: Vec<UnitId> = vec![own];
+    sources.extend(extra.iter().map(|(u, _)| *u));
+    while let Some(u) = sources.pop() {
+        for st in engine.split_states(u) {
+            if st.phase != sprig_engine::shards::Phase::Retired {
+                continue;
+            }
+            for t in st.spec.target_units() {
+                if t == own || extra.iter().any(|(x, _)| *x == t) {
+                    continue;
+                }
+                // Read from the store: a replica dropped here cleared it.
+                let born_here = engine.state_machine().applied_index(t).is_ok_and(|i| i > 0);
+                if let Some((_, k)) = owner(t).filter(|(x, _)| *x == tenant)
+                    && born_here
+                {
+                    extra.push((t, k));
+                    sources.push(t);
+                }
+            }
+        }
+    }
     let split = !engine
         .split_states(Engine::unit_of_tenant(tenant))
         .is_empty();

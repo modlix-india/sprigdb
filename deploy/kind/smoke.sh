@@ -9,11 +9,13 @@
 # "install" needs the release it leaves behind):
 #   lint      helm lint and helm template: the defaults, every listener and
 #             clientTls on, values-smoke.yaml (engine nodes in place of the
-#             gateway Deployment), and the render-time refusals.
+#             gateway Deployment), and the render-time refusals; with
+#             three nodes also the issued Raft certificates (CA key on the
+#             controllers only) and the refusal without a CA key.
 #   install   kind cluster, image, certificates (the node's Raft
-#             certificate too), then helm install with values-smoke.yaml
-#             (TLS on, every optional listener on, one engine node, two
-#             controllers).
+#             certificate too; with three nodes the internal CA's key),
+#             then helm install with values-smoke.yaml (TLS on, every
+#             optional listener on, one engine node, two controllers).
 #   admin     the controller StatefulSet and its headless Service, each
 #             controller's registered Admin address, HTTPS with
 #             `sprigctl --ca-file`, the NetworkPolicy on the Admin port;
@@ -23,6 +25,16 @@
 #             MariaDB ports, the node Service's ports, and REST, gRPC,
 #             Redis, Bolt, Kafka and AMQP (TLS and plain) clients; Kafka's
 #             broker address and a KILL from another session.
+#   raft3     (SMOKE_NODES=3 only) issued Raft certificates and a leader
+#             kill: `sprigctl ca show` lists nodes 1-3; each node pod's
+#             node.pem names node-<n> and its pod's DNS name and no other
+#             node; the controllers logged each issue; the CA key is in no
+#             log and no event; the Raft port presents the certificate; the
+#             tenant's unit has 3 voters and a leader. Then a writer inserts
+#             numbered rows through the node Service while the pod leading
+#             the unit is deleted: writes resume within SMOKE_RAFT3_GAP
+#             seconds (60), every acknowledged row is read back, and the pod
+#             comes back with the same key and rejoins.
 #   mtls      helm upgrade with a client CA and client_cert required on the
 #             MySQL port: with a client certificate a login works, without
 #             one it is refused; a hand-set client_cert survives an upgrade
@@ -31,6 +43,12 @@
 #             data is still there after.
 #   metrics   the controller, node and worker telemetry Services and each
 #             pod's /metrics.
+#
+# SMOKE_NODES=3 installs three engine nodes on a kind cluster of one
+# control plane and three workers (zones kind-a, kind-b, kind-c), with
+# values-smoke3.yaml over values-smoke.yaml: node.raftTls auto, which is
+# issued with three replicas, and a CA-key Secret the script makes
+# (sprigdb-internal-ca-key, random, never printed).
 #
 # cert-manager, trust-manager and Prometheus Operator are not installed:
 # stub CRDs (stub-crds.yaml) take their objects, and the
@@ -44,14 +62,23 @@
 # (pulled by docker when missing).
 #
 # Environment:
-#   SMOKE_CLUSTER   kind cluster name (sprigdb-smoke); created when missing,
+#   SMOKE_NODES     engine nodes: 1 (default) or 3.
+#   SMOKE_CLUSTER   kind cluster name (sprigdb-smoke; sprigdb-smoke3 with
+#                   SMOKE_NODES=3); created when missing,
 #                   deleted at the end unless SMOKE_KEEP=1 or it existed.
 #   SMOKE_IMAGE     the SprigDB image (sprigdb:kind-smoke).
 #   SMOKE_BUILD     1: build SMOKE_IMAGE when it is missing.
 #   SMOKE_BIN       for SMOKE_BUILD: a directory with release builds of
 #                   sprigdb and sprigctl (unset: build.sh runs cargo here).
 #   SMOKE_NODE_IMAGE kind's node image (kindest/node:v1.36.4).
-#   SMOKE_NODE_MEMORY cap on the kind node container (6g).
+#   SMOKE_NODE_MEMORY cap on each kind node container (6g).
+#   SMOKE_KIND_DATA a host directory for the kind nodes' /var/lib/containerd
+#                   and local volumes, when Docker's own disk is small: each
+#                   worker's (SMOKE_NODES=3), or the one node's, seeded with
+#                   the node image's preloaded images. Deleted with the
+#                   cluster.
+#   SMOKE_RAFT3_GAP longest pause in acknowledged writes the leader kill
+#                   may cause, seconds (60).
 #   SMOKE_WORK      work directory (a new temporary one).
 #   KIND, HELM, KUBECTL  the binaries (from PATH).
 #
@@ -64,16 +91,31 @@ repo=$(cd "$here/../.." && pwd)
 KIND=${KIND:-kind}
 HELM=${HELM:-helm}
 KUBECTL=${KUBECTL:-kubectl}
-cluster=${SMOKE_CLUSTER:-sprigdb-smoke}
+nodes=${SMOKE_NODES:-1}
+if [[ $nodes == 3 ]]; then
+    cluster=${SMOKE_CLUSTER:-sprigdb-smoke3}
+    phases=${SMOKE_PHASES:-lint install admin clients mtls metrics raft3}
+else
+    cluster=${SMOKE_CLUSTER:-sprigdb-smoke}
+    phases=${SMOKE_PHASES:-lint install admin clients mtls metrics}
+fi
 image=${SMOKE_IMAGE:-sprigdb:kind-smoke}
 node_image=${SMOKE_NODE_IMAGE:-kindest/node:v1.36.4}
-phases=${SMOKE_PHASES:-lint install admin clients mtls metrics}
 work=${SMOKE_WORK:-$(mktemp -d "${TMPDIR:-/tmp}/sprig-kind-smoke.XXXXXX")}
 mkdir -p "$work"
 ns=sprigdb
 dc=kind1
 chart=$repo/charts/sprigdb
-values=$here/values-smoke.yaml
+# helm's values: three nodes add values-smoke3.yaml.
+values=(-f "$here/values-smoke.yaml")
+[[ $nodes == 3 ]] && values+=(-f "$here/values-smoke3.yaml")
+# The Secret holding the internal CA's key (SMOKE_NODES=3).
+ca_key_secret=sprigdb-internal-ca-key
+kind_data=${SMOKE_KIND_DATA:-}
+# Where images are loaded: every node, or with three nodes the workers
+# only (the control plane runs none of these pods).
+load_nodes=()
+[[ $nodes == 3 ]] && load_nodes=(--nodes "$cluster-worker,$cluster-worker2,$cluster-worker3")
 kcfg=$work/kubeconfig
 # The engine nodes' client Service.
 svc=sprigdb-node.$ns.svc
@@ -115,6 +157,7 @@ sprigctl() {
 }
 pw_file=$work/app-password
 
+[[ $nodes == 1 || $nodes == 3 ]] || die "SMOKE_NODES is 1 or 3, not $nodes"
 for b in docker "$KIND" "$HELM" "$KUBECTL" openssl jq; do
     command -v "$b" >/dev/null || die "$b is not on PATH"
 done
@@ -143,6 +186,7 @@ gateway:
     kafka: {enabled: true, port: 9092}
     amqp: {enabled: true, port: 5672}
     amqps: {enabled: true, port: 5671}
+    native: {enabled: true, port: 54726}
   clientTls:
     secretName: client-tls
     clientCert:
@@ -154,7 +198,7 @@ controller: {adminApi: {tlsSecret: admin-tls}}
 EOF
     if out=$("$HELM" lint --strict "$chart" 2>&1); then pass "helm lint --strict (defaults)"; else bad "helm lint --strict (defaults)" "$out"; fi
     if out=$("$HELM" lint --strict "$chart" -f "$all" 2>&1); then pass "helm lint --strict (all listeners, clientTls)"; else bad "helm lint --strict (all listeners, clientTls)" "$out"; fi
-    if out=$("$HELM" lint --strict "$chart" -f "$values" 2>&1); then pass "helm lint --strict (values-smoke.yaml)"; else bad "helm lint --strict (values-smoke.yaml)" "$out"; fi
+    if out=$("$HELM" lint --strict "$chart" "${values[@]}" 2>&1); then pass "helm lint --strict (values-smoke.yaml)"; else bad "helm lint --strict (values-smoke.yaml)" "$out"; fi
     if "$HELM" template t "$chart" -n "$ns" >"$work/default.out" 2>&1; then
         pass "helm template (defaults)" "$(grep -c '^kind:' "$work/default.out") objects"
     else bad "helm template (defaults)" "$(cat "$work/default.out")"; fi
@@ -162,13 +206,13 @@ EOF
         local ports n
         ports=$(awk '/^kind: Service$/{s=1} s&&/name: sprigdb-gateway$/{g=1} g&&/port:/{print} /^---/{s=0;g=0}' "$work/all-on.out" | grep -c port)
         n=$(grep -c 'client_cert' "$work/all-on.out")
-        if [[ $ports == 10 && $n == 10 ]]; then pass "helm template (all listeners, clientTls)" "10 Service ports, 10 client_cert settings"
-        else bad "helm template (all listeners, clientTls)" "Service ports $ports, client_cert settings $n (want 10, 10)"; fi
+        if [[ $ports == 11 && $n == 11 ]]; then pass "helm template (all listeners, clientTls)" "11 Service ports, 11 client_cert settings"
+        else bad "helm template (all listeners, clientTls)" "Service ports $ports, client_cert settings $n (want 11, 11)"; fi
     else bad "helm template (all listeners, clientTls)" "$(cat "$work/all-on.out")"; fi
     # The engine nodes take the gateway Deployment's place: their Service
     # publishes every listener, their pods mount the client certificate,
     # and their certificate names each pod's registered address.
-    if "$HELM" template sprigdb "$chart" -n "$ns" -f "$values" >"$work/smoke.out" 2>&1; then
+    if "$HELM" template sprigdb "$chart" -n "$ns" "${values[@]}" >"$work/smoke.out" 2>&1; then
         local sts nsvc cert why=()
         sts=$(rendered "$work/smoke.out" StatefulSet sprigdb-node)
         nsvc=$(rendered "$work/smoke.out" Service sprigdb-node | grep -c 'port:')
@@ -193,6 +237,27 @@ EOF
     out=$(printf 'gateway: {clientTls: {clientCert: {default: off}}}\n' | "$HELM" template t "$chart" -n "$ns" -f - 2>&1)
     if [[ $? == 0 ]] && ! grep -q client_cert <<<"$out"; then pass "a bare off renders as off" "no client_cert settings without clientCa"
     else bad "a bare off renders as off" "$(tail -3 <<<"$out")"; fi
+    if [[ $nodes == 3 ]]; then lint_issued; fi
+}
+
+# Three nodes: issued Raft certificates (node.raftTls auto with 3 replicas).
+lint_issued() {
+    local sts ctl why=() out
+    sts=$(rendered "$work/smoke.out" StatefulSet sprigdb-node)
+    ctl=$(rendered "$work/smoke.out" StatefulSet sprigdb-controller)
+    grep -q 'replicas: 3' <<<"$sts" || why+=("node replicas not 3")
+    grep -q 'SPRIGDB_ENGINE_RAFT_TLS_ISSUED' <<<"$sts" || why+=("nodes without SPRIGDB_ENGINE_RAFT_TLS_ISSUED")
+    grep -q 'value: /var/lib/sprigdb/raft-tls' <<<"$sts" || why+=("nodes' Raft TLS dir not on the data volume")
+    grep -q 'name: raft-tls' <<<"$sts" && why+=("nodes mount the shared Raft Secret")
+    grep -q "$ca_key_secret\|CA_KEY" <<<"$sts" && why+=("nodes see the CA key")
+    grep -q 'SPRIGDB_CA_KEY_FILE' <<<"$ctl" || why+=("controllers without SPRIGDB_CA_KEY_FILE")
+    grep -q "secretName: $ca_key_secret" <<<"$ctl" || why+=("controllers don't mount $ca_key_secret")
+    if [[ ${#why[@]} == 0 ]]; then pass "helm template (3 nodes, issued Raft certificates)" "nodes issued, CA key on the controllers only"
+    else bad "helm template (3 nodes, issued Raft certificates)" "$(printf '%s; ' "${why[@]}")"; fi
+    if out=$("$HELM" template t "$chart" -n "$ns" "${values[@]}" --set node.raftTls.caKeySecret= 2>&1); then
+        bad "refuses 3 nodes without a CA key" "rendered"
+    elif grep -q caKeySecret <<<"$out"; then pass "refuses 3 nodes without a CA key" "names node.raftTls.caKeySecret"
+    else bad "refuses 3 nodes without a CA key" "$(tail -2 <<<"$out")"; fi
 }
 
 # --- install ----------------------------------------------------------------------
@@ -217,7 +282,7 @@ tls_secret() { # <name> <cert prefix> [ca file]
 # the rendered Certificates of <chart dir> (secret name, subject, DNS names).
 certificates_for() {
     local dir=$1 rendered
-    rendered=$("$HELM" template sprigdb "$dir" -n "$ns" -f "$values" --show-only templates/certificates.yaml) || die "render certificates"
+    rendered=$("$HELM" template sprigdb "$dir" -n "$ns" "${values[@]}" --show-only templates/certificates.yaml) || die "render certificates"
     k create --dry-run=client -o json -f - <<<"$rendered" | jq -r '
         (if .kind == "List" then .items[] else . end) | .spec as $s |
         [$s.secretName,
@@ -246,11 +311,11 @@ ensure_image() {
 # and `kind load docker-image` fails on the missing ones ("content digest
 # ... not found"): then save that one platform and load the archive.
 load_image() {
-    "$KIND" load docker-image --name "$cluster" "$1" >/dev/null 2>&1 && return 0
+    "$KIND" load docker-image --name "$cluster" ${load_nodes[@]+"${load_nodes[@]}"} "$1" >/dev/null 2>&1 && return 0
     local platform
     platform=$(docker image inspect -f '{{.Os}}/{{.Architecture}}' "$1") || return 1
     docker save --platform "$platform" -o "$work/image.tar" "$1" &&
-        "$KIND" load image-archive --name "$cluster" "$work/image.tar" >/dev/null
+        "$KIND" load image-archive --name "$cluster" ${load_nodes[@]+"${load_nodes[@]}"} "$work/image.tar" >/dev/null
     local rc=$?
     rm -f "$work/image.tar"
     return $rc
@@ -327,7 +392,24 @@ phase_install() {
     if "$KIND" get clusters 2>/dev/null | grep -qx "$cluster"; then
         "$KIND" get kubeconfig --name "$cluster" >"$kcfg"
     else
-        cat >"$work/kind.yaml" <<'EOF'
+        if [[ $nodes == 3 ]]; then
+            # One worker per engine node (their anti-affinity on the
+            # hostname is required); the control plane keeps kind's
+            # NoSchedule taint, so every pod runs on a worker.
+            printf 'kind: Cluster\napiVersion: kind.x-k8s.io/v1alpha4\nnodes:\n  - role: control-plane\n' >"$work/kind.yaml"
+            local z
+            for z in a b c; do
+                printf '  - role: worker\n    labels: {topology.kubernetes.io/zone: kind-%s}\n' "$z" >>"$work/kind.yaml"
+                # SMOKE_KIND_DATA: the worker's images and volumes in that
+                # host directory instead of on Docker's disk.
+                if [[ -n $kind_data ]]; then
+                    mkdir -p "$kind_data/$cluster/$z/containerd" "$kind_data/$cluster/$z/local-path" || die "mkdir $kind_data"
+                    printf '    extraMounts:\n      - {hostPath: %s, containerPath: /var/lib/containerd}\n      - {hostPath: %s, containerPath: /var/local-path-provisioner}\n' \
+                        "$kind_data/$cluster/$z/containerd" "$kind_data/$cluster/$z/local-path" >>"$work/kind.yaml"
+                fi
+            done
+        else
+            cat >"$work/kind.yaml" <<'EOF'
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
 nodes:
@@ -335,11 +417,25 @@ nodes:
     # The chart's etcd spreads over zones (DoNotSchedule).
     labels: {topology.kubernetes.io/zone: kind-a}
 EOF
+            # SMOKE_KIND_DATA: the node's images and volumes in that host
+            # directory, seeded with the images the node image preloads.
+            if [[ -n $kind_data ]]; then
+                local d=$kind_data/$cluster/cp
+                mkdir -p "$d/containerd" "$d/local-path" || die "mkdir $kind_data"
+                docker image inspect "$node_image" >/dev/null 2>&1 || docker pull -q "$node_image" >/dev/null || die "pull $node_image"
+                docker run --rm -v "$d/containerd:/d" --entrypoint /bin/cp "$node_image" -a /var/lib/containerd/. /d/ ||
+                    die "seed $d/containerd"
+                printf '    extraMounts:\n      - {hostPath: %s, containerPath: /var/lib/containerd}\n      - {hostPath: %s, containerPath: /var/local-path-provisioner}\n' \
+                    "$d/containerd" "$d/local-path" >>"$work/kind.yaml"
+            fi
+        fi
         "$KIND" create cluster --name "$cluster" --image "$node_image" --config "$work/kind.yaml" \
             --kubeconfig "$kcfg" --wait 180s || die "kind create cluster"
         created_cluster=1
-        docker update --memory "${SMOKE_NODE_MEMORY:-6g}" --memory-swap "${SMOKE_NODE_MEMORY:-6g}" \
-            "$cluster-control-plane" >/dev/null
+        local c
+        for c in $("$KIND" get nodes --name "$cluster"); do
+            docker update --memory "${SMOKE_NODE_MEMORY:-6g}" --memory-swap "${SMOKE_NODE_MEMORY:-6g}" "$c" >/dev/null
+        done
     fi
     local i
     for i in "$image" mariadb:11.8 quay.io/coreos/etcd:v3.6.5 node:22-bookworm-slim; do
@@ -380,12 +476,21 @@ EOF
     sign "$work/node-public" "/O=sprigdb smoke/CN=$svc" \
         "DNS:sprigdb-node,DNS:$svc,DNS:$svc.cluster.local,DNS:*.sprigdb-node-pods.$ns.svc,DNS:localhost,IP:127.0.0.1"
     tls_secret smoke-node-public-tls "$work/node-public"
-    # Raft's mutual TLS (node.raftTlsSecret): node 1's certificate names
-    # it node-1 (its first DNS name).
-    sign "$work/raft-node-1" "/CN=node-1" "DNS:node-1"
-    k create secret generic sprigdb-node-raft-tls --from-file=ca.pem="$work/ca.crt" \
-        --from-file=node.pem="$work/raft-node-1.crt" --from-file=node-key.pem="$work/raft-node-1.key" \
-        --dry-run=client -o yaml | k apply -f - >/dev/null
+    if [[ $nodes == 3 ]]; then
+        # Issued Raft certificates: the internal CA's key, 64 random hex
+        # characters, made once and never printed (read from a pipe, so it
+        # is in no file and no command line).
+        k get secret "$ca_key_secret" >/dev/null 2>&1 ||
+            k create secret generic "$ca_key_secret" --from-file=ca-key=<(openssl rand -hex 32 | tr -d '\n') >/dev/null ||
+            die "create $ca_key_secret"
+    else
+        # Raft's mutual TLS (node.raftTlsSecret): node 1's certificate names
+        # it node-1 (its first DNS name).
+        sign "$work/raft-node-1" "/CN=node-1" "DNS:node-1"
+        k create secret generic sprigdb-node-raft-tls --from-file=ca.pem="$work/ca.crt" \
+            --from-file=node.pem="$work/raft-node-1.crt" --from-file=node-key.pem="$work/raft-node-1.key" \
+            --dry-run=client -o yaml | k apply -f - >/dev/null
+    fi
     k create secret generic smoke-client-ca --from-file=ca.crt="$work/client-ca.crt" --dry-run=client -o yaml | k apply -f - >/dev/null
     k create secret generic smoke-client-cert --from-file=tls.crt="$work/client.crt" --from-file=tls.key="$work/client.key" \
         --from-file=stranger.crt="$work/stranger.crt" --from-file=stranger.key="$work/stranger.key" \
@@ -395,7 +500,7 @@ EOF
 
     say "helm install"
     local t0=$SECONDS
-    if h upgrade --install sprigdb "$chart" -f "$values" "${image_values[@]}" --wait --timeout 10m >"$work/install.log" 2>&1; then
+    if h upgrade --install sprigdb "$chart" "${values[@]}" "${image_values[@]}" --wait --timeout 10m >"$work/install.log" 2>&1; then
         pass "helm install" "$((SECONDS - t0)) s, settings Job done"
     else
         bad "helm install" "$(tail -5 "$work/install.log")"
@@ -449,18 +554,21 @@ phase_admin() {
 
     say "engine node: StatefulSet, registry"
     kind=$(k get statefulset sprigdb-node -o jsonpath='{.spec.serviceName}/{.status.readyReplicas}/{.spec.replicas}' 2>&1)
-    if [[ $kind == sprigdb-node-pods/1/1 ]]; then pass "node StatefulSet" "serviceName sprigdb-node-pods, 1/1 ready"
+    if [[ $kind == sprigdb-node-pods/$nodes/$nodes ]]; then pass "node StatefulSet" "serviceName sprigdb-node-pods, $nodes/$nodes ready"
     else bad "node StatefulSet" "$kind"; fi
     if k get deployment sprigdb-gateway >/dev/null 2>&1; then bad "no gateway Deployment" "still there"; else pass "no gateway Deployment"; fi
-    # The node registers for placement and reports ready.
-    local ok=0
-    for i in $(seq 1 30); do
-        out=$(sprigctl -o json node list 2>&1)
-        jq -e '.[] | select(.id == 1 and .state == "active" and .ready == true)' <<<"$out" >/dev/null 2>&1 && { ok=1; break; }
-        sleep 2
+    # Each node registers for placement and reports ready.
+    local ok id
+    for id in $(seq 1 "$nodes"); do
+        ok=0
+        for i in $(seq 1 30); do
+            out=$(sprigctl -o json node list 2>&1)
+            jq -e --argjson id "$id" '.[] | select(.id == $id and .state == "active" and .ready == true)' <<<"$out" >/dev/null 2>&1 && { ok=1; break; }
+            sleep 2
+        done
+        if [[ $ok == 1 ]]; then pass "node $id in the registry" "$(jq -c --argjson id "$id" '.[] | select(.id == $id) | {id, state, ready, version}' <<<"$out")"
+        else bad "node $id in the registry" "${out:0:300}"; fi
     done
-    if [[ $ok == 1 ]]; then pass "node 1 in the registry" "$(jq -c '.[] | select(.id == 1) | {id, state, ready, version}' <<<"$out")"
-    else bad "node 1 in the registry" "${out:0:300}"; fi
 }
 
 # --- clients ----------------------------------------------------------------------
@@ -522,7 +630,7 @@ node_addresses() {
     local out host id i
     out=$(in_js node /js/smoke.mjs "$svc" /ca/ca.crt "$login" "$(cat "$pw_file")" '{"kafka":9092}' 2>&1 | grep 'Kafka')
     host=$(sed -n 's/.*brokers [0-9]*@\([^:,]*\):9092.*/\1/p' <<<"$out")
-    if [[ $host == sprigdb-node-0.sprigdb-node-pods.$ns.svc ]]; then pass "Kafka advertises the node's name" "$host"
+    if [[ $host =~ ^sprigdb-node-[0-$((nodes - 1))]\.sprigdb-node-pods\.$ns\.svc$ ]]; then pass "Kafka advertises the node's name" "$host"
     else bad "Kafka advertises the node's name" "${out:0:200}"; fi
     out=$(in_js node -e "const s=require('tls').connect({host:'$host',port:9092,ca:require('fs').readFileSync('/ca/ca.crt'),servername:'$host'},()=>{console.log(s.authorized?'verified':'not verified: '+s.authorizationError);s.end()});s.on('error',e=>{console.log(String(e));process.exit(1)})" 2>&1)
     [[ $out == verified ]] && pass "Kafka broker address: TLS, name verified" "$host:9092" || bad "Kafka broker address: TLS, name verified" "$out"
@@ -570,14 +678,14 @@ phase_mtls() {
     local out v n
     # A value set by hand while the chart has no clientCa.
     sprigctl settings set listener.mariadb.client_cert optional --scope "dc:$dc" --reason smoke --yes >/dev/null 2>&1
-    h upgrade sprigdb "$chart" -f "$values" "${image_values[@]}" --wait --timeout 10m >"$work/upgrade-noca.log" 2>&1 ||
+    h upgrade sprigdb "$chart" "${values[@]}" "${image_values[@]}" --wait --timeout 10m >"$work/upgrade-noca.log" 2>&1 ||
         bad "helm upgrade without clientCa" "$(tail -3 "$work/upgrade-noca.log")"
     v=$(setting listener.mariadb.client_cert)
     if [[ $v == optional ]]; then pass "settings Job keeps a hand-set client_cert" "listener.mariadb.client_cert = optional after an upgrade"
     else bad "settings Job keeps a hand-set client_cert" "listener.mariadb.client_cert = '$v' (set optional by hand)"; fi
     sprigctl settings set listener.mariadb.client_cert off --scope "dc:$dc" --reason smoke --yes >/dev/null 2>&1
 
-    h upgrade sprigdb "$chart" -f "$values" "${image_values[@]}" \
+    h upgrade sprigdb "$chart" "${values[@]}" "${image_values[@]}" \
         --set gateway.clientTls.clientCa.secretName=smoke-client-ca \
         --set gateway.clientTls.clientCert.listeners.mysql=required \
         --wait --timeout 10m >"$work/upgrade-mtls.log" 2>&1 || { bad "helm upgrade with clientCa" "$(tail -3 "$work/upgrade-mtls.log")"; return 1; }
@@ -609,7 +717,7 @@ phase_mtls() {
     [[ $out == 1 ]] && pass "3307 (off) without a client certificate" "login works" || bad "3307 (off) without a client certificate" "${out:0:300}"
 
     # Back to no client certificates: modes off, CA kept for this upgrade.
-    h upgrade sprigdb "$chart" -f "$values" "${image_values[@]}" \
+    h upgrade sprigdb "$chart" "${values[@]}" "${image_values[@]}" \
         --set gateway.clientTls.clientCa.secretName=smoke-client-ca \
         --wait --timeout 10m >"$work/upgrade-off.log" 2>&1 || bad "helm upgrade, modes off" "$(tail -3 "$work/upgrade-off.log")"
     v=$(setting listener.mysql.client_cert)
@@ -643,11 +751,264 @@ phase_metrics() {
     else pass "controller 9180 closed to other pods (no ServiceMonitor)"; fi
 }
 
+# --- raft3 ------------------------------------------------------------------------
+
+# A node pod's public Raft certificate (node.pem: its certificate and the
+# issuing CA), copied to $work/raft3/<pod><suffix>.pem. Only node.pem and
+# ca.pem are read here, never node-key.pem.
+node_pem() { # <pod> [suffix]
+    local f=$work/raft3/$1${2:-}.pem
+    k exec "$1" -- cat /var/lib/sprigdb/raft-tls/node.pem >"$f" 2>/dev/null && [[ -s $f ]] && echo "$f"
+}
+pubkey_fp() { openssl x509 -noout -pubkey -in "$1" | openssl sha256 | awk '{print $NF}'; }
+# A certificate's subject alternative names, sorted, on one line.
+san_names() { openssl x509 -noout -ext subjectAltName -in "$1" 2>/dev/null | sed 1d | tr ',' '\n' | sed 's/^ *//;/^$/d' | sort | tr '\n' ' '; }
+node_ep() { echo "http://sprigdb-node-$1.sprigdb-node-pods.$ns.svc:8080"; } # <ordinal>: its HTTP endpoint
+# Unit <id> as the node at <endpoint> holds it: {voters, leader, committed,
+# applied}; nothing when it doesn't hold it.
+unit_at() {
+    in_ctl sprigctl --endpoint "$1" -o json unit list 2>/dev/null |
+        jq -c --argjson u "$2" '.units[]? | select(.unit == $u) | {voters: (.voters | sort), leader, committed, applied}' 2>/dev/null
+}
+# Unit <id> on every node: "<voters> <leader>" when all agree on voters
+# 1,2,3 and a leader; otherwise what each said, and false.
+unit_agreed() {
+    local i u all=()
+    for i in $(seq 0 $((nodes - 1))); do
+        u=$(unit_at "$(node_ep "$i")" "$1")
+        all+=("$(jq -r '"\(.voters | map(tostring) | join(",")) \(.leader)"' <<<"$u" 2>/dev/null)")
+    done
+    if [[ $(printf '%s\n' "${all[@]}" | sort -u | wc -l) -eq 1 && ${all[0]} =~ ^1,2,3\ [1-3]$ ]]; then
+        echo "${all[0]}"
+        return 0
+    fi
+    printf 'node %s: %s; ' 1 "${all[0]:-none}" 2 "${all[1]:-none}" 3 "${all[2]:-none}"
+    return 1
+}
+# Every pod's log (all containers, and the last run's when it restarted)
+# and every Kubernetes event, into <dir>.
+save_logs() {
+    local d=$1 p
+    mkdir -p "$d"
+    for p in $(k get pods -o jsonpath='{.items[*].metadata.name}'); do
+        k logs "$p" --all-containers >"$d/$p.log" 2>&1
+        k logs "$p" --all-containers --previous >"$d/$p.previous.log" 2>/dev/null || rm -f "$d/$p.previous.log"
+    done
+    "$KUBECTL" --kubeconfig "$kcfg" get events -A -o json >"$d/events.json" 2>&1
+}
+# Lines holding the CA key (any case) in the files of the given dirs. The
+# key goes from the Secret into a variable and to grep through a pipe: it
+# is never printed and never on a command line.
+key_matches() {
+    local key n=0 c f
+    key=$(k get secret "$ca_key_secret" -o json | jq -r '.data["ca-key"]' | base64 -d)
+    [[ ${#key} == 64 ]] || { echo "the key is ${#key} characters, not 64"; return 1; }
+    for f in "$@"; do
+        [[ -f $f ]] || continue
+        c=$(grep -c -i -F -f <(printf '%s\n' "$key") "$f")
+        n=$((n + c))
+    done
+    echo "$n"
+}
+
+# The writer: inserts rows 1, 2, ... into smoke_db.w through the node
+# Service, one connection each, until /tmp/w.stop exists. /tmp/w.log has
+# "ok <id> <sent ms> <acked ms>" per acknowledged row and "err <id> <sent
+# ms> <ms> <message>" per failed one (its row may or may not be there).
+writer_script() {
+    cat <<'EOF'
+h=$1 u=$2 p=$3 i=0
+rm -f /tmp/w.stop /tmp/w.log
+while [ ! -f /tmp/w.stop ]; do
+    i=$((i + 1))
+    t0=$(date +%s%3N)
+    if out=$(timeout 20 mariadb -h "$h" -P 3306 -u "$u" "-p$p" --ssl --ssl-ca=/ca/ca.crt --ssl-verify-server-cert \
+        --connect-timeout=5 -N -B -e "INSERT INTO smoke_db.w VALUES ($i, $t0)" 2>&1); then
+        echo "ok $i $t0 $(date +%s%3N)" >>/tmp/w.log
+    else
+        echo "err $i $t0 $(date +%s%3N) $(printf '%s' "$out" | tr -s '\n' ' ' | cut -c1-160)" >>/tmp/w.log
+        sleep 0.2
+    fi
+done
+echo done >>/tmp/w.log
+EOF
+}
+
+raft3_fp=()
+
+phase_raft3() {
+    [[ $nodes == 3 ]] || { bad "raft3" "needs SMOKE_NODES=3"; return 1; }
+    local r=$work/raft3 out got want i id pod f ok n c tid leader
+    mkdir -p "$r"
+
+    say "issued Raft certificates"
+    ok=0
+    for i in $(seq 1 60); do
+        out=$(sprigctl -o json ca show 2>&1)
+        got=$(jq -r '[.nodes[] | select(.requested and .key_matches and (.revoked | not) and .serial != "") | .node] | sort | map(tostring) | join(",")' <<<"$out" 2>/dev/null)
+        [[ $got == 1,2,3 ]] && { ok=1; break; }
+        sleep 2
+    done
+    printf '%s\n' "$out" >"$r/ca-show.json"
+    if [[ $ok == 1 ]]; then
+        pass "sprigctl ca show: nodes 1-3 certified" "CA key on the controller $(jq -r .enabled <<<"$out"), $(jq -r '.node_cert_seconds / 86400 | floor' <<<"$out")-day certificates, keys match"
+    else bad "sprigctl ca show: nodes 1-3 certified" "certified '$got': ${out:0:300}"; fi
+    for i in $(seq 0 $((nodes - 1))); do
+        pod=sprigdb-node-$i id=$((i + 1))
+        if ! f=$(node_pem "$pod"); then bad "$pod node.pem" "not readable"; continue; fi
+        k exec "$pod" -- cat /var/lib/sprigdb/raft-tls/ca.pem >"$r/$pod-ca.pem" 2>/dev/null
+        raft3_fp[i]=$(pubkey_fp "$f")
+        got=$(san_names "$f")
+        want=$(printf '%s\n' "DNS:node-$id" "DNS:$pod.sprigdb-node-pods.$ns.svc" | sort | tr '\n' ' ')
+        if [[ $got == "$want" ]]; then pass "$pod certificate: node-$id and its pod only" "$got"
+        else bad "$pod certificate: node-$id and its pod only" "names '$got', want '$want'"; fi
+        if out=$(openssl verify -CAfile "$r/$pod-ca.pem" -untrusted "$f" "$f" 2>&1); then
+            pass "$pod certificate chains to its ca.pem" "until $(openssl x509 -noout -enddate -in "$f" | cut -d= -f2), key sha256 ${raft3_fp[i]:0:16}"
+        else bad "$pod certificate chains to its ca.pem" "$out"; fi
+    done
+    n=$(k get pods -l app.kubernetes.io/component=node -o json | jq --arg s "$ca_key_secret" '[.items[].spec.volumes[]? | select(.secret.secretName == $s)] | length')
+    c=$(k get pods -l app.kubernetes.io/component=controller -o json | jq --arg s "$ca_key_secret" '[.items[].spec.volumes[]? | select(.secret.secretName == $s)] | length')
+    if [[ $n == 0 && $c == 2 ]]; then pass "CA key Secret mounted on the controllers only" "2 controllers, 0 nodes"
+    else bad "CA key Secret mounted on the controllers only" "controllers $c, nodes $n"; fi
+
+    say "controller logs; the CA key in no log or event"
+    save_logs "$r/logs-before"
+    got=$(cat "$r/logs-before"/sprigdb-controller-*.log | grep 'internal CA: node certificate issued' |
+        sed $'s/\x1b\\[[0-9;]*m//g' | grep -oE '(^|[ ,{])("node":|node=)[0-9]+' | grep -oE '[0-9]+$' | sort -un | tr '\n' ' ')
+    n=$(cat "$r/logs-before"/sprigdb-controller-*.log | grep -c 'internal CA: node certificate issued')
+    if [[ $got == "1 2 3 " ]]; then pass "controllers logged each certificate issued" "nodes $got($n lines)"
+    else bad "controllers logged each certificate issued" "nodes '$got' ($n lines)"; fi
+    n=$(key_matches "$r/logs-before"/*)
+    c=$(ls "$r/logs-before" | wc -l | tr -d ' ')
+    if [[ $n == 0 ]]; then pass "CA key in no pod log and no event" "0 matches in $c files"
+    else bad "CA key in no pod log and no event" "$n matching lines in $c files"; fi
+
+    say "Raft over TLS: nodes up, the tenant's unit"
+    ok=0
+    for i in $(seq 1 30); do
+        out=$(sprigctl -o json node list 2>&1)
+        n=$(jq '[.[] | select(.state == "active" and .ready == true)] | length' <<<"$out" 2>/dev/null)
+        [[ $n == 3 ]] && { ok=1; break; }
+        sleep 2
+    done
+    if [[ $ok == 1 ]]; then pass "sprigctl node list: 3 nodes up" "$(jq -c '[.[] | {id, state, ready}]' <<<"$out")"
+    else bad "sprigctl node list: 3 nodes up" "${out:0:300}"; fi
+    # Each Raft listener answers TLS with its issued certificate.
+    for i in $(seq 0 $((nodes - 1))); do
+        pod=sprigdb-node-$i id=$((i + 1))
+        out=$(in_ctl sh -c "timeout 10 openssl s_client -connect $pod.sprigdb-node-pods.$ns.svc:7404 </dev/null 2>/dev/null | openssl x509 -noout -ext subjectAltName" 2>&1)
+        if grep -qE "DNS:node-$id(,|$)" <<<"$out"; then pass "$pod Raft port: TLS, issued certificate" "$(sed 1d <<<"$out" | tr -s ' \n' ' ')"
+        else bad "$pod Raft port: TLS, issued certificate" "${out:0:200}"; fi
+    done
+    out=$(sprigctl -o json tenant show "$tenant" 2>&1)
+    tid=$(jq -r '[.tenant_id | .. | numbers][0] // (.tenant_id | tonumber?) // empty' <<<"$out" 2>/dev/null)
+    [[ $tid =~ ^[0-9]+$ ]] || { bad "tenant $tenant's id" "${out:0:300}"; return 1; }
+    ok=0
+    for i in $(seq 1 30); do
+        got=$(unit_agreed "$tid") && { ok=1; break; }
+        sleep 2
+    done
+    if [[ $ok != 1 ]]; then bad "tenant $tenant's unit $tid: 3 voters, a leader" "$got"; return 1; fi
+    leader=${got#* }
+    pass "tenant $tenant's unit $tid: 3 voters, a leader" "voters ${got% *}, leader node $leader, all 3 nodes agree"
+
+    say "leader kill: node $leader's pod deleted under a writer"
+    out=$(sql 3306 -e "CREATE DATABASE IF NOT EXISTS smoke_db; DROP TABLE IF EXISTS smoke_db.w; CREATE TABLE smoke_db.w (id INT PRIMARY KEY, t BIGINT); SELECT 1")
+    [[ $(tail -1 <<<"$out") == 1 ]] || { bad "table smoke_db.w" "${out:0:300}"; return 1; }
+    writer_script | k exec -i smoke-sql -- sh -c 'cat >/tmp/writer.sh'
+    in_sql sh -c "nohup bash /tmp/writer.sh $svc $login $(cat "$pw_file") >/dev/null 2>&1 &"
+    ok=0
+    for i in $(seq 1 60); do
+        n=$(in_sql sh -c 'grep -c "^ok" /tmp/w.log 2>/dev/null')
+        [[ ${n:-0} -ge 20 ]] && { ok=1; break; }
+        sleep 1
+    done
+    if [[ $ok != 1 ]]; then
+        bad "writer started" "$(in_sql tail -3 /tmp/w.log 2>&1)"
+        in_sql touch /tmp/w.stop
+        return 1
+    fi
+    pod=sprigdb-node-$((leader - 1))
+    local uid0 uid t_kill t_back lp
+    uid0=$(k get pod "$pod" -o jsonpath='{.metadata.uid}')
+    # Its log to the end (the stop hands its units away).
+    "$KUBECTL" --kubeconfig "$kcfg" -n "$ns" logs -f "$pod" --all-containers >"$r/$pod.deleted.log" 2>&1 &
+    lp=$!
+    t_kill=$(in_sql date +%s%3N)
+    k delete pod "$pod" --wait=false >/dev/null
+    ok=0
+    for i in $(seq 1 150); do
+        uid=$(k get pod "$pod" -o jsonpath='{.metadata.uid}' 2>/dev/null)
+        [[ -n $uid && $uid != "$uid0" ]] && k wait --for=condition=Ready "pod/$pod" --timeout=5s >/dev/null 2>&1 && { ok=1; break; }
+        sleep 2
+    done
+    t_back=$(in_sql date +%s%3N)
+    kill "$lp" 2>/dev/null
+    wait "$lp" 2>/dev/null
+    if [[ $ok == 1 ]]; then pass "$pod deleted, back and ready" "$(((t_back - t_kill) / 1000)) s after the delete"
+    else bad "$pod deleted, back and ready" "not ready after $(((t_back - t_kill) / 1000)) s"; k get pods -o wide; fi
+    # It rejoins: all three agree on the unit again and it has applied
+    # what it knows committed.
+    ok=0
+    for i in $(seq 1 60); do
+        if got=$(unit_agreed "$tid"); then
+            out=$(unit_at "$(node_ep $((leader - 1)))" "$tid")
+            [[ $(jq -r '.applied >= .committed' <<<"$out" 2>/dev/null) == true ]] && { ok=1; break; }
+        fi
+        sleep 2
+    done
+    if [[ $ok == 1 ]]; then pass "node $leader rejoins the unit" "voters ${got% *}, leader now node ${got#* }; node $leader at $(jq -c '{committed, applied}' <<<"$out")"
+    else bad "node $leader rejoins the unit" "$got ${out:0:200}"; fi
+    # Writes go on a little longer, then stop.
+    sleep 5
+    in_sql touch /tmp/w.stop
+    for i in $(seq 1 30); do in_sql sh -c 'tail -1 /tmp/w.log' | grep -qx 'done' && break; sleep 1; done
+    in_sql cat /tmp/w.log >"$r/writer.log"
+    local acked errs gap after
+    read -r acked errs gap after <<<"$(awk -v k="$t_kill" '
+        $1 == "ok" { n++; if ($4 > k) { a++; if (p && $4 - p > g) g = $4 - p } p = $4 }
+        $1 == "err" && $4 > k { e++ }
+        END { printf "%d %d %d %d\n", n, e, g, a }' "$r/writer.log")"
+    if [[ $after -gt 0 && $gap -le $((${SMOKE_RAFT3_GAP:-60} * 1000)) ]]; then
+        pass "writes resume after the leader's pod goes" "longest pause ${gap} ms; $after acked after the delete, $errs failed"
+    else bad "writes resume after the leader's pod goes" "longest pause ${gap} ms, $after acked after the delete, $errs failed (limit ${SMOKE_RAFT3_GAP:-60} s)"; fi
+    awk '$1 == "ok" {print $2}' "$r/writer.log" | sort >"$r/acked.txt"
+    ok=0
+    for i in $(seq 1 10); do
+        out=$(sql 3306 -e "SELECT id FROM smoke_db.w")
+        grep -qvE '^[0-9]+$' <<<"$out" || { ok=1; break; }
+        sleep 3
+    done
+    printf '%s\n' "$out" | sort >"$r/read.txt"
+    n=$(comm -23 "$r/acked.txt" "$r/read.txt" | wc -l | tr -d ' ')
+    c=$(comm -13 "$r/acked.txt" "$r/read.txt" | wc -l | tr -d ' ')
+    if [[ $ok == 1 && $n == 0 && $acked -gt 0 ]]; then
+        pass "every acknowledged row read back" "$acked acknowledged, $(wc -l <"$r/read.txt" | tr -d ' ') read ($c from failed attempts), 0 missing"
+    else bad "every acknowledged row read back" "$acked acknowledged, $n missing: $(comm -23 "$r/acked.txt" "$r/read.txt" | head -5 | tr '\n' ' ') ${out:0:200}"; fi
+    # The same key: the pod's volume kept node-key.pem.
+    if f=$(node_pem "$pod" .after); then
+        got=$(pubkey_fp "$f")
+        if [[ $got == "${raft3_fp[leader - 1]}" ]]; then pass "$pod back with the same key" "public key sha256 ${got:0:16}... before and after"
+        else bad "$pod back with the same key" "before ${raft3_fp[leader - 1]:0:16}, after ${got:0:16}"; fi
+        got=$(san_names "$f")
+        [[ $got == *"DNS:node-$leader "* ]] && pass "$pod certificate after the restart" "$got" || bad "$pod certificate after the restart" "$got"
+    else bad "$pod back with the same key" "node.pem not readable"; fi
+    save_logs "$r/logs-after"
+    n=$(key_matches "$r/logs-after"/* "$r/$pod.deleted.log")
+    if [[ $n == 0 ]]; then pass "CA key in no log or event after the kill" "0 matches"
+    else bad "CA key in no log or event after the kill" "$n matching lines"; fi
+}
+
 # --- run --------------------------------------------------------------------------
 
 cleanup() {
     if [[ $created_cluster == 1 && ${SMOKE_KEEP:-0} != 1 ]]; then
         "$KIND" delete cluster --name "$cluster" >/dev/null 2>&1
+        # The workers' files there belong to root: delete them from a
+        # container (the kind node image is at hand).
+        if [[ -n $kind_data && -d $kind_data/$cluster ]]; then
+            docker run --rm -v "$kind_data:/d" --entrypoint /bin/rm "$node_image" -rf "/d/$cluster" >/dev/null 2>&1
+        fi
     fi
 }
 trap cleanup EXIT
@@ -657,7 +1018,7 @@ image_values=(--set "image.repository=${image%:*}" --set "image.tag=${image##*:}
 if [[ " $phases " != *" install "* ]] && [[ $phases != lint ]]; then
     "$KIND" get kubeconfig --name "$cluster" >"$kcfg" 2>/dev/null || die "no kind cluster $cluster (run the install phase)"
 fi
-for p in lint install admin clients mtls metrics; do
+for p in lint install admin clients raft3 mtls metrics; do
     want "$p" || continue
     "phase_$p" || fail=1
 done

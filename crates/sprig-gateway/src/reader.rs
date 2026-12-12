@@ -609,17 +609,38 @@ const READY_LAG: u64 = 256;
 /// applied nearly all it knows committed. A learner that just joined has
 /// none of that until its snapshot arrives; reader logins landing on it go
 /// to another copy (or the leader) meanwhile, instead of waiting there for
-/// catalog reads that can't complete. True where nothing replicates.
+/// catalog reads that can't complete. The same holds for each unit
+/// following the tenant (a partition group, a shard placed with it) that
+/// this node holds and the descriptor places here: a read copy's are added
+/// beside the tenant's own and catch up on their own (SE2189). True where
+/// nothing replicates.
 #[must_use]
 pub fn replica_ready(tenant: u64) -> bool {
     let Some(node) = crate::node_engine::raft_node() else {
         return true;
     };
-    node.status(tenant).is_some_and(|st| {
-        (!st.voters.is_empty() || !st.learners.is_empty())
-            && st.leader.is_some()
-            && st.applied > 0
-            && st.committed.saturating_sub(st.applied) <= READY_LAG
+    let ready = |unit: u64| {
+        node.status(unit).is_some_and(|st| {
+            (!st.voters.is_empty() || !st.learners.is_empty())
+                && st.leader.is_some()
+                && st.applied > 0
+                && st.committed.saturating_sub(st.applied) <= READY_LAG
+        })
+    };
+    if !ready(tenant) {
+        return false;
+    }
+    let Some(dir) = crate::node_engine::unit_directory() else {
+        return true;
+    };
+    let me = node.id();
+    node.groups().into_iter().all(|u| {
+        u == tenant
+            || u >= sprig_engine::NODE_UNIT.0
+            || crate::node_engine::tenant_of_unit(u) != tenant
+            || !crate::node_engine::descriptor_of(&dir, u)
+                .is_some_and(|d| d.voters.contains(&me) || d.learners.contains(&me))
+            || ready(u)
     })
 }
 

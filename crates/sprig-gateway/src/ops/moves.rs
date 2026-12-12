@@ -40,8 +40,12 @@
 //! stale-replica sweep of re-replication). A unit with no descriptor of its
 //! own and no move pending follows the one it is placed by
 //! (`node_engine::placed_by`): a learner the descriptor doesn't list leaves
-//! it, and a voter the descriptor doesn't list is replaced by the one it
-//! lacks.
+//! it, a voter the descriptor doesn't list is replaced by the one it
+//! lacks, and a learner the descriptor lists (a read copy) that the unit
+//! lacks joins it (SE2186), so a read copy holds the tenant's partition
+//! groups and shards too; not while the descriptor has a voter on a lost
+//! node, or this node replaces one of the unit's (re-replication owns the
+//! learners then), nor a learner on a lost node.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -305,7 +309,13 @@ fn work() -> Vec<Work> {
         let Some(m) = desc.moving.clone() else {
             if !own && st.voters_outgoing.is_empty() {
                 let f = follow_descriptor(&desc, &st.voters, &st.learners);
-                if f != (None, None) {
+                // A read copy joining: not while re-replication owns the
+                // unit's learners (SE1132), nor onto a lost node.
+                let joins_held = matches!(f, (None, Some(l))
+                    if crate::ops::replicate::short_of_copies(g)
+                        || crate::ops::replicate::replacing(g)
+                        || nodes::is_lost(l));
+                if f != (None, None) && !joins_held {
                     out.push(Work {
                         unit: g,
                         tenant,
@@ -362,9 +372,13 @@ fn work() -> Vec<Work> {
     out
 }
 
-/// For a partition group with no move pending: a learner its tenant's
-/// descriptor doesn't list (to remove), and a voter it has that the
-/// descriptor doesn't list paired with one it lacks (to replace).
+/// For a unit following its tenant's descriptor (a partition group, a
+/// shard placed with the tenant) with no move pending: `(Some(l), None)`,
+/// a learner the descriptor doesn't list (to remove); `(Some(v), Some(n))`,
+/// a voter the descriptor doesn't list paired with one it lacks (to
+/// replace); `(None, Some(l))`, a learner the descriptor lists that the
+/// unit lacks (a read copy, to add: SE2186), once its voters are the
+/// descriptor's; else `(None, None)`.
 #[must_use]
 pub fn follow_descriptor(
     d: &UnitDescriptor,
@@ -388,10 +402,20 @@ pub fn follow_descriptor(
         .copied()
         .filter(|v| !voters.contains(v))
         .collect();
-    match (extra.as_slice(), lacking.as_slice()) {
-        ([e], [l]) => (Some(*e), Some(*l)),
-        _ => (None, None),
+    if let ([e], [l]) = (extra.as_slice(), lacking.as_slice()) {
+        return (Some(*e), Some(*l));
     }
+    // Read copies join once the voters are the descriptor's.
+    if extra.is_empty()
+        && lacking.is_empty()
+        && let Some(l) = d
+            .learners
+            .iter()
+            .find(|l| !learners.contains(l) && !voters.contains(l))
+    {
+        return (None, Some(*l));
+    }
+    (None, None)
 }
 
 #[allow(clippy::too_many_lines)] // one arm per step
@@ -414,6 +438,19 @@ async fn pass(dc: &Arc<dyn MetaStore>) {
                     release(unit);
                     if let Ok(Err(e)) = r {
                         tracing::debug!(unit, error = %e, "a partition group didn't follow its tenant's descriptor now");
+                    }
+                });
+            }
+            (_, Some((None, Some(join)))) => {
+                if !claim(w.unit) {
+                    continue;
+                }
+                tokio::spawn(async move {
+                    let unit = w.unit;
+                    let r = tokio::task::spawn_blocking(move || add_learner(unit, join)).await;
+                    release(unit);
+                    if let Ok(Err(e)) = r {
+                        tracing::debug!(unit, error = %e, "a following unit didn't gain its tenant's read copy now");
                     }
                 });
             }
@@ -771,6 +808,34 @@ fn remove_voter(unit: u64, from: u64) -> sprig_common::Result<()> {
     remove_learner(unit, from)
 }
 
+/// Adds learner `l` (a read copy its descriptor lists) to `unit`'s group,
+/// on its leader: `l` creates its replica when the leader's first message
+/// arrives and catches up from a snapshot and the log, as a tenant's read
+/// copy does.
+fn add_learner(unit: u64, l: u64) -> sprig_common::Result<()> {
+    use sprig_raft::{ConfChangeSingle, ConfChangeType, ConfChangeV2};
+    let raft = node_engine::engine_raft()
+        .ok_or_else(|| sprig_common::SprigError::internal("the node doesn't replicate"))?;
+    let mut c = ConfChangeSingle::default();
+    c.set_change_type(ConfChangeType::AddLearnerNode);
+    c.node_id = l;
+    let mut cc = ConfChangeV2::default();
+    cc.mut_changes().push(c);
+    let slot = raft
+        .node()
+        .change_membership(unit, cc)
+        .map_err(|e| sprig_common::SprigError::internal(e.to_string()))?;
+    slot.wait_timeout(Duration::from_secs(10))
+        .ok_or_else(|| sprig_common::SprigError::internal("adding a learner: no answer"))?
+        .map_err(|e| sprig_common::SprigError::internal(e.to_string()))?;
+    tracing::info!(
+        unit,
+        learner = l,
+        "read copies: a unit following its tenant gained the tenant's read copy"
+    );
+    Ok(())
+}
+
 /// Removes learner `l` from `unit`'s group (on its leader).
 fn remove_learner(unit: u64, l: u64) -> sprig_common::Result<()> {
     use sprig_raft::{ConfChangeSingle, ConfChangeType, ConfChangeV2};
@@ -922,5 +987,38 @@ mod tests {
         assert_eq!(follow_descriptor(&d, &[1, 2, 3], &[]), (Some(1), Some(4)));
         // Two voters off: left to re-replication and moves.
         assert_eq!(follow_descriptor(&d, &[1, 5, 3], &[]), (None, None));
+    }
+
+    /// SE2186 (readcopy's gap 3): a unit that follows its tenant's
+    /// descriptor (a partition group, a shard unit placed with its tenant)
+    /// gains the descriptor's read copies. Before, the read-copies
+    /// reconciler skipped it (it has no descriptor of its own) and following
+    /// only removed learners, so a read copy held the tenant's own unit but
+    /// none of its partition groups or shards: a reader there reading a
+    /// split table found no copy (39110), and a stream read as empty.
+    #[test]
+    fn a_following_unit_gains_its_tenants_read_copies() {
+        let d = UnitDescriptor {
+            tenant: 7,
+            unit: 7,
+            voters: vec![2, 3, 4],
+            learners: vec![6],
+            home: 2,
+            generation: 3,
+            ..Default::default()
+        };
+        assert_ne!(follow_descriptor(&d, &[2, 3, 4], &[]), (None, None));
+        assert_eq!(follow_descriptor(&d, &[2, 3, 4], &[]), (None, Some(6)));
+        // Held already, or a voter there: nothing to add.
+        assert_eq!(follow_descriptor(&d, &[2, 3, 4], &[6]), (None, None));
+        assert_eq!(follow_descriptor(&d, &[2, 3, 6], &[]), (Some(6), Some(4)));
+        // A learner that went first leaves, then the new one joins.
+        assert_eq!(follow_descriptor(&d, &[2, 3, 4], &[5]), (Some(5), None));
+        // The read copy goes: the unit's learner leaves.
+        let gone = UnitDescriptor {
+            learners: Vec::new(),
+            ..d
+        };
+        assert_eq!(follow_descriptor(&gone, &[2, 3, 4], &[6]), (Some(6), None));
     }
 }

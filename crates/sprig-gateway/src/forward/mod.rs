@@ -320,11 +320,27 @@ fn spread_units(eng: &sprig_engine::Engine, tenant: u64) -> bool {
     false
 }
 
+/// Whether a Kafka connection of the tenant whose unit descriptor is `d`
+/// is served on node `me`: where units aren't placed per tenant (no
+/// descriptor), on a voter of the tenant's unit, and on a read copy (a
+/// learner) whose replica can serve now (`ready`: the reader logins'
+/// [`crate::reader::replica_ready`]), which holds the tenant's catalog and
+/// may lead its partition groups (SE2187). A read copy still catching up
+/// hands the connection on, as a node with no copy does.
+fn kafka_here(
+    d: Option<&sprig_catalog::units::UnitDescriptor>,
+    me: u64,
+    ready: impl FnOnce() -> bool,
+) -> bool {
+    d.is_none_or(|d| d.voters.contains(&me) || (d.learners.contains(&me) && ready()))
+}
+
 /// Where `tenant`'s sessions for `protocol` are served, as this node knows
 /// now: the node leading its unit. During an election this waits up to 2 s
 /// for a leader, then names the unit's home node. Kafka connections are
-/// served by any node that holds a replica of the tenant (Metadata sends
-/// clients on to each partition's leader); only other nodes forward them.
+/// served by any node that holds a replica of the tenant, a read copy once
+/// it can serve ([`kafka_here`]; Metadata sends clients on to each
+/// partition's leader); only other nodes forward them.
 pub async fn route(tenant: u64, protocol: Protocol) -> Route {
     if !enabled() || tenant == 0 || anywhere(tenant, protocol) {
         return Route::Here;
@@ -333,11 +349,12 @@ pub async fn route(tenant: u64, protocol: Protocol) -> Route {
         return Route::Here;
     };
     let descriptor = node_engine::unit_directory().and_then(|d| d.get(tenant));
-    if protocol == Protocol::Kafka {
-        match &descriptor {
-            Some(d) if !d.voters.contains(&me) => {}
-            _ => return Route::Here,
-        }
+    if protocol == Protocol::Kafka
+        && kafka_here(descriptor.as_ref(), me, || {
+            crate::reader::replica_ready(tenant)
+        })
+    {
+        return Route::Here;
     }
     // A node without a replica knows the tenant's leader only from the
     // unit's descriptor (its home): one that recently took a connection
@@ -611,7 +628,11 @@ fn open_channel(
             .tls_config(cfg)
             .map_err(|e| failed(format!("peer TLS: {e}")))?;
     }
-    let ch = ep.connect_lazy();
+    // A test cluster's link delay file delays this peer's calls (SE2109).
+    let ch = match sprig_common::link_delay::connector() {
+        Some(c) => ep.connect_with_connector_lazy(c),
+        None => ep.connect_lazy(),
+    };
     chans.insert(uri, ch.clone());
     Ok(ch)
 }
@@ -1182,5 +1203,33 @@ mod tests {
             assert_eq!(at(0x0010_0077), Some(3));
         }
         assert_eq!(at(0x0010_0077), None);
+    }
+
+    /// SE2187: a Kafka connection is served on a voter of the tenant's
+    /// unit, and on a read copy (a learner) once its replica can serve
+    /// (the reader logins' check); a read copy still catching up hands it
+    /// on, as a node with no copy does. Before, only voters served it, so a
+    /// partition group led on a read copy's node never took a produce
+    /// there (SE2182).
+    #[test]
+    fn kafka_is_served_on_voters_and_on_ready_read_copies() {
+        let d: sprig_catalog::units::UnitDescriptor = serde_json::from_value(serde_json::json!({
+            "tenant": 7, "unit": 7, "voters": [1, 2, 3], "learners": [4], "home": 1,
+            "generation": 2,
+        }))
+        .unwrap();
+        let ready = || true;
+        let not_ready = || false;
+        assert!(kafka_here(Some(&d), 2, not_ready), "a voter");
+        assert!(kafka_here(Some(&d), 4, ready), "a ready read copy");
+        assert!(
+            !kafka_here(Some(&d), 4, not_ready),
+            "a read copy catching up"
+        );
+        assert!(!kafka_here(Some(&d), 5, ready), "no copy here");
+        assert!(
+            kafka_here(None, 5, not_ready),
+            "units not placed per tenant"
+        );
     }
 }

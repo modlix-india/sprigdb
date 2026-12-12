@@ -196,6 +196,12 @@ impl Txn {
                  locked rows of a shard led by another node",
             ));
         }
+        // Writes placed under a shard map a cutover replaced would be
+        // refused at XA COMMIT and leave the branch prepared: 39424 now,
+        // while the client can still retry (SE2193).
+        if !self.maps_held() {
+            return Err(self.abort(AbortReason::MapChanged, super::errors::map_changed()));
+        }
         let path = self.path.clone();
         let shared = path.shared();
         shared.recover_once(&*path);

@@ -19,6 +19,12 @@
 //!   replica;
 //! - **replicas converge:** each unit's replicas end with equal checksums,
 //!   and the account totals hold on every one.
+//!
+//! Learners ([`ReplSimConfig::learners`], none by default): nodes that hold
+//! every unit without voting, added by the unit's leader as read copies and
+//! standbys are. Every check above covers them too: cuts read on them, every
+//! acknowledged row present on them, their checksums equal to the voters'.
+//! `sim::dc` places voters and learners in simulated data centres.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -31,7 +37,10 @@ use sprig_engine::log::{SimDisk, SyncMode};
 use sprig_engine::txn::hlc::CommonClock;
 use sprig_engine::txn::{LockRequest, Locked, TxnOptions};
 use sprig_engine::{Engine, EngineClock, EngineConfig, StoreKind, UnitId};
-use sprig_raft::{EngineNode, EngineNodeOptions, MemLogStore, NodeId, RaftConfig, Transport};
+use sprig_raft::{
+    ConfChangeSingle, ConfChangeType, ConfChangeV2, EngineNode, EngineNodeOptions, MemLogStore,
+    NodeId, RaftConfig, Transport,
+};
 
 use super::raft::{RaftCluster, RaftSimConfig, TrueClock, name};
 use super::{FaultPlan, SimNet, SimResult, SimRng, World};
@@ -40,7 +49,8 @@ use crate::faults::Node;
 /// The simulated cluster's shape and workload.
 #[derive(Debug, Clone)]
 pub struct ReplSimConfig {
-    /// Nodes (all voters of every unit), ids 1..N.
+    /// Nodes, ids 1..N: every unit's voters (`raft.static_voters`) and
+    /// its learners ([`ReplSimConfig::learners`]).
     pub nodes: u64,
     /// Tenants, each its own unit.
     pub tenants: u64,
@@ -54,6 +64,10 @@ pub struct ReplSimConfig {
     pub faults: usize,
     /// Raft timings.
     pub raft: RaftConfig,
+    /// Nodes that hold every unit as learners, never voting: the unit's
+    /// leader adds them (as it adds read copies and standbys). Empty: every
+    /// node is a voter.
+    pub learners: Vec<NodeId>,
 }
 
 impl Default for ReplSimConfig {
@@ -69,6 +83,7 @@ impl Default for ReplSimConfig {
                 static_voters: vec![1, 2, 3],
                 ..RaftConfig::default()
             },
+            learners: Vec::new(),
         }
     }
 }
@@ -86,6 +101,10 @@ pub struct ReplRunStats {
     pub cuts: u64,
     /// Of those, on a replica that wasn't leading the unit.
     pub follower_cuts: u64,
+    /// Of those, on a learner.
+    pub learner_cuts: u64,
+    /// Learners added to units by their leaders.
+    pub learners_added: u64,
 }
 
 const START: i64 = 1000;
@@ -296,7 +315,9 @@ impl ReplCluster {
         });
     }
 
-    fn engine(&self, id: NodeId) -> Option<Engine> {
+    /// Node `id`'s engine while the node runs.
+    #[must_use]
+    pub fn engine(&self, id: NodeId) -> Option<Engine> {
         let m = self
             .members
             .get(usize::try_from(id).ok()?.checked_sub(1)?)?;
@@ -313,6 +334,68 @@ impl ReplCluster {
             .filter_map(|id| self.engine(id))
             .filter(|e| e.leader_epoch(unit) > 0)
             .max_by_key(|e| e.leader_epoch(unit))
+    }
+
+    /// The Raft node of a running member that leads `unit`, highest epoch
+    /// first.
+    fn leader_node(&self, unit: UnitId) -> Option<sprig_raft::Node> {
+        self.members
+            .iter()
+            .filter(|m| self.world.net().state(&name(m.id)) == super::NodeState::Running)
+            .filter_map(|m| {
+                lock(&m.current)
+                    .as_ref()
+                    .map(|(e, n)| (e.leader_epoch(unit), n.node().clone()))
+            })
+            .filter(|(epoch, _)| *epoch > 0)
+            .max_by_key(|(epoch, _)| *epoch)
+            .map(|(_, n)| n)
+    }
+
+    /// Asks `unit`'s leader to add the first configured learner it lacks
+    /// (one change at a time, as the gateway's read-copy loop does).
+    fn add_learners(&self, unit: UnitId) {
+        if self.cfg.learners.is_empty() {
+            return;
+        }
+        let Some(node) = self.leader_node(unit) else {
+            return;
+        };
+        let Some(st) = node.status(unit.0) else {
+            return;
+        };
+        if !st.voters_outgoing.is_empty() {
+            return;
+        }
+        let Some(add) = self
+            .cfg
+            .learners
+            .iter()
+            .copied()
+            .find(|l| !st.learners.contains(l) && !st.voters.contains(l))
+        else {
+            return;
+        };
+        let mut one = ConfChangeSingle::default();
+        one.set_change_type(ConfChangeType::AddLearnerNode);
+        one.node_id = add;
+        let mut cc = ConfChangeV2::default();
+        cc.mut_changes().push(one);
+        if node.change_membership(unit.0, cc).is_ok() {
+            lock(&self.stats).learners_added += 1;
+            self.world
+                .record(format!("repl unit {} add learner n{add}", unit.0));
+        }
+    }
+
+    /// Keeps every unit's learners in place until `deadline`.
+    async fn keep_learners(&self, deadline: tokio::time::Instant) {
+        while tokio::time::Instant::now() < deadline {
+            for i in 0..self.cfg.tenants {
+                self.add_learners(Engine::unit_of_tenant(tenant_of(i)));
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
     }
 
     /// Writes the starting balances once (retrying across leaders).
@@ -342,8 +425,12 @@ impl ReplCluster {
                     return;
                 }
             } else {
-                // A unit nobody wrote yet starts on first use.
-                for id in 1..=self.cfg.nodes {
+                // A unit nobody wrote yet starts on first use, on a voter: a
+                // learner isn't one of the unit's static voters, and one that
+                // started the group itself would campaign in it (seeds
+                // 7000269, 14000059 and 21000118 of dc_learners, with DC a
+                // frozen while the units started).
+                for id in (1..=self.cfg.nodes).filter(|id| !self.cfg.learners.contains(id)) {
                     if let Some(e) = self.engine(id) {
                         let Ok(mut t) = e.begin(TxnOptions::default()) else {
                             continue;
@@ -376,6 +463,12 @@ impl ReplCluster {
             self.world
                 .spawn("repl reader", async move { me.reader(deadline).await }),
         );
+        if !self.cfg.learners.is_empty() {
+            let me = Arc::clone(self);
+            tasks.push(self.world.spawn("repl learners", async move {
+                me.keep_learners(deadline).await;
+            }));
+        }
         for t in tasks {
             let _ = t.await;
         }
@@ -471,6 +564,9 @@ impl ReplCluster {
                 if e.leader_epoch(Engine::unit_of_tenant(tenant)) == 0 {
                     st.follower_cuts += 1;
                 }
+                if self.cfg.learners.contains(&id) {
+                    st.learner_cuts += 1;
+                }
                 if s != want {
                     self.world.fail(format!(
                         "repl: a read view on n{id} sums tenant {tenant}'s accounts to {s}, not {want}"
@@ -507,6 +603,8 @@ impl ReplCluster {
             let mut sums = BTreeMap::new();
             let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
             loop {
+                // Learners a fault kept the leader from adding.
+                self.add_learners(unit);
                 sums.clear();
                 for id in 1..=self.cfg.nodes {
                     if let Some(e) = self.engine(id)

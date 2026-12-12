@@ -93,8 +93,9 @@ pub(super) fn sql_failed(e: &sprig_doc::engine::SqlError) -> MongoError {
     }
     let c = match e.errno {
         Some(1142 | 1143 | 1044 | 1045) => code::UNAUTHORIZED,
-        // A deadlock, a snapshot conflict, a lock wait that ran out.
-        Some(1213 | 1020 | 1205) => code::WRITE_CONFLICT,
+        // A deadlock, a snapshot conflict, a lock wait that ran out, a
+        // cutover under the transaction's locks (SE2192).
+        Some(1213 | 1020 | 1205 | 39424) => code::WRITE_CONFLICT,
         _ => code::BAD_VALUE,
     };
     MongoError::new(c, format!("reading an SQL table: {}", e.message))

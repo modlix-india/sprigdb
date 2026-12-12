@@ -103,6 +103,124 @@ fn a_tenant_with_a_shard_unit_is_backed_up_and_restored_whole() {
     assert!(done.contains(&T), "{done:?}");
 }
 
+/// A split's target that a backup finds on its node before the node's own
+/// cutover gave birth to it (a Raft group can start on a replica ahead of
+/// its source's cutover there: the store holds no applied index for it
+/// yet) is exported at index 0, while its log starts after the cutover's
+/// index. The old restore took its export as its base (here: refused,
+/// its source's export already carries its span while the split builds;
+/// live, an export without keys: 39999 "... has a gap at log entry 1") and
+/// replayed from entry 1. It is restored as born after the backup now,
+/// from where the replay of its source's cutover puts it (SE2078).
+#[test]
+#[allow(clippy::too_many_lines, clippy::many_single_char_names)]
+fn a_split_target_backed_up_before_its_birth_restores_from_its_birth() {
+    use sprig_engine::Durability;
+    use sprig_engine::shards::{SplitCmd, SplitSpec, Target, shard_unit};
+    let d = Dir::new("units-unborn");
+    let dir = d.0.join("engine");
+    let e = open_engine(&dir, StoreKind::Rocks);
+    for i in 0..200u32 {
+        commit(&e, &[(key(T, i), Some(format!("v{i}")))]);
+    }
+    settle(&e, T);
+    let svc = BackupService::open(e.clone(), backup_cfg(&d), Arc::new(TestKeys)).unwrap();
+    svc.archive_pass(true).unwrap();
+    let tu = UnitId(T);
+    let (t2, t3) = (shard_unit(T, 2).unwrap(), shard_unit(T, 3).unwrap());
+    let wait = |t: &sprig_engine::log::Ticket| {
+        t.wait().unwrap();
+        while e.consensus().applied_index(t.unit()) < t.index() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    };
+    let spec = SplitSpec {
+        job: 1,
+        tenant: T,
+        sources: vec![0],
+        objects: vec![3],
+        targets: vec![
+            Target { lo: 0, shard: 2 },
+            Target {
+                lo: 1 << 63,
+                shard: 3,
+            },
+        ],
+        dist: Vec::new(),
+    };
+    wait(
+        &e.propose_split(tu, &SplitCmd::Build(spec), Durability::Local)
+            .unwrap(),
+    );
+    let mut after = Vec::new();
+    while let Some((from, to)) = e.next_split_chunk(tu, &after, 2_000).unwrap() {
+        let cmd = SplitCmd::Chunk {
+            job: 1,
+            from,
+            to: to.clone(),
+        };
+        wait(&e.propose_split(tu, &cmd, Durability::Local).unwrap());
+        after = to;
+    }
+    // The targets are known on this node before its cutover: the backup
+    // exports them at index 0.
+    for t in [t2, t3] {
+        assert_eq!(e.consensus().applied_index(t), 0);
+    }
+    let b = svc.backup_now(T).unwrap();
+    let listed: Vec<(u64, u64)> = b.manifest.units.iter().map(|u| (u.unit, u.index)).collect();
+    assert_eq!(listed[1..], [(t2.0, 0), (t3.0, 0)], "{listed:?}");
+    // The cutover: the targets' logs start after the source's index.
+    let init = e.consensus().applied_index(tu);
+    assert!(init > 1, "{init}");
+    wait(
+        &e.propose_cutover(tu, 1, vec![1], init, Durability::Local)
+            .unwrap(),
+    );
+    // A restart (the targets' logs then continue after `init`), then rows
+    // written into the targets, archived.
+    drop(svc);
+    drop(e);
+    let e = open_engine(&dir, StoreKind::Rocks);
+    let svc = BackupService::open(e.clone(), backup_cfg(&d), Arc::new(TestKeys)).unwrap();
+    for i in 0..20u32 {
+        commit(&e, &[(shard_key(T, 2, 1000 + i), Some(format!("n{i}")))]);
+        commit(&e, &[(shard_key(T, 3, 2000 + i), Some(format!("m{i}")))]);
+    }
+    assert!(e.consensus().applied_index(t2) > init);
+    svc.archive_pass(true).unwrap();
+    let first = sprig_backup::archive::segments(&LocalDir::new(d.0.join("backups")), T, t2.0)
+        .unwrap()
+        .first()
+        .map(|(f, _, _)| *f);
+    assert_eq!(
+        first,
+        Some(init + 1),
+        "the target's archive starts after its birth"
+    );
+    // The newest state restores: every row the split moved, and the rows
+    // written into the targets after it.
+    let r = svc.restore(T, None, 9, false);
+    assert!(r.is_ok(), "restore of the newest state: {r:?}");
+    for i in 0..200u32 {
+        let v = format!("v{i}");
+        let held = [2, 3]
+            .iter()
+            .any(|s| common::get(&e, &shard_key(9, *s, i)).as_deref() == Some(v.as_bytes()));
+        assert!(held, "row {i} isn't in either restored shard");
+    }
+    for i in 0..20u32 {
+        assert_eq!(
+            common::get(&e, &shard_key(9, 2, 1000 + i)).as_deref(),
+            Some(format!("n{i}").as_bytes())
+        );
+        assert_eq!(
+            common::get(&e, &shard_key(9, 3, 2000 + i)).as_deref(),
+            Some(format!("m{i}").as_bytes())
+        );
+    }
+}
+
 /// A shard unit the archive hasn't held yet when a backup is taken (a
 /// split's target, born just before it, as the live bank test does): the
 /// backup holds the unit's log from its index on, so a checkpoint before
@@ -409,4 +527,189 @@ fn the_newest_state_is_one_cut_over_every_unit_and_a_moment_not_archived_yet_is_
 /// The commit timestamp bound a moment restores to.
 fn restore_ts(ms: u64) -> u64 {
     sprig_backup::restore::ts_of_ms(ms)
+}
+
+/// Builds and cuts over job 1 (object 3 of tenant `T` into shards 2 and 3)
+/// on `e`'s tenant unit; returns the cutover's `init_index`.
+fn split_and_cut(e: &sprig_engine::Engine) -> u64 {
+    use sprig_engine::Durability;
+    use sprig_engine::shards::{SplitCmd, SplitSpec, Target};
+    let tu = UnitId(T);
+    let wait = |t: &sprig_engine::log::Ticket| {
+        t.wait().unwrap();
+        while e.consensus().applied_index(t.unit()) < t.index() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    };
+    let spec = SplitSpec {
+        job: 1,
+        tenant: T,
+        sources: vec![0],
+        objects: vec![3],
+        targets: vec![
+            Target { lo: 0, shard: 2 },
+            Target {
+                lo: 1 << 63,
+                shard: 3,
+            },
+        ],
+        dist: Vec::new(),
+    };
+    wait(
+        &e.propose_split(tu, &SplitCmd::Build(spec), Durability::Local)
+            .unwrap(),
+    );
+    let mut after = Vec::new();
+    while let Some((from, to)) = e.next_split_chunk(tu, &after, 2_000).unwrap() {
+        let cmd = SplitCmd::Chunk {
+            job: 1,
+            from,
+            to: to.clone(),
+        };
+        wait(&e.propose_split(tu, &cmd, Durability::Local).unwrap());
+        after = to;
+    }
+    let init = e.consensus().applied_index(tu);
+    wait(
+        &e.propose_cutover(tu, 1, vec![1], init, Durability::Local)
+            .unwrap(),
+    );
+    init
+}
+
+/// Every row `split_and_cut` moved is in restored tenant 9's shard 2 or 3.
+fn moved_rows_restored(e: &sprig_engine::Engine, n: u32) {
+    for i in 0..n {
+        let v = format!("v{i}");
+        let held = [2, 3]
+            .iter()
+            .any(|s| common::get(e, &shard_key(9, *s, i)).as_deref() == Some(v.as_bytes()));
+        assert!(held, "row {i} isn't in either restored shard");
+    }
+}
+
+/// A split's targets born in a restart's replay (a crash after the
+/// cutover's apply, before the backup service held the targets' logs: here
+/// no service was open, and the store lost its memtables, so the reopen
+/// applies the cutover again inside `Engine::open`). The service opens
+/// after that replay, as on every node. It still holds the targets' logs
+/// from their birth, so a checkpoint before the archive's next pass trims
+/// nothing a restore needs (SE2221). The old `Shards::on_born` handed the
+/// replay's births only to the first listener (the engine's transaction
+/// observer): the checkpoint trimmed the targets' first entries and their
+/// archive began after them.
+#[test]
+fn a_target_born_in_a_restarts_replay_is_archived_from_its_birth() {
+    use sprig_engine::shards::{Phase, shard_unit};
+    let d = Dir::new("units-replayed");
+    let dir = d.0.join("engine");
+    // A backup before the split.
+    {
+        let e = open_engine(&dir, StoreKind::Rocks);
+        for i in 0..200u32 {
+            commit(&e, &[(key(T, i), Some(format!("v{i}")))]);
+        }
+        settle(&e, T);
+        let svc = BackupService::open(e.clone(), backup_cfg(&d), Arc::new(TestKeys)).unwrap();
+        svc.archive_pass(true).unwrap();
+        svc.backup_now(T).unwrap();
+    }
+    // The split with no service open, then a crash.
+    let mut c = common::engine_cfg(&dir, StoreKind::Rocks);
+    c.rocks.avoid_flush_on_close = true;
+    let init = split_and_cut(&sprig_engine::Engine::open(c).unwrap());
+    assert!(init > 1, "{init}");
+    let e = open_engine(&dir, StoreKind::Rocks);
+    assert_eq!(
+        e.split_state(UnitId(T)).map(|s| s.phase),
+        Some(Phase::Retired)
+    );
+    let t2 = shard_unit(T, 2).unwrap();
+    let svc = BackupService::open(e.clone(), backup_cfg(&d), Arc::new(TestKeys)).unwrap();
+    for i in 0..20u32 {
+        commit(&e, &[(shard_key(T, 2, 1000 + i), Some(format!("n{i}")))]);
+        commit(&e, &[(shard_key(T, 3, 2000 + i), Some(format!("m{i}")))]);
+    }
+    assert!(e.consensus().applied_index(t2) > init);
+    // A checkpoint (it trims each log up to its floors), and only then the
+    // archive's next pass.
+    e.checkpoint().unwrap();
+    let report = svc.archive_pass(true).unwrap();
+    assert!(
+        report.gaps.is_empty(),
+        "the archive found a gap: {report:?}"
+    );
+    let first = sprig_backup::archive::segments(&LocalDir::new(d.0.join("backups")), T, t2.0)
+        .unwrap()
+        .first()
+        .map(|(f, _, _)| *f);
+    assert_eq!(
+        first,
+        Some(init + 1),
+        "the target's archive starts after its birth"
+    );
+    let r = svc.restore(T, None, 9, false);
+    assert!(r.is_ok(), "restore of the newest state: {r:?}");
+    moved_rows_restored(&e, 200);
+    for i in 0..20u32 {
+        assert_eq!(
+            common::get(&e, &shard_key(9, 2, 1000 + i)).as_deref(),
+            Some(format!("n{i}").as_bytes())
+        );
+        assert_eq!(
+            common::get(&e, &shard_key(9, 3, 2000 + i)).as_deref(),
+            Some(format!("m{i}").as_bytes())
+        );
+    }
+}
+
+/// A split's target that holds no entry of its own yet (born at the
+/// cutover, nothing written to it since) is in every backup taken after
+/// its birth, before and after a restart that trimmed the logs: its keys
+/// (the rows the split copied) are in no other unit's export, since its
+/// source's export leaves out the retired span (encrest5's open question,
+/// SE2222).
+#[test]
+fn a_born_target_with_no_entries_of_its_own_is_in_every_backup() {
+    use sprig_engine::shards::shard_unit;
+    let d = Dir::new("units-quiet");
+    let dir = d.0.join("engine");
+    let e = open_engine(&dir, StoreKind::Rocks);
+    for i in 0..200u32 {
+        commit(&e, &[(key(T, i), Some(format!("v{i}")))]);
+    }
+    settle(&e, T);
+    let svc = BackupService::open(e.clone(), backup_cfg(&d), Arc::new(TestKeys)).unwrap();
+    svc.archive_pass(true).unwrap();
+    let init = split_and_cut(&e);
+    let (t2, t3) = (shard_unit(T, 2).unwrap(), shard_unit(T, 3).unwrap());
+    let b = svc.backup_now(T).unwrap();
+    let units: Vec<(u64, u64)> = b.manifest.units.iter().map(|u| (u.unit, u.index)).collect();
+    let born_in = |units: &[(u64, u64)]| {
+        [t2, t3]
+            .iter()
+            .all(|t| units.iter().any(|(u, i)| *u == t.0 && *i >= init))
+    };
+    assert!(
+        born_in(&units),
+        "after the birth: {units:?}, engine units {:?}",
+        e.units()
+    );
+    // A checkpoint, a restart, then another backup.
+    svc.archive_pass(true).unwrap();
+    e.checkpoint().unwrap();
+    drop(svc);
+    drop(e);
+    let e = open_engine(&dir, StoreKind::Rocks);
+    let svc = BackupService::open(e.clone(), backup_cfg(&d), Arc::new(TestKeys)).unwrap();
+    let b = svc.backup_now(T).unwrap();
+    let units: Vec<(u64, u64)> = b.manifest.units.iter().map(|u| (u.unit, u.index)).collect();
+    assert!(
+        born_in(&units),
+        "after a restart: {units:?}, engine units {:?}",
+        e.units()
+    );
+    let r = svc.restore(T, None, 9, false);
+    assert!(r.is_ok(), "restore of the newest state: {r:?}");
+    moved_rows_restored(&e, 200);
 }

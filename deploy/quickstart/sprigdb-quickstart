@@ -31,7 +31,8 @@
 #   SPRIGDB_QS_PORTS      other client ports, as listener=port pairs separated by
 #                         commas, e.g. mysql=13306,redis=16379. Listeners and
 #                         defaults: mysql 3306, mariadb 3307, mongo 27017,
-#                         redis 6379, kafka 9092, amqp 5672, bolt 7687, http 8080
+#                         redis 6379, kafka 9092, amqp 5672, bolt 7687, http 8080,
+#                         native 54726
 #   SPRIGDB_QS_WORKER     0: don't start the worker (sinks and schedules need it)
 #   SPRIGDB_ENGINE_MB     memory for the storage engine in MiB (default 1024)
 #   SPRIGDB_QS_LOG        log filter for the SprigDB processes (default info)
@@ -69,7 +70,7 @@ ADMIN=http://127.0.0.1:7480
 declare -A READY=([controller]=17481 [gateway]=17482 [worker]=17483)
 
 declare -A PORT=([mysql]=3306 [mariadb]=3307 [mongo]=27017 [redis]=6379 [kafka]=9092
-    [amqp]=5672 [bolt]=7687 [http]=8080)
+    [amqp]=5672 [bolt]=7687 [http]=8080 [native]=54726)
 if [[ -n ${SPRIGDB_QS_PORTS:-} ]]; then
     for kv in ${SPRIGDB_QS_PORTS//,/ }; do
         k=${kv%%=*} v=${kv#*=}
@@ -176,6 +177,7 @@ kafka = "$BIND:${PORT[kafka]}"
 amqp = "$BIND:${PORT[amqp]}"
 bolt = "$BIND:${PORT[bolt]}"
 http = "$BIND:${PORT[http]}"
+native = "$BIND:${PORT[native]}"
 [telemetry]
 bootstrap_log_level = "$LOGF"
 log_format = "pretty"
@@ -244,6 +246,7 @@ done
 # 4. The node: every protocol and the storage engine, one Raft member on loopback.
 start gateway env SPRIGDB_GATEWAY_ADVERTISE_ADDR="$ADVERTISE" \
     SPRIGDB_ENGINE_DIR="$DATA/engine" SPRIGDB_ENGINE_MB="${SPRIGDB_ENGINE_MB:-1024}" \
+    SPRIGDB_KEK_DEV="${SPRIGDB_KEK_DEV:-allow}" \
     SPRIGDB_ENGINE_RAFT_ID=1 SPRIGDB_ENGINE_RAFT_PEERS=1=127.0.0.1:17470 \
     SPRIGDB_ENGINE_RAFT_LISTEN=127.0.0.1:17470 \
     SPRIGDB_ENGINE_BLOB_POOL_FILES="${SPRIGDB_ENGINE_BLOB_POOL_FILES:-4}" \
@@ -297,6 +300,8 @@ cat <<EOF
   Neo4j Bolt   bolt://$H:${PORT[bolt]} (user $U)
   AMQP 0-9-1   amqp://$U:$PW@$H:${PORT[amqp]}/
   HTTP         http://$H:${PORT[http]}/studio (Studio, when built in) and the REST API
+  Native       $H:${PORT[native]} for sprig --protocol native and SprigDB's drivers
+               (TLS; trust $QS/certs/ca.pem)
   Admin        sprigctl tenant list   (on this machine; in the container image:
                docker exec <container> sprigctl tenant list)
 

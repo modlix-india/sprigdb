@@ -52,6 +52,50 @@ const PERIOD: Duration = Duration::from_millis(50);
 /// How long a peer call may take before it counts as lost.
 const CALL_TIMEOUT: Duration = Duration::from_millis(200);
 
+/// A test cluster's message loss on the detector's peer links (M14 step 7):
+/// `SPRIGDB_TEST_DEADLOCK_LOSS_PCT` (0 to 50) percent of reports, confirms
+/// and aborts to other nodes are dropped, as a lossy network would (a dropped
+/// report counts in `sprig_deadlock_reports_lost_total`). Honoured
+/// only with `SPRIGDB_ENGINE_INSECURE_CLUSTER=true` (test stacks).
+fn loss_pct() -> u64 {
+    static PCT: OnceLock<u64> = OnceLock::new();
+    *PCT.get_or_init(|| {
+        let test = std::env::var("SPRIGDB_ENGINE_INSECURE_CLUSTER")
+            .is_ok_and(|v| v.eq_ignore_ascii_case("true"));
+        let pct = std::env::var("SPRIGDB_TEST_DEADLOCK_LOSS_PCT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+            .min(50);
+        if test && pct > 0 {
+            tracing::warn!(
+                pct,
+                "deadlock peer links drop this share of their messages (test)"
+            );
+            pct
+        } else {
+            0
+        }
+    })
+}
+
+/// Whether this message to another node is lost ([`loss_pct`]).
+fn lost() -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static X: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+    let pct = loss_pct();
+    if pct == 0 {
+        return false;
+    }
+    // xorshift: cheap, and good enough to drop a share of messages.
+    let mut x = X.load(Ordering::Relaxed) ^ now_ms();
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    X.store(x, Ordering::Relaxed);
+    x % 100 < pct
+}
+
 /// Each tenant's detector on this node (the tenants it is home for).
 fn detectors() -> &'static Mutex<HashMap<u64, Detector>> {
     static D: OnceLock<Mutex<HashMap<u64, Detector>>> = OnceLock::new();
@@ -245,6 +289,10 @@ async fn report(node: u64, tenant: u64, epoch: u64, edges: Vec<WaitEdge>) {
                 epoch,
                 edges: edges.iter().map(edge_to_wire).collect(),
             };
+            if lost() {
+                metrics::counter!("sprig_deadlock_reports_lost_total").increment(1);
+                return;
+            }
             if let Some(mut c) = client(home).await {
                 let mut r = tonic::Request::new(req);
                 r.set_timeout(CALL_TIMEOUT);
@@ -276,6 +324,9 @@ async fn confirm(
     if e.node == me {
         return locks.confirm_wait(&e.waiter, &e.holder);
     }
+    if lost() {
+        return false;
+    }
     let Some(mut c) = client(e.node).await else {
         return false;
     };
@@ -293,6 +344,9 @@ async fn abort(me: u64, tenant: u64, c: &Candidate, locks: &sprig_engine::locks:
     for n in c.abort_nodes() {
         if n == me {
             count_abort(locks.abort_cross_node(&c.victim));
+            continue;
+        }
+        if lost() {
             continue;
         }
         let Some(mut cl) = client(n).await else {

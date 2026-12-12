@@ -1,0 +1,8 @@
+suite = "feed-reopen"
+seed = 2786800007
+failure = "feed: a resume on n1 after change 29 of 3089 (MergeKey { cts: 115816897016627200, unit: 9100, txn: 7, seq: 29 }) gave 2977 changes, wanted 3059; first difference at Some(534): Some(MergeKey { cts: 115816897384218624, unit: 2305843018755735555, txn: 132, seq: 0 }) vs Some(MergeKey { cts: 115816897379041280, unit: 2305843018755735558, txn: 10, seq: 0 })"
+
+[[plan.faults]]
+at_ms = 5192
+kind = "kill"
+node = "n1"

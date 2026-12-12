@@ -301,7 +301,8 @@ You see only the databases and collections you have a privilege on, and `config`
 | SCRAM-SHA-1, MONGODB-X509, LDAP, Kerberos and AWS logins | Authentication fails |
 | Views, time-series collections, clustered collections, Queryable Encryption | 39662 `SprigDocFeatureUnsupported` |
 | `mapReduce`, `eval`, the `geoNear` command | 115 `CommandNotSupported` |
-| `text`, geospatial, search and vector indexes, and the stages that use them | 39662 `SprigDocFeatureUnsupported`; see [Indexes](#indexes) |
+| Geospatial indexes and the stages that use them | 39662 `SprigDocFeatureUnsupported`; see [Indexes](#indexes) |
+| `text`, `search` and `vectorSearch` indexes on a sharded collection | 20 `IllegalOperation`; see [Sharded collections](#sharded-collections) |
 | Shard keys other than `_id`, ranged shard keys | 39662 `SprigDocFeatureUnsupported`; `{_id: 1}` is taken as hashed |
 | Replica-set commands and topology | SprigDB presents a `mongos` |
 

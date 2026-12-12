@@ -189,13 +189,35 @@ impl Cluster {
         })
     }
 
+    /// Proposes `payload` (unique in its unit) once: an attempt whose wait
+    /// failed may still commit, so it is settled before another copy goes
+    /// in. A second copy that also committed read as an entry applied twice
+    /// (22 vs 21) when the machine was loaded.
     fn propose(&self, unit: u64, payload: &[u8]) -> u64 {
+        let mut pending: Option<u64> = None;
         until("a durable proposal", || {
             let l = self.leader(unit);
+            if let Some(idx) = pending {
+                // The leader committed its whole log just now (`leader`):
+                // an entry it holds at `idx` committed, one past its end
+                // never will (a later term's entry precedes that place).
+                if self.c(l).node().status(unit)?.last_index >= idx {
+                    self.c(l).wait_applied(UnitId(unit), idx).ok()?;
+                    let units = self.engines[&l].units.lock().unwrap();
+                    let held = units
+                        .get(&unit)
+                        .is_some_and(|u| u.1.iter().any(|p| p == payload));
+                    if held {
+                        return Some(idx);
+                    }
+                }
+                pending = None;
+            }
             let t = self
                 .c(l)
                 .propose(UnitId(unit), payload.to_vec(), Durability::Strict)
                 .ok()?;
+            pending = Some(t.index());
             t.wait().ok()?;
             t.wait_applied().ok()?;
             Some(t.index())
@@ -302,10 +324,18 @@ fn a_ticket_lost_to_a_new_leader_fails_retryably() {
 fn a_restart_applies_nothing_twice_and_checkpoints_trim() {
     let mut c = Cluster::new("restart");
     create(&c, &[1, 2]);
+    let mut last = BTreeMap::new();
     for i in 0..20u64 {
-        c.propose(1 + i % 2, &i.to_le_bytes());
+        let unit = 1 + i % 2;
+        last.insert(unit, c.propose(unit, &i.to_le_bytes()));
     }
     let victim = 3;
+    // A proposal returns once its leader applied it; the victim may still
+    // be applying the last ones. Count only after it applied every entry,
+    // or the restart's catch-up looks like a second apply (21 vs 20).
+    for (unit, idx) in &last {
+        c.c(victim).wait_applied(UnitId(*unit), *idx).unwrap();
+    }
     let before = *c.engines[&victim].applies.lock().unwrap();
     c.stop(victim);
     c.start(victim);
@@ -319,8 +349,13 @@ fn a_restart_applies_nothing_twice_and_checkpoints_trim() {
     for i in 0..10u64 {
         c.propose(2, &(100 + i).to_le_bytes());
     }
+    // A pass may trim nothing on a loaded machine (a group whose newest
+    // entries aren't synced there yet is skipped); the next one does.
     for id in [1, 2] {
-        let n = c.c(id).checkpoint(&|| Ok(())).unwrap();
+        let n = until("a checkpoint that trims", || {
+            let n = c.c(id).checkpoint(&|| Ok(())).unwrap();
+            (n >= 1).then_some(n)
+        });
         assert!(n >= 1);
     }
     let behind = c.engines[&victim].units.lock().unwrap()[&2].0;

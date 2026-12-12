@@ -27,6 +27,8 @@ Durable messages are stored in SprigDB's storage engine, in the tenant's own pla
 
 Each queue has one **owner**: a gateway that holds the queue's lease, keeps its head in memory and decides every delivery. Clients can connect to any gateway; a gateway that doesn't own a queue relays to the owner. The owner moves to the gateway where most of a queue's consumers are, and if the owner's gateway stops, another gateway takes the queue over once the lease expires (at most about 10 seconds).
 
+An operator can split a tenant's queues over several shard units with `sprigctl shard split <tenant> --object queues`; each queue then lives in its slot's shard and its owner runs on the node that leads that shard. Clients see no change. See [Shards and table groups](../concepts/shards-and-table-groups.md#queues).
+
 **Temporary queues** (exclusive, auto-delete or server-named) live only in the memory of the gateway that declared them, messages included. They aren't written to the storage engine and are lost if that gateway stops, as they would be when the connection drops. Other gateways can still route to them.
 
 ## Exchanges, queues and bindings

@@ -8,14 +8,23 @@
 //! descriptor's learners at that number: it adds nodes that hold no
 //! replica of the unit (active nodes placing units per tenant, in failure
 //! domains the unit doesn't use yet when there are such, fewest units
-//! first) and drops the last ones listed, rewriting the descriptor
-//! compare-and-set with its generation raised.
+//! first, a read copy counting as a unit held: SE2185) and drops the last
+//! ones listed, rewriting the descriptor compare-and-set with its
+//! generation raised.
 //!
 //! The descriptor says which nodes hold them; the unit's leader makes the
 //! group's configuration match: it adds each listed learner that the group
 //! lacks (the learner node creates its replica when the leader's first
 //! message arrives and catches up from a snapshot and the log) and removes
 //! learners the descriptor no longer lists. Voters are never changed here.
+//! The units that follow the tenant's descriptor (its partition groups,
+//! its shards placed with it) get and lose the same learners from their
+//! own leaders ([`crate::ops::moves`], SE2186), so a read copy holds all
+//! of the tenant's data. The tenant's own unit adds a new learner only
+//! once the units following it on its leader's node list it (SE2189): a
+//! read copy's node then holds them all by the time its copy of the
+//! tenant can take reader logins, which also wait for them to catch up
+//! ([`crate::reader::replica_ready`]).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -280,10 +289,24 @@ fn reconcile(dir: &UnitDirectory) -> usize {
             c.node_id = id;
             c
         };
+        // A tenant's own unit gets a new read copy once the units that
+        // follow it here have it (SE2189): its node then holds them all
+        // when its copy of the tenant (catalog, logins) can serve.
         let add = d
             .learners
             .iter()
             .find(|l| !st.learners.contains(l) && !st.voters.contains(l))
+            .filter(|l| {
+                let ok = followers_hold(&node, dir, &d, **l);
+                if !ok {
+                    tracing::debug!(
+                        unit = g,
+                        node = **l,
+                        "read copies: the units following the tenant gain the read copy first"
+                    );
+                }
+                ok
+            })
             .map(|l| single(ConfChangeType::AddLearnerNode, *l));
         let remove = st
             .learners
@@ -307,6 +330,37 @@ fn reconcile(dir: &UnitDirectory) -> usize {
         }
     }
     n
+}
+
+/// Whether every unit held here that follows `d` (its tenant's partition
+/// groups and shards placed with it), with `d`'s voters, already lists
+/// node `l` as a learner or voter. Units whose voters differ (a move or a
+/// replacement running) aren't waited for.
+fn followers_hold(
+    node: &sprig_raft::Node,
+    dir: &UnitDirectory,
+    d: &UnitDescriptor,
+    l: u64,
+) -> bool {
+    let mut want = d.voters.clone();
+    want.sort_unstable();
+    node.groups().into_iter().all(|u| {
+        if u == d.unit
+            || u >= sprig_engine::NODE_UNIT.0
+            || crate::node_engine::placed_by(dir, u) != d.unit
+        {
+            return true;
+        }
+        let Some(st) = node.status(u) else {
+            return true;
+        };
+        let mut have = st.voters.clone();
+        have.sort_unstable();
+        have != want
+            || !st.voters_outgoing.is_empty()
+            || st.learners.contains(&l)
+            || st.voters.contains(&l)
+    })
 }
 
 #[cfg(test)]
@@ -357,5 +411,40 @@ mod tests {
         };
         assert_eq!(choose(&with, 1, &nodes, &counts), vec![5]);
         assert!(choose(&with, 0, &nodes, &counts).is_empty());
+    }
+
+    fn desc(tenant: u64, voters: &[u64], learners: &[u64]) -> UnitDescriptor {
+        serde_json::from_value(serde_json::json!({
+            "tenant": tenant,
+            "unit": tenant,
+            "voters": voters,
+            "learners": learners,
+            "home": voters[0],
+            "generation": 1,
+        }))
+        .expect("a descriptor")
+    }
+
+    /// SE2185 (readcopy's gap 1): the node counts read copies are placed
+    /// by (`UnitDirectory::counts`, "fewest units first") count read
+    /// copies too. Before, they counted voters only, so every tenant's
+    /// read copy went to the node with the fewest voters, however many read
+    /// copies it already held. Here node 4 holds two read copies and node 5
+    /// one voter: the next copy goes to node 5.
+    #[test]
+    fn read_copies_already_held_count_when_placing_another() {
+        let dir = UnitDirectory::new();
+        dir.put(desc(7, &[1, 2, 3], &[4]));
+        dir.put(desc(8, &[1, 2, 3], &[4]));
+        dir.put(desc(9, &[1, 2, 5], &[]));
+        let nodes = [
+            node(1, "a"),
+            node(2, "b"),
+            node(3, "c"),
+            node(4, "d"),
+            node(5, "e"),
+        ];
+        let d = desc(10, &[1, 2, 3], &[]);
+        assert_eq!(choose(&d, 1, &nodes, &dir.counts()), vec![5]);
     }
 }

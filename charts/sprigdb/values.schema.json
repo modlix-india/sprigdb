@@ -134,6 +134,16 @@
         "terminationGracePeriodSeconds": {"type": "integer", "minimum": 1},
         "service": {"type": "object", "properties": {"type": {"type": "string"}}},
         "raftTlsSecret": {"type": "string"},
+        "raftTls": {
+          "type": "object",
+          "description": "Raft's mutual TLS with tls.enabled: secret (one shared Secret, one replica), issued (each node's own key; the controllers' internal CA signs node-<n> and the pod's DNS name; needs caKeySecret) or auto (secret for one replica, issued for more)",
+          "properties": {
+            "mode": {"type": "string", "enum": ["auto", "secret", "issued"]},
+            "caKeySecret": {"type": "string"},
+            "caKeyKey": {"type": "string", "minLength": 1}
+          },
+          "additionalProperties": false
+        },
         "encryption": {
           "type": "object",
           "description": "Encryption at rest: Secrets holding the key-encryption key (SPRIGDB_KEK_FILE) and the backup key (SPRIGDB_BACKUP_KEY_FILE); empty: development keys beside the data",
@@ -141,7 +151,8 @@
             "kekSecret": {"type": "string"},
             "kekKey": {"type": "string"},
             "backupKeySecret": {"type": "string"},
-            "backupKeyKey": {"type": "string"}
+            "backupKeyKey": {"type": "string"},
+            "devKek": {"type": "boolean"}
           },
           "additionalProperties": false
         }

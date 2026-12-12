@@ -721,7 +721,11 @@ impl Peers {
                 .domain_name(rec.addr.clone());
             ep = ep.tls_config(cfg).map_err(|e| unavailable("peer TLS", e))?;
         }
-        let ch = ep.connect_lazy();
+        // A test cluster's link delay file delays this peer's calls (SE2109).
+        let ch = match sprig_common::link_delay::connector() {
+            Some(c) => ep.connect_with_connector_lazy(c),
+            None => ep.connect_lazy(),
+        };
         channels.insert(uri, ch.clone());
         Ok(GatewayPeerClient::new(ch))
     }

@@ -316,14 +316,25 @@ impl Seg {
 
     /// Cuts every record of an entry above `top`.
     fn cut_above(&mut self, top: u64) -> io::Result<()> {
-        let at = self.seek(Pos::after_entry(top))?;
-        if at < self.len {
+        if let Some(at) = self.cut_mem(top)? {
             self.file.set_len(at)?;
-            self.len = at;
-            self.synced = self.synced.min(at);
-            self.index.retain(|(_, p)| *p < at);
         }
         Ok(())
+    }
+
+    /// [`Seg::cut_above`] in memory only: the file keeps its bytes until
+    /// the caller cuts it to the length returned (`None`: nothing to cut).
+    /// A change log that opens records its cuts in its manifest first
+    /// (SE2161).
+    fn cut_mem(&mut self, top: u64) -> io::Result<Option<u64>> {
+        let at = self.seek(Pos::after_entry(top))?;
+        if at >= self.len {
+            return Ok(None);
+        }
+        self.len = at;
+        self.synced = self.synced.min(at);
+        self.index.retain(|(_, p)| *p < at);
+        Ok(Some(at))
     }
 }
 
@@ -1116,13 +1127,22 @@ impl ChangeLog {
             });
         }
         // Units the engine holds that the log never saw: from their
-        // applied index on (what came before isn't in the log). Recorded
-        // before the log reads them, so a crash before the first manifest
-        // keeps that boundary.
+        // applied index on (what came before isn't in the log), or, for a
+        // replicated unit whose commit log still holds the entries before
+        // it, from the log's first entry: they are read now (SE2162: a unit
+        // born while a node's change log wasn't open lost the records of
+        // its first entries). Recorded before the log reads them, so a
+        // crash before the first manifest keeps that boundary.
         let mut first_seen = Vec::new();
         for (u, a) in engine.units() {
             if let std::collections::btree_map::Entry::Vacant(v) = units.entry(u.0) {
-                let lost = if a == 0 { 0 } else { a + 1 };
+                let held = engine
+                    .log_first_index_of(u)
+                    .filter(|f| engine.is_replicated_unit(u) && *f >= 1 && *f - 1 < a);
+                let (a, lost) = match held {
+                    Some(f) => (f - 1, f),
+                    None => (a, if a == 0 { 0 } else { a + 1 }),
+                };
                 first_seen.push((u.0, a, lost));
                 v.insert(UnitMeta {
                     applied: a,
@@ -1136,6 +1156,10 @@ impl ChangeLog {
         inner
             .note_units(&first_seen)
             .map_err(|e| io_err("record units", &e))?;
+        // Segment files to cut once the cut is recorded, and floors to lower
+        // to a cut (SE2161).
+        let mut to_cut: Vec<(Arc<SealedFile>, u64)> = Vec::new();
+        let mut lower: Vec<(UnitId, u64)> = Vec::new();
         for (u, m) in &units {
             let mut st = UnitState::new(unit_dir(&dir, *u), inner.seal(*u));
             st.fresh = false;
@@ -1178,14 +1202,23 @@ impl ChangeLog {
             // the records left, not the manifest's: a reader told the
             // manifest's would take the records replayed below it as
             // already past (a merged feed left them out: SE2041).
+            // The files are cut only once the manifest says so (below,
+            // SE2161): an open that failed after cutting them left a
+            // manifest that still promised the cut records, and the next
+            // try, the store having replayed past them meanwhile, took the
+            // manifest's place and never got them again (a transfer came
+            // half in a stream after a restart).
             let unit = UnitId(*u);
             let mut applied = m.applied.min(top);
             let cut = top < m.applied;
             if cut {
                 for s in &mut st.segs {
-                    s.cut_above(top).map_err(|e| io_err("cut segment", &e))?;
+                    if let Some(len) = s.cut_mem(top).map_err(|e| io_err("cut segment", &e))? {
+                        to_cut.push((Arc::clone(&s.file), len));
+                    }
                 }
                 st.max_cts = seen.max;
+                st.dirty = true;
             } else {
                 st.max_cts = m.max_cts.max(seen.max);
             }
@@ -1229,12 +1262,30 @@ impl ChangeLog {
             }
             st.applied = applied;
             st.floored = floors.contains_key(u);
+            if cut && floors.get(u).is_some_and(|f| *f > applied) {
+                lower.push((unit, applied));
+            }
             from.push((unit, applied));
             inner
                 .units
                 .write()
                 .unwrap_or_else(PoisonError::into_inner)
                 .insert(*u, Arc::new(Mutex::new(st)));
+        }
+        // A cut is recorded before a file is cut (SE2161): the floor goes
+        // down to it, so the commit log keeps the entries the replay gives
+        // again, then the manifest names what the files keep. A failed or
+        // killed open leaves files at least that long, which the next open
+        // cuts back to the manifest.
+        if !to_cut.is_empty() || !lower.is_empty() {
+            engine.set_log_floors(FLOOR, &lower)?;
+            ChangeLog {
+                inner: Arc::clone(&inner),
+            }
+            .flush()?;
+            for (f, len) in to_cut {
+                f.set_len(len).map_err(|e| io_err("cut segment", &e))?;
+            }
         }
         let tops = engine.observe_units(
             Arc::new(Applier(Arc::downgrade(&inner))) as Arc<dyn ApplyObserver>,

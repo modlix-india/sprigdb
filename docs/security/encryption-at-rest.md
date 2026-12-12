@@ -28,7 +28,7 @@ This page covers what is encrypted, the keys, how to keep them, and how to rotat
 
 A few small files stay plain because they hold no data: the manifests of the stream log and the change log (offsets and lengths), the index definitions (`def.json`), and the summaries and empty pool files beside the note blobs.
 
-On an encrypted node, full-text index files are read through a decrypting layer instead of being mapped into memory.
+On an encrypted node, full-text index files are read through a decrypting layer instead of being mapped into memory. Reads of stream segments, note blobs and change-log segments keep a small cache of decrypted bytes (`stream.plain_cache_mb`, 64 MiB by default, 0 to turn it off), so consumers reading the same data again don't pay for decryption twice; `sprig_stream_plain_cache_hits_total` and `_misses_total` show how well it works.
 
 Every encrypted file starts with a 64-byte header that names its key. The rest is AES-256-CTR under a key made for that file alone. The store compresses its blocks before they are encrypted, so compression works as before. The measured cost of encrypting the commit log is within the noise of a write benchmark.
 
@@ -36,7 +36,7 @@ Every encrypted file starts with a 64-byte header that names its key. The rest i
 
 - **The key-encryption key (KEK)** never encrypts data. It only wraps the data keys below. Every node of a data centre should have the same KEK.
   - Give it as `SPRIGDB_KEK` (64 hexadecimal characters), or as a file named by `SPRIGDB_KEK_FILE` holding the same.
-  - With neither set, a node makes `<engine dir>/kek.key` and logs a warning. That is for development only: a key beside the data protects nothing if the disk leaks.
+  - With neither set, the key would be `<engine dir>/kek.key`, beside the data, which protects nothing if the disk leaks. A node refuses to start that way, or with `SPRIGDB_KEK_FILE` inside the engine directory, unless `SPRIGDB_KEK_DEV=allow` says it is a development node (the quick start and test clusters set it). It then makes `kek.key` and logs a warning.
 - **Data keys** are random 32-byte keys, kept in `<engine dir>/keyring`, each wrapped by the KEK. There are node keys for files every tenant shares, and keys per tenant for one tenant's files on that node.
 - **Backup keys** are random keys per tenant, kept in the backup location under `keys/<tenant>/`, each wrapped by the key in `SPRIGDB_BACKUP_KEY_FILE`. Every node that takes or restores backups needs the same backup key file.
 
@@ -64,7 +64,13 @@ The Helm chart does this from two Secrets: set `node.encryption.kekSecret` and `
 
 ## Shredding a dropped tenant
 
-Destroying a tenant's backup keys makes every copy of every backup of that tenant unreadable, wherever the copies are. The node's Admin API does it, on a node that takes backups (a `sprigctl` command for it is still to come):
+Destroying a tenant's backup keys makes every copy of every backup of that tenant unreadable, wherever the copies are. `sprigctl` does it through a node that takes backups:
+
+```sh
+sprigctl tenant backup-shred acme --acknowledge-unreadable --endpoint "$NODE_ADMIN"
+```
+
+Without `--acknowledge-unreadable` it refuses and says why. The same call on the node's Admin API:
 
 ```sh
 curl -X POST "$NODE_ADMIN/admin/v1/engine/backups:shred" \

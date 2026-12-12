@@ -47,6 +47,12 @@ spec:
             - name: POD_IP
               valueFrom: {fieldRef: {fieldPath: status.podIP}}
             - {name: SPRIGDB_CONTROLLER_INTERNAL_ADVERTISE, value: "$(POD_IP):7400"}
+            {{- if eq (include "sprigdb.raftTlsMode" .) "issued" }}
+            # The internal CA's key: the DC leader's controller signs each
+            # engine node's certificate with it (node.raftTls). Only
+            # controllers mount it.
+            - {name: SPRIGDB_CA_KEY_FILE, value: "/etc/sprigdb/ca-key/{{ .Values.node.raftTls.caKeyKey | default "ca-key" }}"}
+            {{- end }}
           ports:
             - {name: admin, containerPort: 7480}
             - {name: internal, containerPort: 7400}
@@ -66,6 +72,9 @@ spec:
             {{- if and .Values.tls.enabled (.Values.controller.adminApi | default dict).tlsSecret }}
             - {name: admin-tls, mountPath: /etc/sprigdb/admin-tls, readOnly: true}
             {{- end }}
+            {{- if eq (include "sprigdb.raftTlsMode" .) "issued" }}
+            - {name: ca-key, mountPath: /etc/sprigdb/ca-key, readOnly: true}
+            {{- end }}
       volumes:
         {{- include "sprigdb.tlsVolumes" (dict "root" . "role" "controller" "secret" "sprigdb-controller-tls") | nindent 8 }}
         - name: admin-token
@@ -76,6 +85,10 @@ spec:
         {{- end }}
         - name: creds
           secret: {secretName: sprigdb-cluster-credentials, optional: true}
+        {{- if eq (include "sprigdb.raftTlsMode" .) "issued" }}
+        - name: ca-key
+          secret: {secretName: {{ .Values.node.raftTls.caKeySecret }}, defaultMode: 0400}
+        {{- end }}
 ---
 apiVersion: v1
 kind: Service

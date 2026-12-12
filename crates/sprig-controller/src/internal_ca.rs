@@ -432,11 +432,26 @@ impl InternalCa {
             return Ok(IssueOutcome::NoRequest);
         };
         let cur = node_ca::read::<NodeCert>(dc, &format!("{}{node}", node_ca::CERTS)).await?;
+        // The extra names the node may have (its pod's DNS name): a refused
+        // one (another node's `node-<m>`, an address, a bad name) is left
+        // off, and the certificate counts as current with the rest.
+        let (dns_names, refused) = node_ca::dns_names_allowed(&req.dns_names);
+        if !refused.is_empty() {
+            tracing::warn!(
+                node,
+                ?refused,
+                "internal CA: DNS names a node asked for are not signed"
+            );
+        }
         if let Some((c, _)) = &cur {
             if c.revoked {
                 return Ok(IssueOutcome::Revoked);
             }
-            if !force && c.public_key == req.public_key && c.not_after > now + self.renew_before() {
+            if !force
+                && c.public_key == req.public_key
+                && c.dns_names == dns_names
+                && c.not_after > now + self.renew_before()
+            {
                 return Ok(IssueOutcome::Current(c.clone()));
             }
         }
@@ -450,7 +465,9 @@ impl InternalCa {
         let (_, _, issuing, _) = self.issuing(dc, global, now).await?;
         let issuer = self.issuer_of(&issuing)?;
         let name = node_name(node);
-        let mut p = CertificateParams::new(vec![name.clone()]).map_err(rc)?;
+        let mut sans = vec![name.clone()];
+        sans.extend(dns_names.iter().cloned());
+        let mut p = CertificateParams::new(sans).map_err(rc)?;
         p.distinguished_name = DistinguishedName::new();
         p.distinguished_name.push(DnType::CommonName, name);
         let not_after = (now + self.node_validity).min(issuing.not_after);
@@ -487,6 +504,7 @@ impl InternalCa {
             issued_at: now,
             history,
             revoked: false,
+            dns_names,
         };
         if !put_cert(dc, node, &rec, cur.as_ref().map(|(_, r)| *r)).await? {
             return Ok(IssueOutcome::Raced);
@@ -551,6 +569,7 @@ pub async fn revoke(
                 issued_at: 0,
                 history: Vec::new(),
                 revoked: true,
+                dns_names: Vec::new(),
             },
             |(c, _)| c.clone(),
         );

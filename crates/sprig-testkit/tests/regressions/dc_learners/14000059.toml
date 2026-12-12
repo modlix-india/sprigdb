@@ -1,0 +1,26 @@
+suite = "dc_learners"
+seed = 14000059
+failure = """
+repl: tenant 7000's replicas didn't converge: {1: SpanChecksum { entries: 4213, bytes: 185365, crc: 3832531112 }, 2: SpanChecksum { entries: 4213, bytes: 185365, crc: 3832531112 }, 3: SpanChecksum { entries: 4213, bytes: 185365, crc: 3832531112 }, 5: SpanChecksum { entries: 4213, bytes: 185365, crc: 3832531112 }}
+ n1 applied 1411
+ n2 applied 1411
+ n3 applied 1411
+ n5 applied 1411"""
+
+[[plan.faults]]
+at_ms = 1537
+kind = "freeze"
+node = "n1"
+for_ms = 2082
+
+[[plan.faults]]
+at_ms = 1537
+kind = "freeze"
+node = "n2"
+for_ms = 2082
+
+[[plan.faults]]
+at_ms = 1537
+kind = "freeze"
+node = "n3"
+for_ms = 2082

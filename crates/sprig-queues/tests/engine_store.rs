@@ -566,3 +566,210 @@ async fn the_lane_cache_rebuilds_when_the_unit_is_led_again() {
     assert!(matches!(a.write(&w).await, Err(StoreError::Fenced)));
     a.write(&WriteBatch { epoch: 2, ..w }).await.unwrap();
 }
+
+/// Splits tenant `tenant`'s queues out of its unit into shards 2 and 3 by
+/// queue slot (SE1653), as the split route's job runner does on one node.
+fn split_queues(e: &Engine, tenant: u64) {
+    use sprig_engine::shards::{Placement, SplitCmd, SplitSpec, Target, rules};
+    let unit = sprig_engine::UnitId(tenant);
+    let job = 91;
+    let object = sprig_engine::keys::QUEUES_OBJECT;
+    let spec = SplitSpec {
+        job,
+        tenant,
+        sources: vec![0],
+        objects: vec![object],
+        targets: vec![
+            Target { lo: 0, shard: 2 },
+            Target {
+                lo: rules::queue_slot_hash(512),
+                shard: 3,
+            },
+        ],
+        dist: vec![(object, Placement::QueueName)],
+    };
+    e.propose_split(unit, &SplitCmd::Build(spec), Durability::Local)
+        .unwrap()
+        .wait_applied()
+        .unwrap();
+    let mut after = Vec::new();
+    while let Some((from, to)) = e.next_split_chunk(unit, &after, 4096).unwrap() {
+        let cmd = SplitCmd::Chunk {
+            job,
+            from,
+            to: to.clone(),
+        };
+        e.propose_split(unit, &cmd, Durability::Local)
+            .unwrap()
+            .wait_applied()
+            .unwrap();
+        after = to;
+    }
+    e.propose_cutover(unit, job, vec![1], 0, Durability::Local)
+        .unwrap()
+        .wait_applied()
+        .unwrap();
+    assert!(e.object_map(tenant, object).is_some());
+}
+
+/// The queues split by queue slot (SE1653): each queue's messages, lane
+/// state and ledger move to its slot's shard unit and the store keeps
+/// serving them there (load, claim, write, dead letters, drop); the
+/// vhost's outbox stays in the tenant's unit, and a moved queue's dead
+/// letters are its shard's own outbox part, written without touching the
+/// tenant's unit (SE1657: with spread leaders the owner doesn't lead it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queues_split_by_queue_slot_and_keep_their_messages() {
+    use sprig_engine::shards::{rules, shard_unit};
+    use sprig_queues::enginestore::queue_unit;
+    let d = Dir::new("split");
+    let e = engine(&d.0);
+    let q = EngineQueues::new(e.clone(), Durability::Local);
+    let s = q.store(42, 1);
+    let queues: Vec<u64> = (1..=16).collect();
+    let five =
+        |qid: u64| -> Vec<StoredMsg> { (1..=5).map(|n| msg(0, 0, n, qid * 100 + n)).collect() };
+    for &qid in &queues {
+        s.claim(qid, 0).await.unwrap();
+        s.write(&WriteBatch {
+            queue: qid,
+            lane: 0,
+            epoch: 1,
+            inserts: five(qid),
+            forwarded: vec![id(qid * 100 + 1)],
+            state: LaneState {
+                next_seq: 6,
+                ready_count: 5,
+                ..LaneState::default()
+            },
+            ..WriteBatch::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(queue_unit(&e, 42, qid), sprig_engine::UnitId(42));
+    }
+    s.write(&WriteBatch {
+        queue: 1,
+        lane: 0,
+        epoch: 1,
+        outbox: vec![out(1, OutKind::Publish)],
+        state: LaneState {
+            next_seq: 6,
+            ready_count: 5,
+            ..LaneState::default()
+        },
+        ..WriteBatch::default()
+    })
+    .await
+    .unwrap();
+    split_queues(&e, 42);
+    let shard_of = |qid: u64| if rules::queue_slot(qid) < 512 { 2 } else { 3 };
+    let mut both = [0u32; 2];
+    for &qid in &queues {
+        let sh = shard_of(qid);
+        both[usize::try_from(sh - 2).unwrap()] += 1;
+        assert_eq!(queue_unit(&e, 42, qid), shard_unit(42, sh).unwrap());
+        assert_eq!(s.load(qid, 0, None, 100).await.unwrap(), five(qid));
+        assert_eq!(s.stored(qid).await.unwrap(), 5);
+        assert_eq!(
+            s.existing(qid, &[id(qid * 100 + 1), id(9)]).await.unwrap(),
+            vec![id(qid * 100 + 1)]
+        );
+    }
+    assert!(
+        both[0] > 0 && both[1] > 0,
+        "both shards hold queues: {both:?}"
+    );
+    // The outbox stayed home.
+    assert_eq!(s.outbox(10).await.unwrap().len(), 1);
+    // A takeover in the shard unit (it may still be being born: retried).
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let c = loop {
+        match s.claim(1, 0).await {
+            Ok(c) => break c,
+            Err(err) if std::time::Instant::now() < deadline => {
+                let _ = err;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(err) => panic!("claim after the split: {err:?}"),
+        }
+    };
+    assert_eq!((c.epoch, c.count, c.state.next_seq), (2, 5, 6));
+    // The old epoch is fenced; the new one writes: a delete, a dead letter
+    // (its outbox row lands in the queue's shard, SE1657), a new message.
+    let dead = five(1);
+    let stale = s
+        .write(&WriteBatch {
+            queue: 1,
+            lane: 0,
+            epoch: 1,
+            deletes: vec![r(&dead[0])],
+            state: c.state,
+            ..WriteBatch::default()
+        })
+        .await;
+    assert!(matches!(stale, Err(StoreError::Fenced)), "{stale:?}");
+    let home = sprig_engine::UnitId(42);
+    let home_applied = e.consensus().applied_index(home);
+    s.write(&WriteBatch {
+        queue: 1,
+        lane: 0,
+        epoch: 2,
+        inserts: vec![msg(0, 0, 6, 106)],
+        deletes: vec![r(&dead[0]), r(&dead[1])],
+        outbox: vec![out(2, OutKind::DeadLetter)],
+        state: LaneState {
+            next_seq: 7,
+            ready_count: 4,
+            ..LaneState::default()
+        },
+        ..WriteBatch::default()
+    })
+    .await
+    .unwrap();
+    let left = s.load(1, 0, None, 100).await.unwrap();
+    assert_eq!(
+        left.iter().map(|m| m.seq).collect::<Vec<_>>(),
+        vec![3, 4, 5, 6]
+    );
+    // Nothing went to the tenant's unit: the dead letter is in the
+    // queue's own unit, in that shard's outbox part.
+    assert_eq!(e.consensus().applied_index(home), home_applied);
+    assert_eq!(s.outbox(10).await.unwrap().len(), 1);
+    assert_eq!(s.outbox_parts(), vec![0, 2, 3]);
+    let part = shard_of(1);
+    let dl = s.outbox_part(part, 10).await.unwrap();
+    assert_eq!(
+        dl.iter().map(|r| r.out_id).collect::<Vec<_>>(),
+        vec![out(2, OutKind::DeadLetter).out_id]
+    );
+    assert!(s.outbox_part(5 - part, 10).await.unwrap().is_empty());
+    assert_eq!(
+        s.outbox_head().await.unwrap(),
+        Some(out(1, OutKind::Publish).out_id.min(dl[0].out_id))
+    );
+    s.outbox_part_done(part, &[dl[0].out_id]).await.unwrap();
+    assert!(s.outbox_part(part, 10).await.unwrap().is_empty());
+    assert_eq!(e.consensus().applied_index(home), home_applied);
+    // The SQL path's acknowledgement names the queue's placed keys.
+    let ops = s.txn_ack(1, &dead[2].msg_id).unwrap().unwrap();
+    for op in ops {
+        let sprig_queues::enginestore::TxnOp::Delete(k) = op else {
+            panic!("a delete");
+        };
+        assert_eq!(k[8..12], shard_of(1).to_be_bytes());
+    }
+    // The ledger trim per part: the tenant unit's copies are retired, each
+    // shard's part trims its own queues' (SE1657); a drop clears the
+    // queue's shard.
+    assert_eq!(s.purge_ledger_part(0, i64::MAX, i64::MAX).await.unwrap(), 0);
+    let mut trimmed = 0;
+    for p in [2, 3] {
+        trimmed += s.purge_ledger_part(p, i64::MAX, i64::MAX).await.unwrap();
+    }
+    assert_eq!(trimmed, 16);
+    assert_eq!(s.purge_ledger(i64::MAX, i64::MAX).await.unwrap(), 0);
+    s.drop_queue(1).await.unwrap();
+    assert!(s.load(1, 0, None, 100).await.unwrap().is_empty());
+    assert_eq!(s.stored(2).await.unwrap(), 5);
+}

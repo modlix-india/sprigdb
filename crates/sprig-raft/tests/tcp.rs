@@ -683,3 +683,53 @@ fn raft_frames_overtake_queued_bulk_frames() {
     assert_eq!(t.dropped_frames(), 0);
     rt.shutdown_timeout(Duration::from_secs(1));
 }
+
+/// A peer that comes back at a new address (a restarted pod's new IP):
+/// once told, frames go there, not on to the old address.
+#[test]
+fn frames_follow_a_peer_to_its_new_address() {
+    use sprig_raft::Transport as _;
+    use tokio::io::AsyncReadExt as _;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    // The first frame a listener gets.
+    let first_frame = |l: tokio::net::TcpListener| {
+        rt.spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut len = [0u8; 4];
+            s.read_exact(&mut len).await.unwrap();
+            let mut f = vec![0u8; u32::from_le_bytes(len) as usize];
+            s.read_exact(&mut f).await.unwrap();
+            f
+        })
+    };
+    let bind = || {
+        rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap()
+    };
+    let (old, new) = (bind(), bind());
+    let (old_addr, new_addr) = (old.local_addr().unwrap(), new.local_addr().unwrap());
+    let t = TcpTransport::new(1, rt.handle().clone(), None);
+    t.set_peer(2, old_addr);
+    let got = first_frame(old);
+    t.send(2, b"before".to_vec());
+    assert_eq!(rt.block_on(got).unwrap(), b"before");
+    // The peer goes (its listener and connection with it) and comes back
+    // elsewhere.
+    t.set_peer(2, new_addr);
+    let got = first_frame(new);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !got.is_finished() {
+        assert!(
+            Instant::now() < deadline,
+            "no frame reached the new address"
+        );
+        t.send(2, b"after".to_vec());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(rt.block_on(got).unwrap(), b"after");
+    rt.shutdown_timeout(Duration::from_secs(1));
+}

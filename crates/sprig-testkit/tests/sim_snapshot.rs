@@ -102,7 +102,7 @@ fn bank_stays_whole_through_a_merge_and_a_split() {
     if t.0 >= 10 {
         let s = &t.1;
         assert!(
-            s.acked_cross > 0 && s.reads > 0 && s.reads_overlapped > 0,
+            s.acked_cross > 0 && s.reads > 0 && s.reads_overlapped > 0 && s.lock_audits > 0,
             "a part of the workload never ran: {s:?}"
         );
         // Most runs carry both jobs through despite the faults. (Commits

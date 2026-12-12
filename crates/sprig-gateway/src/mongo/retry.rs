@@ -386,7 +386,7 @@ async fn run_inner(
         };
         let transient = broken
             .as_ref()
-            .is_some_and(|e| matches!(e.errno, Some(1213 | 1205)))
+            .is_some_and(|e| matches!(e.errno, Some(1213 | 1205 | 39424)))
             || match &r {
                 Ok(o) => reply_conflict(&o.reply),
                 Err(e) => conflict(e),

@@ -252,10 +252,11 @@ listener!(
     AMQPS_CERT
 );
 
+// On by default (SE1816, accepted 11 Dec 2026), TLS required.
 listener!(
     "native",
     "0.0.0.0:54726",
-    false,
+    true,
     "required",
     NATIVE_BIND,
     NATIVE_ENABLED,

@@ -24,6 +24,7 @@ pub mod error;
 pub mod https;
 pub mod ids;
 pub mod incidents;
+pub mod link_delay;
 pub mod memgov;
 pub mod memory;
 pub mod names;

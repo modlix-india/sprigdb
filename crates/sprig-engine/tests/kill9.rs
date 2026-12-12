@@ -144,6 +144,7 @@ fn kill9_loop() {
             .spawn()
             .unwrap();
         let stdout = child.stdout.take().unwrap();
+        let (first_tx, first_rx) = std::sync::mpsc::channel::<()>();
         let reader = std::thread::spawn(move || {
             let mut acked = Vec::new();
             for line in BufReader::new(stdout).lines() {
@@ -152,11 +153,23 @@ fn kill9_loop() {
                 if p.next() == Some("ACK") {
                     let t: u32 = p.next().unwrap().parse().unwrap();
                     let i: u32 = p.next().unwrap().parse().unwrap();
+                    if acked.is_empty() {
+                        let _ = first_tx.send(());
+                    }
                     acked.push((t, i));
                 }
             }
             acked
         });
+        // The kill window starts once the child commits: under load its
+        // start and the recovery of earlier rounds can take longer than the
+        // window itself, and a child killed before its first commit proves
+        // nothing (and failed this test on loaded build VMs).
+        if first_rx.recv_timeout(Duration::from_secs(120)).is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("round {round}: the child committed nothing within 120 s");
+        }
         seed ^= seed << 13;
         seed ^= seed >> 7;
         seed ^= seed << 17;

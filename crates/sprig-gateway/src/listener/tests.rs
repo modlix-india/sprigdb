@@ -787,17 +787,16 @@ fn specs_resolve_from_settings() {
     let ctx = SettingCtx::process(&dc);
     let certs = CertStore::new(Arc::new(SystemClock));
 
-    // Defaults: the listeners that need TLS have no certificate yet.
+    // Defaults: the listeners that need TLS have no certificate yet (the
+    // native one is on by default with TLS required, SE1816).
     let res = resolve(&settings, &ctx, &certs);
     let names = |v: &[ListenerSpec]| v.iter().map(|s| s.name).collect::<Vec<_>>();
     assert_eq!(
         names(&res.specs),
-        [
-            "http", "mongo", "redis", "bolt", "kafka", "amqp", "amqps", "native"
-        ]
+        ["http", "mongo", "redis", "bolt", "kafka", "amqp", "amqps"]
     );
     let rejected: Vec<_> = res.rejected.iter().map(|r| r.name).collect();
-    assert_eq!(rejected, ["mysql", "mariadb", "https"]);
+    assert_eq!(rejected, ["mysql", "mariadb", "https", "native"]);
     assert_eq!(res.drain, Duration::from_secs(600));
     let http = &res.specs[0];
     assert_eq!(http.bind, "0.0.0.0:8080".parse().unwrap());

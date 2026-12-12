@@ -191,7 +191,8 @@ pub fn mongo_error(e: &SqlError) -> MongoError {
         Some(1062) => code::DUPLICATE_KEY,
         Some(1142 | 1044 | 1045 | 1227 | 1143) => code::UNAUTHORIZED,
         Some(1146 | 1049) => code::NAMESPACE_NOT_FOUND,
-        Some(1213 | 1205) => code::WRITE_CONFLICT,
+        // 39424: a cutover moved rows the transaction locked (SE2192).
+        Some(1213 | 1205 | 39424) => code::WRITE_CONFLICT,
         Some(3024 | 1969) => code::MAX_TIME_MS_EXPIRED,
         Some(4025) => code::DOCUMENT_VALIDATION_FAILURE,
         Some(n) if (39000..40000).contains(&n) => i32::from(n),

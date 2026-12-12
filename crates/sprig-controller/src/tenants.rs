@@ -842,10 +842,7 @@ where
             None => units::list(&*self.dc_store).await?.into_iter().fold(
                 BTreeMap::<u64, (usize, usize)>::new(),
                 |mut m, d| {
-                    for v in &d.voters {
-                        m.entry(*v).or_default().0 += 1;
-                    }
-                    m.entry(d.home).or_default().1 += 1;
+                    units::count_copies(&d, &mut m);
                     m
                 },
             ),

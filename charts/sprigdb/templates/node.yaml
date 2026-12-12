@@ -13,6 +13,7 @@
 {{- $ns := .Release.Namespace }}
 {{- $listeners := .Values.gateway.listeners | default dict }}
 {{- $clientTls := .Values.gateway.clientTls | default dict }}
+{{- $raftTls := include "sprigdb.raftTlsMode" . }}
 {{- $clientCa := $clientTls.clientCa | default dict }}
 apiVersion: apps/v1
 kind: StatefulSet
@@ -87,13 +88,24 @@ spec:
             {{- if .Values.node.failureDomain }}
             - {name: SPRIGDB_ENGINE_FAILURE_DOMAIN, value: {{ .Values.node.failureDomain | quote }}}
             {{- end }}
-            {{- if .Values.tls.enabled }}
+            {{- if eq $raftTls "secret" }}
             - {name: SPRIGDB_ENGINE_RAFT_TLS_DIR, value: /etc/sprigdb/raft-tls}
+            {{- else if eq $raftTls "issued" }}
+            # Issued node certificates: the node makes its key here, on its
+            # own volume (it never leaves it), publishes the public half and
+            # the controllers' internal CA signs node-<raft id> and the
+            # pod's DNS name (SPRIGDB_GATEWAY_ADVERTISE_ADDR), then renews it.
+            - {name: SPRIGDB_ENGINE_RAFT_TLS_DIR, value: /var/lib/sprigdb/raft-tls}
+            - {name: SPRIGDB_ENGINE_RAFT_TLS_ISSUED, value: "on"}
             {{- end }}
             {{- with .Values.node.encryption }}
             {{- if .kekSecret }}
             # The key-encryption key, from a Secret (encryption at rest).
             - {name: SPRIGDB_KEK_FILE, value: "/etc/sprigdb/kek/{{ .kekKey | default "kek" }}"}
+            {{- end }}
+            {{- if and (not .kekSecret) .devKek }}
+            # Development only: the KEK beside the data (SE2029).
+            - {name: SPRIGDB_KEK_DEV, value: allow}
             {{- end }}
             {{- if .backupKeySecret }}
             - {name: SPRIGDB_BACKUP_KEY_FILE, value: "/etc/sprigdb/backup-key/{{ .backupKeyKey | default "backup-key" }}"}
@@ -130,7 +142,7 @@ spec:
             {{- include "sprigdb.tlsMounts" . | nindent 12 }}
             - {name: data, mountPath: /var/lib/sprigdb}
             - {name: backends, mountPath: /etc/sprigdb/backends, readOnly: true}
-            {{- if .Values.tls.enabled }}
+            {{- if eq $raftTls "secret" }}
             - {name: raft-tls, mountPath: /etc/sprigdb/raft-tls, readOnly: true}
             {{- end }}
             {{- if (.Values.node.encryption | default dict).kekSecret }}
@@ -151,7 +163,7 @@ spec:
         {{- include "sprigdb.tlsVolumes" (dict "root" . "role" "gateway" "secret" "sprigdb-node-tls") | nindent 8 }}
         - name: backends
           secret: {secretName: sprigdb-gateway-backends, optional: true}
-        {{- if .Values.tls.enabled }}
+        {{- if eq $raftTls "secret" }}
         - name: raft-tls
           secret: {secretName: {{ .Values.node.raftTlsSecret }}}
         {{- end }}

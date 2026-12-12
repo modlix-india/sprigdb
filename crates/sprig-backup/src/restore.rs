@@ -456,7 +456,17 @@ pub fn rebuild(
     let mut bases = Vec::with_capacity(order.len());
     for u in order {
         let nu = crate::units::renumber(u, tenant, into)?;
-        let ub = m.units.iter().find(|b| b.unit == u);
+        // A unit listed at index 0 holds nothing of its own log: a split's
+        // target its node knew before its own cutover gave birth to it (a
+        // Raft group can start ahead of the source's cutover on a replica,
+        // or for a job aborted after). Restored as born after the backup
+        // (SE2078): its keys, if any, are in its source's export (a source
+        // that builds carries its targets' spans) or come with the replay.
+        let ub = m
+            .units
+            .iter()
+            .find(|b| b.unit == u)
+            .filter(|b| b.index > 0 || b.unit == own);
         let base = ingest_base(&engine, target, key, tenant, into, ub, u, nu, moved)?;
         bases.push((u, nu, ub.is_none(), base));
     }
@@ -854,10 +864,19 @@ fn replay_unit(
         Ok(())
     };
     let segs = segments(target, tenant, u)?;
-    if born && let Some((first, _, _)) = segs.first() {
-        // A unit born after the backup starts after its birth index.
-        need = *first;
-        applied_to = first.saturating_sub(1);
+    // A unit born after the backup (or listed in it at index 0, SE2078):
+    // its log starts after its birth index, where the replay of its
+    // source's cutover put it; else (born past the moment, or in no
+    // replayed entry) at its first archived segment.
+    if born {
+        let birth = engine.state_machine().applied_index(into_unit)?;
+        if birth > start_index {
+            need = birth + 1;
+            applied_to = birth;
+        } else if let Some((first, _, _)) = segs.first() {
+            need = *first;
+            applied_to = first.saturating_sub(1);
+        }
     }
     'segs: for (first, last, name) in segs {
         if last < need {

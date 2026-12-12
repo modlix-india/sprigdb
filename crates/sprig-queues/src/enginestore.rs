@@ -8,6 +8,7 @@
 //! P(M,0) | queue u64 | lane u16                        -> epoch u64 | lane state
 //! P(E,1) | due_ms i64 | msg_id                         -> delayed message
 //! P(E,2) | out_id                                      -> outbox row
+//! P(E,2) under shard s | out_id                         -> a dead letter of a queue in shard s
 //! P(E,3) | queue u64 | id                              -> forward-ledger time (ms)
 //! ```
 //!
@@ -27,6 +28,23 @@
 //! through the one [`EngineQueues`] instance of the node, so the check
 //! and the proposal order agree. A write returns once its entry is
 //! durable and applied (publisher confirms follow from that).
+//!
+//! **Queues across shards (SE1653).** A split of the queues object moves
+//! each queue's entries (`E,0`, `S,0`, `M,0`, `E,3`) to the shard unit of
+//! its queue slot (the engine's `QueueName` rule); a vhost's outbox and
+//! delayed messages stay in the tenant's unit. Each store call places its
+//! queue once ([`queue_unit`]) and writes one log entry into that unit;
+//! the queue's owner runs where that unit is led.
+//!
+//! **A shard's own outbox (SE1657).** The dead letters of a queue placed
+//! away from the tenant's unit are outbox rows under the queue's shard, in
+//! the same log entry as the owner's batch, so the owner never writes the
+//! tenant's unit (with spread leaders its node doesn't lead it). The
+//! outbox is then in parts ([`MsgStore::outbox_parts`]): part 0 is the
+//! tenant unit's (transactional publishes, due delayed messages, dead
+//! letters of queues still home), part `s` shard `s`'s; the vhost's
+//! forwarder moves each part where its unit is led. A re-split or merge of
+//! a shard gives its outbox rows to its first target (the engine's copy).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -36,7 +54,7 @@ use bytes::Bytes;
 use sprig_engine::keys::{KeyPrefix, KeyRange, kind, memcmp, prefix_end};
 use sprig_engine::log::Payload;
 use sprig_engine::store::{Cf, IterOpts, ReadTier};
-use sprig_engine::{Durability, Engine};
+use sprig_engine::{Durability, Engine, UnitId};
 
 use crate::store::{
     Claim, DelayedRow, LaneState, MsgId, MsgRef, MsgStore, OutDest, OutKind, OutboxRow, StoreError,
@@ -93,7 +111,7 @@ impl EngineQueues {
                 engine: self.engine.clone(),
                 durability: self.durability,
                 scope: (tenant, db),
-                lanes: Mutex::new((0, HashMap::new())),
+                lanes: Mutex::new(HashMap::new()),
             })
         }))
     }
@@ -112,23 +130,61 @@ pub struct EngineMsgStore {
     /// Kept with the unit's leader epoch it was built under: when this node
     /// takes the tenant's unit again (the epoch changed), it is rebuilt
     /// from the stored lane states, not trusted.
-    lanes: Mutex<(u64, HashMap<(u64, u16), (u64, LaneState)>)>,
+    ///
+    /// One cache per unit the vhost's queues are in (SE1653).
+    lanes: Mutex<HashMap<UnitId, LaneCache>>,
 }
 
-/// The lane cache, after a check of the leader epoch.
-struct Lanes<'a>(MutexGuard<'a, (u64, HashMap<(u64, u16), (u64, LaneState)>)>);
+/// One unit's lane cache, with the leader epoch it was built under.
+type LaneCache = (u64, HashMap<(u64, u16), (u64, LaneState)>);
+
+/// A unit's lane cache, after a check of its leader epoch.
+struct Lanes<'a>(MutexGuard<'a, HashMap<UnitId, LaneCache>>, UnitId);
 
 impl std::ops::Deref for Lanes<'_> {
     type Target = HashMap<(u64, u16), (u64, LaneState)>;
     fn deref(&self) -> &Self::Target {
-        &self.0.1
+        &self.0[&self.1].1
     }
 }
 
 impl std::ops::DerefMut for Lanes<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0.1
+        &mut self.0.entry(self.1).or_default().1
     }
+}
+
+/// Where one queue's entries are (SE1653): the shard its queue slot routes
+/// to (0: the tenant's unit), taken once per store call, so every key of
+/// one log entry is in the unit the entry is proposed to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Q {
+    id: u64,
+    shard: u32,
+}
+
+/// A key of queue `queue`'s lane states under shard 0 (the queue's
+/// logical key: placing it names the queue's shard).
+fn probe(tenant: u64, queue: u64) -> Vec<u8> {
+    let mut v = KeyPrefix {
+        tenant,
+        shard: 0,
+        object: OBJECT,
+        kind: LANES.0,
+        index: LANES.1,
+    }
+    .to_vec();
+    v.extend_from_slice(&0u32.to_be_bytes());
+    v.extend_from_slice(&queue.to_be_bytes());
+    v
+}
+
+/// The engine unit holding queue `queue` of `tenant` (SE1653): its queue
+/// slot's shard unit once the tenant's queues are split, else the
+/// tenant's unit. The queue's owner runs where it is led.
+#[must_use]
+pub fn queue_unit(engine: &Engine, tenant: u64, queue: u64) -> UnitId {
+    engine.placed_unit(&probe(tenant, queue))
 }
 
 impl std::fmt::Debug for EngineMsgStore {
@@ -154,9 +210,8 @@ pub enum TxnOp {
 impl EngineMsgStore {
     /// Waits (at most two seconds) until the engine applied every entry
     /// that was durable when called.
-    async fn caught_up(&self) {
+    async fn caught_up(&self, u: UnitId) {
         let c = self.engine.consensus();
-        let u = self.unit();
         let target = c.durable_index(u);
         for _ in 0..2000 {
             if c.applied_index(u) >= target {
@@ -188,7 +243,10 @@ impl EngineMsgStore {
     ///
     /// # Errors
     /// The store can't be read.
+    /// The keys are the queue's placed keys (SE1653): a transaction's plain
+    /// writes go to the unit each key names.
     pub fn txn_ack(&self, queue: u64, msg_id: &MsgId) -> Result<Option<Vec<TxnOp>>, StoreError> {
+        let queue = self.q(queue);
         let k = self.id_key(queue, msg_id);
         let Some(loc) = self.get(&k)? else {
             return Ok(None);
@@ -441,64 +499,153 @@ impl EngineMsgStore {
         v
     }
 
-    /// The tenant's unit, whose log carries this vhost's writes.
-    fn unit(&self) -> sprig_engine::UnitId {
+    /// The tenant's unit, whose log carries the vhost's outbox and delayed
+    /// messages, and its queues' writes until they are split (SE1653).
+    fn unit(&self) -> UnitId {
         Engine::unit_of_tenant(self.scope.0)
     }
 
-    /// The lane cache, emptied first if the unit's leader epoch changed
-    /// since it was filled.
-    fn lanes(&self) -> Lanes<'_> {
-        let mut g = lock(&self.lanes);
-        let epoch = self.engine.leader_epoch(self.unit());
-        if g.0 != epoch {
-            g.0 = epoch;
-            g.1.clear();
-        }
-        Lanes(g)
+    /// Where queue `queue` is now (SE1653).
+    fn q(&self, queue: u64) -> Q {
+        let placed = self.engine.placed_key(&probe(self.scope.0, queue));
+        let shard = placed
+            .get(8..12)
+            .and_then(|b| b.try_into().ok())
+            .map_or(0, u32::from_be_bytes);
+        Q { id: queue, shard }
     }
 
-    fn queue_p(&self, f: (u8, u16), queue: u64) -> Vec<u8> {
+    /// The unit of shard `shard` of the tenant (0: the tenant's own).
+    fn unit_of_shard(&self, shard: u32) -> UnitId {
+        sprig_engine::shards::shard_unit(self.scope.0, shard).unwrap_or_else(|| self.unit())
+    }
+
+    /// The unit queue `q`'s writes go to.
+    fn unit_of(&self, q: Q) -> UnitId {
+        self.unit_of_shard(q.shard)
+    }
+
+    /// `unit`'s lane cache, emptied first if the unit's leader epoch
+    /// changed since it was filled.
+    fn lanes(&self, unit: UnitId) -> Lanes<'_> {
+        let mut g = lock(&self.lanes);
+        let epoch = self.engine.leader_epoch(unit);
+        let c = g.entry(unit).or_default();
+        if c.0 != epoch {
+            c.0 = epoch;
+            c.1.clear();
+        }
+        Lanes(g, unit)
+    }
+
+    fn queue_p(&self, f: (u8, u16), q: Q) -> Vec<u8> {
         let mut v = self.p(f);
-        v.extend_from_slice(&queue.to_be_bytes());
+        v[8..12].copy_from_slice(&q.shard.to_be_bytes());
+        v.extend_from_slice(&q.id.to_be_bytes());
         v
     }
 
-    fn lane_p(&self, queue: u64, lane: u16) -> Vec<u8> {
+    fn lane_p(&self, queue: Q, lane: u16) -> Vec<u8> {
         let mut v = self.queue_p(MSGS, queue);
         v.extend_from_slice(&lane.to_be_bytes());
         v
     }
 
-    fn msg_key(&self, queue: u64, lane: u16, pclass: u8, seq: u64) -> Vec<u8> {
+    fn msg_key(&self, queue: Q, lane: u16, pclass: u8, seq: u64) -> Vec<u8> {
         let mut v = self.lane_p(queue, lane);
         v.push(pclass);
         v.extend_from_slice(&seq.to_be_bytes());
         v
     }
 
-    fn id_key(&self, queue: u64, id: &MsgId) -> Vec<u8> {
+    fn id_key(&self, queue: Q, id: &MsgId) -> Vec<u8> {
         let mut v = self.queue_p(IDS, queue);
         v.extend_from_slice(id);
         v
     }
 
-    fn lane_key(&self, queue: u64, lane: u16) -> Vec<u8> {
+    fn lane_key(&self, queue: Q, lane: u16) -> Vec<u8> {
         let mut v = self.queue_p(LANES, queue);
         v.extend_from_slice(&lane.to_be_bytes());
         v
     }
 
-    fn ledger_key(&self, queue: u64, id: &MsgId) -> Vec<u8> {
+    fn ledger_key(&self, queue: Q, id: &MsgId) -> Vec<u8> {
         let mut v = self.queue_p(LEDGER, queue);
         v.extend_from_slice(id);
         v
     }
 
     fn out_key(&self, id: &MsgId) -> Vec<u8> {
-        let mut v = self.p(OUTBOX);
+        self.out_key_in(0, id)
+    }
+
+    /// The key of outbox row `id` in part `part` (shard; 0: the tenant's
+    /// unit), SE1657.
+    fn out_key_in(&self, part: u32, id: &MsgId) -> Vec<u8> {
+        let mut v = self.out_p(part);
         v.extend_from_slice(id);
         v
+    }
+
+    /// The prefix of part `part`'s outbox rows.
+    fn out_p(&self, part: u32) -> Vec<u8> {
+        let mut v = self.p(OUTBOX);
+        v[8..12].copy_from_slice(&part.to_be_bytes());
+        v
+    }
+
+    /// The shards the vhost's queues are in: the queues map's, else the
+    /// tenant's unit alone (0).
+    fn queue_shards(&self) -> Vec<u32> {
+        self.engine
+            .object_map(self.scope.0, OBJECT)
+            .map_or_else(|| vec![0u32], |m| m.shards())
+    }
+
+    /// Whether outbox row `id` is still in any part.
+    fn out_row_anywhere(&self, id: &MsgId) -> Result<bool, StoreError> {
+        for part in self.outbox_parts() {
+            if self.get(&self.out_key_in(part, id))?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Up to `limit` forward-ledger rows of shard `shard` older than their
+    /// cut, whose outbox row is gone, deleted in that shard's unit.
+    async fn trim_ledger_of(
+        &self,
+        shard: u32,
+        before_ms: i64,
+        changes_before_ms: i64,
+        limit: u64,
+    ) -> Result<u64, StoreError> {
+        let mut lp = self.p(LEDGER);
+        lp[8..12].copy_from_slice(&shard.to_be_bytes());
+        let mut p = Payload::new();
+        let mut here = 0u64;
+        for (k, v) in self.prefix_scan(&lp, usize::MAX)? {
+            if here >= limit {
+                break;
+            }
+            let id: MsgId = k[k.len() - 16..].try_into().map_err(failed)?;
+            let at = i64::from_be_bytes(v.as_slice().try_into().map_err(failed)?);
+            let before = if crate::store::is_change_id(&id) {
+                changes_before_ms
+            } else {
+                before_ms
+            };
+            if at < before && !self.out_row_anywhere(&id)? {
+                p.delete(Cf::Data, &k);
+                here += 1;
+            }
+        }
+        if here > 0 {
+            self.commit(self.unit_of_shard(shard), p).await?;
+        }
+        Ok(here)
     }
 
     fn delayed_key(&self, due_ms: i64, id: &MsgId) -> Vec<u8> {
@@ -551,6 +698,7 @@ impl EngineMsgStore {
         after: Option<(u16, u8, u64)>,
         limit: usize,
     ) -> Result<Vec<StoredMsg>, StoreError> {
+        let queue = self.q(queue);
         let p = self.queue_p(MSGS, queue);
         let lo = match after {
             None => p.clone(),
@@ -579,11 +727,11 @@ impl EngineMsgStore {
         self.scan(p, &end, limit)
     }
 
-    /// Proposes `p` (its place in the log is taken now).
-    fn propose(&self, p: Payload) -> Result<sprig_engine::log::Ticket, StoreError> {
+    /// Proposes `p` to `unit` (its place in the log is taken now).
+    fn propose(&self, unit: UnitId, p: Payload) -> Result<sprig_engine::log::Ticket, StoreError> {
         self.engine
             .consensus()
-            .propose(self.unit(), p.into_bytes(), self.durability)
+            .propose(unit, p.into_bytes(), self.durability)
             .map_err(failed)
     }
 
@@ -593,9 +741,9 @@ impl EngineMsgStore {
         t.wait_applied_async().await.map_err(failed)
     }
 
-    /// Proposes `p` and waits until it is durable and applied.
-    async fn commit(&self, p: Payload) -> Result<(), StoreError> {
-        let t = self.propose(p)?;
+    /// Proposes `p` to `unit` and waits until it is durable and applied.
+    async fn commit(&self, unit: UnitId, p: Payload) -> Result<(), StoreError> {
+        let t = self.propose(unit, p)?;
         Self::finish(t).await
     }
 
@@ -604,45 +752,47 @@ impl EngineMsgStore {
     /// newest state. Then waits for it.
     async fn fenced_commit(
         &self,
-        queue: u64,
+        queue: Q,
         lane: u16,
         epoch: u64,
         state: Option<LaneState>,
         p: Payload,
     ) -> Result<(), StoreError> {
+        let unit = self.unit_of(queue);
         let t = {
-            let mut g = self.lanes();
-            let current = if let Some(x) = g.get(&(queue, lane)) {
+            let mut g = self.lanes(unit);
+            let current = if let Some(x) = g.get(&(queue.id, lane)) {
                 *x
             } else {
                 let x = self.lane_state(queue, lane)?.ok_or(StoreError::Fenced)?;
-                g.insert((queue, lane), x);
+                g.insert((queue.id, lane), x);
                 x
             };
             if current.0 != epoch {
                 return Err(StoreError::Fenced);
             }
-            let t = self.propose(p)?;
+            let t = self.propose(unit, p)?;
             if let Some(st) = state {
-                g.insert((queue, lane), (epoch, st));
+                g.insert((queue.id, lane), (epoch, st));
             }
             t
         };
         Self::finish(t).await
     }
 
-    fn lane_state(&self, queue: u64, lane: u16) -> Result<Option<(u64, LaneState)>, StoreError> {
+    fn lane_state(&self, queue: Q, lane: u16) -> Result<Option<(u64, LaneState)>, StoreError> {
         self.get(&self.lane_key(queue, lane))?
             .map(|b| dec_lane(&b))
             .transpose()
     }
 
-    fn fence(&self, queue: u64, lane: u16, epoch: u64) -> Result<(), StoreError> {
-        let known = self.lanes().get(&(queue, lane)).map(|x| x.0);
+    fn fence(&self, queue: Q, lane: u16, epoch: u64) -> Result<(), StoreError> {
+        let unit = self.unit_of(queue);
+        let known = self.lanes(unit).get(&(queue.id, lane)).map(|x| x.0);
         let current = match known {
             Some(e) => e,
             None => match self.lane_state(queue, lane)? {
-                Some(x) => self.lanes().entry((queue, lane)).or_insert(x).0,
+                Some(x) => self.lanes(unit).entry((queue.id, lane)).or_insert(x).0,
                 None => return Err(StoreError::Fenced),
             },
         };
@@ -656,7 +806,7 @@ impl EngineMsgStore {
 
 /// Adds deletes of the messages `refs` of one lane: runs of consecutive
 /// sequence numbers in one priority class become one range delete.
-fn delete_runs(p: &mut Payload, s: &EngineMsgStore, queue: u64, lane: u16, refs: &[MsgRef]) {
+fn delete_runs(p: &mut Payload, s: &EngineMsgStore, queue: Q, lane: u16, refs: &[MsgRef]) {
     let mut sorted: Vec<&MsgRef> = refs.iter().collect();
     sorted.sort_by_key(|r| (r.pclass, r.seq));
     let mut i = 0;
@@ -685,9 +835,11 @@ fn delete_runs(p: &mut Payload, s: &EngineMsgStore, queue: u64, lane: u16, refs:
 #[async_trait]
 impl MsgStore for EngineMsgStore {
     async fn claim(&self, queue: u64, lane: u16) -> Result<Claim, StoreError> {
+        let queue = self.q(queue);
+        let unit = self.unit_of(queue);
         let (t, epoch, state) = {
-            let mut g = self.lanes();
-            let newest = match g.get(&(queue, lane)) {
+            let mut g = self.lanes(unit);
+            let newest = match g.get(&(queue.id, lane)) {
                 Some(x) => Some(*x),
                 None => self.lane_state(queue, lane)?,
             };
@@ -707,8 +859,8 @@ impl MsgStore for EngineMsgStore {
                 &self.lane_key(queue, lane),
                 &enc_lane(epoch, &state),
             );
-            let t = self.propose(p)?;
-            g.insert((queue, lane), (epoch, state));
+            let t = self.propose(unit, p)?;
+            g.insert((queue.id, lane), (epoch, state));
             (t, epoch, state)
         };
         // Applied in log order: every earlier write of the lane is applied
@@ -747,6 +899,7 @@ impl MsgStore for EngineMsgStore {
         after: Option<(u8, u64)>,
         limit: usize,
     ) -> Result<Vec<StoredMsg>, StoreError> {
+        let queue = self.q(queue);
         let lp = self.lane_p(queue, lane);
         let end = prefix_end(&lp).unwrap_or_default();
         let from = match after {
@@ -770,7 +923,8 @@ impl MsgStore for EngineMsgStore {
     async fn existing(&self, queue: u64, ids: &[MsgId]) -> Result<Vec<MsgId>, StoreError> {
         // A SQL transaction's acknowledgement is durable when its session
         // asks the owner to check: wait until the engine applied it.
-        self.caught_up().await;
+        let queue = self.q(queue);
+        self.caught_up(self.unit_of(queue)).await;
         let mut out = Vec::new();
         for id in ids {
             if self.get(&self.id_key(queue, id))?.is_some()
@@ -783,9 +937,10 @@ impl MsgStore for EngineMsgStore {
     }
 
     async fn write(&self, b: &WriteBatch) -> Result<(), StoreError> {
-        self.fence(b.queue, b.lane, b.epoch)?;
+        let queue = self.q(b.queue);
+        self.fence(queue, b.lane, b.epoch)?;
         for m in &b.inserts {
-            if self.get(&self.id_key(b.queue, &m.msg_id))?.is_some() {
+            if self.get(&self.id_key(queue, &m.msg_id))?.is_some() {
                 return Err(failed("duplicate msg_id (uk_msg)"));
             }
         }
@@ -829,18 +984,18 @@ impl MsgStore for EngineMsgStore {
         {
             p.put(
                 Cf::Data,
-                &self.msg_key(b.queue, m.lane, m.pclass, m.seq),
+                &self.msg_key(queue, m.lane, m.pclass, m.seq),
                 &enc_msg(m),
             );
             let mut loc = Vec::with_capacity(11);
             loc.extend_from_slice(&m.lane.to_be_bytes());
             loc.push(m.pclass);
             loc.extend_from_slice(&m.seq.to_be_bytes());
-            p.put(Cf::Data, &self.id_key(b.queue, &m.msg_id), &loc);
+            p.put(Cf::Data, &self.id_key(queue, &m.msg_id), &loc);
         }
         // Deletes check the id, as the SQL store's `WHERE msg_id = ?`.
         for d in &deletes {
-            let k = self.id_key(b.queue, &d.msg_id);
+            let k = self.id_key(queue, &d.msg_id);
             let Some(loc) = self.get(&k)? else { continue };
             if loc.len() == 11
                 && u16::from_be_bytes([loc[0], loc[1]]) == d.lane
@@ -857,14 +1012,14 @@ impl MsgStore for EngineMsgStore {
             m
         });
         for (l, refs) in &by_lane {
-            delete_runs(&mut p, self, b.queue, *l, refs);
+            delete_runs(&mut p, self, queue, *l, refs);
         }
         // A count on a message this batch deletes is nothing (the other
         // stores' `UPDATE ... WHERE msg_id` finds no row); re-putting it
         // after the delete would bring it back without its id key.
         let gone: std::collections::HashSet<MsgId> = b.deletes.iter().map(|d| d.msg_id).collect();
         for (r, n) in counts.iter().filter(|(r, _)| !gone.contains(&r.msg_id)) {
-            let k = self.msg_key(b.queue, r.lane, r.pclass, r.seq);
+            let k = self.msg_key(queue, r.lane, r.pclass, r.seq);
             if let Some(v) = self.get(&k)? {
                 let mut m = dec_msg(r.lane, r.pclass, r.seq, &v)?;
                 if m.msg_id == r.msg_id {
@@ -873,21 +1028,27 @@ impl MsgStore for EngineMsgStore {
                 }
             }
         }
+        // Outbox rows (dead letters) go in the queue's own unit, part of
+        // this entry (SE1657): under its shard once it is placed away.
         for o in &b.outbox {
-            p.put(Cf::Data, &self.out_key(&o.out_id), &enc_out(o));
+            p.put(
+                Cf::Data,
+                &self.out_key_in(queue.shard, &o.out_id),
+                &enc_out(o),
+            );
         }
         let at = crate::store::msg_id_ms(&crate::store::new_msg_id());
         for id in &b.forwarded {
-            p.put(Cf::Data, &self.ledger_key(b.queue, id), &at.to_be_bytes());
+            p.put(Cf::Data, &self.ledger_key(queue, id), &at.to_be_bytes());
         }
         p.put(
             Cf::Data,
-            &self.lane_key(b.queue, lane),
+            &self.lane_key(queue, lane),
             &enc_lane(b.epoch, &b.state),
         );
         // The fence again, atomically with the entry taking its place in
         // the log: a claim in between fences this write.
-        self.fenced_commit(b.queue, b.lane, b.epoch, Some(b.state), p)
+        self.fenced_commit(queue, b.lane, b.epoch, Some(b.state), p)
             .await
     }
 
@@ -898,8 +1059,9 @@ impl MsgStore for EngineMsgStore {
         epoch: u64,
         keep: &[u64],
     ) -> Result<u64, StoreError> {
-        self.fence(queue, lane, epoch)?;
         let all = self.load(queue, lane, None, usize::MAX).await?;
+        let queue = self.q(queue);
+        self.fence(queue, lane, epoch)?;
         let drop: Vec<&StoredMsg> = all.iter().filter(|m| !keep.contains(&m.seq)).collect();
         if drop.is_empty() {
             return Ok(0);
@@ -923,20 +1085,77 @@ impl MsgStore for EngineMsgStore {
     }
 
     async fn drop_queue(&self, queue: u64) -> Result<(), StoreError> {
+        let queue = self.q(queue);
+        let unit = self.unit_of(queue);
         let mut p = Payload::new();
         for f in [MSGS, IDS, LANES, LEDGER] {
             let qp = self.queue_p(f, queue);
             p.delete_range(Cf::Data, &qp, &prefix_end(&qp).unwrap_or_default());
         }
-        self.lanes().retain(|(q, _), _| *q != queue);
-        self.commit(p).await
+        self.lanes(unit).retain(|(q, _), _| *q != queue.id);
+        self.commit(unit, p).await
     }
 
     async fn outbox(&self, limit: usize) -> Result<Vec<OutboxRow>, StoreError> {
-        self.prefix_scan(&self.p(OUTBOX), limit)?
+        self.outbox_part(0, limit).await
+    }
+
+    /// The oldest row of every part (SE1657).
+    async fn outbox_head(&self) -> Result<Option<MsgId>, StoreError> {
+        let mut head: Option<MsgId> = None;
+        for part in self.outbox_parts() {
+            if let Some(r) = self.outbox_part(part, 1).await?.first() {
+                head = Some(head.map_or(r.out_id, |h| h.min(r.out_id)));
+            }
+        }
+        Ok(head)
+    }
+
+    /// Part 0 (the tenant's unit), then each shard of the queues' map.
+    fn outbox_parts(&self) -> Vec<u32> {
+        let mut parts = vec![0u32];
+        parts.extend(self.queue_shards().into_iter().filter(|s| *s != 0));
+        parts
+    }
+
+    async fn outbox_part(&self, part: u32, limit: usize) -> Result<Vec<OutboxRow>, StoreError> {
+        self.prefix_scan(&self.out_p(part), limit)?
             .iter()
             .map(|(_, v)| dec_out(v))
             .collect()
+    }
+
+    async fn outbox_part_done(&self, part: u32, ids: &[MsgId]) -> Result<(), StoreError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut p = Payload::new();
+        for id in ids {
+            p.delete(Cf::Data, &self.out_key_in(part, id));
+        }
+        self.commit(self.unit_of_shard(part), p).await
+    }
+
+    /// The forward ledger of part `part`'s shard: part 0 trims the tenant
+    /// unit's until the queues split (its copies are retired then), part
+    /// `s` shard `s`'s. Called by that part's forwarder, where its unit is
+    /// led.
+    async fn purge_ledger_part(
+        &self,
+        part: u32,
+        before_ms: i64,
+        changes_before_ms: i64,
+    ) -> Result<u64, StoreError> {
+        if !self.queue_shards().contains(&part) {
+            return Ok(0);
+        }
+        self.trim_ledger_of(
+            part,
+            before_ms,
+            changes_before_ms,
+            crate::store::LEDGER_PURGE_BATCH,
+        )
+        .await
     }
 
     /// Every row: no feed forwards an engine store's publishes, so none
@@ -950,14 +1169,7 @@ impl MsgStore for EngineMsgStore {
     }
 
     async fn outbox_done(&self, ids: &[MsgId]) -> Result<(), StoreError> {
-        if ids.is_empty() {
-            return Ok(());
-        }
-        let mut p = Payload::new();
-        for id in ids {
-            p.delete(Cf::Data, &self.out_key(id));
-        }
-        self.commit(p).await
+        self.outbox_part_done(0, ids).await
     }
 
     async fn outbox_rows(&self, ids: &[MsgId]) -> Result<Vec<OutboxRow>, StoreError> {
@@ -971,7 +1183,7 @@ impl MsgStore for EngineMsgStore {
     }
 
     async fn stored(&self, queue: u64) -> Result<u64, StoreError> {
-        let qp = self.queue_p(MSGS, queue);
+        let qp = self.queue_p(MSGS, self.q(queue));
         let end = prefix_end(&qp).unwrap_or_default();
         let mut n = 0u64;
         let mut from = qp.clone();
@@ -994,27 +1206,27 @@ impl MsgStore for EngineMsgStore {
         before_ms: i64,
         changes_before_ms: i64,
     ) -> Result<u64, StoreError> {
-        let lp = self.p(LEDGER);
-        let mut p = Payload::new();
+        // Every shard the vhost's queues are in (SE1653): the tenant's unit
+        // until the queues split, then each shard unit of their map (the
+        // tenant unit's copies are retired: read-only). A shard led on
+        // another node can't take the deletes here: it is skipped this
+        // round (its own part's forwarder trims it there, SE1657).
         let mut n = 0u64;
-        for (k, v) in self.prefix_scan(&lp, usize::MAX)? {
-            if n >= crate::store::LEDGER_PURGE_BATCH {
+        for shard in self.queue_shards() {
+            let left = crate::store::LEDGER_PURGE_BATCH.saturating_sub(n);
+            if left == 0 {
                 break;
             }
-            let id: MsgId = k[k.len() - 16..].try_into().map_err(failed)?;
-            let at = i64::from_be_bytes(v.as_slice().try_into().map_err(failed)?);
-            let before = if crate::store::is_change_id(&id) {
-                changes_before_ms
-            } else {
-                before_ms
-            };
-            if at < before && self.get(&self.out_key(&id))?.is_none() {
-                p.delete(Cf::Data, &k);
-                n += 1;
+            match self
+                .trim_ledger_of(shard, before_ms, changes_before_ms, left)
+                .await
+            {
+                Ok(here) => n += here,
+                Err(e) if shard != 0 => {
+                    tracing::debug!(shard, error = %e, "forward ledger trim: shard skipped");
+                }
+                Err(e) => return Err(e),
             }
-        }
-        if n > 0 {
-            self.commit(p).await?;
         }
         Ok(n)
     }
@@ -1026,7 +1238,7 @@ impl MsgStore for EngineMsgStore {
             &self.delayed_key(row.due_ms, &row.msg_id),
             &enc_delayed(row),
         );
-        self.commit(p).await
+        self.commit(self.unit(), p).await
     }
 
     async fn release_due(&self, now_ms: i64, limit: usize) -> Result<usize, StoreError> {
@@ -1065,7 +1277,7 @@ impl MsgStore for EngineMsgStore {
                 }),
             );
         }
-        self.commit(p).await?;
+        self.commit(self.unit(), p).await?;
         Ok(due.len())
     }
 

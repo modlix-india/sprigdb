@@ -30,6 +30,7 @@ Environment=SPRIGDB_ENGINE_RAFT_TLS_DIR=/etc/sprigdb/raft-tls
 | `SPRIGDB_ENGINE_RAFT_ID`, `SPRIGDB_ENGINE_RAFT_PEERS` | unset | Both set: this node is one replica of several. `PEERS` lists every member, this one included. Unset: one node |
 | `SPRIGDB_ENGINE_RAFT_LISTEN` | this node's entry in the peers | The Raft listener's address |
 | `SPRIGDB_ENGINE_FAILURE_DOMAIN` | a domain of its own | The node's rack or zone |
+| `SPRIGDB_ENGINE_MULTI_DC` | `false` | Experimental: `true` makes Raft ids unique across every DC (a node whose id another node holds refuses to start with 39998) and publishes the node in the global tier. See [Clusters and data centres](../concepts/clusters-and-data-centres.md#nodes-in-several-dcs-experimental) |
 | `SPRIGDB_ENGINE_PLACEMENT` | `on` | Each tenant's unit on three nodes. `off`: every node holds every unit. Every node must use the same value; tenants made while it was `off` are placed where they are when it is turned on |
 | `SPRIGDB_ENGINE_RAFT_TLS_DIR` | unset | `ca.pem`, `node.pem` and `node-key.pem` for mutual TLS between nodes; the certificate names the node `node-<raft id>`. `sprigctl ca dev-certs` makes development ones |
 | `SPRIGDB_ENGINE_RAFT_TLS_ISSUED` | unset | `on`: the node makes its own key and gets a 30-day certificate from the controller's internal CA (`sprigctl ca init`), renewed without a restart |
@@ -40,7 +41,7 @@ Environment=SPRIGDB_ENGINE_RAFT_TLS_DIR=/etc/sprigdb/raft-tls
 
 Run one node or three and more. Give the nodes local NVMe disks, and run NTP on every host. See [Clusters and data centres](../concepts/clusters-and-data-centres.md#nodes) for how nodes replicate, and [Clusters](clusters.md) for draining, removing and upgrading them.
 
-The gateway unit reads these variables from `/etc/sprigdb/engine.env` when it exists. The package installs that file with every line commented out, so a host runs one node with the defaults until you fill it in; the Ansible role writes it from its `sprigdb_engine_*` variables (below).
+The gateway unit reads these variables from `/etc/sprigdb/engine.env` when it exists. The package installs that file with every line commented out but `SPRIGDB_KEK_FILE=/etc/sprigdb/kek`, and makes that key-encryption key on a host that has none (a node refuses a key inside its engine directory). Every node of a data centre needs the same key: copy one host's `/etc/sprigdb/kek` to the others before they first start, and keep a copy apart from the backups. So a host runs one node with the defaults until you fill the file in; the Ansible role writes it from its `sprigdb_engine_*` variables (below).
 
 ## What's provided
 

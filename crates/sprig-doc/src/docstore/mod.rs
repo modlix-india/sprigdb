@@ -120,7 +120,9 @@ pub fn engine_error(e: &SprigError, multi: bool) -> MongoError {
         | sprig_common::ErrorKind::Backend { errno, .. } => errno,
         sprig_common::ErrorKind::Sprig(_) => 0,
     };
-    if matches!(errno, 1205 | 1213 | 1020 | 3572) {
+    // 39424: a split or merge moved rows the transaction locked; a retry
+    // places them anew (SE2192).
+    if matches!(errno, 1205 | 1213 | 1020 | 3572) || e.code() == Some(SprigCode::ShardMapChanged) {
         let m = MongoError::new(
             code::WRITE_CONFLICT,
             "Write conflict during plan execution and yielding is disabled. :: Please retry your operation or multi-document transaction.",

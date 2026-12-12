@@ -8,8 +8,9 @@
 //!   and record (SE1676; it was refused with 39560 before, SE1690), and a
 //!   restore check goes through. The archive doesn't stall on the shard
 //!   units or partition groups.
-//! - A split never takes a MongoDB collection, a native graph's objects or
-//!   a stream (39471), and `largest` picks only SQL tables.
+//! - A split takes a native graph's object (its data by graph slot, SE1651)
+//!   but never a MongoDB collection by id or a stream (39471), and
+//!   `largest` picks only SQL tables.
 //! - A bank over a table split four ways, restored to moments mid-commit:
 //!   every restore holds the same total (SE1940).
 //! - N2 M17's live gate (SE1946): a bank split four ways while transfers
@@ -595,7 +596,7 @@ async fn split_code(h: &Http, home: u64, tenant: u64, object: &Value) -> (u16, V
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "live: needs `stack.sh up 1|3`, and SPRIG_LIVE_PORT, SPRIG_LIVE_TENANT, SPRIG_LIVE_USER, SPRIG_LIVE_PASSWORD, SPRIG_LIVE_ADMIN, SPRIG_LIVE_BIN; tools/live/README.md"]
-async fn a_split_takes_only_sql_tables() {
+async fn a_split_takes_sql_tables_and_graphs_only() {
     use mongodb::bson::{Document, doc};
     let h = http();
     let name = var("SPRIG_LIVE_TENANT");
@@ -672,12 +673,35 @@ async fn a_split_takes_only_sql_tables() {
     println!("the table's objects: {table:?}");
     assert_eq!(table.len(), 1, "{table:?}");
 
+    // A graph's data splits by graph slot (SE1651): its object id is
+    // accepted, and the job is aborted at once (or, if it already cut
+    // over, left to retire).
+    assert!(!graph.is_empty(), "the graph made no object");
+    for o in &graph {
+        let (st, v) = split_code(&h, home, tenant, &json!(o)).await;
+        println!("split graph object {o}: {st} {v}");
+        assert_eq!(st, 200, "graph {o}: {v}");
+        assert_eq!(
+            v["sources"],
+            json!([1]),
+            "a graph splits out of shard 1: {v}"
+        );
+        let job = v["job"].as_u64().unwrap();
+        let (ast, a) = admin(
+            &h,
+            home,
+            "/admin/v1/engine/shards:abort",
+            &json!({"tenant": tenant, "shard": 0}),
+        )
+        .await;
+        println!("abort graph job {job}: {ast} {a}");
+        if ast != 200 {
+            wait_retired(&h, home, tenant, job).await;
+        }
+    }
+    // Collections (through shardCollection) and streams still answer 39471.
     let mut accepted = Vec::new();
-    for (model, ids) in [
-        ("collection", &collection),
-        ("graph", &graph),
-        ("stream", &stream),
-    ] {
+    for (model, ids) in [("collection", &collection), ("stream", &stream)] {
         for o in ids {
             let (st, v) = split_code(&h, home, tenant, &json!(o)).await;
             println!("split {model} object {o}: {st} {v}");
@@ -697,9 +721,9 @@ async fn a_split_takes_only_sql_tables() {
             }
         }
     }
-    // `largest` picks the table, though the collection is larger. Other
-    // tables of the tenant (earlier tests') may be larger still: only a
-    // non-table pick is wrong.
+    // `largest` picks the table, though the collection is larger: never a
+    // graph, collection or stream. Other tables of the tenant (earlier
+    // tests') may be larger still: only a non-table pick is wrong.
     let (st, v) = split_code(&h, home, tenant, &json!("largest")).await;
     println!("split largest: {st} {v}");
     if st == 200 {
@@ -734,10 +758,18 @@ fn now_ms() -> u64 {
     .unwrap()
 }
 
-/// `stack.sh <cmd> <args>` (tenant, kill, start).
+/// `stack.sh <cmd> <args>` (tenant, kill, start). `tenant <name>` makes the new tenant's
+/// app login with this run's `SPRIG_LIVE_PASSWORD`: with stack.sh's own
+/// default, a run whose logins have another password got 1045 at the new
+/// tenant's first SQL.
 fn stack(args: &[&str]) -> bool {
+    let pw = var("SPRIG_LIVE_PASSWORD");
+    let mut args = args.to_vec();
+    if args.len() == 2 && args[0] == "tenant" {
+        args.push(&pw);
+    }
     std::process::Command::new(var("SPRIG_LIVE_STACK"))
-        .args(args)
+        .args(&args)
         .status()
         .is_ok_and(|s| s.success())
 }

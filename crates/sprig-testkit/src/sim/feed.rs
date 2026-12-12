@@ -40,6 +40,16 @@
 //! with the unit led elsewhere. 5. **The probe read the same feed**: from
 //! its start, change for change, as the full read.
 //!
+//! **SE2161, the `feed-reopen` suite** ([`FeedSimConfig::reopened`]): each
+//! node keeps one change log across its restarts, opened where a gateway
+//! opens it (its Raft node open, not yet running), flushed as it runs. The
+//! store comes back empty (an in-memory store), so every restart cuts the
+//! log back and the Raft log gives the records again. Half of the
+//! restarts' first opens fail part-way and are tried again while the node
+//! runs, as a gateway does: a failed open once left its files cut behind
+//! a manifest that still named the cut records, and the retry never got
+//! them again (a transfer came half in a stream after a restart).
+//!
 //! Commits across units aren't in the workload: a commit across replicated
 //! units waits on the calling thread, which the simulator's single thread
 //! can't afford ([`super::shards::ShardSimConfig::two_rows`]); the merge's
@@ -62,7 +72,7 @@ use sprig_streams::changes::{ChangeConfig, ChangeLog};
 
 use super::raft::name;
 use super::shards::{OnOpen, ShardCluster, ShardSimConfig, TENANT};
-use super::{FaultKind, FaultPlan, PlannedFault, SimError, SimRng, World};
+use super::{FaultKind, FaultPlan, NodeState, PlannedFault, SimError, SimRng, World};
 
 /// The object the fence writes go to (the shard suite uses 1 and 2).
 const FENCE: u32 = 3;
@@ -85,6 +95,16 @@ pub struct FeedSimConfig {
     pub offsets: usize,
     /// After the workload, SE1950's probe (see the module docs).
     pub probe: bool,
+    /// Each node keeps one change log across its restarts, opened where a
+    /// gateway opens it (once its Raft node is open, before it runs) and
+    /// flushed every 20 to 100 ms while it runs (SE2161). Off: every
+    /// incarnation opens a new one before its Raft node opens.
+    pub reopen: bool,
+    /// With `reopen`, the chance that a restart's first open of the change
+    /// log fails part-way (the highest unit's first segment file can't be
+    /// opened); it is opened again 50 to 1,500 ms later, while the node
+    /// runs and its store replays, as a gateway tries again (SE2161).
+    pub open_faults: f64,
 }
 
 impl Default for FeedSimConfig {
@@ -94,6 +114,8 @@ impl Default for FeedSimConfig {
             resumes: 8,
             offsets: 0,
             probe: false,
+            reopen: false,
+            open_faults: 0.0,
         }
     }
 }
@@ -106,6 +128,22 @@ impl FeedSimConfig {
         Self {
             offsets: 6,
             probe: true,
+            ..Self::default()
+        }
+    }
+
+    /// SE2161's suite (`feed-reopen`): the default run with every node's
+    /// change log kept across its restarts, and half of the restarts'
+    /// first opens failing part-way and tried again later.
+    #[must_use]
+    pub fn reopened() -> Self {
+        Self {
+            shards: ShardSimConfig {
+                plain: true,
+                ..ShardSimConfig::default()
+            },
+            reopen: true,
+            open_faults: 0.5,
             ..Self::default()
         }
     }
@@ -130,6 +168,12 @@ pub struct FeedRunStats {
     pub tail_changes: u64,
     /// Times the tailer opened the feed (its first open and every resume).
     pub tail_opens: u64,
+    /// Change logs opened again on a node's restart (`reopen`).
+    pub reopens: u64,
+    /// First opens that failed part-way (`open_faults`).
+    pub failed_opens: u64,
+    /// Opens tried again after a failed one, and opened.
+    pub retried_opens: u64,
 }
 
 impl FeedRunStats {
@@ -143,6 +187,9 @@ impl FeedRunStats {
         self.resumes += s.resumes;
         self.tail_changes += s.tail_changes;
         self.tail_opens += s.tail_opens;
+        self.reopens += s.reopens;
+        self.failed_opens += s.failed_opens;
+        self.retried_opens += s.retried_opens;
     }
 }
 
@@ -161,8 +208,128 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The hook that opens each node's kept change log (`reopen`) once its
+/// Raft node is open: on a restart, with chance `faults`, the first open
+/// fails part-way and is tried again 50 to 1,500 ms later while the node
+/// runs (if it still runs the same incarnation).
+fn reopen_hook(world: &World, logs: Logs, opens: Opens, faults: f64) -> OnOpen {
+    let w = world.clone();
+    OnOpen(Arc::new(
+        move |id: NodeId, inc: u64, e: &Engine, dir: &Path| {
+            let cdir = dir.parent().unwrap_or(dir).join("changes");
+            let away = dir.parent().unwrap_or(dir).join("changes.away");
+            // A fault an earlier incarnation left (it died before its retry).
+            unblock(&cdir, &away);
+            let rng = SimRng::new(w.seed() ^ (id << 40) ^ inc.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let fault = inc > 0 && rng.chance(faults) && block(&cdir, &away);
+            if inc > 0 {
+                lock(&opens).0 += 1;
+            }
+            let opened = ChangeLog::open(e, &cdir, ChangeConfig::default());
+            if fault {
+                unblock(&cdir, &away);
+            }
+            match opened {
+                Ok(log) => {
+                    lock(&logs).insert(id, (inc, log));
+                }
+                Err(err) if fault => {
+                    lock(&logs).remove(&id);
+                    lock(&opens).1 += 1;
+                    w.record(format!(
+                        "feed: n{id}#{inc}'s change log failed to open (a fault): {:?}",
+                        err.code()
+                    ));
+                    let (e, logs, opens, w2) =
+                        (e.clone(), Arc::clone(&logs), Arc::clone(&opens), w.clone());
+                    let wait = Duration::from_millis(rng.range(50..1500));
+                    w.spawn("feed: change log opened again", async move {
+                        tokio::time::sleep(wait).await;
+                        let node = name(id);
+                        if w2.net().state(&node) == NodeState::Crashed
+                            || w2.net().incarnation(&node) != inc
+                        {
+                            return;
+                        }
+                        match ChangeLog::open(&e, &cdir, ChangeConfig::default()) {
+                            Ok(log) => {
+                                lock(&logs).insert(id, (inc, log));
+                                lock(&opens).2 += 1;
+                                w2.record(format!("feed: n{id}#{inc}'s change log opened again"));
+                            }
+                            Err(err) => {
+                                w2.fail(format!(
+                                    "feed: n{id}'s change log didn't open again: {err}"
+                                ));
+                            }
+                        }
+                    });
+                }
+                Err(err) => {
+                    lock(&logs).remove(&id);
+                    w.fail(format!("feed: n{id}'s change log didn't open: {err}"));
+                }
+            }
+        },
+    ))
+}
+
+/// Makes the first segment file of the highest unit holding one in change
+/// log `dir` a directory (its file kept in `away`): an open reads every
+/// lower unit first, then fails there. Whether there was one.
+fn block(dir: &Path, away: &Path) -> bool {
+    let mut units: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|d| d.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with('u'))
+        })
+        .collect();
+    units.sort();
+    for u in units.iter().rev() {
+        let seg = std::fs::read_dir(u)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|d| d.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "chg") && p.is_file())
+            .min();
+        let (Some(seg), Some(unit), Some(file)) = (
+            seg.clone(),
+            u.file_name(),
+            seg.as_deref().and_then(Path::file_name),
+        ) else {
+            continue;
+        };
+        let keep = away.join(unit);
+        return std::fs::create_dir_all(&keep).is_ok()
+            && std::fs::rename(&seg, keep.join(file)).is_ok()
+            && std::fs::create_dir(&seg).is_ok();
+    }
+    false
+}
+
+/// Puts back what [`block`] moved away.
+fn unblock(dir: &Path, away: &Path) {
+    for u in std::fs::read_dir(away).into_iter().flatten().flatten() {
+        for f in std::fs::read_dir(u.path()).into_iter().flatten().flatten() {
+            let seg = dir.join(u.file_name()).join(f.file_name());
+            let _ = std::fs::remove_dir(&seg);
+            let _ = std::fs::rename(f.path(), &seg);
+        }
+    }
+    let _ = std::fs::remove_dir_all(away);
+}
+
 /// Each node's change log: of its current incarnation.
 type Logs = Arc<Mutex<BTreeMap<NodeId, (u64, ChangeLog)>>>;
+
+/// Counts of `reopen` runs: reopens, failed first opens, retried opens.
+type Opens = Arc<Mutex<(u64, u64, u64)>>;
 
 /// The tailer's state.
 #[derive(Default)]
@@ -180,6 +347,7 @@ pub struct FeedCluster {
     cluster: Arc<ShardCluster>,
     cfg: FeedSimConfig,
     logs: Logs,
+    opens: Opens,
     tail: Mutex<Tail>,
 }
 
@@ -226,28 +394,39 @@ impl FeedCluster {
     #[must_use]
     pub fn start(world: &World, cfg: FeedSimConfig) -> Arc<Self> {
         let logs: Logs = Arc::new(Mutex::new(BTreeMap::new()));
+        let opens: Opens = Arc::new(Mutex::new((0, 0, 0)));
         let mut sc = cfg.shards.clone();
         let (l, w) = (Arc::clone(&logs), world.clone());
-        sc.on_open = Some(OnOpen(Arc::new(
-            move |id: NodeId, inc: u64, e: &Engine, dir: &Path| match ChangeLog::open(
-                e,
-                dir.join("changes"),
-                ChangeConfig::default(),
-            ) {
-                Ok(log) => {
-                    lock(&l).insert(id, (inc, log));
-                }
-                Err(err) => {
-                    lock(&l).remove(&id);
-                    w.fail(format!("feed: n{id}'s change log didn't open: {err}"));
-                }
-            },
-        )));
+        if cfg.reopen {
+            sc.after_open = Some(reopen_hook(
+                world,
+                Arc::clone(&logs),
+                Arc::clone(&opens),
+                cfg.open_faults,
+            ));
+        } else {
+            sc.on_open = Some(OnOpen(Arc::new(
+                move |id: NodeId, inc: u64, e: &Engine, dir: &Path| match ChangeLog::open(
+                    e,
+                    dir.join("changes"),
+                    ChangeConfig::default(),
+                ) {
+                    Ok(log) => {
+                        lock(&l).insert(id, (inc, log));
+                    }
+                    Err(err) => {
+                        lock(&l).remove(&id);
+                        w.fail(format!("feed: n{id}'s change log didn't open: {err}"));
+                    }
+                },
+            )));
+        }
         let cluster = ShardCluster::start(world, sc);
         Arc::new(Self {
             cluster,
             cfg,
             logs,
+            opens,
             tail: Mutex::new(Tail::default()),
         })
     }
@@ -273,8 +452,34 @@ impl FeedCluster {
         let tail = self.cluster.world().spawn("feed tailer", async move {
             me.tailer(deadline).await;
         });
+        // A kept change log is flushed as it runs (a gateway's flusher), so
+        // its manifest is ahead of the store when its node restarts.
+        let flusher = self.cfg.reopen.then(|| {
+            let me = Arc::clone(self);
+            self.cluster.world().spawn("feed flusher", async move {
+                let rng = me.cluster.world().rng().fork();
+                while tokio::time::Instant::now() < deadline {
+                    tokio::time::sleep(
+                        rng.duration(Duration::from_millis(20), Duration::from_millis(100)),
+                    )
+                    .await;
+                    for id in me.running() {
+                        if let Some(log) = me.log(id)
+                            && let Err(e) = log.flush()
+                        {
+                            me.cluster
+                                .world()
+                                .record(format!("feed flusher: n{id}: {:?}", e.code()));
+                        }
+                    }
+                }
+            })
+        });
         self.cluster.run_workload().await;
         let _ = tail.await;
+        if let Some(f) = flusher {
+            let _ = f.await;
+        }
     }
 
     /// Reads the feed while the run goes, one node at a time.
@@ -741,6 +946,7 @@ impl FeedCluster {
                 .len() as u64,
             ..FeedRunStats::default()
         };
+        (stats.reopens, stats.failed_opens, stats.retried_opens) = *lock(&self.opens);
         // (3) resumes from random places, on random nodes.
         for _ in 0..self.cfg.resumes.min(full.len()) {
             let i = rng.index(full.len());

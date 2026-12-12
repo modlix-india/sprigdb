@@ -101,3 +101,23 @@ true
 {{ $ca.mountPath | default "/etc/sprigdb/client-ca" }}/{{ $ca.key | default "ca.crt" }}
 {{- end -}}
 {{- end -}}
+
+{{- /* Raft's TLS on the engine nodes: "" (tls off), "secret" (every pod
+     mounts node.raftTlsSecret: one node id) or "issued" (each pod's own
+     key on its data volume; the controllers' internal CA signs node-<n>
+     and the pod's DNS name). auto: secret for one replica, issued for
+     more. Issued needs node.raftTls.caKeySecret. */}}
+{{- define "sprigdb.raftTlsMode" -}}
+{{- if and .Values.node.enabled .Values.tls.enabled -}}
+{{- $rt := .Values.node.raftTls | default dict -}}
+{{- $mode := $rt.mode | default "auto" -}}
+{{- if eq $mode "auto" -}}
+{{- $mode = ternary "secret" "issued" (le (int .Values.node.replicas) 1) -}}
+{{- end -}}
+{{- if and (eq $mode "issued") (not $rt.caKeySecret) -}}
+{{- fail "node.raftTls: more than one engine node with tls.enabled needs a certificate per node (issued mode): set node.raftTls.caKeySecret to a Secret whose key node.raftTls.caKeyKey holds the internal CA key (64 hex characters), or node.raftTls.mode=secret with one replica" -}}
+{{- end -}}
+{{- $mode -}}
+{{- end -}}
+{{- end -}}
+

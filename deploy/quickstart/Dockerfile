@@ -5,6 +5,7 @@
 #   docker run --name sprigdb -v sprigdb-data:/var/lib/sprigdb \
 #     -p 127.0.0.1:3306:3306 -p 127.0.0.1:3307:3307 -p 127.0.0.1:27017:27017 \
 #     -p 127.0.0.1:6379:6379 -p 127.0.0.1:9092:9092 -p 127.0.0.1:8080:8080 \
+#     -p 127.0.0.1:54726:54726 \
 #     sprigdb:quickstart
 #
 # Keep the 127.0.0.1: inside the container the node listens on every address,
@@ -33,6 +34,6 @@ USER sprigdb
 WORKDIR /var/lib/sprigdb
 VOLUME /var/lib/sprigdb
 # mysql, mariadb, mongo, redis, kafka, amqp, bolt, http
-EXPOSE 3306 3307 27017 6379 9092 5672 7687 8080
+EXPOSE 3306 3307 27017 6379 9092 5672 7687 8080 54726
 STOPSIGNAL SIGTERM
 ENTRYPOINT ["/opt/sprigdb/bin/sprigdb-quickstart"]

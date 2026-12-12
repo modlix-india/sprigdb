@@ -26,6 +26,10 @@
 //!   takes clients again. Audited.
 //! - `backup-check <tenant> [--to <time>]`: rebuilds the tenant as of
 //!   `<time>` in a scratch engine on the gateway and prints its checksum.
+//! - `backup-shred <tenant> --acknowledge-unreadable`: destroys the
+//!   tenant's backup keys in the backup location (crypto-shredding,
+//!   SE2026): every backup of the tenant, every copy of it anywhere, can't
+//!   be read any more. It can't be undone.
 //!
 //! `<time>`: `now`, an RFC 3339 time (`2026-11-23T10:15:00Z`,
 //! `2026-11-23T15:45:00+05:30`), milliseconds since the epoch, or a
@@ -112,6 +116,22 @@ pub(crate) fn add_cmds(g: Command) -> Command {
             .about("Rebuild the tenant as of a moment in a scratch engine and print its checksum")
             .arg(name())
             .arg(to(false)),
+    )
+    .subcommand(
+        Command::new("backup-shred")
+            .about(
+                "Destroy the tenant's backup keys: every backup of the tenant becomes unreadable, \
+                 wherever it is copied (can't be undone)",
+            )
+            .arg(name())
+            .arg(
+                Arg::new("acknowledge-unreadable")
+                    .long("acknowledge-unreadable")
+                    .action(clap::ArgAction::SetTrue)
+                    .help(
+                        "Acknowledge that every backup of the tenant becomes unreadable (required)",
+                    ),
+            ),
     )
 }
 
@@ -473,6 +493,36 @@ async fn restore(
     Ok(())
 }
 
+/// `sprigctl tenant backup-shred`: destroys the tenant's backup keys
+/// (`--acknowledge-unreadable` required).
+async fn shred(
+    c: &AdminClient,
+    name: &str,
+    id: u64,
+    sub: &ArgMatches,
+    out: Output,
+) -> Result<(), Failed> {
+    if !sub.get_flag("acknowledge-unreadable") {
+        return Err(Failed(format!(
+            "shredding makes every backup of tenant {name} unreadable, for good; add \
+             --acknowledge-unreadable to confirm"
+        )));
+    }
+    let v: Value = c
+        .post(
+            &format!("{ROUTE}:shred"),
+            &json!({"tenant": id, "acknowledge_unreadable": true}),
+        )
+        .await?;
+    print(out, &v, |v| {
+        format!(
+            "destroyed {} backup key(s) of tenant {name}: its backups can't be read any more\n",
+            v["keys_destroyed"]
+        )
+    });
+    Ok(())
+}
+
 /// Runs `sprigctl tenant <cmd>` for the backup commands.
 pub(crate) async fn run(
     c: &AdminClient,
@@ -560,6 +610,7 @@ pub(crate) async fn run(
                 )
             });
         }
+        "backup-shred" => shred(c, &name, id, sub, out).await?,
         "restore" => restore(c, &name, id, to, sub, out).await?,
         _ => return Err(Failed(format!("unknown command {cmd}"))),
     }
@@ -569,6 +620,23 @@ pub(crate) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SE2026: `backup-shred` takes a tenant and the acknowledgement flag.
+    #[test]
+    fn backup_shred_args() {
+        let cmd = add_cmds(Command::new("tenant"));
+        let m = cmd
+            .clone()
+            .try_get_matches_from(["tenant", "backup-shred", "t2", "--acknowledge-unreadable"])
+            .unwrap();
+        let (name, sub) = m.subcommand().unwrap();
+        assert_eq!(name, "backup-shred");
+        assert!(sub.get_flag("acknowledge-unreadable"));
+        let m = cmd
+            .try_get_matches_from(["tenant", "backup-shred", "t2"])
+            .unwrap();
+        assert!(!m.subcommand().unwrap().1.get_flag("acknowledge-unreadable"));
+    }
 
     /// SE1960: `restore-status` says what holds the tenant and how to get
     /// out; `restore-cancel` needs a reason.

@@ -186,9 +186,11 @@ fn xa_kill9_loop() {
             .spawn()
             .unwrap();
         let stdout = child.stdout.take().unwrap();
+        let (prep_tx, prep_rx) = std::sync::mpsc::channel::<()>();
         let reader = std::thread::spawn(move || {
             // (thread, i) -> the last step acknowledged.
             let mut last: HashMap<(u32, u32), String> = HashMap::new();
+            let mut told = false;
             for line in BufReader::new(stdout).lines() {
                 let Ok(line) = line else { break };
                 let mut p = line.split_whitespace();
@@ -201,10 +203,23 @@ fn xa_kill9_loop() {
                 let (Ok(t), Ok(i)) = (t.parse(), i.parse()) else {
                     continue;
                 };
+                if what == "PREP" && !told {
+                    told = true;
+                    let _ = prep_tx.send(());
+                }
                 last.insert((t, i), what.to_owned());
             }
             last
         });
+        // The kill window starts once the child has prepared: under load its
+        // start and the recovery of earlier rounds can take longer than the
+        // window itself, and a child killed before its first prepare proves
+        // nothing (and failed this test on loaded build VMs).
+        if prep_rx.recv_timeout(Duration::from_secs(120)).is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("round {round}: the child prepared nothing within 120 s");
+        }
         seed ^= seed << 13;
         seed ^= seed >> 7;
         seed ^= seed << 17;

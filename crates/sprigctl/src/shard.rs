@@ -44,7 +44,7 @@ pub(crate) fn shard_group() -> Command {
             Command::new("split")
                 .about("Split a table out of its tenant's unit into shard units, or split one of its shards (run against the tenant's home gateway with --endpoint)")
                 .arg(Arg::new("tenant").required(true).help("The tenant's id"))
-                .arg(Arg::new("object").long("object").help("The table's object id, `largest` (the largest SQL table not split yet), or `redis:<n>` (Redis database n, split by hash slot). A MongoDB collection splits through MongoDB's shardCollection instead; graphs and streams stay in the tenant's unit until N2 M15 shards them (39471)"))
+                .arg(Arg::new("object").long("object").help("The table's object id, `largest` (the largest SQL table not split yet), `redis:<n>` (Redis database n, split by hash slot), `graph:<id>` or a graph's catalog id (its data split by graph slot), or `queues` (every vhost's queues of the tenant, split by queue slot). A MongoDB collection splits through MongoDB's shardCollection instead; streams stay in the tenant's unit (39471)"))
                 .arg(Arg::new("shard").long("shard").help("A shard of a sharded table, to split again"))
                 .arg(Arg::new("ways").long("ways").help("New shards, 2 to 4 (default 2)"))
                 .arg(Arg::new("by").long("by").action(ArgAction::Append).help("Distribution key: leading primary-key columns, comma-separated (`w_id`), for every table split; or `<object>=<columns>` once per table of a group. Rows with equal values land in one shard (SE1617)"))
@@ -85,13 +85,19 @@ pub(crate) async fn run(c: &AdminClient, sub: &ArgMatches) -> Result<(), Failed>
                     } else {
                         match m.get_one::<String>("object").map(String::as_str) {
                             Some("largest") | None => b["object"] = "largest".into(),
-                            Some(o) if o.starts_with("redis:") => b["object"] = o.into(),
+                            Some(o)
+                                if o.starts_with("redis:")
+                                    || o.starts_with("graph:")
+                                    || o == "queues" =>
+                            {
+                                b["object"] = o.into();
+                            }
                             Some(o) => {
                                 b["object"] = o
                                     .parse::<u64>()
                                     .map_err(|_| {
                                         Failed(
-                                            "--object is an object id, `largest` or `redis:<n>`"
+                                            "--object is an object id, `largest`, `redis:<n>`, `graph:<id>` or `queues`"
                                                 .into(),
                                         )
                                     })?

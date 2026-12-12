@@ -62,6 +62,29 @@ fn dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// The variable naming this node's advertised address: its host, when a
+/// DNS name, goes on the node's certificate besides `node-<n>` (on
+/// Kubernetes the pod's stable name, `<pod>.<service>.<namespace>.svc`).
+pub const ADVERTISE_VAR: &str = "SPRIGDB_GATEWAY_ADVERTISE_ADDR";
+
+/// The DNS names this node asks to have on its certificate: the host of
+/// [`ADVERTISE_VAR`] (without a port), unless it is an address or a name
+/// the controller wouldn't sign.
+fn dns_names() -> Vec<String> {
+    dns_names_of(std::env::var(ADVERTISE_VAR).ok().as_deref())
+}
+
+fn dns_names_of(advertise: Option<&str>) -> Vec<String> {
+    let Some(a) = advertise.map(str::trim).filter(|a| !a.is_empty()) else {
+        return Vec::new();
+    };
+    let host = match a.rsplit_once(':') {
+        Some((h, port)) if !h.contains(':') && port.bytes().all(|b| b.is_ascii_digit()) => h,
+        _ => a,
+    };
+    node_ca::dns_names_allowed(&[host.to_ascii_lowercase()]).0
+}
+
 fn err(what: &str, e: impl std::fmt::Display) -> SprigError {
     SprigError::internal(format!("node certificates: {what}: {e}"))
 }
@@ -144,12 +167,14 @@ pub fn node_key(dir: &Path) -> Result<Vec<u8>> {
     Ok(kp.public_key().as_ref().to_vec())
 }
 
-/// Publishes `public` as node `id`'s key, unless it is published already.
+/// Publishes `public` as node `id`'s key, with the DNS names it asks for,
+/// unless both are published already.
 async fn publish(dc: &dyn MetaStore, id: u64, gateway_id: &str, public: &str) -> Result<()> {
     let path = format!("{}{id}", node_ca::REQUESTS);
+    let dns_names = dns_names();
     if node_ca::read::<KeyRequest>(dc, &path)
         .await?
-        .is_some_and(|(r, _)| r.public_key == public)
+        .is_some_and(|(r, _)| r.public_key == public && r.dns_names == dns_names)
     {
         return Ok(());
     }
@@ -162,6 +187,7 @@ async fn publish(dc: &dyn MetaStore, id: u64, gateway_id: &str, public: &str) ->
                 gateway_id: gateway_id.to_owned(),
                 public_key: public.to_owned(),
                 at: unix_now(),
+                dns_names,
             })
             .encode()?,
             lease: None,
@@ -370,5 +396,19 @@ mod tests {
         assert!(on(" ON "));
         assert!(on("true"));
         assert!(!on("off"));
+    }
+
+    #[test]
+    fn the_certificate_asks_for_the_advertised_dns_name() {
+        assert_eq!(
+            dns_names_of(Some("sprigdb-node-2.sprigdb-node-pods.db.svc")),
+            ["sprigdb-node-2.sprigdb-node-pods.db.svc"]
+        );
+        assert_eq!(dns_names_of(Some("Gw1.Example:7403")), ["gw1.example"]);
+        assert!(dns_names_of(Some("10.1.2.3:7403")).is_empty(), "an address");
+        assert!(dns_names_of(Some("[::1]:7403")).is_empty());
+        assert!(dns_names_of(Some("node-3")).is_empty(), "another node's id");
+        assert!(dns_names_of(Some("  ")).is_empty());
+        assert!(dns_names_of(None).is_empty());
     }
 }

@@ -164,7 +164,7 @@ Neither setting is registered in this release: automatic vector indexes aren't b
 
 ### Sharded tables
 
-Each statement runs through your session and the router. When a table is split across shards, each shard keeps its own slice of rows and its own graph, answers `ORDER BY distance LIMIT n` on its own, and the gateway merges the results by distance. Every shard is asked for the full `n`, because the nearest rows may all sit on one shard. With exact search on every shard the merged answer is exact; with approximate search, recall across shards is about the recall of each shard's graph.
+A table with a `VECTOR` index stays whole for now: splitting it fails with 39471, and so does adding a vector index to a split table. A split table without a vector index answers `ORDER BY distance LIMIT n` on each shard on its own, and the gateway merges the results by distance; every shard is asked for the full `n`, because the nearest rows may all sit on one shard, so the merged answer is exact. See [Shards and table groups](../concepts/shards-and-table-groups.md#tables-with-search-or-vector-indexes).
 
 ## Embedded columns
 

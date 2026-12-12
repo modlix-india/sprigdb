@@ -466,12 +466,23 @@ impl TcpTransport {
             .clone()
     }
 
-    /// Where peer `id` listens.
+    /// Where peer `id` listens. A peer that moved (a restarted pod with a
+    /// new address): its writer keeps dialling the old address, so its
+    /// queue is dropped here, the next frame starts a writer to the new
+    /// one and the old writer ends.
     pub fn set_peer(&self, id: NodeId, addr: SocketAddr) {
-        self.peers
+        let moved = self
+            .peers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(id, addr);
+            .insert(id, addr)
+            .is_some_and(|old| old != addr);
+        if moved {
+            self.queues
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&id);
+        }
     }
 
     /// Listens on `addr` and hands every frame received to `node`. Returns
@@ -902,8 +913,15 @@ async fn write_frames(
             }
             Err(e) => {
                 tracing::debug!(node = me, peer = to, error = %e, "raft tcp: connect failed");
-                // Frames queued while the peer is unreachable are stale.
-                while lanes.0.try_recv().is_ok() {}
+                // Frames queued while the peer is unreachable are stale. No
+                // queue any more: the peer moved (`set_peer`), stop.
+                loop {
+                    match lanes.0.try_recv() {
+                        Ok(_) => {}
+                        Err(mpsc::error::TryRecvError::Empty) => break,
+                        Err(mpsc::error::TryRecvError::Disconnected) => return,
+                    }
+                }
                 while let Ok((_, f)) = lanes.1.try_recv() {
                     lanes
                         .2

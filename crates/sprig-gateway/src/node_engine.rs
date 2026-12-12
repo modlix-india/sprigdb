@@ -135,6 +135,11 @@
 //!   are cut off, as a network partition would cut them: frames to them
 //!   aren't sent and frames from them are dropped. An empty or missing
 //!   file heals every link. Unset (always, outside fault tests): no cuts.
+//! - `SPRIGDB_TEST_LINK_DELAY_FILE`: test clusters only (with
+//!   `SPRIGDB_ENGINE_INSECURE_CLUSTER=true`). A file of one-way delays per
+//!   peer (`<raft id> <ms>`, `<host>:<port> <ms>`), re-read every 100 ms:
+//!   Raft frames and peer gRPC calls to a listed peer wait that long
+//!   (`sprig_common::link_delay`). Unset: the transport isn't wrapped.
 //!
 //! If it can't open, every caller gets the same error, naming the
 //! directory; nothing falls back to MariaDB.
@@ -408,6 +413,28 @@ fn follow_cut_file(transport: Arc<sprig_raft::tcp::TcpTransport>) {
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "engine: the raft cut file isn't followed");
     }
+}
+
+/// The transport the Raft node sends through: `transport` itself, or on a
+/// test cluster with `SPRIGDB_TEST_LINK_DELAY_FILE` set, `transport` behind
+/// a delay per peer (a WAN between nodes on one machine, SE2109).
+fn raft_link_delay(
+    id: u64,
+    transport: &Arc<sprig_raft::tcp::TcpTransport>,
+    handle: &tokio::runtime::Handle,
+) -> Arc<dyn sprig_raft::Transport> {
+    let inner = Arc::clone(transport) as Arc<dyn sprig_raft::Transport>;
+    let Some(delays) = sprig_common::link_delay::active() else {
+        return inner;
+    };
+    tracing::warn!(
+        node = id,
+        "test cluster: raft frames wait each peer's delay from the link delay file"
+    );
+    let delays = Arc::clone(delays);
+    sprig_raft::transport::delay::DelayTransport::new(inner, handle.clone(), move |to| {
+        delays.raft(to)
+    })
 }
 
 /// The Raft transport's mutual TLS for node `id` from
@@ -1257,7 +1284,8 @@ fn preferred_any(all: &[u64], unit: u64) -> Option<u64> {
         // SE1652: a partition group placed on its own is led on its own
         // descriptor's home, as a tenant's unit is (moved by
         // `POST /admin/v1/units/<tenant>:home` and the balancer), where that
-        // node is a voter of the tenant's unit (`ops::groups::group_leader`).
+        // node holds a copy of the tenant's unit, a voter or a read copy
+        // (`ops::groups::group_leader`, SE2188).
         if d.unit == unit
             && let Some((tenant, _)) = sprig_streams::seg::group_of_unit(unit)
         {
@@ -1459,15 +1487,27 @@ fn config_from(
 /// The settings are malformed, or the engine failed to open in its
 /// directory.
 pub fn engine() -> Result<Engine> {
-    static ENGINE: OnceLock<std::result::Result<Engine, String>> = OnceLock::new();
+    // A failure keeps its kind (SE2079: SE2029's refusal is 39998, not
+    // 39999), with its message; SprigError itself isn't Clone.
+    type Failed = (sprig_common::ErrorKind, String);
+    static ENGINE: OnceLock<std::result::Result<Engine, Failed>> = OnceLock::new();
+    let kept = |e: &SprigError| (e.kind, e.message.clone());
     ENGINE
         .get_or_init(|| {
-            let mut cfg = config_from_env().map_err(|e| e.message.clone())?;
+            let mut cfg = config_from_env().map_err(|e| kept(&e))?;
+            // SE2029: no key-encryption key inside the engine directory
+            // outside development.
+            sprig_engine::crypt::check_node_kek(
+                &cfg.data_dir,
+                std::env::var(INSECURE_CLUSTER_VAR)
+                    .is_ok_and(|v| v.trim().eq_ignore_ascii_case("true")),
+            )
+            .map_err(|e| kept(&e))?;
             // SE890: one memory governor per node sizes the engine's caches
             // and pools from the node's load, starting at the engine's share.
             cfg.governor = Some(crate::engine::memgov::governor(cfg.budget.engine_bytes()));
             simulate_syncs_from_env();
-            let raft = raft_from(|k| std::env::var(k).ok()).map_err(|e| e.message.clone())?;
+            let raft = raft_from(|k| std::env::var(k).ok()).map_err(|e| kept(&e))?;
             let dir = cfg.data_dir.display().to_string();
             if raft.is_some() {
                 cfg.replicated = true;
@@ -1497,12 +1537,17 @@ pub fn engine() -> Result<Engine> {
                 }
                 Err(e) => {
                     tracing::error!(dir = %dir, error = %e, "storage engine failed to open");
-                    Err(format!("storage engine in {dir}: {}", e.message))
+                    Err((e.kind, format!("storage engine in {dir}: {}", e.message)))
                 }
             }
         })
         .clone()
-        .map_err(SprigError::internal)
+        .map_err(|(kind, message)| SprigError {
+            kind,
+            message,
+            retryable: false,
+            source: None,
+        })
 }
 
 /// Joins this node's engine to its replicas: the Raft log beside the
@@ -1618,7 +1663,7 @@ fn start_raft(engine: &Engine, r: &RaftSetup, dir: PathBuf) -> Result<()> {
                 ..sprig_raft::RaftConfig::default()
             },
             store,
-            transport: Arc::clone(&transport) as Arc<dyn sprig_raft::Transport>,
+            transport: raft_link_delay(r.id, &transport, rt.handle()),
             clock: raft_clock(),
             seed: r.id ^ u64::from(std::process::id()),
             observer: None,
@@ -1641,6 +1686,13 @@ fn start_raft(engine: &Engine, r: &RaftSetup, dir: PathBuf) -> Result<()> {
         .map_err(|e| raft_err(format!("raft listener on {listen}: {e}")))?
         .to_string()
     };
+    // The change log opens before the node applies anything (SE2160): its
+    // open reads each unit's applied index and then registers for the
+    // entries above it. Opened while the node replayed a restart, a unit
+    // the store hadn't applied yet was cut to nothing and then read from
+    // an index its log starts after ("no longer holds entry 1"); the open
+    // failed and was tried again (`engine()` calls this again, a no-op).
+    crate::changelog::open_on(engine);
     node.spawn().map_err(|e| raft_err(e.to_string()))?;
     let mut voters: Vec<u64> = r.peers.iter().map(|(p, _)| *p).collect();
     voters.sort_unstable();

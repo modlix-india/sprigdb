@@ -90,7 +90,7 @@ gateway:
     kafka: {enabled: false, port: 9092}
     amqp: {enabled: false, port: 5672}
     amqps: {enabled: false, port: 5671}
-    native: {enabled: false, port: 54726}
+    native: {enabled: true, port: 54726}
 # Storage engine nodes (templates/node.yaml): a StatefulSet on local
 # volumes, one Raft node per pod (id = ordinal + 1), units placed on three
 # nodes in distinct failure domains. On, they replace the gateway
@@ -111,11 +111,22 @@ node:
   # Long enough for the stop to hand every led unit away and drain sessions.
   terminationGracePeriodSeconds: 120
   service: {type: LoadBalancer}
-  # The secret with ca.pem, node.pem and node-key.pem for Raft's mutual TLS
-  # (each node's certificate names it node-<raft id>), with tls.enabled.
-  # Every pod mounts this one secret, so it serves one node id: with TLS,
-  # more than one replica needs a certificate per pod, which the chart
-  # doesn't provide yet.
+  # Raft's mutual TLS, with tls.enabled: each node's certificate names it
+  # node-<raft id>. mode:
+  #   secret: every pod mounts raftTlsSecret (ca.pem, node.pem,
+  #     node-key.pem). One Secret names one node, so one replica.
+  #   issued: each pod makes its own key on its data volume (it never
+  #     leaves it) and the controllers' internal CA signs node-<raft id>
+  #     and the pod's DNS name, renews it (30-day certificates, renewed
+  #     with a third left) and revokes it when the node is removed. Needs
+  #     caKeySecret: a Secret whose key caKeyKey holds the CA key (64 hex
+  #     characters), mounted read-only into the controllers only. Back it
+  #     up: without it no node gets a new certificate.
+  #   auto: secret with one replica, issued with more.
+  raftTls:
+    mode: auto
+    caKeySecret: ""
+    caKeyKey: ca-key
   raftTlsSecret: sprigdb-node-raft-tls
   # Encryption at rest (docs/security/encryption-at-rest.md). Every node of
   # a data centre needs the same two keys; keep them in Secrets, never on
@@ -129,6 +140,9 @@ node:
     kekKey: kek
     backupKeySecret: ""
     backupKeyKey: backup-key
+    # Without kekSecret a node refuses to start (SE2029) unless devKek: the
+    # KEK beside the data, for development clusters (kind) only.
+    devKek: false
 worker:
   replicas: 2
 tls:

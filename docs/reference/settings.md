@@ -506,7 +506,7 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 | `listener.native.bind` | text | `0.0.0.0:54726` | dc, global | - | rebind | Address and port of the native listener |
 | `listener.native.cert` | text | `default` | dc, global | - | rebind | Certificate bundle of the native listener |
 | `listener.native.client_cert` | text | `off` | dc, global | required, optional, off | rebind | Client certificates on the native listener: off, optional or required (checked against tls.bundles.default.client_ca_path) |
-| `listener.native.enabled` | bool | `false` | dc, global | - | rebind | Serve the native listener |
+| `listener.native.enabled` | bool | `true` | dc, global | - | rebind | Serve the native listener |
 | `listener.native.tls` | text | `required` | dc, global | required, optional, off | rebind | TLS mode of the native listener: required, optional or off |
 | `listener.peer.bind` | text | `0.0.0.0:7403` | dc, global (operator only) | - | rebind | Address of the internal peer service (always mutual TLS); read at start |
 | `listener.redis.bind` | text | `0.0.0.0:6379` | dc, global | - | rebind | Address and port of the redis listener |
@@ -608,7 +608,7 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 | Key | Type | Default | Scopes | Bounds | Applies | Description |
 |---|---|---|---|---|---|---|
 | `placement.least_busy_weights` | text | `storage=0.4,cpu=0.4,connections=0.2` | dc, global (operator only) | - | live | Spare-capacity weights when no cluster clearly wins (also across DCs) |
-| `placement.presplit` | int | `0` | tenant, dc, global | 0 to 4 | live | Shards each new SQL table or graph of the tenant is split into when it is created (0 or 1: none); for running test suites over shards |
+| `placement.presplit` | int | `0` | tenant, dc, global | 0 to 4 | live | Shards each new SQL table or graph of the tenant is split into when it is created, and its queues when a durable queue is declared while they aren't split (0 or 1: none); for running test suites over shards |
 | `placement.read_copies` | int | `0` | tenant, dc, global | 0 to 16 | live | Extra read-only copies (non-voting learners) of each of the tenant's units, serving reads from copies |
 
 ## `queue`

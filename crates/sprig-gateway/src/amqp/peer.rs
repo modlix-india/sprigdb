@@ -624,7 +624,11 @@ impl RelayInner {
                 .domain_name(rec.addr.clone());
             ep = ep.tls_config(cfg).map_err(|e| e.to_string())?;
         }
-        let ch = ep.connect_lazy();
+        // A test cluster's link delay file delays this peer's calls (SE2109).
+        let ch = match sprig_common::link_delay::connector() {
+            Some(c) => ep.connect_with_connector_lazy(c),
+            None => ep.connect_lazy(),
+        };
         lock(&self.channels).insert(uri, ch.clone());
         Ok(ch)
     }
@@ -797,11 +801,13 @@ impl GatewayPlacement {
 
 #[async_trait]
 impl Placement for GatewayPlacement {
-    async fn candidates(&self, tenant: u64) -> Vec<String> {
+    async fn candidates(&self, tenant: u64, object: u64) -> Vec<String> {
         let all = self.all_candidates(tenant).await;
-        // On replicated engines a tenant's queue messages commit only where
-        // its unit is led: that gateway is the only candidate.
-        let leader = match crate::node_engine::tenant_leader(tenant) {
+        // On replicated engines a queue's messages commit only where its
+        // unit is led (the tenant's, or its queue slot's shard unit once
+        // the tenant's queues are split, SE1653): that gateway is the only
+        // candidate.
+        let leader = match super::queues::queue_leader(tenant, object) {
             crate::node_engine::UnitLeader::Here => crate::node_engine::raft_id_from_env(),
             crate::node_engine::UnitLeader::Node(n) => Some(n),
             crate::node_engine::UnitLeader::Any | crate::node_engine::UnitLeader::Unknown => None,

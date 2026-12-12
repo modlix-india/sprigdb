@@ -396,7 +396,7 @@ ORDER BY VEC_DISTANCE_EUCLIDEAN(column_name, query_vector)   -- or _COSINE, or V
 LIMIT k
 ```
 
-On a sharded table, the query runs on every shard and the gateway merges the rows by distance, so you get the `k` nearest overall. A vector index makes each shard's search approximate (HNSW); without one, the search is exact.
+A table with a `VECTOR` index can't be split into shards for now (39471), and a split table can't get one. A table with a vector column but no vector index can be split: the query then runs on every shard and the gateway merges the rows by distance, so you get the `k` nearest overall, exactly. See [Shards and table groups](../concepts/shards-and-table-groups.md#tables-with-search-or-vector-indexes).
 
 ```sql test
 CREATE TABLE product_embeddings (

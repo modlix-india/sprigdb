@@ -20,8 +20,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use raft::prelude::{ConfState, Entry, HardState, Snapshot, SnapshotMetadata};
 use raft::{GetEntriesContext, RaftState, Storage, StorageError};
 
-use crate::GroupId;
 use crate::logstore::{LogStore, Skipped};
+use crate::{GroupId, RaftError};
 
 /// Entries read back from the log store, and their bytes, in this process.
 static READ_BACK: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -164,7 +164,14 @@ fn size_of(e: &Entry) -> u32 {
 
 impl GroupStorage {
     /// A log rebuilt from what the log store recovered.
-    pub(crate) fn recovered(hs: HardState, snap: &Snapshot, entries: Vec<Entry>) -> Self {
+    ///
+    /// # Errors
+    /// As for [`GroupStorage::recovered_from`].
+    pub(crate) fn recovered(
+        hs: HardState,
+        snap: &Snapshot,
+        entries: Vec<Entry>,
+    ) -> Result<Self, RaftError> {
         Self::recovered_from(hs, snap, &Skipped::default(), entries)
     }
 
@@ -173,12 +180,19 @@ impl GroupStorage {
     /// kept, and they are read back from the log store on demand, as
     /// written entries past the tail are ([`GroupStorage::read_from`] must
     /// be called before anything reads them) (SE1113).
+    ///
+    /// # Errors
+    /// The recovered entries don't follow the snapshot point one by one (a
+    /// hole in the log): raft-rs can't use such a log, and held as it was,
+    /// every index past the hole read the wrong entry (SE2203). A log store
+    /// never recovers one; a node wrote one only through the bugs SE2200 to
+    /// SE2202 fixed.
     pub(crate) fn recovered_from(
         hs: HardState,
         snap: &Snapshot,
         skipped: &Skipped,
         entries: Vec<Entry>,
-    ) -> Self {
+    ) -> Result<Self, RaftError> {
         let meta = snap.get_metadata().clone();
         let mut s = Self {
             hs,
@@ -191,6 +205,18 @@ impl GroupStorage {
             s.sizes.extend(skipped.sizes.iter().copied());
             s.terms.extend(skipped.terms.iter().copied());
             // Nothing held yet: `held_from()` is past the skipped entries.
+        } else if !skipped.sizes.is_empty() && skipped.first > index + 1 {
+            // The log left on disk starts past the snapshot point: a hole,
+            // as below (SE2203). Ignored, the group opened without its log
+            // and a lone replica lost committed entries.
+            return Err(RaftError::Storage(format!(
+                "the log has a hole: entry {} follows entry {index} (snapshot point {index} at term {}, \
+                 {} entries left on disk from {})",
+                skipped.first,
+                s.snap.term,
+                skipped.sizes.len(),
+                skipped.first,
+            )));
         } else if !skipped.sizes.is_empty() {
             // Not where the log starts: never so from the log store; keep
             // the log as raft-rs can use it (only what follows the snapshot
@@ -200,11 +226,27 @@ impl GroupStorage {
                 snapshot = index,
                 "raft: recovered entries left on disk don't follow the snapshot point; ignored"
             );
-            return s;
+            return Ok(s);
         }
         let kept: Vec<Entry> = entries.into_iter().filter(|e| e.index > index).collect();
+        let mut next = s.last() + 1;
+        for e in &kept {
+            if e.index != next {
+                return Err(RaftError::Storage(format!(
+                    "the log has a hole: entry {} follows entry {} (snapshot point {index} at term {}, \
+                     {} entries recovered, from {} to {})",
+                    e.index,
+                    next - 1,
+                    s.snap.term,
+                    kept.len(),
+                    kept.first().map_or(0, |e| e.index),
+                    kept.last().map_or(0, |e| e.index),
+                )));
+            }
+            next += 1;
+        }
         s.append(&kept);
-        s
+        Ok(s)
     }
 
     /// Reads written entries back from `log` (as `group`) instead of

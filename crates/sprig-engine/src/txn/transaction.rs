@@ -521,11 +521,31 @@ pub struct Txn {
     /// taken before a split's or merge's cutover moved the row doesn't
     /// meet one taken after it in the row's new shard: a transaction that
     /// locked or wrote under one map and then locks or writes under
-    /// another ends with 39424 instead (SE2140). Boxed: one word in every
-    /// transaction, not three (futures holding a transaction sit near
-    /// clippy's `large_futures` bound).
-    #[allow(clippy::box_collection)]
-    maps: Option<Box<Vec<(u64, u32, u64)>>>,
+    /// another ends with 39424 instead (SE2140). It also ends with 39424
+    /// when it would see anything newer than such a cutover while it holds
+    /// those locks (SE2190). Boxed: one word in every transaction (futures
+    /// holding a transaction sit near clippy's `large_futures` bound).
+    maps: Option<Box<Maps>>,
+}
+
+/// What a transaction knows of the shard maps its locks and writes were
+/// placed under ([`Txn::hold_map`]).
+#[derive(Debug, Default)]
+struct Maps {
+    /// `(tenant, object, epoch)` per object.
+    held: Vec<(u64, u32, u64)>,
+    /// `(tenant, object, shard)` per shard unit the transaction locked or
+    /// wrote the object's keys in by name (a placed key); shard 0 for a
+    /// key placed by the object's map (any shard the map names). A commit
+    /// holds back only the cutovers of jobs that may move such rows
+    /// ([`CommitPath::hold_cutovers`]).
+    places: Vec<(u64, u32, u32)>,
+    /// The path's map count ([`CommitPath::map_gen`]) when `held` was last
+    /// found current.
+    changes: Option<u64>,
+    /// The read view `held` was last found current with: a view opened
+    /// later may see commits made after a cutover.
+    view: Option<Ts>,
 }
 
 /// A unit led by another node that a transaction locks through the
@@ -1124,16 +1144,38 @@ impl Txn {
             return Ok(());
         }
         let tenant = u64::from_be_bytes(key[..8].try_into().unwrap_or_default());
+        let shard = u32::from_be_bytes(key[8..12].try_into().unwrap_or_default());
         let object = u32::from_be_bytes(key[12..16].try_into().unwrap_or_default());
         let epoch = self.path.map_epoch(tenant, object);
-        let maps = self.maps.get_or_insert_with(Box::default);
+        let view = self.view;
+        let maps = self.maps.get_or_insert_with(|| {
+            // A view opened before the first lock read nothing newer than
+            // the maps it is placed under.
+            Box::new(Maps {
+                view,
+                ..Maps::default()
+            })
+        });
+        let place = (
+            tenant,
+            object,
+            if shard < crate::shards::FIRST_UNIT_SHARD {
+                0
+            } else {
+                shard
+            },
+        );
+        if !maps.places.contains(&place) {
+            maps.places.push(place);
+        }
         match maps
+            .held
             .iter()
             .find(|m| m.0 == tenant && m.1 == object)
             .map(|m| m.2)
         {
             None => {
-                maps.push((tenant, object, epoch));
+                maps.held.push((tenant, object, epoch));
                 Ok(())
             }
             Some(e) if e == epoch => Ok(()),
@@ -1146,9 +1188,51 @@ impl Txn {
     /// or written under (SE2140).
     pub(super) fn maps_held(&self) -> bool {
         self.maps.as_deref().is_none_or(|maps| {
-            maps.iter()
+            maps.held
+                .iter()
                 .all(|(t, o, e)| self.path.map_epoch(*t, *o) == *e)
         })
+    }
+
+    /// Before a value read now (a current read, a locking read, a scan) or
+    /// at a newly opened read view goes back to the caller: 39424, with the
+    /// transaction rolled back, if a cutover moved the map of an object it
+    /// locked or wrote since (SE2190). Its locks in the rows' old shards
+    /// don't keep writers in their new ones out, so what it reads now may
+    /// already hold such a writer's commit: half of a transfer whose other
+    /// half it locked, say. One load of the path's map count while no map
+    /// moved.
+    fn check_maps(&mut self) -> Result<()> {
+        let Some(maps) = self.maps.as_deref() else {
+            return Ok(());
+        };
+        let changes = self.path.map_gen();
+        if maps.changes == Some(changes) {
+            return Ok(());
+        }
+        if !self.maps_held() {
+            return Err(self.abort(AbortReason::MapChanged, errors::map_changed()));
+        }
+        if let Some(maps) = self.maps.as_deref_mut() {
+            maps.changes = Some(changes);
+        }
+        Ok(())
+    }
+
+    /// [`Txn::read_ts`] for a read whose rows go back to the caller: a
+    /// view opened since the maps were last checked may see commits made
+    /// after a cutover, so they are checked again ([`Txn::check_maps`]).
+    fn read_ts_checked(&mut self) -> Result<Ts> {
+        let ts = self.read_ts();
+        if let Some(maps) = self.maps.as_deref()
+            && maps.view != Some(ts)
+        {
+            self.check_maps()?;
+            if let Some(m) = self.maps.as_deref_mut() {
+                m.view = Some(ts);
+            }
+        }
+        Ok(ts)
     }
 
     /// This transaction's id (higher is younger).
@@ -1800,7 +1884,7 @@ impl Txn {
 
     /// Snapshot reads of `keys` (all of `remote[i]`'s unit) on its leader.
     fn get_remote(&mut self, i: usize, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
-        let rts = self.read_ts();
+        let rts = self.read_ts_checked()?;
         let reader = Arc::clone(&self.remote[i].reader);
         let mut out = Vec::with_capacity(keys.len());
         for chunk in keys.chunks(super::remote::MAX_GET_KEYS) {
@@ -1862,7 +1946,7 @@ impl Txn {
     /// [`Txn::get_snapshot`] of a physical key from this node's state.
     fn get_local(&mut self, key: &[u8]) -> Result<Option<Bytes>> {
         self.follow(key)?;
-        let rts = self.read_ts();
+        let rts = self.read_ts_checked()?;
         if !self.shared().overlay.is_empty() {
             self.shared().prune(&*self.path);
             if let Some(p) = self.shared().overlay.read_at(key, rts) {
@@ -1915,7 +1999,7 @@ impl Txn {
         if rest.is_empty() {
             return Ok(out);
         }
-        let rts = self.read_ts();
+        let rts = self.read_ts_checked()?;
         if !self.shared().overlay.is_empty() {
             self.shared().prune(&*self.path);
             let mut still = Vec::with_capacity(rest.len());
@@ -1960,16 +2044,21 @@ impl Txn {
         if let Some(v) = self.writes.get(key) {
             return Ok(v.clone());
         }
-        if let Some(i) = self.part_of(key) {
+        let v = if let Some(i) = self.part_of(key) {
             let k = Bytes::copy_from_slice(key);
-            return match run_now(self.part_call(i, LockOp::Current { key: k }, How::Blocking))? {
-                LockReply::Value(v) => Ok(v),
-                _ => Err(SprigError::internal(
-                    "a remote current read answered no value",
-                )),
-            };
-        }
-        Ok(self.latest(key)?.and_then(|(_, v)| v))
+            match run_now(self.part_call(i, LockOp::Current { key: k }, How::Blocking))? {
+                LockReply::Value(v) => v,
+                _ => {
+                    return Err(SprigError::internal(
+                        "a remote current read answered no value",
+                    ));
+                }
+            }
+        } else {
+            self.latest(key)?.and_then(|(_, v)| v)
+        };
+        self.check_maps()?;
+        Ok(v)
     }
 
     /// Reads up to `limit` live keys in `range`, in `dir` order. A plain
@@ -1992,7 +2081,7 @@ impl Txn {
                 if !(self.remote_on && self.remote_of(&range.start).is_some()) {
                     self.follow(&range.start)?;
                 }
-                let rts = self.read_ts();
+                let rts = self.read_ts_checked()?;
                 self.scan_at(range, dir, limit, rts)?
             }
             Some(req) => self.scan_lock_blocking(range, dir, limit, req)?,
@@ -2016,7 +2105,7 @@ impl Txn {
     ) -> Result<Vec<Vec<(Bytes, Bytes)>>> {
         self.ensure_active()?;
         if self.path.place_range(outer).is_some() {
-            let rts = self.read_ts();
+            let rts = self.read_ts_checked()?;
             let mut out = Vec::with_capacity(ranges.len());
             for r in ranges {
                 out.push(self.scan_at(r, Dir::Forward, limit, rts)?);
@@ -2026,7 +2115,7 @@ impl Txn {
         for r in ranges {
             self.follow(&r.start)?;
         }
-        let rts = self.read_ts();
+        let rts = self.read_ts_checked()?;
         let path = Arc::clone(&self.path);
         let mut vs = VersionScan::new_multi(path.store(), outer, rts);
         let mut out = Vec::with_capacity(ranges.len());
@@ -2056,7 +2145,9 @@ impl Txn {
         dir: Dir,
         limit: usize,
     ) -> Result<Vec<(Bytes, Bytes)>> {
-        self.scan_at(range, dir, limit, Ts::MAX)
+        let rows = self.scan_at(range, dir, limit, Ts::MAX)?;
+        self.check_maps()?;
+        Ok(rows)
     }
 
     /// Live keys in `range` at `at`, merged with this transaction's writes.
@@ -2315,7 +2406,7 @@ impl Txn {
     /// first), with its timestamp, in the order given.
     pub(crate) fn versions_at(&mut self, keys: &[&[u8]]) -> Result<Vec<VersionAt>> {
         self.ensure_active()?;
-        let rts = self.read_ts();
+        let rts = self.read_ts_checked()?;
         let mut out: Vec<VersionAt> = vec![None; keys.len()];
         let mut pending: Vec<VersionAt> = vec![None; keys.len()];
         if !self.shared().overlay.is_empty() {
@@ -2356,7 +2447,7 @@ impl Txn {
         limit: usize,
         dead: bool,
     ) -> Result<(Vec<(Bytes, Option<Ts>, Option<Bytes>)>, bool)> {
-        let at = self.read_ts();
+        let at = self.read_ts_checked()?;
         let (rows, exhausted) = self.scan_rows(range, dir, limit, at, dead)?;
         Ok((
             rows.into_iter().map(|r| (r.key, r.ts, r.value)).collect(),
@@ -2740,6 +2831,7 @@ impl Txn {
             if granted && req.mode == LockMode::Exclusive {
                 self.xlocked.entry(key.clone()).or_insert(0);
             }
+            self.check_maps()?;
             return Ok(granted.then_some(Grant {
                 new: false,
                 waited: false,
@@ -2756,6 +2848,7 @@ impl Txn {
             // An active writer we waited for may have committed meanwhile.
             self.check_snapshot(key, req)?;
             self.charge_locks()?;
+            self.check_maps()?;
         }
         Ok(grant)
     }
@@ -2802,6 +2895,7 @@ impl Txn {
             if req.mode == LockMode::Exclusive && matches!(locked, Locked::Row(Some(_))) {
                 self.xlocked.entry(key.clone()).or_insert(PART_EXISTS);
             }
+            self.check_maps()?;
             // This transaction's own write wins.
             return Ok(match (locked, self.writes.get(key)) {
                 (Locked::Row(_), Some(own)) => Locked::Row(own.clone()),
@@ -3068,7 +3162,9 @@ impl Txn {
         self.hold_map(&range.start)?;
         let Some(parts) = self.path.place_range(range) else {
             if let Some(i) = self.part_of(&range.start) {
-                return self.part_scan(i, range, dir, limit, req, keep, how).await;
+                let rows = self.part_scan(i, range, dir, limit, req, keep, how).await?;
+                self.check_maps()?;
+                return Ok(rows);
             }
             return self
                 .scan_lock_core(range, dir, limit, req, keep, semi_consistent, how)
@@ -3089,6 +3185,7 @@ impl Txn {
                     .await?,
             );
         }
+        self.check_maps()?;
         Ok(merge_placed(all, dir, limit, &range.start))
     }
 
@@ -3289,6 +3386,7 @@ impl Txn {
             pos = reach;
         }
         self.charge_locks()?;
+        self.check_maps()?;
         Ok(out)
     }
 
@@ -3377,6 +3475,7 @@ impl Txn {
                 }
                 InsertProbe::Exists(_) => {}
             }
+            self.check_maps()?;
             // This transaction's own writes decide what the key holds.
             return Ok(match self.writes.get(key) {
                 Some(Some(v)) => InsertProbe::Exists(v.clone()),
@@ -3749,6 +3848,21 @@ impl Txn {
         // (a refusal rolls back: the transaction drops).
         self.room_for_commit()?;
         let writes = std::mem::take(&mut self.writes).into_writes();
+        // No cutover of a source whose rows it locked may land between the
+        // check of its maps and its commit timestamp (SE2190): a writer
+        // that then locks such a row in its new shard commits above it.
+        let _cutovers_held = match self.maps.as_deref() {
+            None => None,
+            Some(maps) => {
+                let held = self
+                    .path
+                    .hold_cutovers(&maps.places, &mut writes.iter().map(|(k, _)| k.as_ref()));
+                if held.is_none() || !self.maps_held() {
+                    return Err(self.abort(AbortReason::MapChanged, errors::map_changed()));
+                }
+                held
+            }
+        };
         let notes = std::mem::take(&mut self.notes);
         let path = self.path.clone();
         // S2: the units it locked through participants elsewhere.

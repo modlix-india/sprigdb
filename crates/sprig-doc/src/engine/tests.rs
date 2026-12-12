@@ -567,3 +567,29 @@ async fn live_vector_ann_recall() {
     assert_eq!(left[0][0].as_deref(), Some(&b"0"[..]));
     let _ = s.exec(&format!("DROP DATABASE IF EXISTS {db}")).await;
 }
+
+/// SE2192: 39424 (a split or merge moved rows the transaction locked) is a
+/// write conflict to MongoDB clients, as 1213 is: a retryable write retries
+/// it inside the server, and a multi-document transaction gets the label
+/// its driver retries on.
+#[test]
+fn a_shard_map_change_is_a_transient_write_conflict() {
+    let sql = SqlError {
+        errno: Some(39424),
+        message: "moved".into(),
+        mongo: None,
+    };
+    let m = mongo_error(&sql);
+    assert_eq!(m.code, code::WRITE_CONFLICT);
+    assert!(m.labels.contains(&"TransientTransactionError"));
+    let engine = sprig_common::SprigError::new(sprig_common::SprigCode::ShardMapChanged, "moved");
+    for multi in [false, true] {
+        let m = crate::docstore::engine_error(&engine, multi);
+        assert_eq!(m.code, code::WRITE_CONFLICT, "multi {multi}");
+        assert_eq!(
+            m.labels.contains(&"TransientTransactionError"),
+            multi,
+            "multi {multi}"
+        );
+    }
+}

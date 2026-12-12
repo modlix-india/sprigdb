@@ -591,3 +591,83 @@ fn the_store_holds_no_plaintext_of_known_rows() {
     }
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// SE2029: a node's start refuses its KEK inside the engine directory
+/// unless it is a development or test node; a plaintext directory passes.
+/// (Assumes `SPRIGDB_KEK`, `SPRIGDB_KEK_FILE` and `SPRIGDB_KEK_DEV` are unset in
+/// the test process; the test cluster flag is passed in.)
+#[test]
+fn a_node_refuses_its_kek_inside_the_engine_directory() {
+    if [provider::KEK_VAR, provider::KEK_FILE_VAR, KEK_DEV_VAR]
+        .iter()
+        .any(|v| std::env::var(v).is_ok())
+    {
+        return;
+    }
+    let dir = tmpdir("kekcheck");
+    std::fs::write(dir.join(MARKER_NAME), MARKER_ON).unwrap();
+    let e = check_node_kek(&dir, false).unwrap_err();
+    assert_eq!(e.code(), Some(sprig_common::SprigCode::ConfigInvalid));
+    assert!(e.message.contains("inside the engine directory"), "{e}");
+    check_node_kek(&dir, true).unwrap();
+    std::fs::write(dir.join(MARKER_NAME), MARKER_PLAIN).unwrap();
+    check_node_kek(&dir, false).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// SE2220: the sweep counts the files each key seals (plaintext and
+/// damaged headers apart, the keyring itself left out); an older key no
+/// file names is forgotten, the newest key of a purpose never.
+#[test]
+fn the_sweep_counts_files_per_key_and_forgets_only_unused_older_keys() {
+    let d = tmpdir("sweep");
+    let r = Keyring::open(&d, kek(4)).unwrap();
+    let seal = |name: &str, key: &Arc<DataKey>, n: usize| {
+        let p = d.join(name);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&p)
+            .unwrap();
+        let sf = SealedFile::init(f, Some(key)).unwrap();
+        sf.write_all_at(&vec![7u8; n], 0).unwrap();
+    };
+    let old = r.writer_key(Purpose::Tenant(5)).unwrap();
+    seal("streams/t5/a.seg", &old, 100);
+    seal("idx/u5/b", &old, 50);
+    let node = r.writer_key(Purpose::Node).unwrap();
+    seal("raft/1.raftlog", &node, 10);
+    std::fs::write(d.join("rocksdb-LOG"), b"plain text").unwrap();
+    std::fs::write(d.join("cut"), b"SPRENC1\0short").unwrap();
+    let new = r.rotate(Purpose::Tenant(5)).unwrap();
+    let rep = sweep::sweep_dir(&d).unwrap();
+    assert_eq!(rep.keys[&old.id()].files, 2);
+    assert_eq!(rep.keys[&old.id()].bytes, 150 + 2 * HEADER_LEN);
+    assert_eq!(rep.keys[&node.id()].files, 1);
+    assert!(!rep.names(new));
+    // The keyring file isn't counted; the plaintext file is.
+    assert_eq!(rep.plain.files, 1, "{rep:?}");
+    assert_eq!(rep.damaged, vec![d.join("cut")]);
+    // The newest key of a purpose isn't forgotten, even with no file.
+    assert!(r.forget_key(new).is_err());
+    let (unused, _) = r.forget_unused(&d, true).unwrap();
+    assert!(unused.is_empty(), "{unused:?}");
+    // Once the old files are gone, the old key goes; the newest stays.
+    std::fs::remove_dir_all(d.join("streams")).unwrap();
+    std::fs::remove_dir_all(d.join("idx")).unwrap();
+    let (unused, _) = r.forget_unused(&d, false).unwrap();
+    assert_eq!(unused, vec![old.id()]);
+    assert!(r.by_id(old.id()).is_ok(), "only listed");
+    let (unused, _) = r.forget_unused(&d, true).unwrap();
+    assert_eq!(unused, vec![old.id()]);
+    assert!(r.by_id(old.id()).is_err());
+    assert!(r.by_id(new).is_ok() && r.by_id(node.id()).is_ok());
+    // Kept across a reopen.
+    let r2 = Keyring::open(&d, kek(4)).unwrap();
+    assert!(r2.by_id(old.id()).is_err());
+    assert!(!r2.forget_key(old.id()).unwrap());
+    let _ = std::fs::remove_dir_all(&d);
+}

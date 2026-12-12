@@ -245,6 +245,7 @@ Commands:
   restore-status  Whether an unfinished restore holds the tenant (it then refuses clients)
   restore-cancel  Cancel the tenant's unfinished restore: it is left empty of data, with its own catalog records from before the restore, and takes clients again
   backup-check    Rebuild the tenant as of a moment in a scratch engine and print its checksum
+  backup-shred    Destroy the tenant's backup keys: every backup of the tenant becomes unreadable, wherever it is copied (can't be undone)
   issuer          The tenant's token issuers: OIDC providers whose JWTs log in, and their claim mappings
   token-login     Let an account log in with an issuer's tokens: its token method, needed on every protocol
   residency       Show or set a tenant's data residency
@@ -671,6 +672,30 @@ Arguments:
 Options:
       --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
       --to <to>                    The moment: now, RFC 3339, ms since the epoch, or -30s/-15m/-2h/-1d
+      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
+      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
+      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
+      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
+      --dc <dc>                    Data center to act in
+  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
+      --dry-run                    Show what would change
+      --yes                        Don't ask for confirmation
+  -h, --help                       Print help
+```
+
+#### `sprigctl tenant backup-shred`
+
+```text
+Destroy the tenant's backup keys: every backup of the tenant becomes unreadable, wherever it is copied (can't be undone)
+
+Usage: sprigctl tenant backup-shred [OPTIONS] <name>
+
+Arguments:
+  <name>  Tenant name
+
+Options:
+      --acknowledge-unreadable     Acknowledge that every backup of the tenant becomes unreadable (required)
+      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
       --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
       --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
       --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
@@ -1602,7 +1627,7 @@ Arguments:
 
 Options:
       --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
-      --object <object>            The table's object id, `largest` (the largest SQL table not split yet), or `redis:<n>` (Redis database n, split by hash slot). A MongoDB collection splits through MongoDB's shardCollection instead; graphs and streams stay in the tenant's unit until N2 M15 shards them (39471)
+      --object <object>            The table's object id, `largest` (the largest SQL table not split yet), `redis:<n>` (Redis database n, split by hash slot), `graph:<id>` or a graph's catalog id (its data split by graph slot), or `queues` (every vhost's queues of the tenant, split by queue slot). A MongoDB collection splits through MongoDB's shardCollection instead; streams stay in the tenant's unit (39471)
       --shard <shard>              A shard of a sharded table, to split again
       --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
       --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]

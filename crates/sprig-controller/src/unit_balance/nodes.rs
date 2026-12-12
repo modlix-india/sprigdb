@@ -23,6 +23,8 @@
 //!
 //! A unit is a tenant's own unit or a shard unit placed on its own (S1b);
 //! both count alike, so a tenant bigger than one node spreads its shards.
+//! A unit's read copies (its learners) count on their nodes as its voters
+//! do (SE2185); only voters move.
 //!
 //! Every move lowers the sum of the squared counts by at least 2, so the
 //! plans of successive passes end, and moving a unit back would need the
@@ -123,7 +125,9 @@ pub enum Action {
 }
 
 /// Units and homes per node, as [`plan`] counts them (pending moves as
-/// done).
+/// done). A read copy (a learner that isn't a move's target) counts as a
+/// unit held on its node, as a voter does: it stores the whole unit and
+/// applies every change; leading is counted apart, as homes (SE2185).
 #[must_use]
 pub fn counts(nodes: &[Node], units: &[Unit]) -> BTreeMap<u64, (usize, usize)> {
     let mut c: BTreeMap<u64, (usize, usize)> = nodes.iter().map(|n| (n.id, (0, 0))).collect();
@@ -138,6 +142,12 @@ pub fn counts(nodes: &[Node], units: &[Unit]) -> BTreeMap<u64, (usize, usize)> {
             && !u.voters.contains(&to)
         {
             c.entry(to).or_default().0 += 1;
+        }
+        for l in &u.learners {
+            if u.voters.contains(l) || u.moving.is_some_and(|(_, to)| to == *l) {
+                continue;
+            }
+            c.entry(*l).or_default().0 += 1;
         }
         c.entry(u.home).or_default().1 += 1;
     }
@@ -589,5 +599,35 @@ mod tests {
             Action::Home { to, .. } => *to != 3,
             Action::Move { .. } => false,
         }));
+    }
+
+    /// SE2185 (readcopy's gap 2): a node's read copies count as units, so
+    /// a node that holds read copies doesn't look empty and draw voters.
+    /// Node 4 holds a read copy of each of six tenants (every one applies
+    /// every change its unit commits) and no voter: it counts six units,
+    /// and no replica move targets it while nodes 1 to 3 hold six each. A
+    /// move's target (listed as a learner) counts once.
+    #[test]
+    fn read_copies_count_as_units_on_their_nodes() {
+        let nodes: Vec<Node> = (1..=4).map(node).collect();
+        let units: Vec<Unit> = (1..=6u64)
+            .map(|t| Unit {
+                learners: vec![4],
+                ..unit(t, [1, 2, 3], 1 + t % 3)
+            })
+            .collect();
+        assert_eq!(counts(&nodes, &units).get(&4).map(|c| c.0), Some(6));
+        let actions = plan(&nodes, &units, &Rules::default(), 0);
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::Move { to: 4, .. })),
+            "{actions:?}"
+        );
+        let mut moving = unit(9, [1, 2, 3], 1);
+        moving.learners = vec![4];
+        moving.moving = Some((1, 4));
+        let c = counts(&nodes, &[moving]);
+        assert_eq!((c[&1].0, c[&4].0), (0, 1), "{c:?}");
     }
 }

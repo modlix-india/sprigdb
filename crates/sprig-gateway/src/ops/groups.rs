@@ -26,10 +26,11 @@
 //! From then on re-replication, read copies, operator moves and homes
 //! (`POST /admin/v1/units/<tenant>:move` / `:home` with `unit`) and the
 //! controller's balancer treat the group as a unit of its own, and it is
-//! led on its descriptor's home where that node is a voter of the tenant's
-//! unit (a Kafka produce there reads the tenant's catalog from it), else on
-//! a voter that is (`group_leader`). So a topic's partition replicas spread
-//! over any nodes, and its leaders over the tenant's voters, wherever the
+//! led on its descriptor's home where that node holds a copy of the
+//! tenant's unit, a voter or a read copy (a Kafka produce there reads the
+//! tenant's catalog from it; SE2188), else on a voter that does
+//! (`group_leader`). So a topic's partition replicas spread over any nodes,
+//! and its leaders over the tenant's copies, wherever the
 //! tenant's unit is moved; Kafka Metadata names each partition's leader as
 //! before (SE195, SE228). Groups keep their unit
 //! ids, leader epochs, write-once blobs and offsets: nothing moves at
@@ -128,19 +129,19 @@ pub(crate) fn adopt(
 /// a partition's leader, and that gateway reads the tenant's catalog and
 /// users from its own replica of the tenant's unit (a node without one
 /// can't load them: 39110). So the group is led on its home when that node
-/// is a voter of the tenant's unit, else on one of its voters that is (the
-/// partition-group rule over them, in id order), else (none is, or the
-/// tenant's descriptor isn't known) on its home. A read copy (learner) of
-/// the tenant doesn't count: in the SE1652 live run a gateway whose only
-/// copy of the tenant was a new read copy kept answering 39110 to the
-/// catalog load for a minute (a follow-up). So leaders spread over the
-/// tenant's voters, replicas over any nodes.
+/// holds a copy of the tenant's unit (a voter, or a read copy: SE2188),
+/// else on one of its voters that does (the partition-group rule over
+/// them, in id order), else (none does, or the tenant's descriptor isn't
+/// known) on its home. A read copy counts since its catalog loads at once
+/// (SE2180, SE2181) and its gateway serves Kafka (SE2187); before those,
+/// SE2182 kept groups on the tenant's voters. So leaders spread over the
+/// tenant's copies, replicas over any nodes.
 #[must_use]
 pub(crate) fn group_leader(d: &UnitDescriptor, tenant: Option<&UnitDescriptor>) -> u64 {
     let Some(t) = tenant else {
         return d.home;
     };
-    let holds = |n: &u64| t.voters.contains(n);
+    let holds = |n: &u64| t.voters.contains(n) || t.learners.contains(n);
     if holds(&d.home) {
         return d.home;
     }
@@ -264,10 +265,11 @@ mod tests {
         g.voters = vec![1, 3, 4];
         g.home = 4;
         assert_eq!(group_leader(&g, Some(&td)), 3);
-        // A read copy of the tenant on node 4 doesn't count; a voter does.
+        // A read copy of the tenant on node 4 counts, as a voter does
+        // (SE2188).
         let mut with_copy = td.clone();
         with_copy.learners = vec![4];
-        assert_eq!(group_leader(&g, Some(&with_copy)), 3);
+        assert_eq!(group_leader(&g, Some(&with_copy)), 4);
         let mut moved = td.clone();
         moved.voters = vec![1, 3, 4];
         assert_eq!(group_leader(&g, Some(&moved)), 4);

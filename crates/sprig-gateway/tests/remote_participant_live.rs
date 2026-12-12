@@ -79,6 +79,8 @@ struct Env {
     user: String,
     password: String,
     gw: BTreeMap<u64, (String, String)>,
+    /// Each gateway's MariaDB listener (`SPRIG_LIVE_GW<n>_MARIADB`), when set.
+    maria: BTreeMap<u64, String>,
     base: u64,
 }
 
@@ -92,7 +94,11 @@ async fn env() -> Env {
         Arc::new(EtcdStore::connect(Tier::Global, &cfg).await.unwrap());
     let dc: Arc<dyn MetaStore> = Arc::new(EtcdStore::connect(Tier::Dc(dc_id), &cfg).await.unwrap());
     let mut gw = BTreeMap::new();
+    let mut maria = BTreeMap::new();
     for n in 1..=3u64 {
+        if let Ok(a) = std::env::var(format!("SPRIG_LIVE_GW{n}_MARIADB")) {
+            maria.insert(n, a);
+        }
         gw.insert(
             n,
             (
@@ -108,6 +114,7 @@ async fn env() -> Env {
         user: var("SPRIG_LIVE_USER"),
         password: var("SPRIG_LIVE_PASSWORD"),
         gw,
+        maria,
         base: num("SPRIG_LIVE_PORT", 45_000),
     }
 }
@@ -138,7 +145,18 @@ impl Env {
     }
 
     fn opts(&self, n: u64, db: Option<&str>) -> OptsBuilder {
-        let (host, port) = self.gw[&n].0.rsplit_once(':').unwrap();
+        self.opts_on(n, db, false)
+    }
+
+    /// [`Env::opts`] on gateway `n`'s MariaDB listener with `maria` (its
+    /// MySQL one when the stack names none).
+    fn opts_on(&self, n: u64, db: Option<&str>, maria: bool) -> OptsBuilder {
+        let addr = if maria {
+            self.maria.get(&n).unwrap_or(&self.gw[&n].0)
+        } else {
+            &self.gw[&n].0
+        };
+        let (host, port) = addr.rsplit_once(':').unwrap();
         OptsBuilder::default()
             .ip_or_hostname(host)
             .tcp_port(port.parse().unwrap())
@@ -1429,4 +1447,448 @@ async fn sessions_on_every_gateway_coordinate_their_own_transactions() {
         "no commit was coordinated by a participant"
     );
     assert_eq!(after, seen, "a leadership moved during the run");
+}
+
+/// Open sessions kept across cycles, by gateway and listener (`true`:
+/// MariaDB), so 1,000 cycles don't open thousands of connections.
+type Pool = BTreeMap<(u64, bool), Vec<Conn>>;
+
+async fn pooled(env: &Env, pool: &mut Pool, g: u64, maria: bool, db: &str) -> Option<Conn> {
+    if let Some(c) = pool.get_mut(&(g, maria)).and_then(Vec::pop) {
+        return Some(c);
+    }
+    let mut c = Conn::new(env.opts_on(g, Some(db), maria)).await.ok()?;
+    c.query_drop("SET SESSION innodb_lock_wait_timeout = 30")
+        .await
+        .ok()?;
+    Some(c)
+}
+
+/// How one cycle ended: each transaction's error (`None`: it committed),
+/// the first error's time after the cycle closed (the last waiter's lock
+/// request sent) and after the wait phase began.
+struct CycleEnd {
+    ends: Vec<Option<u16>>,
+    from_close: Duration,
+    from_start: Duration,
+}
+
+/// A lock cycle over SQL: transaction `i` runs through gateway `gws[i]`
+/// (its MariaDB listener with `maria`), locks `keys[i]`, then waits for
+/// `keys[i + 1]` (the last for the first). `None` when a first lock was
+/// refused (nothing waited).
+async fn lock_cycle(
+    env: &Env,
+    pool: &mut Pool,
+    db: &str,
+    gws: &[u64],
+    keys: &[u64],
+    maria: bool,
+) -> Option<CycleEnd> {
+    let lock = |id: u64| format!("SELECT bal FROM acct WHERE id = {id} FOR UPDATE");
+    let mut conns = Vec::new();
+    for g in gws {
+        conns.push((*g, pooled(env, pool, *g, maria, db).await?));
+    }
+    let mut ok = true;
+    for ((_, c), k) in conns.iter_mut().zip(keys) {
+        if c.query_drop("BEGIN").await.is_err() {
+            ok = false;
+        }
+        if ok {
+            let r: mysql_async::Result<Option<i64>> = c.query_first(lock(*k)).await;
+            ok = r.is_ok();
+        }
+    }
+    if !ok {
+        for (g, mut c) in conns {
+            if c.query_drop("ROLLBACK").await.is_ok() {
+                pool.entry((g, maria)).or_default().push(c);
+            }
+        }
+        return None;
+    }
+    let t0 = Instant::now();
+    let n = keys.len();
+    let mut tasks = Vec::new();
+    for (i, (g, mut c)) in conns.into_iter().enumerate() {
+        let q = lock(keys[(i + 1) % n]);
+        tasks.push(tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10 * i as u64)).await;
+            let sent = t0.elapsed();
+            let r: mysql_async::Result<Option<i64>> = c.query_first(q).await;
+            let failed = r.err().map(|e| code(&e).unwrap_or(0));
+            let at = t0.elapsed();
+            let done = c
+                .query_drop(if failed.is_none() {
+                    "COMMIT"
+                } else {
+                    "ROLLBACK"
+                })
+                .await;
+            let keep = (done.is_ok() && matches!(failed, None | Some(1213))).then_some((g, c));
+            (failed, sent, at, keep)
+        }));
+    }
+    let mut ends = Vec::new();
+    let mut close = Duration::ZERO;
+    let mut first = None::<Duration>;
+    for t in tasks {
+        let (f, sent, at, keep) = t.await.unwrap();
+        close = close.max(sent);
+        if f.is_some() {
+            first = Some(first.map_or(at, |x: Duration| x.min(at)));
+        }
+        if let Some((g, c)) = keep {
+            pool.entry((g, maria)).or_default().push(c);
+        }
+        ends.push(f);
+    }
+    let first = first.unwrap_or_default();
+    Some(CycleEnd {
+        ends,
+        from_close: first.saturating_sub(close),
+        from_start: first,
+    })
+}
+
+/// A wait chain with no cycle: gateway 1's transaction holds `a`, gateway
+/// 2's holds `b` and waits for `a`, gateway 3's waits for `b`; gateway 1
+/// commits after `hold`. Every transaction must commit (a 1213 here is a
+/// false abort). Returns the errors.
+async fn lock_chain(
+    env: &Env,
+    db: &str,
+    a: u64,
+    b: u64,
+    hold: Duration,
+    maria: bool,
+) -> Vec<Option<u16>> {
+    let lock = |id: u64| format!("SELECT bal FROM acct WHERE id = {id} FOR UPDATE");
+    let mut c = Vec::new();
+    for g in 1..=3u64 {
+        let mut x = Conn::new(env.opts_on(g, Some(db), maria)).await.unwrap();
+        x.query_drop("SET SESSION innodb_lock_wait_timeout = 30")
+            .await
+            .unwrap();
+        x.query_drop("BEGIN").await.unwrap();
+        c.push(x);
+    }
+    let mut c3 = c.pop().unwrap();
+    let mut c2 = c.pop().unwrap();
+    let mut c1 = c.pop().unwrap();
+    let r1: mysql_async::Result<Option<i64>> = c1.query_first(lock(a)).await;
+    let r2: mysql_async::Result<Option<i64>> = c2.query_first(lock(b)).await;
+    if r1.is_err() || r2.is_err() {
+        for x in [&mut c1, &mut c2, &mut c3] {
+            let _ = x.query_drop("ROLLBACK").await;
+        }
+        return vec![
+            r1.err().map(|e| code(&e).unwrap_or(0)),
+            r2.err().map(|e| code(&e).unwrap_or(0)),
+        ];
+    }
+    let (e1, e2, e3) = tokio::join!(
+        async {
+            tokio::time::sleep(hold).await;
+            c1.query_drop("COMMIT")
+                .await
+                .err()
+                .map(|e| code(&e).unwrap_or(0))
+        },
+        async {
+            let r: mysql_async::Result<Option<i64>> = c2.query_first(lock(a)).await;
+            let e = r.err().map(|e| code(&e).unwrap_or(0));
+            let _ = c2
+                .query_drop(if e.is_none() { "COMMIT" } else { "ROLLBACK" })
+                .await;
+            e
+        },
+        async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let r: mysql_async::Result<Option<i64>> = c3.query_first(lock(b)).await;
+            let e = r.err().map(|e| code(&e).unwrap_or(0));
+            let _ = c3
+                .query_drop(if e.is_none() { "COMMIT" } else { "ROLLBACK" })
+                .await;
+            e
+        }
+    );
+    vec![e1, e2, e3]
+}
+
+fn pct(sorted: &[Duration], p: f64) -> Duration {
+    if sorted.is_empty() {
+        return Duration::ZERO;
+    }
+    let i = ((sorted.len() - 1) as f64 * p).round() as usize;
+    sorted[i.min(sorted.len() - 1)]
+}
+
+fn spread(v: &mut [Duration]) -> String {
+    v.sort();
+    format!(
+        "n={} p50 {:?} p99 {:?} max {:?}",
+        v.len(),
+        pct(v, 0.5),
+        pct(v, 0.99),
+        v.last().copied().unwrap_or_default()
+    )
+}
+
+/// M14 step 7's live gate (SE1630 to SE1636 with S2's proxies; SE2031):
+/// lock cycles over SQL through two and three gateways, on the MySQL and
+/// the MariaDB listeners, `SPRIG_DL_CYCLES` (default 1,000) in all: each
+/// ends with exactly one 1213 (the others commit), none by the 10 s
+/// backstop; the 1213's latency from the cycle's close is printed per
+/// cell and its p99 must be within `SPRIG_DL_P99_MS` (200) on clean links.
+/// `SPRIG_DL_CHAINS` (default 50) wait chains without a cycle must all
+/// commit (no false abort). Run it once on a clean stack and once with
+/// `SPRIGDB_TEST_DEADLOCK_LOSS_PCT=5` on every gateway and `SPRIG_DL_LOSS=5`
+/// (5% of the detector's peer messages lost; the test checks that reports
+/// were lost).
+#[tokio::test]
+#[ignore = "live: tools/live/stack.sh up 3 with placement on, SPRIGDB_ENGINE_SHARD_LEADERS=spread, SPRIGDB_ENGINE_GLOBAL_SNAPSHOT=on, SPRIGDB_ENGINE_REMOTE_PARTICIPANT=on and SPRIGDB_ENGINE_SESSIONS_ANYWHERE=on (optionally SPRIGDB_TEST_DEADLOCK_LOSS_PCT=5)"]
+async fn deadlock_cycles_across_gateways_at_scale() {
+    let cycles = num("SPRIG_DL_CYCLES", 1_000);
+    let chains = num("SPRIG_DL_CHAINS", 50);
+    let loss = num("SPRIG_DL_LOSS", 0);
+    let rows = 256;
+    let b = bank("ns2_dlx", rows).await;
+    let env = &b.env;
+    let mut pool = Pool::new();
+    // (three gateways, MariaDB listener) -> latencies from the cycle's close.
+    let mut cells: BTreeMap<(bool, bool), Vec<Duration>> = BTreeMap::new();
+    let mut starts: BTreeMap<bool, Vec<Duration>> = BTreeMap::new();
+    let mut skipped = 0u64;
+    let mut backstop = Vec::new();
+    let mut wrong = Vec::new();
+    let mut x: u64 = 0x2545_F491_4F6C_DD1D;
+    let mut next = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    let t_all = Instant::now();
+    for i in 0..cycles {
+        let three = i % 2 == 1;
+        let maria = (i / 2) % 2 == 1;
+        let n = if three { 3 } else { 2 };
+        let mut keys: Vec<u64> = Vec::new();
+        while keys.len() < n {
+            let k = next() % rows;
+            if !keys.contains(&k) {
+                keys.push(k);
+            }
+        }
+        let gws: Vec<u64> = if three {
+            vec![1, 2, 3]
+        } else {
+            let a = 1 + next() % 3;
+            vec![a, 1 + a % 3]
+        };
+        let Some(end) = lock_cycle(env, &mut pool, "ns2_dlx", &gws, &keys, maria).await else {
+            skipped += 1;
+            continue;
+        };
+        let aborted = end.ends.iter().filter(|e| e.is_some()).count();
+        let all_1213 = end.ends.iter().flatten().all(|c| *c == 1213);
+        if aborted != 1 || !all_1213 {
+            wrong.push((i, gws.clone(), keys.clone(), end.ends.clone()));
+        } else if end.from_start > Duration::from_secs(9) {
+            backstop.push((i, end.from_start));
+        } else {
+            cells
+                .entry((three, maria))
+                .or_default()
+                .push(end.from_close);
+            starts.entry(three).or_default().push(end.from_start);
+        }
+    }
+    let cycles_took = t_all.elapsed();
+    let mut false_aborts = Vec::new();
+    for i in 0..chains {
+        let a = next() % rows;
+        let b2 = (a + 1 + next() % (rows - 1)) % rows;
+        let ends = lock_chain(
+            env,
+            "ns2_dlx",
+            a,
+            b2,
+            Duration::from_millis(600),
+            i % 2 == 1,
+        )
+        .await;
+        if ends.iter().any(Option::is_some) {
+            false_aborts.push((i, a, b2, ends));
+        }
+    }
+    let mut dropped = 0.0;
+    for g in 1..=3 {
+        dropped += env.metric(g, "sprig_deadlock_reports_lost_total", "").await;
+    }
+    let mut two: Vec<Duration> = cells
+        .iter()
+        .filter(|((t, _), _)| !*t)
+        .flat_map(|(_, v)| v.iter().copied())
+        .collect();
+    let mut three: Vec<Duration> = cells
+        .iter()
+        .filter(|((t, _), _)| *t)
+        .flat_map(|(_, v)| v.iter().copied())
+        .collect();
+    println!(
+        "loss {loss}% ({dropped} detector reports lost): {cycles} cycles in {cycles_took:?} ({skipped} skipped: a first lock refused); from the cycle's close: two gateways {}; three gateways {}; backstop {backstop:?}; wrong ends {}; chains {chains}, false aborts {}",
+        spread(&mut two),
+        spread(&mut three),
+        wrong.len(),
+        false_aborts.len()
+    );
+    for ((t, m), v) in &mut cells {
+        println!(
+            "  cell {} gateways, {}: {}",
+            if *t { 3 } else { 2 },
+            if *m { "3307 MariaDB" } else { "3306 MySQL" },
+            spread(v)
+        );
+    }
+    for (t, v) in &mut starts {
+        println!(
+            "  from the wait phase's start, {} gateways: {}",
+            if *t { 3 } else { 2 },
+            spread(v)
+        );
+    }
+    for w in wrong.iter().take(10) {
+        println!("wrong: {w:?}");
+    }
+    for f in false_aborts.iter().take(10) {
+        println!("false abort: {f:?}");
+    }
+    assert!(
+        wrong.is_empty(),
+        "cycles that didn't end with exactly one 1213"
+    );
+    assert!(
+        false_aborts.is_empty(),
+        "a chain without a cycle lost a transaction"
+    );
+    assert!(
+        backstop.is_empty(),
+        "cycles broken by the 10 s backstop, not the detector"
+    );
+    assert!(
+        skipped * 10 < cycles,
+        "too many cycles never formed: {skipped}"
+    );
+    if loss > 0 {
+        assert!(
+            dropped > 0.0,
+            "no detector report was lost: is SPRIGDB_TEST_DEADLOCK_LOSS_PCT set on the gateways?"
+        );
+    } else {
+        // M14's line: 1213 within 200 ms at p99 (clean links).
+        let bound = Duration::from_millis(num("SPRIG_DL_P99_MS", 200));
+        assert!(
+            pct(&two, 0.99) <= bound && pct(&three, 0.99) <= bound,
+            "p99 over {bound:?}"
+        );
+    }
+    drop(pool);
+    let (sum, count) = sum_of(env, 1, "ns2_dlx").await;
+    assert_eq!((sum, count), (b.total, rows));
+}
+
+/// SE2033 (m15f's finding): with shard leaders spread, a merge of two
+/// neighbouring shards that are led on two nodes, the first not the
+/// tenant's home, gathers both on the home and runs. Before, the home
+/// refused it (it didn't lead the first shard) and the first shard's
+/// leader refused it (it didn't lead the second, nor the tenant's unit),
+/// so it answered 39110 for good. The request goes round the gateways
+/// every 300 ms, as a client retrying a retryable answer would.
+#[tokio::test]
+#[ignore = "live: tools/live/stack.sh up 3 with placement on, SPRIGDB_ENGINE_SHARD_LEADERS=spread, SPRIGDB_ENGINE_GLOBAL_SNAPSHOT=on and SPRIGDB_ENGINE_REMOTE_PARTICIPANT=on"]
+async fn a_merge_of_shards_led_away_from_the_home_gathers_them_there() {
+    let rows = 64;
+    let b = bank("ns2_mg", rows).await;
+    let env = &b.env;
+    let tenant = env.tenant_id().await;
+    let mut by_shard: Vec<(u32, u64)> = b
+        .seen
+        .iter()
+        .filter_map(|(u, n)| {
+            sprig_engine::shards::shard_of_unit(sprig_engine::UnitId(*u)).map(|(_, s)| (s, *n))
+        })
+        .collect();
+    by_shard.sort_unstable();
+    // Neighbours (shards are numbered in key order at a split) led on two
+    // nodes, the first away from the home.
+    let pair = by_shard.windows(2).find_map(|w| {
+        let ((s1, n1), (s2, n2)) = (w[0], w[1]);
+        if n1 != n2 && n1 != b.home {
+            Some((s1, s2))
+        } else if n1 != n2 && n2 != b.home {
+            Some((s2, s1))
+        } else {
+            None
+        }
+    });
+    let Some((a, c)) = pair else {
+        panic!(
+            "no neighbouring shards led on two nodes away from the home: {by_shard:?} (home {})",
+            b.home
+        );
+    };
+    println!(
+        "merging shards {a} and {c}; leaders by shard {by_shard:?}, home {}",
+        b.home
+    );
+    let t0 = Instant::now();
+    let mut n = 1u64;
+    let mut answers: BTreeMap<String, u32> = BTreeMap::new();
+    let job = loop {
+        let (st, v) = env
+            .shards(n, "merge", &json!({"tenant": tenant, "shards": [a, c]}))
+            .await;
+        if st == 200 {
+            break v["job"].as_u64().unwrap();
+        }
+        *answers
+            .entry(format!(
+                "gw{n} {st} {}",
+                v["message"].as_str().unwrap_or("")
+            ))
+            .or_insert(0) += 1;
+        assert!(
+            st != 400 && t0.elapsed() < Duration::from_secs(60),
+            "shards:merge [{a}, {c}] not taken in 60 s: {st} {v}; answers {answers:?}"
+        );
+        n = n % 3 + 1;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    };
+    println!(
+        "merge job {job} taken on gateway {n} after {:?}; refusals before: {answers:?}",
+        t0.elapsed()
+    );
+    loop {
+        let (_, l) = env.shards(b.home, "list", &json!({"tenant": tenant})).await;
+        let done = l["jobs"].as_array().is_some_and(|j| {
+            j.iter()
+                .any(|x| x["job"].as_u64() == Some(job) && x["phase"] == "retired")
+        });
+        if done {
+            break;
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(180),
+            "merge job {job}: {l}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    println!("merged in {:?}", t0.elapsed());
+    for g in 1..=3 {
+        let (sum, count) = sum_of(env, g, "ns2_mg").await;
+        assert_eq!((sum, count), (b.total, rows), "gateway {g} after the merge");
+    }
 }

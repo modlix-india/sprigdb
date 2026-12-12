@@ -1084,7 +1084,7 @@ impl TxnShared {
     }
 
     /// `unit`'s commit latch.
-    fn latch(&self, unit: u64) -> Arc<Mutex<()>> {
+    pub(crate) fn latch(&self, unit: u64) -> Arc<Mutex<()>> {
         if let Some(l) = self
             .latches
             .read()

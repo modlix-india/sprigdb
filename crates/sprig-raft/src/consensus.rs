@@ -546,18 +546,26 @@ impl RaftConsensus {
             .is_some_and(|at| at.elapsed() < READ_BARRIER_BACKOFF)
     }
 
-    /// Notes a barrier's outcome for the back-off.
-    fn note_barrier(&self, unit: UnitId, r: &Result<()>) {
+    /// Notes a barrier's outcome for the back-off. Only a barrier that
+    /// waited (`took` at least [`READ_BARRIER_TRY`]) and gave up starts
+    /// one: a refusal that came at once (no replica here yet, cut off from
+    /// a majority) costs the next reader nothing to repeat, and backing
+    /// off after it kept a read copy that had just been created and caught
+    /// up in milliseconds refusing reads for a whole second (SE2180).
+    fn note_barrier(&self, unit: UnitId, r: &Result<()>, took: Duration) {
         let mut failed = self
             .barrier_failed
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if r.as_ref()
-            .is_err_and(|e| e.code() == Some(sprig_common::SprigCode::ShardMoved))
-        {
-            failed.insert(unit, Instant::now());
-        } else {
-            failed.remove(&unit);
+        match r {
+            Err(e) if e.code() == Some(sprig_common::SprigCode::ShardMoved) => {
+                if took >= READ_BARRIER_TRY {
+                    failed.insert(unit, Instant::now());
+                }
+            }
+            _ => {
+                failed.remove(&unit);
+            }
         }
     }
 
@@ -848,7 +856,7 @@ impl ReplicatedLog for RaftConsensus {
         }
         let arrived = Instant::now();
         let r = blocking(|| self.reads.since(unit, arrived));
-        self.note_barrier(unit, &r);
+        self.note_barrier(unit, &r, arrived.elapsed());
         r
     }
 
@@ -940,7 +948,11 @@ impl ReplicatedLog for RaftConsensus {
             }
             self.reads.since(unit, arrived).map(|()| Served::Barrier)
         });
-        self.note_barrier(unit, &r.as_ref().map(|_| ()).map_err(clone_err));
+        self.note_barrier(
+            unit,
+            &r.as_ref().map(|_| ()).map_err(clone_err),
+            arrived.elapsed(),
+        );
         r
     }
 

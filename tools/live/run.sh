@@ -70,6 +70,13 @@
 #                 sha256_password, 1524 for other plugins; on SPRIG_LIVE_GATEWAYS gateways
 #                 (default 1). Needs Docker, sysbench, curl and openssl; fetches the two
 #                 driver jars from Maven Central once (NOTLS_JARS).
+#   dc-smoke      three data centres on this machine (seam D5, SE2109): stack.sh up --dcs
+#                 a:3,b:3,w:1 --wan a-b=30,a-w=60,b-w=80. Checks the three DCs and their
+#                 controllers come up, every gateway's delay file, a tenant serving SQL through
+#                 gateway 1 (DC a), the link delay measured on its commits (dc-a's gateways
+#                 linked at a 100 ms round trip: each commit takes about one round trip more,
+#                 and as before once unlinked), then a clean shutdown (no process or etcd
+#                 container left). Needs Docker, curl, jq, mysql and the stack's binaries.
 #
 # Variables: SPRIG_LIVE_REF_PORT (reference servers' host port base, default
 # 45500), CARGO_TEST_ARGS (extra cargo test arguments, e.g. --release),
@@ -594,9 +601,80 @@ suite() {
         "$STACK" tenant notls sprig-notls-app
         NOTLS_GATEWAYS=$n "$HERE/logins_notls.sh" notls sprig-notls-app
         ;;
+    dc-smoke)
+        local c
+        for c in docker curl jq mysql; do need_cmd "$c"; done
+        STACK_STARTED=1
+        "$STACK" up --dcs a:3,b:3,w:1 --wan a-b=30,a-w=60,b-w=80
+        dc_smoke
+        ;;
     *) die "unknown suite $1 (run.sh list)" ;;
     esac
 }
+
+# dc-smoke's checks on the stack up --dcs started (see Suites).
+dc_smoke() {
+    local st=${SPRIG_LIVE_STATE:-$ROOT/target/live-stack} up n
+    up=$("$STACK" status | grep -c ' up ' || true)
+    # Three controllers, seven gateways.
+    [[ $up == 10 ]] || die "dc-smoke: $up processes up, not 10: $("$STACK" status | tr '\n' ';')"
+    n=$("$STACK" ctl -o json dc list | jq '[.. | objects | select(has("dc_id")) | .dc_id] | unique | length')
+    [[ $n == 3 ]] || die "dc-smoke: $n DCs listed, not 3"
+    # gw1 (dc-a) waits 15 ms each way for dc-b's gw4 and 30 ms for dc-w's gw7 (by Raft id and peer
+    # address); gw7 (dc-w) 40 ms for gw4.
+    grep -qx '4 15' "$st/delay-1" && grep -qx '7 30' "$st/delay-1" &&
+        grep -qx "127.0.0.1:$("$STACK" port 4 peer) 15" "$st/delay-1" && grep -qx '4 40' "$st/delay-7" ||
+        die "dc-smoke: the delay files don't match the WAN: $(cat "$st/delay-1")"
+    "$STACK" tenant dcsmoke dc-smoke-pw >/dev/null
+    local p
+    p=$("$STACK" port 1 mysql)
+    sql() { mysql -h127.0.0.1 -P"$p" -udcsmoke.app -pdc-smoke-pw --batch --skip-column-names -e "$1" 2>"$st/dc-smoke.err"; }
+    sql_failed() { die "dc-smoke: $1: $(grep -v 'password on the command line' "$st/dc-smoke.err" | tail -3)"; }
+    for _ in $(seq 1 60); do sql "CREATE DATABASE IF NOT EXISTS d" && break; sleep 1; done
+    sql "CREATE TABLE IF NOT EXISTS d.t (id INT PRIMARY KEY, v INT)" || sql_failed "CREATE TABLE failed"
+    # Three sessions of 10 commits each; $ms is the fastest session's time per commit (the
+    # added delay is a floor, noise only adds). Not a subshell: $next counts on.
+    local next=0 ms=0
+    per_commit() {
+        local i r stmts t0 t1 best=999999
+        for r in 1 2 3; do
+            stmts=
+            for i in $(seq 1 10); do next=$((next + 1)) stmts+="INSERT INTO d.t VALUES ($next, $i);"; done
+            t0=$(now_ms)
+            sql "$stmts" >/dev/null || sql_failed "inserts failed"
+            t1=$(now_ms)
+            (((t1 - t0) / 10 < best)) && best=$(((t1 - t0) / 10))
+        done
+        ms=$best
+    }
+    local base slow after
+    per_commit
+    per_commit
+    base=$ms
+    "$STACK" link gw1 gw2 100 >/dev/null
+    "$STACK" link gw1 gw3 100 >/dev/null
+    "$STACK" link gw2 gw3 100 >/dev/null
+    sleep 1
+    per_commit
+    slow=$ms
+    "$STACK" link gw1 gw2 off >/dev/null
+    "$STACK" link gw1 gw3 off >/dev/null
+    "$STACK" link gw2 gw3 off >/dev/null
+    sleep 1
+    per_commit
+    after=$ms
+    say "dc-smoke: ms per commit: $base, with dc-a's gateways 100 ms apart $slow, unlinked again $after"
+    ((slow - base >= 80)) || die "dc-smoke: the link delay didn't show on commits ($base -> $slow ms)"
+    ((after < base + 40)) || die "dc-smoke: commits stayed slow after the links were cleared ($after ms)"
+    n=$(sql "SELECT COUNT(*) FROM d.t")
+    [[ $n == "$next" ]] || die "dc-smoke: $n rows, not $next"
+    "$STACK" down
+    STACK_STARTED=0
+    "$STACK" status | grep -q ' up ' && die "dc-smoke: processes left after down: $("$STACK" status | tr '\n' ';')"
+    docker ps -a --format '{{.Names}}' | grep -q "^$LIVE_PREFIX-etcd" && die "dc-smoke: etcd containers left after down"
+    say "dc-smoke: shut down clean"
+}
+now_ms() { if [[ -n ${EPOCHREALTIME:-} ]]; then local t=${EPOCHREALTIME/./}; echo $((t / 1000)); else python3 -c 'import time; print(int(time.time() * 1000))'; fi; }
 
 case ${1:-list} in
 list) sed -n '/^# Suites:/,/^# Variables:/p' "$0" | sed 's/^# \{0,1\}//' | sed '$d' ;;

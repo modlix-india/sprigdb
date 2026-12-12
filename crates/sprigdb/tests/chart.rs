@@ -437,6 +437,57 @@ fn the_chart_has_no_operator_pools_or_agent() {
     assert!(!template("pdb.yaml").contains("\"operator\""));
 }
 
+/// More than one engine node with TLS: each pod makes its own Raft key on
+/// its data volume and the controllers' internal CA signs it (issued
+/// mode). The CA key is mounted into the controllers only, never into the
+/// node, gateway or worker pods, and issued mode without it refuses to
+/// render. One replica keeps the shared Secret, as before.
+#[test]
+fn engine_nodes_get_their_own_raft_certificates() {
+    let helpers = template("_helpers.tpl");
+    assert!(helpers.contains("{{- define \"sprigdb.raftTlsMode\" -}}"));
+    assert!(helpers.contains(r#"ternary "secret" "issued" (le (int .Values.node.replicas) 1)"#));
+    assert!(helpers.contains("{{- fail \"node.raftTls: more than one engine node"));
+    let node = template("node.yaml");
+    assert!(node.contains("- {name: SPRIGDB_ENGINE_RAFT_TLS_ISSUED, value: \"on\"}"));
+    assert!(
+        node.contains("- {name: SPRIGDB_ENGINE_RAFT_TLS_DIR, value: /var/lib/sprigdb/raft-tls}")
+    );
+    assert!(node.contains("- {name: data, mountPath: /var/lib/sprigdb}"));
+    // The pod's DNS name, which the node asks to have on its certificate.
+    assert!(
+        node.contains(r#"export SPRIGDB_GATEWAY_ADVERTISE_ADDR="$POD_NAME.sprigdb-node-pods."#)
+    );
+    // The shared Secret only in secret mode.
+    assert!(node.contains("{{- if eq $raftTls \"secret\" }}\n        - name: raft-tls"));
+    let controller = template("controller.yaml");
+    assert!(controller.contains("- {name: SPRIGDB_CA_KEY_FILE, value: \"/etc/sprigdb/ca-key/"));
+    assert!(controller.contains(
+        "secret: {secretName: {{ .Values.node.raftTls.caKeySecret }}, defaultMode: 0400}"
+    ));
+    for other in [
+        "node.yaml",
+        "gateway.yaml",
+        "worker.yaml",
+        "settings-job.yaml",
+    ] {
+        let t = template(other);
+        assert!(
+            !t.contains("SPRIGDB_CA_KEY_FILE"),
+            "{other} gets the CA key"
+        );
+        assert!(
+            !t.contains("caKeySecret"),
+            "{other} mounts the CA key Secret"
+        );
+    }
+    let values = std::fs::read_to_string(chart().join("values.yaml")).unwrap();
+    assert!(
+        values
+            .contains("  raftTls:\n    mode: auto\n    caKeySecret: \"\"\n    caKeyKey: ca-key\n")
+    );
+}
+
 /// Encryption at rest: the nodes take the key-encryption key and the
 /// backup key from Secrets when `node.encryption` names them, mounted
 /// read-only (0400) and named by `SPRIGDB_KEK_FILE` and
@@ -465,4 +516,8 @@ fn nodes_take_the_kek_and_the_backup_key_from_secrets() {
         assert!(props.get(k).is_some(), "schema lacks node.encryption.{k}");
     }
     assert!(template("NOTES.txt").contains("no node.encryption.kekSecret"));
+    // SE2029: without a Secret, only devKek lets the nodes start.
+    assert!(n.contains("{{- if and (not .kekSecret) .devKek }}"));
+    assert!(n.contains("- {name: SPRIGDB_KEK_DEV, value: allow}"));
+    assert!(props.get("devKek").is_some());
 }

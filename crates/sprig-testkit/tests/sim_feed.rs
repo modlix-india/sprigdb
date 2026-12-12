@@ -70,6 +70,40 @@ fn a_leadership_move_never_hides_a_change_from_a_tailer() {
     eprintln!("sim feed-m12: {} runs, totals {:?}", t.0, t.1);
 }
 
+/// SE2161 (feedfix2): every node keeps its change log across its restarts
+/// (`FeedSimConfig::reopened`), and half of the restarts' first opens fail
+/// part-way and are tried again while the node runs and its store
+/// replays, as a gateway does. Its stored cases, in
+/// `tests/regressions/feed-reopen/`, failed on the code before the fix (the
+/// retried open took the old manifest's place over files the failed open
+/// had cut: the node's feed missed changes).
+#[test]
+fn a_kept_change_log_gives_every_change_after_a_failed_open() {
+    let _one = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let totals = Arc::new(Mutex::new((0u64, FeedRunStats::default())));
+    let cfg = FeedSimConfig::reopened();
+    let plan_cfg = cfg.clone();
+    let t = Arc::clone(&totals);
+    Sim::new("feed-reopen")
+        .seeds(10)
+        .max_time(Duration::from_secs(900))
+        .run_with_faults(
+            move |rng| FeedCluster::plan(rng, &plan_cfg),
+            move |world, plan| run(world, plan, cfg.clone(), Arc::clone(&t)),
+        );
+    let t = totals.lock().unwrap();
+    eprintln!("sim feed-reopen: {} runs, totals {:?}", t.0, t.1);
+    if t.0 >= 5 {
+        let s = &t.1;
+        assert!(
+            s.reopens > 0 && s.failed_opens > 0 && s.retried_opens > 0,
+            "a part of the run never happened: {s:?}"
+        );
+    }
+}
+
 #[test]
 fn the_merged_feed_equals_the_history_across_splits_and_merges() {
     let _one = ONE_AT_A_TIME

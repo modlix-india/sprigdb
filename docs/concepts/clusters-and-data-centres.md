@@ -76,6 +76,16 @@ Every tenant has a **home DC**: the DC whose control plane holds its directory e
 
 A tenant's data stays in its home DC. Moving a tenant to another DC, and standby copies in other DCs, aren't available yet.
 
+### Nodes in several DCs (experimental)
+
+`SPRIGDB_ENGINE_MULTI_DC=true` (off by default) prepares nodes for data centres that share Raft groups. It changes three things:
+
+- Raft ids must be unique across the whole installation, not only within a DC. A node claims its `SPRIGDB_ENGINE_RAFT_ID` in the global etcd tier when it starts, and a node whose id another node holds doesn't start: 39998 names both nodes and their DCs. Keep each node's `[node] id` and Raft id stable across restarts.
+- Each node publishes a short record of itself in the global tier, from which nodes in other DCs learn its Raft address.
+- The clock probe measures every DC's nodes; `sprig_node_clock_offset_dc_seconds` shows the offset per pair of DCs, and the `SprigClockOffsetHighAcrossDcs` alert names the pair.
+
+Standby copies and failover between DCs come later; with the switch on, a tenant's data still stays in its home DC.
+
 ### Naming the client's DC
 
 A gateway learns which DC a client is in from a hint:

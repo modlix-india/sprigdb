@@ -1168,28 +1168,59 @@ impl LockTable {
         }
     }
 
-    /// A cycle in the waits-for graph through `start`, as the list of its
-    /// members (including `start`).
+    /// The transactions of this table that stand for `t`'s transaction:
+    /// `t` itself and, for a proxy, every other proxy of the same remote
+    /// transaction (one per unit it locks here, SE2032).
+    fn siblings(st: &State, t: TxnId) -> Vec<TxnId> {
+        match st.dist.get(&t) {
+            Some(Dist::Proxy(g)) => st
+                .dist
+                .iter()
+                .filter(|(_, d)| matches!(d, Dist::Proxy(r) if r == g))
+                .map(|(x, _)| *x)
+                .collect(),
+            _ => vec![t],
+        }
+    }
+
+    /// Every wait of `members`, as (waiter, holder) pairs.
+    fn edges_from(st: &State, members: &[TxnId], buf: &mut Vec<TxnId>) -> Vec<(TxnId, TxnId)> {
+        let mut out = Vec::new();
+        for &m in members {
+            Self::blockers(st, m, buf);
+            out.extend(buf.iter().map(|&h| (m, h)));
+        }
+        out
+    }
+
+    /// A cycle in the waits-for graph through `start`'s wait, as the list
+    /// of its waiting members (including `start`). Proxies of one remote
+    /// transaction are one member (SE2032): a transaction that locks two
+    /// units led on this node has a proxy for each, and a cycle through it
+    /// runs from a wait of one proxy to a lock of the other.
     fn find_cycle(st: &State, start: TxnId) -> Option<Vec<TxnId>> {
-        let mut visited = HashSet::new();
-        let mut path: Vec<(TxnId, Vec<TxnId>, usize)> = Vec::new();
+        // The member's waiter on the edge being followed, its edges, the next.
+        type Step = (TxnId, Vec<(TxnId, TxnId)>, usize);
+        let home = Self::siblings(st, start);
+        let mut visited: HashSet<TxnId> = home.iter().copied().collect();
         let mut buf = Vec::new();
-        Self::blockers(st, start, &mut buf);
-        path.push((start, buf.clone(), 0));
-        visited.insert(start);
-        while let Some((_, next, idx)) = path.last_mut() {
+        let mut path: Vec<Step> = vec![(start, Self::edges_from(st, &[start], &mut buf), 0)];
+        while let Some((at, next, idx)) = path.last_mut() {
             if *idx >= next.len() {
                 path.pop();
                 continue;
             }
-            let b = next[*idx];
+            let (w, b) = next[*idx];
             *idx += 1;
-            if b == start {
+            *at = w;
+            if home.contains(&b) {
                 return Some(path.iter().map(|(t, _, _)| *t).collect());
             }
             if visited.insert(b) {
-                Self::blockers(st, b, &mut buf);
-                path.push((b, buf.clone(), 0));
+                let group = Self::siblings(st, b);
+                visited.extend(group.iter().copied());
+                let edges = Self::edges_from(st, &group, &mut buf);
+                path.push((b, edges, 0));
             }
         }
         None
@@ -1618,19 +1649,24 @@ impl LockTable {
         }
     }
 
-    /// The local transaction `g` names here: a proxy standing for it, or
-    /// the transaction itself when it is coordinated here.
-    fn local_of(&self, st: &State, g: &GlobalTxn) -> Option<TxnId> {
-        if let Some((t, _)) = st
+    /// The local transactions `g` names here: the proxies standing for it
+    /// (one per unit it locks here, SE2032), or the transaction itself
+    /// when it is coordinated here.
+    fn locals_of(&self, st: &State, g: &GlobalTxn) -> Vec<TxnId> {
+        let mut out: Vec<TxnId> = st
             .dist
             .iter()
-            .find(|(_, d)| matches!(d, Dist::Proxy(r) if r == g))
-        {
-            return Some(*t);
+            .filter(|(_, d)| matches!(d, Dist::Proxy(r) if r == g))
+            .map(|(t, _)| *t)
+            .collect();
+        if out.is_empty() {
+            let here = st.txns.contains_key(&g.id)
+                || matches!(st.dist.get(&g.id), Some(Dist::Local { .. }));
+            if g.node == self.node() && here {
+                out.push(g.id);
+            }
         }
-        let here =
-            st.txns.contains_key(&g.id) || matches!(st.dist.get(&g.id), Some(Dist::Local { .. }));
-        (g.node == self.node() && here).then_some(g.id)
+        out
     }
 
     /// The cluster-wide identity of `txn` here (see [`GlobalTxn`]).
@@ -1691,12 +1727,11 @@ impl LockTable {
     #[must_use]
     pub fn confirm_wait(&self, waiter: &GlobalTxn, holder: &GlobalTxn) -> bool {
         let st = self.lock();
-        let Some(w) = self.local_of(&st, waiter) else {
-            return false;
-        };
         let mut buf = Vec::new();
-        Self::blockers(&st, w, &mut buf);
-        buf.iter().any(|&h| self.global_of(&st, h) == *holder)
+        self.locals_of(&st, waiter).into_iter().any(|w| {
+            Self::blockers(&st, w, &mut buf);
+            buf.iter().any(|&h| self.global_of(&st, h) == *holder)
+        })
     }
 
     /// The detector across nodes chose `victim`: a wait it has here ends
@@ -1707,10 +1742,12 @@ impl LockTable {
     pub fn abort_cross_node(&self, victim: &GlobalTxn) -> CrossAbort {
         let mut guard = self.lock();
         let st = &mut *guard;
-        let Some(t) = self.local_of(st, victim) else {
+        let locals = self.locals_of(st, victim);
+        let Some(&t) = locals.first() else {
             return CrossAbort::NotHere;
         };
-        if let Some(slot) = Self::withdraw(st, t) {
+        // The proxy that waits, of those standing for it here.
+        if let Some(slot) = locals.iter().find_map(|&x| Self::withdraw(st, x)) {
             self.stats
                 .cross_node_deadlocks
                 .fetch_add(1, Ordering::Relaxed);

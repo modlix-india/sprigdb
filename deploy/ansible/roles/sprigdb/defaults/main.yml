@@ -43,3 +43,7 @@ sprigdb_engine_failure_domain: ""
 sprigdb_engine_changelog_mb: ""
 sprigdb_backup_location: ""
 sprigdb_backup_key_file: ""
+# The key-encryption key's file, outside the engine directory, the same on
+# every gateway host (SE2029); the package makes /etc/sprigdb/kek on a host
+# that has none.
+sprigdb_kek_file: /etc/sprigdb/kek

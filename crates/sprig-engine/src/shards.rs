@@ -45,7 +45,7 @@
 //! the pause is one commit of a small entry.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
@@ -276,14 +276,17 @@ pub fn entry_hash_ruled(stored: &[u8], rule: Option<&Placement>) -> Option<u64> 
 /// schema change writes from the node running it. Only objects without a
 /// model's rule: a Redis database's `META` keys are its keys' own
 /// metadata, placed by hash slot like the rest (`rules::default_rule`).
+/// Also a vhost's queue outbox and delayed messages (SE1653,
+/// [`rules::queue_stays_home`]): only each queue's own entries move.
 #[must_use]
 pub fn meta_stays_home(key: &[u8]) -> bool {
-    key.get(16) == Some(&keys::kind::META)
+    (key.get(16) == Some(&keys::kind::META)
         && key
             .get(12..16)
             .and_then(|b| b.try_into().ok())
             .map(u32::from_be_bytes)
-            .is_some_and(|o| rules::default_rule(o).is_none())
+            .is_some_and(|o| rules::default_rule(o).is_none()))
+        || rules::queue_stays_home(key)
 }
 
 /// [`entry_hash_ruled`] of a logical key (no version suffix).
@@ -428,7 +431,7 @@ impl SplitSpec {
         {
             return Err(bad(&format!(
                 "object {o} needs its model's placement rule (a Redis database splits by hash \
-                 slot, a graph by graph slot)"
+                 slot, a graph by graph slot, the queues by queue slot)"
             )));
         }
         Ok(())
@@ -1316,6 +1319,18 @@ type SourcesMap = HashMap<UnitId, Vec<Arc<SourceState>>>;
 /// What is told about each unit born here.
 pub type BornListener = Arc<dyn Fn(&Born) + Send + Sync>;
 
+/// Who hears of the units born here, and every birth told since the engine
+/// opened: a listener that registers later hears those first (SE2221). A
+/// node registers the backup service after the engine's open (and its Raft
+/// start), so the births a restart's replay tells reached only the engine's
+/// own observer, and the archive never held those units' logs from their
+/// birth. One record per split target, so the list stays small.
+#[derive(Default)]
+struct BornLog {
+    listeners: Vec<BornListener>,
+    told: Vec<Born>,
+}
+
 /// The splits this node knows: each source's state, its gate, and who to
 /// tell about born units.
 #[derive(Default)]
@@ -1329,12 +1344,19 @@ pub(crate) struct Shards {
     /// How many sources (read without the lock on every apply and
     /// proposal).
     n: AtomicUsize,
+    /// Moves on every change of the sources, with `maps` cleared under the
+    /// same latches: a map derived under an older count isn't cached, and
+    /// a transaction that checked its maps at this count needn't again
+    /// until it moves (SE2190, SE2191).
+    changes: AtomicU64,
+    /// How many sources are building (read without the lock on every
+    /// commit that holds locks, [`Shards::hold_cutovers`]).
+    building_n: AtomicUsize,
     /// Per source with a job: its gate.
     gates: RwLock<HashMap<UnitId, Arc<Gate>>>,
-    /// Called (after the batch is in the store) with each unit born here.
-    born: RwLock<Vec<BornListener>>,
-    /// Born units waiting for a listener (born before one registered).
-    unclaimed: Mutex<Vec<Born>>,
+    /// Called (after the batch is in the store) with each unit born here;
+    /// a listener that registers later hears every birth since open first.
+    born: Mutex<BornLog>,
     /// Targets of building sources: not born yet, so they take no writes.
     targets: RwLock<HashMap<UnitId, UnitId>>,
     /// Never block a thread on a fence (a stepped engine, the simulator):
@@ -1440,15 +1462,27 @@ impl Shards {
     fn changed(&self, m: &SourcesMap) {
         let mut t = write(&self.targets);
         t.clear();
+        let mut building = 0;
         for (u, v) in m {
             for st in v.iter().filter(|x| x.phase == Phase::Building) {
+                building += 1;
                 for target in st.spec.target_units() {
                     t.insert(target, *u);
                 }
             }
         }
-        write(&self.maps).clear();
+        self.building_n.store(building, Ordering::Release);
+        let mut maps = write(&self.maps);
+        maps.clear();
+        self.changes.fetch_add(1, Ordering::AcqRel);
+        drop(maps);
         self.n.store(m.len(), Ordering::Release);
+    }
+
+    /// The count of source changes ([`Shards::changes`]): a map read after
+    /// this was read is at least as new as every change it counts.
+    pub(crate) fn map_gen(&self) -> u64 {
+        self.changes.load(Ordering::Acquire)
     }
 
     /// Every source's state, read back from the store (at open, and after
@@ -1487,12 +1521,24 @@ impl Shards {
         if !self.any() {
             return None;
         }
+        let changes = self.map_gen();
         if let Some(m) = read(&self.maps).get(&(tenant, object)) {
             return m.clone();
         }
         let m = self.derive_map(tenant, object).map(Arc::new);
-        write(&self.maps).insert((tenant, object), m.clone());
+        self.cache_map(changes, tenant, object, m.clone());
         m
+    }
+
+    /// Caches a map derived from the sources as they were at `changes`, unless
+    /// they changed since: a map derived just before a cutover and cached
+    /// just after it would place keys by the old map until the next change
+    /// (SE2191).
+    fn cache_map(&self, changes: u64, tenant: u64, object: u32, m: Option<Arc<ObjectMap>>) {
+        let mut maps = write(&self.maps);
+        if self.map_gen() == changes {
+            maps.insert((tenant, object), m);
+        }
     }
 
     /// The routing-hash range `[lo, end)` (`end` `None`: to the top) that
@@ -1636,6 +1682,16 @@ impl Shards {
     /// leaves shard 0 now; else the object's map's), else by the whole key.
     fn hash_in(&self, spec: &SplitSpec, key: &[u8]) -> Option<u64> {
         let object = u32::from_be_bytes(key.get(12..16)?.try_into().ok()?);
+        // A shard unit's own queue outbox and delayed rows (dead letters
+        // of its queues, SE1657) belong to no queue: a re-split or merge
+        // of the shard gives them all to its first target, so they stay
+        // together (forwarded in order there) and none is dropped.
+        if object == keys::QUEUES_OBJECT
+            && logical_shard_at(key).is_none()
+            && rules::queue_stays_home(key)
+        {
+            return spec.targets.first().map(|t| t.lo);
+        }
         if let Some(r) = spec.rule_of(object) {
             return entry_hash_ruled(key, Some(r));
         }
@@ -1713,6 +1769,22 @@ impl Shards {
             let mut lo = head.to_vec();
             lo.push(keys::kind::META);
             let hi = keys::prefix_end(&lo)?;
+            if range.start.as_slice() >= lo.as_slice() && end <= hi.as_slice() {
+                return None;
+            }
+            let (a, b) = (
+                range.start.as_slice().max(lo.as_slice()),
+                end.min(hi.as_slice()),
+            );
+            (a < b).then(|| KeyRange::new(a.to_vec(), b.to_vec()))
+        } else if object == keys::QUEUES_OBJECT {
+            // A vhost's outbox and delayed messages (`E,1`, `E,2`) stay in
+            // the tenant's unit (SE1653) likewise.
+            let mut lo = head.to_vec();
+            lo.push(keys::kind::ELEMENTS);
+            let mut hi = lo.clone();
+            lo.extend_from_slice(&1u16.to_be_bytes());
+            hi.extend_from_slice(&3u16.to_be_bytes());
             if range.start.as_slice() >= lo.as_slice() && end <= hi.as_slice() {
                 return None;
             }
@@ -2175,12 +2247,15 @@ impl Shards {
         if born.is_empty() {
             return;
         }
-        let ls = read(&self.born).clone();
-        if ls.is_empty() {
-            lock(&self.unclaimed).extend(born);
-            return;
-        }
-        for b in &born {
+        // Kept for later listeners, and the listeners read, under one
+        // latch: each listener hears each birth once, whichever of the two
+        // comes first.
+        let ls = {
+            let mut g = lock(&self.born);
+            g.told.extend(born.iter().cloned());
+            g.listeners.clone()
+        };
+        for b in born {
             tracing::info!(
                 unit = b.unit.0,
                 job = b.job,
@@ -2188,15 +2263,18 @@ impl Shards {
                 "shards: a unit was born at a cutover"
             );
             for l in &ls {
-                l(b);
+                l(&b);
             }
         }
     }
 
     pub(crate) fn on_born(&self, l: &BornListener) {
-        write(&self.born).push(Arc::clone(l));
-        let waiting = std::mem::take(&mut *lock(&self.unclaimed));
-        for b in &waiting {
+        let told = {
+            let mut g = lock(&self.born);
+            g.listeners.push(Arc::clone(l));
+            g.told.clone()
+        };
+        for b in &told {
             l(b);
         }
     }
@@ -2277,6 +2355,91 @@ impl Shards {
         st.inflight += 1;
         drop(st);
         Ok(Admitted(Some(g)))
+    }
+
+    /// For a commit whose transaction locked or wrote rows of `held`'s
+    /// `(tenant, object, shard)` (shard 0: a key placed by the object's
+    /// map, so any shard the map names; else that shard unit's rows):
+    /// holds back the cutover of every source building here that may move
+    /// some of those rows, until the
+    /// returned holds drop (after the commit took its timestamp), so no
+    /// such cutover lands between the commit's check of its shard maps and
+    /// its timestamp. A writer that locks a moved row in its new shard
+    /// after the cutover then commits above this commit (SE2190). Sources
+    /// whose span one of `writes` is in are left out: that proposal's own
+    /// admission holds them ([`Shards::admit`]), and the commit waits for
+    /// their fences ([`Shards::wait_unfenced`]). `None` while one of the
+    /// fences is closed: a cutover is on its way.
+    pub(crate) fn hold_cutovers(
+        &self,
+        held: &[(u64, u32, u32)],
+        writes: &mut dyn Iterator<Item = &[u8]>,
+    ) -> Option<Vec<Admitted>> {
+        if self.building_n.load(Ordering::Acquire) == 0 {
+            return Some(Vec::new());
+        }
+        let building: Vec<(UnitId, Arc<SourceState>)> = read(&self.sources)
+            .iter()
+            .filter_map(|(u, v)| {
+                v.iter()
+                    .find(|s| s.phase == Phase::Building)
+                    .map(|s| (*u, Arc::clone(s)))
+            })
+            .filter(|(_, s)| held.iter().any(|(t, _, _)| *t == s.spec.tenant))
+            .collect();
+        if building.is_empty() {
+            return Some(Vec::new());
+        }
+        // Only the jobs that may move rows held: shard 0's (and 1's) name
+        // their objects; a shard unit's take every object its shard holds
+        // rows of. A key placed in a shard unit by name is that unit's.
+        let mut units: Vec<UnitId> = building
+            .iter()
+            .filter(|(_, s)| {
+                held.iter().any(|(t, o, sh)| {
+                    *t == s.spec.tenant
+                        && if *sh >= FIRST_UNIT_SHARD {
+                            *sh == s.shard
+                        } else if s.shard < FIRST_UNIT_SHARD {
+                            s.spec.objects.contains(o)
+                        } else {
+                            self.object_map(*t, *o)
+                                .is_some_and(|m| m.ranges.iter().any(|(_, x)| *x == s.shard))
+                        }
+                })
+            })
+            .map(|(u, _)| *u)
+            .collect();
+        for k in writes {
+            if units.is_empty() {
+                break;
+            }
+            let unit = crate::engine::unit_of_key(k);
+            if let Some((_, s)) = building.iter().find(|(u, _)| *u == unit)
+                && s.spec.in_span(s.shard, k)
+            {
+                units.retain(|u| *u != unit);
+            }
+        }
+        let mut out = Vec::with_capacity(units.len());
+        for unit in units {
+            let Some(g) = self.gate(unit) else {
+                continue;
+            };
+            let mut st = lock(&g.st);
+            if st.fenced && st.fenced_at.is_some_and(|t| t.elapsed() > FENCE_HOLD * 3) {
+                // Nobody carried this cutover through (as in `admit`).
+                st.fenced = false;
+                st.fenced_at = None;
+            }
+            if st.fenced {
+                return None;
+            }
+            st.inflight += 1;
+            drop(st);
+            out.push(Admitted(Some(g)));
+        }
+        Some(out)
     }
 
     /// Before a commit takes its latches and timestamp: waits while a
@@ -2411,6 +2574,15 @@ impl crate::Engine {
             Some(p) => crate::unit_of_key(&p),
             None => crate::unit_of_key(key),
         }
+    }
+
+    /// The physical key of logical key `key`: the same key under the shard
+    /// its object's map routes it to when the object is sharded here (by
+    /// its placement rule, SE1645), else `key` itself. For stores that
+    /// write a model's keys outside transactions (queue messages, SE1653).
+    #[must_use]
+    pub fn placed_key(&self, key: &[u8]) -> Vec<u8> {
+        self.shards().place(key).unwrap_or_else(|| key.to_vec())
     }
 
     /// `unit`'s split state, when it is the source of a job: its building

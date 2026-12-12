@@ -1758,3 +1758,576 @@ fn a_job_whose_targets_leave_its_sources_range_is_refused() {
     let merge = spec(26, vec![2, 3], vec![], vec![(0, 7)]);
     assert!(e.shards().fits_map(&merge).is_ok());
 }
+
+// ----- queues (SE1653) ----------------------------------------------------
+
+/// A queues-object key of `queue` in vhost database 7: `kind,index | db |
+/// queue | rest` (`sprig-queues`' `enginestore.rs` layout), under shard 0.
+fn qkey(kind: u8, index: u16, queue: u64, rest: &[u8]) -> Vec<u8> {
+    let mut k = KeyPrefix {
+        tenant: T,
+        shard: 0,
+        object: keys::QUEUES_OBJECT,
+        kind,
+        index,
+    }
+    .to_vec();
+    k.extend_from_slice(&7u32.to_be_bytes());
+    k.extend_from_slice(&queue.to_be_bytes());
+    k.extend_from_slice(rest);
+    k
+}
+
+/// A message of `queue` (lane 0, class 0, sequence `seq`).
+fn qmsg(queue: u64, seq: u64) -> Vec<u8> {
+    let mut r = vec![0, 0, 0];
+    r.extend_from_slice(&seq.to_be_bytes());
+    qkey(kind::ELEMENTS, 0, queue, &r)
+}
+
+/// A vhost outbox row (`E,2 | db | out_id`): it stays in the tenant's unit.
+fn qout(id: u64) -> Vec<u8> {
+    let mut k = KeyPrefix {
+        tenant: T,
+        shard: 0,
+        object: keys::QUEUES_OBJECT,
+        kind: kind::ELEMENTS,
+        index: 2,
+    }
+    .to_vec();
+    k.extend_from_slice(&7u32.to_be_bytes());
+    k.extend_from_slice(&id.to_be_bytes());
+    k.extend_from_slice(&[0; 8]);
+    k
+}
+
+fn queue_spec(job: u64) -> SplitSpec {
+    SplitSpec {
+        job,
+        tenant: T,
+        sources: vec![0],
+        objects: vec![keys::QUEUES_OBJECT],
+        targets: vec![
+            Target { lo: 0, shard: 2 },
+            Target {
+                lo: rules::queue_slot_hash(512),
+                shard: 3,
+            },
+        ],
+        dist: vec![(keys::QUEUES_OBJECT, Placement::QueueName)],
+    }
+}
+
+/// A plain (unversioned) write proposed straight to `unit`'s log, as the
+/// queue store writes, applied before it returns.
+fn plain(e: &Engine, unit: UnitId, puts: &[(Vec<u8>, &str)], dels: &[Vec<u8>]) -> Result<()> {
+    let mut p = crate::log::Payload::new();
+    for (k, v) in puts {
+        p.put(Cf::Data, k, v.as_bytes());
+    }
+    for k in dels {
+        p.delete(Cf::Data, k);
+    }
+    let t = e
+        .consensus()
+        .propose(unit, p.into_bytes(), Durability::Local)?;
+    settle(e, &t);
+    Ok(())
+}
+
+fn raw(e: &Engine, k: &[u8]) -> Option<String> {
+    e.store()
+        .get(Cf::Data, k, crate::store::ReadTier::All)
+        .unwrap()
+        .expect_ready()
+        .unwrap()
+        .map(|b| String::from_utf8(b.to_vec()).unwrap())
+}
+
+#[test]
+fn a_queue_entry_is_placed_by_its_queue_slot() {
+    let r = Placement::QueueName;
+    for q in [1u64, 2, 77, 1 << 40, u64::MAX] {
+        let h = rules::queue_slot_hash(rules::queue_slot(q));
+        // Every per-queue entry of one queue: its slot.
+        for k in [
+            qmsg(q, 1),
+            qmsg(q, 99),
+            qkey(kind::SECONDARY, 0, q, &[9; 16]),
+            qkey(kind::META, 0, q, &[0, 0]),
+            qkey(kind::ELEMENTS, 3, q, &[5; 16]),
+        ] {
+            assert_eq!(r.hash(&k), Some(h), "{k:?}");
+            assert!(!meta_stays_home(&k));
+        }
+        // One queue's messages are one range, in its slot.
+        let p = qkey(kind::ELEMENTS, 0, q, &[]);
+        let end = keys::prefix_end(&p).unwrap();
+        if end.len() == p.len() {
+            assert_eq!(r.range_hash(&p, &end), Some(h));
+        }
+    }
+    // The vhost's outbox and delayed messages stay home.
+    let delayed = qkey(kind::ELEMENTS, 1, 5, &[1; 16]);
+    for k in [qout(3), delayed] {
+        assert_eq!(r.hash(&k), None);
+        assert!(meta_stays_home(&k));
+        assert!(rules::queue_stays_home(&k));
+    }
+    // Slots spread: 4096 queue ids touch most of the 1024 slots.
+    let mut seen = std::collections::HashSet::new();
+    for q in 1..=4096u64 {
+        seen.insert(rules::queue_slot(q));
+    }
+    assert!(seen.len() > 900, "{} slots", seen.len());
+    // Only the queues object takes the rule, and it needs it.
+    assert_eq!(
+        rules::default_rule(keys::QUEUES_OBJECT),
+        Some(Placement::QueueName)
+    );
+    assert!(rules::fits(keys::QUEUES_OBJECT, Some(&r)));
+    assert!(!rules::fits(keys::QUEUES_OBJECT, None));
+    assert!(!rules::fits(1, Some(&r)));
+    let spec = queue_spec(8);
+    spec.validate().unwrap();
+    let c = SplitCmd::Build(spec.clone());
+    assert_eq!(SplitCmd::decode(&c.encode()).unwrap(), c);
+    let st = SourceState {
+        spec: spec.clone(),
+        shard: 0,
+        phase: Phase::Building,
+        cut_ts: 0,
+    };
+    assert_eq!(SourceState::decode(&st.encode()).unwrap(), st);
+    assert!(spec.in_span(0, &qmsg(4, 1)));
+    assert!(!spec.in_span(0, &qout(4)));
+    let mut norule = spec;
+    norule.dist.clear();
+    assert!(norule.validate().is_err());
+}
+
+/// The queues split out of the tenant's unit by queue slot: each queue's
+/// entries (written before, during and after the build) land in its
+/// slot's shard and nowhere else; the outbox stays in the tenant's unit;
+/// a plain write of a moved queue into the tenant's unit is refused as
+/// moved, and the same write placed by `placed_key` lands in its shard.
+#[test]
+fn the_queues_split_by_queue_slot_and_the_outbox_stays_home() {
+    let dir = TempDir::new("shards-queues");
+    let e = Engine::open(cfg(dir.path())).unwrap();
+    let tu = UnitId(T);
+    let queues: Vec<u64> = (1..=48).collect();
+    for &q in &queues {
+        plain(&e, tu, &[(qmsg(q, 1), "m1"), (qmsg(q, 2), "m2")], &[]).unwrap();
+    }
+    plain(&e, tu, &[(qout(1), "o1")], &[]).unwrap();
+    let spec = queue_spec(61);
+    step(&e, tu, &SplitCmd::Build(spec.clone()));
+    // Written and deleted while it builds: mirrored.
+    for &q in &queues {
+        plain(&e, tu, &[(qmsg(q, 3), "m3")], &[qmsg(q, 1)]).unwrap();
+    }
+    copy_all(&e, tu, 61, 1_000);
+    cutover(&e, tu, 61);
+    let map = e.object_map(T, keys::QUEUES_OBJECT).unwrap();
+    assert_eq!(map.rule, Some(Placement::QueueName));
+    assert_eq!(map.logical_shard(), 0);
+    let shard_of = |q: u64| if rules::queue_slot(q) < 512 { 2 } else { 3 };
+    let mut both = [0u32; 2];
+    for &q in &queues {
+        let s = shard_of(q);
+        both[usize::try_from(s - 2).unwrap()] += 1;
+        for (seq, want) in [(1, None), (2, Some("m2")), (3, Some("m3"))] {
+            let k = qmsg(q, seq);
+            assert_eq!(e.placed_key(&k), with_shard(&k, s));
+            assert_eq!(raw(&e, &with_shard(&k, s)).as_deref(), want, "q{q} #{seq}");
+            assert_eq!(raw(&e, &with_shard(&k, 5 - s)), None, "q{q} #{seq} twice");
+        }
+        assert_eq!(e.placed_unit(&qmsg(q, 1)), shard_unit(T, s).unwrap());
+    }
+    assert!(
+        both[0] > 0 && both[1] > 0,
+        "both shards hold queues: {both:?}"
+    );
+    // The outbox stays home, writable in the tenant's unit.
+    assert_eq!(e.placed_key(&qout(1)), qout(1));
+    assert_eq!(raw(&e, &qout(1)).as_deref(), Some("o1"));
+    assert!(raw(&e, &with_shard(&qout(1), 2)).is_none());
+    assert!(raw(&e, &with_shard(&qout(1), 3)).is_none());
+    plain(&e, tu, &[(qout(2), "o2")], &[qout(1)]).unwrap();
+    assert_eq!(raw(&e, &qout(2)).as_deref(), Some("o2"));
+    let home = KeyRange::prefix(&qout(0)[..23]);
+    assert!(e.shards().place_range(&home).is_none());
+    // A moved queue's write into the tenant's unit: refused as moved.
+    let q = queues[0];
+    let err = plain(&e, tu, &[(qmsg(q, 4), "m4")], &[]).unwrap_err();
+    assert_eq!(err.code(), Some(SprigCode::ShardMoved), "{err}");
+    // Placed: in its shard's unit.
+    let k = e.placed_key(&qmsg(q, 4));
+    let su = shard_unit(T, shard_of(q)).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match plain(&e, su, &[(k.clone(), "m4")], &[]) {
+            Ok(()) => break,
+            Err(err) if std::time::Instant::now() < deadline => {
+                assert_eq!(err.code(), Some(SprigCode::ShardMoved), "{err}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(err) => panic!("{err}"),
+        }
+    }
+    assert_eq!(raw(&e, &k).as_deref(), Some("m4"));
+    // One queue's messages: one shard.
+    let p = qkey(kind::ELEMENTS, 0, q, &[]);
+    let r = KeyRange::new(p.clone(), keys::prefix_end(&p).unwrap());
+    let parts = e.shards().place_range(&r).unwrap();
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0].start[8..12], shard_of(q).to_be_bytes());
+}
+
+// ----- SE2190: locks from before a cutover, reads and commits after it ------
+
+/// Object 1 (16 rows) split out of shard 0 into shards 2 and 3, every row
+/// copied, the cutover not yet proposed; object 2's row `key(0, 2, 1)`
+/// stays in shard 0. Every row holds 1000.
+fn split_ready(e: &Engine, job: u64) {
+    for i in 0..16 {
+        put(e, key(0, 1, i), "1000").unwrap();
+    }
+    put(e, key(0, 2, 1), "1000").unwrap();
+    let spec = SplitSpec {
+        job,
+        tenant: T,
+        sources: vec![0],
+        objects: vec![1],
+        targets: vec![
+            Target { lo: 0, shard: 2 },
+            Target {
+                lo: 1 << 63,
+                shard: 3,
+            },
+        ],
+        dist: Vec::new(),
+    };
+    step(e, UnitId(T), &SplitCmd::Build(spec));
+    copy_all(e, UnitId(T), job, 1 << 20);
+}
+
+/// A locking read of a row that exists, as a number.
+fn lock_num(t: &mut crate::txn::Txn, k: &[u8], req: crate::txn::LockRequest) -> Result<i64> {
+    match t.lock_get_blocking(&bytes::Bytes::copy_from_slice(k), req)? {
+        crate::txn::Locked::Row(Some(v)) => Ok(String::from_utf8(v.to_vec())
+            .unwrap()
+            .parse::<i64>()
+            .unwrap()),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Commits `t` and waits until it is applied; its commit timestamp.
+fn commit_applied(t: crate::txn::Txn) -> Result<crate::txn::Ts> {
+    let c = t.commit()?;
+    c.wait()?;
+    if let Some(l) = c.log_ticket() {
+        l.wait_applied()?;
+    }
+    Ok(c.cts())
+}
+
+/// A transfer of 5 from `x` to `z`, both locked FOR UPDATE, committed.
+fn transfer(e: &Engine, x: &[u8], z: &[u8]) -> crate::txn::Ts {
+    use crate::txn::LockRequest;
+    let mut t = e.begin(TxnOptions::default()).unwrap();
+    let a = lock_num(&mut t, x, LockRequest::for_update()).unwrap();
+    let b = lock_num(&mut t, z, LockRequest::for_update()).unwrap();
+    t.put(x.to_vec(), (a - 5).to_string().into_bytes()).unwrap();
+    t.put(z.to_vec(), (b + 5).to_string().into_bytes()).unwrap();
+    commit_applied(t).unwrap()
+}
+
+/// What a read that may meet a cutover between two locks gives: the sum
+/// of the two rows, or 39424 (retryable).
+fn whole_or_map_changed(first: i64, second: Result<i64>) {
+    match second {
+        Ok(b) => assert_eq!(
+            first + b,
+            2000,
+            "it read x = {first} under a lock from before the cutover and then {b}: half of a transfer that committed after the cutover while that lock was held"
+        ),
+        Err(err) => {
+            assert!(err.retryable, "{err}");
+            assert_eq!(err.code(), Some(SprigCode::ShardMapChanged), "{err}");
+        }
+    }
+}
+
+/// SE2190: a transaction that share-locked row x before a cutover moved x
+/// holds a lock a writer of x in its new shard doesn't meet. A transfer
+/// from x to z (another table) commits after the cutover; a later locking
+/// read of z must not hand back its half.
+#[test]
+fn a_share_lock_from_before_a_cutover_never_reads_half_a_transfer_after_it() {
+    use crate::txn::LockRequest;
+    let dir = TempDir::new("shards-share-half");
+    let e = Engine::open(cfg(dir.path())).unwrap();
+    split_ready(&e, 31);
+    let (x, z) = (key(0, 1, 7), key(0, 2, 1));
+    let mut t1 = e.begin(TxnOptions::default()).unwrap();
+    let a = lock_num(&mut t1, &x, LockRequest::for_share()).unwrap();
+    assert_eq!(a, 1000);
+    cutover(&e, UnitId(T), 31);
+    transfer(&e, &x, &z);
+    whole_or_map_changed(a, lock_num(&mut t1, &z, LockRequest::for_share()));
+}
+
+/// SE2190: as above, with a plain read of z: its read view opens after the
+/// transfer committed.
+#[test]
+fn a_view_opened_after_a_cutover_never_shows_half_a_transfer_to_a_lock_holder() {
+    use crate::txn::LockRequest;
+    let dir = TempDir::new("shards-view-half");
+    let e = Engine::open(cfg(dir.path())).unwrap();
+    split_ready(&e, 32);
+    let (x, z) = (key(0, 1, 7), key(0, 2, 1));
+    let mut t1 = e.begin(TxnOptions::default()).unwrap();
+    let a = lock_num(&mut t1, &x, LockRequest::for_share()).unwrap();
+    cutover(&e, UnitId(T), 32);
+    transfer(&e, &x, &z);
+    let b = t1.get(&z, ReadMode::Snapshot).and_then(|r| {
+        r.expect_ready().map(|v| {
+            String::from_utf8(v.unwrap().to_vec())
+                .unwrap()
+                .parse::<i64>()
+                .unwrap()
+        })
+    });
+    whole_or_map_changed(a, b);
+}
+
+/// SE2190 refuses nothing that can't see past the cutover: a read view
+/// opened before it keeps reading (the transfer is above it), and the
+/// transaction commits.
+#[test]
+fn a_view_from_before_a_cutover_reads_on_under_its_locks() {
+    use crate::txn::LockRequest;
+    let dir = TempDir::new("shards-view-before");
+    let e = Engine::open(cfg(dir.path())).unwrap();
+    split_ready(&e, 33);
+    let (w, x, z) = (key(0, 1, 3), key(0, 1, 7), key(0, 2, 1));
+    let mut t1 = e.begin(TxnOptions::default()).unwrap();
+    assert!(get_in(&mut t1, &w).is_some());
+    let a = lock_num(&mut t1, &x, LockRequest::for_share()).unwrap();
+    cutover(&e, UnitId(T), 33);
+    transfer(&e, &x, &z);
+    assert_eq!(get_in(&mut t1, &z).as_deref(), Some("1000"));
+    assert_eq!(a, 1000);
+    commit_applied(t1).unwrap();
+    assert_eq!(get(&e, &z).as_deref(), Some("1005"));
+}
+
+fn get_in(t: &mut crate::txn::Txn, k: &[u8]) -> Option<String> {
+    t.get(k, ReadMode::Snapshot)
+        .unwrap()
+        .expect_ready()
+        .unwrap()
+        .map(|b| String::from_utf8(b.to_vec()).unwrap())
+}
+
+/// SE2190: t1 share-locks x, then writes y (shard 0) from what it read, and
+/// commits. If the cutover lands between its commit's check of its maps
+/// and its commit timestamp, a writer of x in its new shard commits in
+/// between, below t1, though t1 read x before that writer changed it: a
+/// read view between the two would see the writer's x and not t1's y. The
+/// commit holds the cutover back instead (or t1 rolls back with 39424).
+/// The test holds shard 0's commit latch to stop t1's commit right there.
+#[test]
+fn a_commit_that_share_locked_a_moving_row_takes_its_timestamp_before_the_cutover() {
+    use crate::txn::LockRequest;
+    let dir = TempDir::new("shards-share-window");
+    let e = Engine::open(cfg(dir.path())).unwrap();
+    split_ready(&e, 34);
+    let (x, y) = (key(0, 1, 7), key(0, 2, 1));
+    let mut t1 = e.begin(TxnOptions::default()).unwrap();
+    let a = lock_num(&mut t1, &x, LockRequest::for_share()).unwrap();
+    let b = lock_num(&mut t1, &y, LockRequest::for_update()).unwrap();
+    t1.put(y.clone(), (a + b).to_string().into_bytes()).unwrap();
+    // A cutover held back is refused at once instead of waiting.
+    e.shards().set_no_wait(true);
+    let latch = e.txn_shared().latch(T);
+    let held = latch.lock().unwrap();
+    let committing = std::thread::spawn(move || commit_applied(t1));
+    std::thread::sleep(Duration::from_millis(500));
+    let cut_now = match e.propose_cutover(UnitId(T), 34, vec![1], 0, Durability::Local) {
+        Ok(t) => {
+            settle(&e, &t);
+            true
+        }
+        Err(err) => {
+            assert!(err.retryable, "{err}");
+            false
+        }
+    };
+    // A writer of x in its new shard while t1's commit waits (when the
+    // cutover went through).
+    let write_x = |e: &Engine| {
+        let mut t2 = e.begin(TxnOptions::default()).unwrap();
+        let v = lock_num(&mut t2, &x, LockRequest::for_update()).unwrap();
+        t2.put(x.clone(), (v - 5).to_string().into_bytes()).unwrap();
+        commit_applied(t2).unwrap()
+    };
+    let early = cut_now.then(|| write_x(&e));
+    drop(held);
+    let t1_done = committing.join().unwrap();
+    let t2_cts = early.unwrap_or_else(|| {
+        cutover(&e, UnitId(T), 34);
+        write_x(&e)
+    });
+    match t1_done {
+        Ok(t1_cts) => assert!(
+            t1_cts < t2_cts,
+            "t1 read x before t2 changed it, yet committed above t2 ({t1_cts:?} > {t2_cts:?}): a view at t2's timestamp sees t2's x without t1's y"
+        ),
+        Err(err) => {
+            assert!(err.retryable, "{err}");
+            assert_eq!(err.code(), Some(SprigCode::ShardMapChanged), "{err}");
+        }
+    }
+}
+
+/// SE2191: a map derived before a cutover and cached after it would place
+/// keys by the old map until the next change; the cache refuses it.
+#[test]
+fn a_map_derived_before_a_cutover_is_not_cached_after_it() {
+    let dir = TempDir::new("shards-map-cache");
+    let e = Engine::open(cfg(dir.path())).unwrap();
+    split_ready(&e, 35);
+    let sh = e.shards();
+    let changes = sh.map_gen();
+    let before = sh.derive_map(T, 1).map(Arc::new);
+    assert!(before.is_none(), "not sharded before the cutover");
+    cutover(&e, UnitId(T), 35);
+    sh.cache_map(changes, T, 1, before);
+    assert!(
+        e.object_map(T, 1).is_some(),
+        "the map derived before the cutover was cached after it"
+    );
+}
+
+/// SE2193: an XA branch whose writes were placed under a map a cutover
+/// replaced is refused at XA PREPARE with 39424 (retryable), not prepared
+/// with writes its XA COMMIT could never apply.
+#[test]
+fn an_xa_prepare_after_a_cutover_moved_its_writes_is_refused() {
+    use crate::txn::LockRequest;
+    let dir = TempDir::new("shards-xa-cut");
+    let e = Engine::open(cfg(dir.path())).unwrap();
+    split_ready(&e, 37);
+    let x = key(0, 1, 7);
+    let mut t = e.begin(TxnOptions::default()).unwrap();
+    let a = lock_num(&mut t, &x, LockRequest::for_update()).unwrap();
+    t.put(x.clone(), (a - 5).to_string().into_bytes()).unwrap();
+    cutover(&e, UnitId(T), 37);
+    let err = t
+        .xa_prepare(b"atomfix3-xa")
+        .map(|_| ())
+        .expect_err("prepared writes placed under the map the cutover replaced");
+    assert!(err.retryable, "{err}");
+    assert_eq!(err.code(), Some(SprigCode::ShardMapChanged), "{err}");
+}
+
+/// A shard unit's own outbox rows (a dead letter of one of its queues,
+/// SE1657: `E,2` under the shard) survive a re-split of the shard, written
+/// before and during the build, and go together to its first target; a
+/// merge carries them into the merged shard. Before, the copy dropped
+/// them (they follow no queue slot).
+#[test]
+fn a_shard_units_outbox_rows_follow_its_resplit_and_merge() {
+    let dir = TempDir::new("shards-queue-outbox");
+    let e = Engine::open(cfg(dir.path())).unwrap();
+    let tu = UnitId(T);
+    let queues: Vec<u64> = (1..=48).collect();
+    for &q in &queues {
+        plain(&e, tu, &[(qmsg(q, 1), "m1")], &[]).unwrap();
+    }
+    step(&e, tu, &SplitCmd::Build(queue_spec(71)));
+    copy_all(&e, tu, 71, 1_000);
+    cutover(&e, tu, 71);
+    let s2 = shard_unit(T, 2).unwrap();
+    let s3 = shard_unit(T, 3).unwrap();
+    let o = |id: u64, shard: u32| with_shard(&qout(id), shard);
+    // The shard units are being born: retried until they take writes.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    for (u, k) in [(s2, o(1, 2)), (s3, o(9, 3))] {
+        loop {
+            match plain(&e, u, &[(k.clone(), "dead")], &[]) {
+                Ok(()) => break,
+                Err(err) if std::time::Instant::now() < deadline => {
+                    assert_eq!(err.code(), Some(SprigCode::ShardMoved), "{err}");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(err) => panic!("{err}"),
+            }
+        }
+    }
+    plain(&e, s2, &[(o(2, 2), "dead2")], &[]).unwrap();
+    // Shard 2 (queue slots 0..512) in halves; a row written while it builds
+    // is mirrored, one deleted is gone.
+    let resplit = SplitSpec {
+        job: 72,
+        tenant: T,
+        sources: vec![2],
+        objects: vec![],
+        targets: vec![
+            Target { lo: 0, shard: 4 },
+            Target {
+                lo: rules::queue_slot_hash(256),
+                shard: 5,
+            },
+        ],
+        dist: vec![(keys::QUEUES_OBJECT, Placement::QueueName)],
+    };
+    step(&e, s2, &SplitCmd::Build(resplit));
+    plain(&e, s2, &[(o(3, 2), "dead3")], &[o(2, 2)]).unwrap();
+    copy_all(&e, s2, 72, 1_000);
+    cutover(&e, s2, 72);
+    for (id, want) in [(1, Some("dead")), (2, None), (3, Some("dead3"))] {
+        assert_eq!(raw(&e, &o(id, 4)).as_deref(), want, "row {id} in shard 4");
+        assert_eq!(raw(&e, &o(id, 5)), None, "row {id} in shard 5");
+    }
+    // Shards 4 and 5 merge into 6 (both sources build, then cut over).
+    let (s4, s5) = (shard_unit(T, 4).unwrap(), shard_unit(T, 5).unwrap());
+    let merge = SplitSpec {
+        job: 73,
+        tenant: T,
+        sources: vec![4, 5],
+        objects: vec![],
+        targets: vec![Target { lo: 0, shard: 6 }],
+        dist: vec![(keys::QUEUES_OBJECT, Placement::QueueName)],
+    };
+    for u in [s4, s5] {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match e.propose_split(u, &SplitCmd::Build(merge.clone()), Durability::Local) {
+                Ok(t) => {
+                    settle(&e, &t);
+                    break;
+                }
+                Err(err) if std::time::Instant::now() < deadline => {
+                    let _ = err;
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(err) => panic!("{err}"),
+            }
+        }
+        copy_all(&e, u, 73, 1_000);
+    }
+    cutover(&e, s4, 73);
+    cutover(&e, s5, 73);
+    assert_eq!(raw(&e, &o(1, 6)).as_deref(), Some("dead"));
+    assert_eq!(raw(&e, &o(3, 6)).as_deref(), Some("dead3"));
+    // Shard 3's row stayed with shard 3, and nothing went home.
+    assert_eq!(raw(&e, &o(9, 3)).as_deref(), Some("dead"));
+    for id in [1, 3, 9] {
+        assert_eq!(raw(&e, &qout(id)), None, "row {id} home");
+    }
+}

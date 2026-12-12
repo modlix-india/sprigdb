@@ -348,8 +348,8 @@ meaning = "A split, merge or shard move holds a shard of the table, and the sche
 what_to_do = "Retry when the job named in the message finishes (`sprigctl shard list <tenant>`). For a backup or restore, retry: `sprigctl tenant backup` and `restore` retry by themselves for up to a minute. A moment not archived yet usually is within half a minute (each node uploads its archive at least that often): retry, or choose a moment at or before the time the message names."
 
 [ER_SPRIG_SPLIT_NOT_ALLOWED]
-meaning = "The split, merge or re-key can't run: the table group isn't active, the range is a single hash value, the shards to merge aren't adjacent, the request doesn't fit the shard map, or the object to split isn't a SQL table. On the storage engine only SQL tables split into shard units: MongoDB collections, graphs and streams stay in the tenant's unit until N2 M15, and the message names the object's model."
-what_to_do = "Check the group's shards with `sprigctl shard list <tenant>`; wait for running jobs, and merge only adjacent shards. To split, name a SQL table's object id, or use `--object largest`, which picks the largest SQL table not split yet."
+meaning = "The split, merge or re-key can't run: the table group isn't active, the range is a single hash value, the shards to merge aren't adjacent, the request doesn't fit the shard map, or the object to split isn't a SQL table. On the storage engine SQL tables, Redis databases (`redis:<n>`), graphs and the tenant's queues (`queues`) split through `sprigctl shard split`, MongoDB collections through `shardCollection`, and streams stay on their partition groups; the message names the object's model. A table with a `FULLTEXT`, search or `VECTOR` index doesn't split, and a split table can't get one: the message names the index kind."
+what_to_do = "Check the group's shards with `sprigctl shard list <tenant>`; wait for running jobs, and merge only adjacent shards. To split, name a SQL table's object id, or use `--object largest`, which picks the largest SQL table not split yet. For a table with a `FULLTEXT`, search or `VECTOR` index, drop the index first, or keep the table whole until index files follow shards."
 
 [ER_SPRIG_SHARDED_TENANT_MOVE]
 meaning = "A whole-tenant move was asked for a tenant whose tables are in table groups; moving the tenant whole would leave the groups' shard maps behind, so it is refused."
@@ -1604,8 +1604,8 @@ meaning = "The model kept calling tools its assistant may not use, or with input
 what_to_do = "Ask again more specifically, or switch to the assistant that has the tool (the data specialist runs queries; the DBA assistant reads workload and indexes). If it repeats with a given model, report it with the conversation."
 
 [ER_SPRIG_CONFIG_INVALID]
-meaning = "A configuration value is invalid: `sprigdb.toml` or its environment overrides at process start, a secret file, a peer or etcd setting, or an input such as an API key name. Processes refuse to start with it."
-what_to_do = "Fix the key the message names in `sprigdb.toml` or the environment, then start the process again; for API input, correct the field."
+meaning = "A configuration value is invalid: `sprigdb.toml` or its environment overrides at process start, a secret file, a peer or etcd setting, or an input such as an API key name. Processes refuse to start with it. With `SPRIGDB_ENGINE_MULTI_DC` on it is also a Raft id that another node of the installation already holds."
+what_to_do = "Fix the key the message names in `sprigdb.toml` or the environment, then start the process again; for API input, correct the field. For a Raft id another node holds, give this node another `SPRIGDB_ENGINE_RAFT_ID`, or, once the other node is gone for good, delete its record `/sprig/g/nodes/<id>` from the global etcd tier."
 
 [ER_SPRIG_INTERNAL]
 meaning = "An internal check failed: a bug in SprigDB. The client sees a short message; the detail is logged at error level."

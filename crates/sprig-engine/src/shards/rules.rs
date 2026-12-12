@@ -24,6 +24,13 @@
 //!                  record and type-scan entry by the edge id (new edge ids
 //!                  carry their source's slot), index entries by their
 //!                  element
+//! QueueName        a tenant's queue messages (`QUEUES_OBJECT`, unversioned,
+//!                  `sprig-queues`' `enginestore.rs`): each queue's
+//!                  messages, id keys, lane states and forward ledger by
+//!                  the queue's slot (SE1653), the routing hash of its id's
+//!                  top 10 bits, slot `s` at routing hash `s << 54`; a
+//!                  vhost's outbox and delayed messages stay in the
+//!                  tenant's unit ([`queue_stays_home`])
 //! ```
 //!
 //! The rules are a closed set inside the engine, not code a model crate
@@ -73,6 +80,9 @@ pub enum Placement {
     RedisSlot,
     /// A graph's data, by the graph slot of each entry's element (SE1651).
     GraphVertex,
+    /// A tenant's queue messages, by the queue slot of each entry's queue
+    /// (SE1653).
+    QueueName,
 }
 
 impl Placement {
@@ -83,6 +93,7 @@ impl Placement {
             Placement::Dist(_) => 0,
             Placement::RedisSlot => 1,
             Placement::GraphVertex => 2,
+            Placement::QueueName => 3,
         }
     }
 
@@ -92,6 +103,7 @@ impl Placement {
         match tag {
             1 => Some(Placement::RedisSlot),
             2 => Some(Placement::GraphVertex),
+            3 => Some(Placement::QueueName),
             _ => None,
         }
     }
@@ -101,7 +113,7 @@ impl Placement {
     pub fn dist(&self) -> Option<&DistKey> {
         match self {
             Placement::Dist(d) => Some(d),
-            Placement::RedisSlot | Placement::GraphVertex => None,
+            Placement::RedisSlot | Placement::GraphVertex | Placement::QueueName => None,
         }
     }
 
@@ -124,6 +136,7 @@ impl Placement {
                 Some(redis_entry_hash(l[16], index, user))
             }
             Placement::GraphVertex => Some(graph_entry_hash(l[16], user)),
+            Placement::QueueName => queue_entry_hash(l),
         }
     }
 
@@ -133,7 +146,7 @@ impl Placement {
     pub fn logical_shard(&self) -> u32 {
         match self {
             Placement::GraphVertex => GRAPH_DATA_SHARD,
-            Placement::Dist(_) | Placement::RedisSlot => 0,
+            Placement::Dist(_) | Placement::RedisSlot | Placement::QueueName => 0,
         }
     }
 }
@@ -148,6 +161,9 @@ impl Placement {
     pub fn range_hash(&self, start: &[u8], end: &[u8]) -> Option<u64> {
         if matches!(self, Placement::GraphVertex) {
             return graph_range_hash(start, end);
+        }
+        if matches!(self, Placement::QueueName) {
+            return queue_range_hash(start, end);
         }
         if !matches!(self, Placement::RedisSlot)
             || start.len() < keys::PREFIX_LEN + 8
@@ -174,6 +190,8 @@ pub fn default_rule(object: u32) -> Option<Placement> {
         Some(Placement::RedisSlot)
     } else if GRAPH_OBJECTS.contains(&object) {
         Some(Placement::GraphVertex)
+    } else if object == keys::QUEUES_OBJECT {
+        Some(Placement::QueueName)
     } else {
         None
     }
@@ -185,10 +203,12 @@ pub fn default_rule(object: u32) -> Option<Placement> {
 pub fn fits(object: u32, rule: Option<&Placement>) -> bool {
     let redis = keys::REDIS_OBJECTS.contains(&object);
     let graph = GRAPH_OBJECTS.contains(&object);
+    let queues = object == keys::QUEUES_OBJECT;
     match rule {
         Some(Placement::RedisSlot) => redis,
         Some(Placement::GraphVertex) => graph,
-        Some(Placement::Dist(_)) | None => !redis && !graph,
+        Some(Placement::QueueName) => queues,
+        Some(Placement::Dist(_)) | None => !redis && !graph && !queues,
     }
 }
 
@@ -267,6 +287,86 @@ fn graph_range_hash(start: &[u8], end: &[u8]) -> Option<u64> {
     let whole = (last == id && end.len() > p + 8)
         || (end.len() == p + 8 && Some(last) == id.checked_add(1));
     whole.then(|| graph_slot_hash(graph_slot(id)))
+}
+
+/// The bits of a queue id's routing hash that are its queue slot (SE1653).
+pub const QUEUE_SLOT_BITS: u32 = 10;
+
+/// Queue slots: a tenant's queues split into at most this many shards.
+pub const QUEUE_SLOTS: u16 = 1 << QUEUE_SLOT_BITS;
+
+/// The bits a queue slot is shifted by to make a routing hash.
+pub const QUEUE_SLOT_SHIFT: u32 = 64 - QUEUE_SLOT_BITS;
+
+/// The queue slot of queue `queue` (its id): the top
+/// [`QUEUE_SLOT_BITS`] bits of the routing hash of its id's bytes, so
+/// queues spread evenly over the slots whatever their ids.
+#[must_use]
+pub fn queue_slot(queue: u64) -> u16 {
+    queue_slot_of_hash(route_hash(&queue.to_be_bytes()))
+}
+
+/// The routing hash of queue slot `slot`'s entries.
+#[must_use]
+pub const fn queue_slot_hash(slot: u16) -> u64 {
+    ((slot as u64) & (QUEUE_SLOTS as u64 - 1)) << QUEUE_SLOT_SHIFT
+}
+
+/// The queue slot a routing hash lies in.
+#[must_use]
+pub const fn queue_slot_of_hash(h: u64) -> u16 {
+    // 64 - 54 = 10 bits: always below 1024.
+    #[allow(clippy::cast_possible_truncation)]
+    let s = (h >> QUEUE_SLOT_SHIFT) as u16;
+    s
+}
+
+/// The per-queue entries of the queues object (`kind`, `index`), whose
+/// user key starts `db u32 | queue u64` (`sprig-queues`' layout): a
+/// queue's messages (`E,0`), id keys (`S,0`), lane states (`M,0`) and
+/// forward ledger (`E,3`).
+fn per_queue(kind: u8, index: u16) -> bool {
+    matches!(
+        (kind, index),
+        (keys::kind::ELEMENTS, 0 | 3) | (keys::kind::SECONDARY | keys::kind::META, 0)
+    )
+}
+
+/// Whether `key` (logical or placed) is an entry of the queues object
+/// that a split leaves in the tenant's unit (SE1653): a vhost's outbox
+/// (`E,2`) and delayed messages (`E,1`), which the vhost's forwarder
+/// moves, and anything else that isn't one queue's.
+#[must_use]
+pub fn queue_stays_home(key: &[u8]) -> bool {
+    key.len() >= keys::PREFIX_LEN
+        && key[12..16] == keys::QUEUES_OBJECT.to_be_bytes()
+        && !per_queue(key[16], u16::from_be_bytes([key[17], key[18]]))
+}
+
+/// The routing hash of a queues-object entry (logical key `l`): its
+/// queue's slot; `None` for an entry that stays home
+/// ([`queue_stays_home`]) or doesn't read (it is placed nowhere else).
+fn queue_entry_hash(l: &[u8]) -> Option<u64> {
+    if queue_stays_home(l) {
+        return None;
+    }
+    u64_at(l, keys::PREFIX_LEN + 4).map(|q| queue_slot_hash(queue_slot(q)))
+}
+
+/// [`Placement::range_hash`] for queues: a range under one queue (of
+/// one per-queue kind: its messages, a lane, its id keys) lies in that
+/// queue's slot.
+fn queue_range_hash(start: &[u8], end: &[u8]) -> Option<u64> {
+    let p = keys::PREFIX_LEN + 4;
+    if start.len() < p + 8 || end.len() < p + 8 || start[..p] != end[..p] || queue_stays_home(start)
+    {
+        return None;
+    }
+    let q = u64_at(start, p)?;
+    let last = u64_at(end, p)?;
+    let whole =
+        (last == q && end.len() > p + 8) || (end.len() == p + 8 && Some(last) == q.checked_add(1));
+    whole.then(|| queue_slot_hash(queue_slot(q)))
 }
 
 /// Redis Cluster's hash tag of `key`: the bytes between the first `{` and

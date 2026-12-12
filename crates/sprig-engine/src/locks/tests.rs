@@ -1074,3 +1074,77 @@ fn each_tenant_keeps_its_own_latest_deadlock() {
     );
     t.release_all(1);
 }
+
+#[test]
+fn proxies_of_one_transaction_on_two_units_close_a_local_cycle() {
+    // SE2032: node 1 leads two shard units. Remote transaction r1 (node 2)
+    // has a proxy per unit (50 holds a, 51 waits for b); remote r2 (node 3)
+    // too (60 holds b, 61 asks for a). Through r1's and r2's proxies that
+    // is a cycle, all in this table: the local detector breaks it when its
+    // last wait queues, as the detector across nodes leaves it alone.
+    let (t, _clock) = clocked(1_000);
+    let (a, b) = (key("a"), key("b"));
+    let (r1, r2) = (remote(2, 7, 900), remote(3, 8, 950));
+    for (x, r) in [(50, r1), (51, r1), (60, r2), (61, r2)] {
+        t.mark_distributed(x, Some(r));
+    }
+    assert!(granted(&t.acquire(
+        50,
+        &w(),
+        &a,
+        LockMode::Exclusive,
+        true,
+        true
+    )));
+    assert!(granted(&t.acquire(
+        60,
+        &w(),
+        &b,
+        LockMode::Exclusive,
+        true,
+        true
+    )));
+    let _w51 = waiting(t.acquire(51, &w(), &b, LockMode::Exclusive, true, true));
+    let r = t.acquire(61, &w(), &a, LockMode::Exclusive, true, true);
+    assert!(
+        matches!(r, Acquire::Deadlock),
+        "the cycle through two proxies of each transaction was not seen: {r:?}"
+    );
+}
+
+#[test]
+fn the_detector_across_nodes_finds_the_proxy_that_waits() {
+    // SE2032: r has six proxies here (one per unit it locks); only the
+    // last waits. The detector's confirmation and abort name r: they must
+    // reach the waiting proxy, whichever is found first.
+    let (t, _clock) = clocked(2_000);
+    let r = remote(2, 9, 1_500);
+    for x in 50..=55 {
+        t.mark_distributed(x, Some(r));
+    }
+    for x in 50..55u64 {
+        let k = key(&format!("held{x}"));
+        assert!(granted(&t.acquire(
+            x,
+            &w(),
+            &k,
+            LockMode::Exclusive,
+            true,
+            true
+        )));
+    }
+    let k = key("k");
+    assert!(granted(&t.acquire(
+        1,
+        &w(),
+        &k,
+        LockMode::Exclusive,
+        true,
+        true
+    )));
+    let _w = waiting(t.acquire(55, &w(), &k, LockMode::Exclusive, true, true));
+    let holder = t.global(1);
+    assert!(t.confirm_wait(&r, &holder), "the waiting proxy's wait");
+    assert!(matches!(t.abort_cross_node(&r), CrossAbort::WaitEnded));
+    assert!(!t.confirm_wait(&r, &holder), "the wait ended");
+}

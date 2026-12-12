@@ -7,7 +7,11 @@ TLS is off (tls.enabled=false): development only.
 Admin API: {{ include "sprigdb.adminEndpoint" . }}
 {{- if .Values.node.enabled }}
 {{- if not (.Values.node.encryption | default dict).kekSecret }}
-Encryption at rest: no node.encryption.kekSecret, so each node keeps its key-encryption key beside its data (development only; see docs/security/encryption-at-rest.md).
+{{- if (.Values.node.encryption | default dict).devKek }}
+Encryption at rest: no node.encryption.kekSecret, so each node keeps its key-encryption key beside its data (devKek: development only; see docs/security/encryption-at-rest.md).
+{{- else }}
+Encryption at rest: no node.encryption.kekSecret: the nodes refuse to start until it names a Secret with the key-encryption key (or node.encryption.devKek=true for development).
+{{- end }}
 {{- end }}
 {{- if not (.Values.node.encryption | default dict).backupKeySecret }}
 Backups: no node.encryption.backupKeySecret, so each node makes its own backup key; nodes can't restore each other's backups.

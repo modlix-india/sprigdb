@@ -327,6 +327,32 @@ pub trait MsgStore: Send + Sync + 'static {
     /// Deletes forwarded outbox rows.
     async fn outbox_done(&self, ids: &[MsgId]) -> Result<(), StoreError>;
 
+    /// The parts of the outbox, each forwarded on its own where it can be
+    /// deleted (SE1657): 0 is the store's own (what [`MsgStore::outbox`]
+    /// reads); an engine store whose queues are split adds one per shard
+    /// (the dead letters of its queues). Default: only 0.
+    fn outbox_parts(&self) -> Vec<u32> {
+        vec![0]
+    }
+
+    /// Up to `limit` rows of outbox part `part`, oldest first.
+    async fn outbox_part(&self, part: u32, limit: usize) -> Result<Vec<OutboxRow>, StoreError> {
+        if part == 0 {
+            self.outbox(limit).await
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    /// Deletes forwarded rows of outbox part `part`.
+    async fn outbox_part_done(&self, part: u32, ids: &[MsgId]) -> Result<(), StoreError> {
+        if part == 0 {
+            self.outbox_done(ids).await
+        } else {
+            Ok(())
+        }
+    }
+
     /// Messages stored for `queue` (ready and delivered, not yet
     /// acknowledged), all lanes: `mq_info`'s count. The
     /// default reads lane 0 through [`MsgStore::load`].
@@ -373,6 +399,22 @@ pub trait MsgStore: Send + Sync + 'static {
     ) -> Result<u64, StoreError> {
         let _ = (before_ms, changes_before_ms);
         Ok(0)
+    }
+
+    /// [`MsgStore::purge_ledger`] of outbox part `part`'s queues (SE1657):
+    /// what its forwarder trims, where the part's unit is led. Default:
+    /// part 0 is the whole store.
+    async fn purge_ledger_part(
+        &self,
+        part: u32,
+        before_ms: i64,
+        changes_before_ms: i64,
+    ) -> Result<u64, StoreError> {
+        if part == 0 {
+            self.purge_ledger(before_ms, changes_before_ms).await
+        } else {
+            Ok(0)
+        }
     }
 
     /// Stores a delayed message.

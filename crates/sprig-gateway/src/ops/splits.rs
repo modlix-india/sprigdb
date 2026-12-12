@@ -199,6 +199,8 @@ fn model_of_id(object: u32) -> Option<&'static str> {
         Some("stream")
     } else if keys::REDIS_OBJECTS.contains(&object) {
         Some("redis")
+    } else if object == keys::QUEUES_OBJECT {
+        Some("queues")
     } else {
         None
     }
@@ -211,8 +213,8 @@ fn not_a_table(object: u32, catalog: Option<&str>) -> Option<SprigError> {
     let model = model_of_id(object).or(catalog);
     let what = match model {
         // A Redis database splits by hash slot (SE1646), a graph's data by
-        // graph slot (SE1651).
-        Some("table" | "redis" | "graph") => return None,
+        // graph slot (SE1651), the tenant's queues by queue slot (SE1653).
+        Some("table" | "redis" | "graph" | "queues") => return None,
         // A collection splits through MongoDB's `shardCollection`, which
         // sees its indexes (SE1649).
         Some("collection") => {
@@ -232,8 +234,8 @@ fn not_a_table(object: u32, catalog: Option<&str>) -> Option<SprigError> {
     Some(SprigError::new(
         SprigCode::SplitNotAllowed,
         format!(
-            "object {object} is {what}: only SQL tables, Redis databases, graphs and MongoDB \
-             collections (through shardCollection) split into shard units; streams stay in the \
+            "object {object} is {what}: only SQL tables, Redis databases, graphs, the queues and \
+             MongoDB collections (through shardCollection) split into shard units; streams stay in the \
              tenant's unit until N2 M15 shards them"
         ),
     ))
@@ -600,6 +602,9 @@ fn points_for(object: u32, lo: u64, hi: Option<u64>, n: u64) -> Result<Vec<u64>>
     if shards::rules::GRAPH_OBJECTS.contains(&object) {
         return graph_points(lo, p, n);
     }
+    if object == keys::QUEUES_OBJECT {
+        return queue_points(lo, p, n);
+    }
     if !keys::REDIS_OBJECTS.contains(&object) {
         return Ok(p);
     }
@@ -632,6 +637,25 @@ fn graph_points(lo: u64, p: Vec<u64>, n: u64) -> Result<Vec<u64>> {
         return Err(bad(format!(
             "this shard's graph slots (from {}) are too few to split {n} ways",
             graph_slot_of_hash(lo)
+        )));
+    }
+    Ok(out)
+}
+
+/// [`points_for`] of the queues: `p` moved down onto queue-slot
+/// boundaries (SE1653), so each queue stays in one shard.
+fn queue_points(lo: u64, p: Vec<u64>, n: u64) -> Result<Vec<u64>> {
+    use shards::rules::{queue_slot_hash, queue_slot_of_hash};
+    let mut out: Vec<u64> = p
+        .into_iter()
+        .map(|h| queue_slot_hash(queue_slot_of_hash(h)))
+        .collect();
+    out[0] = lo;
+    out.dedup();
+    if u64::try_from(out.len()).ok() != Some(n) || out.windows(2).any(|w| w[0] >= w[1]) {
+        return Err(bad(format!(
+            "this shard's queue slots (from {}) are too few to split {n} ways",
+            queue_slot_of_hash(lo)
         )));
     }
     Ok(out)
@@ -709,6 +733,62 @@ pub(crate) async fn presplit_graph(tenant: u64, graph_id: u64, ways: u64) -> Res
     Ok(())
 }
 
+/// `placement.presplit` for `tenant`'s queues (SE1658): when its first
+/// durable queue is declared and the queues object isn't split yet, the
+/// object splits out of the tenant's unit into `ways` shards by queue slot
+/// (SE1653), and this waits up to [`PRESPLIT_WAIT`] for the cutover. The
+/// queues already there move with it. Fewer than 2 ways: nothing. More
+/// than [`MAX_WAYS`]: that many. `false` when there was nothing to do.
+pub(crate) async fn presplit_queues(tenant: u64, ways: u64) -> Result<bool> {
+    if ways < 2 {
+        return Ok(false);
+    }
+    let object = keys::QUEUES_OBJECT;
+    let e = node_engine::engine()?;
+    if e.object_map(tenant, object).is_some()
+        || e.split_state(sprig_engine::UnitId(tenant))
+            .is_some_and(|s| s.phase == shards::Phase::Building)
+    {
+        return Ok(false);
+    }
+    let ways = ways.min(MAX_WAYS);
+    leads_tenant(&e, tenant)?;
+    let spec = SplitSpec {
+        job: now_ms(),
+        tenant,
+        sources: vec![0],
+        objects: vec![object],
+        dist: vec![(object, shards::Placement::QueueName)],
+        targets: queue_points(0, points(0, None, ways), ways)?
+            .into_iter()
+            .zip(fresh_shards(&e, tenant, ways))
+            .map(|(lo, shard)| Target { lo, shard })
+            .collect(),
+    };
+    let job = e.clone();
+    tokio::task::spawn_blocking(move || start_job(&job, &spec, &[object]).map(drop))
+        .await
+        .map_err(|j| SprigError::internal(format!("presplit: {j}")))??;
+    let t0 = Instant::now();
+    while e.object_map(tenant, object).is_none() {
+        if t0.elapsed() > PRESPLIT_WAIT {
+            tracing::warn!(
+                tenant,
+                ways,
+                "presplit: the queues aren't cut over yet; they are served meanwhile and the split goes on"
+            );
+            return Ok(true);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tracing::info!(
+        tenant,
+        ways,
+        "presplit: the tenant's queues split by queue slot"
+    );
+    Ok(true)
+}
+
 /// The graphs of `tenant` whose data a job took out of shard 1 (SE1651).
 fn sharded_graphs(e: &Engine, tenant: u64) -> Vec<u32> {
     let mut out: Vec<u32> = e
@@ -743,6 +823,13 @@ fn leads_shard(e: &Engine, tenant: u64, shard: u32) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Whether this node gathers a job's sources led elsewhere (SE1600,
+/// SE2033): shard leaders spread and it leads the tenant's unit (its home).
+fn gathers_here(e: &Engine, tenant: u64) -> bool {
+    node_engine::shard_leaders::mode() == node_engine::shard_leaders::ShardLeaders::Spread
+        && e.leader_epoch(UnitId(tenant)) > 0
 }
 
 fn leads_tenant(e: &Engine, tenant: u64) -> Result<()> {
@@ -865,6 +952,24 @@ fn list(e: &Engine, tenant: u64) -> Value {
             })).collect::<Vec<_>>(),
         }));
     }
+    // The tenant's queues (SE1653), once split: each shard's queue slots.
+    if let Some(m) = e.object_map(tenant, keys::QUEUES_OBJECT) {
+        let ends = m.ranges.iter().skip(1).map(|r| Some(r.0)).chain([None]);
+        maps.push(json!({
+            "object": keys::QUEUES_OBJECT,
+            "queues": true,
+            "map": m.ranges.iter().zip(ends).map(|((lo, s), hi)| json!({
+                "lo": format!("{lo:#018x}"),
+                "queue_slots": [
+                    shards::rules::queue_slot_of_hash(*lo),
+                    hi.map_or(shards::rules::QUEUE_SLOTS - 1, |h| shards::rules::queue_slot_of_hash(h) - 1),
+                ],
+                "shard": s,
+                "unit": shards::shard_unit(tenant, *s).map(|u| u.0),
+                "bytes": e.store().approx_size(sprig_engine::Cf::Data, &keys::shard_range(tenant, *s)),
+            })).collect::<Vec<_>>(),
+        }));
+    }
     // Graphs (SE1651): data in shard 1 until a split, then by graph slot.
     let mut graphs: Vec<u32> = shard0_objects(e, tenant)
         .into_iter()
@@ -903,9 +1008,10 @@ fn list(e: &Engine, tenant: u64) -> Value {
     json!({"tenant": tenant, "jobs": jobs, "objects": maps})
 }
 
-/// `placement.presplit`: the shards each SQL table of the tenant is split
-/// into when it is created (N2P-12). For tests that run a suite over
-/// shards; 0 or 1, none.
+/// `placement.presplit`: the shards each SQL table (and graph, SE1651) of
+/// the tenant is split into when it is created (N2P-12), and its queues
+/// at a durable queue's declare while they aren't split (SE1658). For
+/// tests that run a suite over shards; 0 or 1, none.
 pub static PRESPLIT: Setting<u64> = Setting {
     key: "placement.presplit",
     default: 0,
@@ -915,7 +1021,7 @@ pub static PRESPLIT: Setting<u64> = Setting {
     apply: Apply::Live,
     operator_only: false,
     owner: 61,
-    doc: "Shards each new SQL table or graph of the tenant is split into when it is created (0 or 1: none); for running test suites over shards",
+    doc: "Shards each new SQL table or graph of the tenant is split into when it is created, and its queues when a durable queue is declared while they aren't split (0 or 1: none); for running test suites over shards",
 };
 sprig_settings::register!(PRESPLIT);
 
@@ -1045,6 +1151,7 @@ fn split(e: &Engine, tenant: u64, body: &Value, cat: &SplitCatalog) -> Result<Va
             .map(|(o, _)| o)
             .chain(redis_databases())
             .chain(sharded_graphs(e, tenant))
+            .chain([keys::QUEUES_OBJECT])
             .filter_map(|o| Some((o, e.object_map(tenant, o)?)))
             .find_map(|(o, m)| {
                 let i = m.ranges.iter().position(|(_, s)| *s == shard)?;
@@ -1089,6 +1196,9 @@ fn split(e: &Engine, tenant: u64, body: &Value, cat: &SplitCatalog) -> Result<Va
                     .parse::<u64>()
                     .map_err(|_| bad("'graph:<id>' names a graph by its catalog id"))?,
             )?,
+            // Every vhost's queues of the tenant: one engine object, split
+            // by queue slot (SE1653).
+            Some(Value::String(s)) if s == "queues" => keys::QUEUES_OBJECT,
             Some(Value::String(s)) if s == "largest" => shard0_objects(e, tenant)
                 .into_iter()
                 .filter(|(o, _)| {
@@ -1103,7 +1213,9 @@ fn split(e: &Engine, tenant: u64, body: &Value, cat: &SplitCatalog) -> Result<Va
             Some(v) => v
                 .as_u64()
                 .and_then(|o| u32::try_from(o).ok())
-                .ok_or_else(|| bad("'object' is a table's object id, or \"largest\""))?,
+                .ok_or_else(|| {
+                    bad("'object' is a table's object id, \"largest\", \"queues\", \"redis:<n>\" or \"graph:<id>\"")
+                })?,
             None => return Err(bad("'object' or 'shard' is required")),
         };
         // A graph named by its catalog id splits as its engine object
@@ -1133,7 +1245,8 @@ fn split(e: &Engine, tenant: u64, body: &Value, cat: &SplitCatalog) -> Result<Va
         for &object in &objects {
             if object == 0
                 || (object >= keys::UNVERSIONED_OBJECT_MIN
-                    && !keys::REDIS_OBJECTS.contains(&object))
+                    && !keys::REDIS_OBJECTS.contains(&object)
+                    && object != keys::QUEUES_OBJECT)
             {
                 return Err(SprigError::new(
                     SprigCode::SplitNotAllowed,
@@ -1178,6 +1291,9 @@ fn split(e: &Engine, tenant: u64, body: &Value, cat: &SplitCatalog) -> Result<Va
         if objects.len() > 1 && graph {
             return Err(bad("a graph splits on its own, not in a table group"));
         }
+        if objects.len() > 1 && objects.contains(&keys::QUEUES_OBJECT) {
+            return Err(bad("the queues split on their own, not in a table group"));
+        }
         tables = objects.clone();
         let ids = fresh_shards(e, tenant, ways);
         let pts = points_for(objects[0], 0, None, ways)?;
@@ -1219,6 +1335,7 @@ fn merge(e: &Engine, tenant: u64, body: &Value) -> Result<Value> {
         .into_iter()
         .map(|(o, _)| o)
         .chain(sharded_graphs(e, tenant))
+        .chain([keys::QUEUES_OBJECT])
         .filter_map(|o| Some((o, e.object_map(tenant, o)?)))
         .find_map(|(o, m)| {
             let i = m.ranges.iter().position(|(_, s)| s == a || s == b)?;
@@ -1235,7 +1352,15 @@ fn merge(e: &Engine, tenant: u64, body: &Value) -> Result<Value> {
         ));
     }
     colocate(tenant, *a, *b)?;
-    leads_shard(e, tenant, *a)?;
+    // SE2033: with shard leaders spread the sources may be led on two other
+    // nodes. The tenant's home takes the merge anyway: `start_job` asks for
+    // every source's leadership here and answers 39110 until they came (a
+    // building job's sources then prefer the home, so they stay). Without
+    // this the home refused it for the first source, and that source's
+    // leader for the second, for good.
+    if !gathers_here(e, tenant) {
+        leads_shard(e, tenant, *a)?;
+    }
     let id = fresh_shards(e, tenant, 1)[0];
     let spec = SplitSpec {
         job: now_ms(),
@@ -1371,10 +1496,7 @@ fn start_job(e: &Engine, spec: &SplitSpec, tables: &[u32]) -> Result<Value> {
         .into_iter()
         .filter(|u| e.leader_epoch(*u) == 0)
         .collect();
-    if !away.is_empty()
-        && node_engine::shard_leaders::mode() == node_engine::shard_leaders::ShardLeaders::Spread
-        && e.leader_epoch(UnitId(spec.tenant)) > 0
-    {
+    if !away.is_empty() && gathers_here(e, spec.tenant) {
         for u in &away {
             node_engine::shard_leaders::ask_leadership(u.0);
         }
@@ -1391,7 +1513,7 @@ fn start_job(e: &Engine, spec: &SplitSpec, tables: &[u32]) -> Result<Value> {
         if e.leader_epoch(u) == 0 {
             return Err(SprigError::new(
                 SprigCode::ShardMoved,
-                "this node doesn't lead every source shard; retry on the tenant's home",
+                "this node doesn't lead every source shard; send the request to the tenant's home",
             ));
         }
         if e.split_state(u).is_some_and(|s| s.phase == Phase::Building) {
@@ -1611,6 +1733,23 @@ mod tests {
         assert!(points_for(db, lo, hi, 3).is_err());
         // A table's points are unchanged.
         assert_eq!(points_for(7, 0, None, 3).unwrap(), points(0, None, 3));
+    }
+
+    #[test]
+    fn queue_points_fall_on_queue_slot_boundaries() {
+        let q = keys::QUEUES_OBJECT;
+        let p = points_for(q, 0, None, 3).unwrap();
+        assert_eq!(p[0], 0);
+        assert!(
+            p.iter().all(
+                |h| shards::rules::queue_slot_hash(shards::rules::queue_slot_of_hash(*h)) == *h
+            )
+        );
+        let lo = shards::rules::queue_slot_hash(10);
+        let hi = shards::rules::queue_slot_hash(11);
+        assert!(points_for(q, lo, Some(hi), 2).is_err());
+        assert_eq!(model_of_id(q), Some("queues"));
+        assert!(not_a_table(q, None).is_none());
     }
 
     #[test]

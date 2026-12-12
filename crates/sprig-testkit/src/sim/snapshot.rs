@@ -80,7 +80,10 @@
 //! cross the merging shards (commits across units with prepare records on
 //! a source as it cuts over): a transfer whose read and write straddle a
 //! cutover must not commit its old read over a newer one in the rows' new
-//! shard. The invariants don't change.
+//! shard. An auditor on the home share-locks an account, pauses, and then
+//! reads it at a read view opened after the lock: nobody can have
+//! committed that row in between, so the view must show the row it locked,
+//! cutover or not (SE2190). The invariants don't change.
 //!
 //! (When the clock stop exists, M12 step 8: a node beyond the clock bound
 //! stops serving and none of its reads are counted. `SnapshotRunStats`
@@ -269,6 +272,9 @@ pub struct SnapshotRunStats {
     /// `reshard`: transactions ended with 39424 (a cutover moved rows they
     /// had locked or written, SE2140).
     pub err_map_changed: u64,
+    /// `reshard`: lock audits checked (the view opened after a share lock
+    /// showed the row locked, SE2190).
+    pub lock_audits: u64,
 }
 
 impl SnapshotRunStats {
@@ -296,6 +302,7 @@ impl SnapshotRunStats {
         self.reshards += o.reshards;
         self.cutover_waits += o.cutover_waits;
         self.err_map_changed += o.err_map_changed;
+        self.lock_audits += o.lock_audits;
     }
 }
 
@@ -805,8 +812,11 @@ impl SnapshotCluster {
             async move {
                 // The last incarnation's engine must be gone before its
                 // files are crashed and reopened: its clients fail at their
-                // next step and let go of it.
-                let prev = lock(&m.last).take();
+                // next step and let go of it. Kept (not taken) until an
+                // engine opens: a start killed while it waits leaves the wait
+                // to the next start, which would otherwise open the files
+                // under the old engine's directory lock.
+                let prev = lock(&m.last).clone();
                 if let Some(w) = prev {
                     let mut waited = 0u32;
                     while w.upgrade().is_some() {
@@ -988,6 +998,17 @@ impl SnapshotCluster {
             tasks.push(self.world.spawn("snapshot reshard", async move {
                 me.reshard(deadline, &rng).await;
             }));
+            let me = Arc::clone(self);
+            let rng = self.world.rng().fork();
+            tasks.push(self.world.spawn("snapshot lock auditor", async move {
+                while tokio::time::Instant::now() < deadline {
+                    tokio::time::sleep(
+                        rng.duration(Duration::from_millis(5), Duration::from_millis(40)),
+                    )
+                    .await;
+                    me.lock_audit(&rng).await;
+                }
+            }));
         }
         for r in 0..self.cfg.readers {
             let me = Arc::clone(self);
@@ -1008,6 +1029,62 @@ impl SnapshotCluster {
         for t in tasks {
             let _ = t.await;
         }
+    }
+
+    /// `reshard`'s lock auditor, on the home: share-locks an account,
+    /// pauses up to three times `write_pause_ms`, then reads it at a read
+    /// view opened after the lock. Nothing can commit a share-locked row, so the view
+    /// shows the row as locked; a lock taken in the row's old shard before
+    /// a cutover keeps no writer in its new shard out, so there the
+    /// transaction must end with 39424 instead (SE2190).
+    async fn lock_audit(&self, rng: &SimRng) {
+        let Some((e, inc)) = self.engine(0) else {
+            return;
+        };
+        let acct = rng.below(self.cfg.accounts);
+        match self.lock_audit_on(&e, inc, acct, rng).await {
+            Ok(None) => {}
+            Ok(Some((locked, seen))) if locked == seen => lock(&self.stats).lock_audits += 1,
+            Ok(Some((locked, seen))) => self.world.fail(format!(
+                "account {acct} was share-locked at {locked:?}, yet a read view opened after the lock shows {seen:?}: a commit got past the lock"
+            )),
+            Err(x) => self.count_error(&x),
+        }
+    }
+
+    /// The lock audit's transaction: the row as locked and as the later
+    /// view shows it (`None`: the row is missing, or a node went away).
+    async fn lock_audit_on(
+        &self,
+        e: &Engine,
+        inc: u64,
+        acct: u64,
+        rng: &SimRng,
+    ) -> Result<Option<(Row, Row)>, StepError> {
+        let mut t = e.begin(TxnOptions {
+            lock_wait_timeout: Some(Duration::from_secs(2)),
+            ..TxnOptions::default()
+        })?;
+        self.step_on(0, inc).await?;
+        let key = account_key(acct);
+        let locked = match t
+            .lock_get(&key.clone().into(), LockRequest::for_share())
+            .await?
+        {
+            Locked::Row(Some(v)) => Row::decode(&v),
+            _ => None,
+        };
+        // Up to three transfer pauses: a transfer that locks the row in its
+        // new shard after a cutover pauses once before it writes, and must
+        // commit inside this pause for the old code's anomaly to show.
+        tokio::time::sleep(Duration::from_millis(
+            rng.below(3 * self.cfg.write_pause_ms + 1),
+        ))
+        .await;
+        self.step_on(0, inc).await?;
+        let seen = t.get_snapshot(&key)?.as_deref().and_then(Row::decode);
+        t.rollback();
+        Ok(locked.zip(seen))
     }
 
     /// `reshard`: the merge, then the split, on the home, each carried
@@ -1857,6 +1934,16 @@ impl CommitPath for SimPath {
     }
     fn map_epoch(&self, tenant: u64, object: u32) -> u64 {
         CommitPath::map_epoch(&self.local, tenant, object)
+    }
+    fn map_gen(&self) -> u64 {
+        CommitPath::map_gen(&self.local)
+    }
+    fn hold_cutovers(
+        &self,
+        held: &[(u64, u32, u32)],
+        writes: &mut dyn Iterator<Item = &[u8]>,
+    ) -> Option<Box<dyn Send>> {
+        CommitPath::hold_cutovers(&self.local, held, writes)
     }
     fn remote_reads(&self) -> bool {
         true

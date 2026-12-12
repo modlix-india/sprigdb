@@ -99,6 +99,7 @@ const STAY: u32 = 2;
 
 /// The simulated cluster's shape and workload.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)] // independent switches of a suite
 pub struct ShardSimConfig {
     /// Nodes (all voters of every unit), ids 1..N.
     pub nodes: u64,
@@ -134,6 +135,15 @@ pub struct ShardSimConfig {
     /// before its Raft node starts: what a suite attaches to every replica
     /// (`sim::feed`'s change logs).
     pub on_open: Option<OnOpen>,
+    /// Called with each node's engine once its Raft node is open, before
+    /// the node runs (every incarnation): where a gateway opens its change
+    /// log (`sim::feed`'s reopened suite).
+    pub after_open: Option<OnOpen>,
+    /// Engines store plaintext (encryption off). Each incarnation's
+    /// in-memory store starts with no keys, so files kept across
+    /// incarnations (`sim::feed`'s reopened change logs) can't be read
+    /// back sealed.
+    pub plain: bool,
     /// The moving object is a Redis database split by hash slot (SE1646)
     /// rather than a SQL table: rows are Redis keys' metadata, unique
     /// values elements of collections whose uids carry their slot.
@@ -178,6 +188,8 @@ impl Default for ShardSimConfig {
                 ..RaftConfig::default()
             },
             on_open: None,
+            after_open: None,
+            plain: false,
             redis: false,
             graph: false,
         }
@@ -858,10 +870,13 @@ impl ShardCluster {
         let m = Arc::clone(m);
         let raft = self.cfg.raft.clone();
         let on_open = self.cfg.on_open.clone();
+        let after_open = self.cfg.after_open.clone();
+        let plain = self.cfg.plain;
         self.world.spawn_node(&name(m.id), move |ctx| {
             let m = Arc::clone(&m);
             let raft = raft.clone();
             let on_open = on_open.clone();
+            let after_open = after_open.clone();
             async move {
                 if ctx.incarnation > 0 {
                     let loss = m
@@ -885,6 +900,9 @@ impl ShardCluster {
                 // of each cutover.
                 c.txn.min_retention_ms = 24 * 3_600_000;
                 c.replicated = true;
+                if plain {
+                    c.encryption = sprig_engine::crypt::Choice::Off;
+                }
                 c.clock = Some(EngineClock(Arc::new(CommonClock(
                     ctx.world.clock(&name(m.id)),
                 ))));
@@ -922,6 +940,9 @@ impl ShardCluster {
                         return;
                     }
                 };
+                if let Some(h) = &after_open {
+                    (h.0)(m.id, ctx.incarnation, &engine, &dir);
+                }
                 *lock(&m.current) = Some((engine, Arc::clone(&en)));
                 let node = en.node().clone();
                 let _close = CloseOnDrop(en, Arc::clone(&m));

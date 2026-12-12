@@ -9,7 +9,7 @@ sidebar:
 
 SprigDB has two kinds of configuration. The **process file**, `sprigdb.toml`, holds only what a process needs before it can reach the control plane: its data centre and id, the etcd seeds, its own certificate, file paths for secrets, and thread counts. Everything else is a **live setting**, stored in etcd or in a tenant's catalog, changed with `sprigctl settings` or, for tenant scopes, SQL such as `ALTER TABLE orders SPRIG SET (...)`, and applied without a restart.
 
-This page documents every section and field of `sprigdb.toml`, the `SPRIGDB_*` environment overrides, and how the two kinds relate.
+This page documents every section and field of `sprigdb.toml`, the `SPRIGDB_*` environment overrides, and how the two kinds relate. The keys for encryption at rest (`SPRIGDB_KEK`, `SPRIGDB_KEK_FILE`, `SPRIGDB_ENCRYPTION`, `SPRIGDB_BACKUP_KEY_FILE`) are on [Encryption at rest](../security/encryption-at-rest.md).
 
 ## Where the file comes from
 

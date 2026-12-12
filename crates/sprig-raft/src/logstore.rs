@@ -61,9 +61,19 @@ impl WriteBatch {
         self.groups.is_empty()
     }
 
-    /// The group's part of the batch, added if missing.
+    /// The group's part of the batch, added if missing: its last one, when
+    /// the batch already holds several (writes queued for the group, such
+    /// as two creations' starting records), and a new one after a removal
+    /// (what follows is a new replica's). What is added to it then lands
+    /// after every earlier write of the group: entries added to an earlier
+    /// part were wiped on disk by a later part's clean start (an installed
+    /// snapshot, a removal), and a removal's record writes nothing else,
+    /// while the group counted them as written; the log reopened with a
+    /// hole after its snapshot point (SE2201).
     pub fn group(&mut self, group: GroupId) -> &mut GroupWrite {
-        if let Some(i) = self.groups.iter().position(|g| g.group == group) {
+        if let Some(i) = self.groups.iter().rposition(|g| g.group == group)
+            && self.groups[i].remove.is_none()
+        {
             return &mut self.groups[i];
         }
         self.groups.push(GroupWrite {

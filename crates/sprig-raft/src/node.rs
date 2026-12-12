@@ -489,6 +489,10 @@ struct Group {
     /// time that passed before the message was stepped, so they don't count
     /// for this replica (SE1580).
     timer_turn: u64,
+    /// A new group's starting record, not yet in a batch: the driver's
+    /// next collect of the group puts it in the batch ahead of anything
+    /// the group writes (SE2200).
+    start: Option<GroupWrite>,
 }
 
 /// Whether a replica created again after its removal at `removed_at` drops
@@ -832,6 +836,14 @@ struct Inner {
     /// ([`Node::drop_state_when_durable`]): no new replica of them starts
     /// until that is done. Taken before `groups`, never after.
     dropping: Mutex<BTreeSet<GroupId>>,
+    /// Held through a [`Node::create_group`], from its check that the group
+    /// isn't here to its starting record's queueing: two callers that
+    /// start the same new unit at once (a split's birth listener and the
+    /// first sessions routed to the unit) both passed the check, both
+    /// restored the empty state and queued a starting record, and the
+    /// second record's clean start wiped on disk what the first replica
+    /// had written (SE2200). Taken before `groups`, never after.
+    creating: Mutex<()>,
     /// Where the driver's turns spend their time ([`crate::turnwatch`]).
     watch: crate::turnwatch::TurnWatch,
     /// Until when the running turn may apply entries ([`APPLY_BUDGET`]).
@@ -1088,6 +1100,7 @@ impl Node {
             whole_peers: Mutex::new(whole),
             driver_builds: Mutex::new(Vec::new()),
             dropping: Mutex::new(BTreeSet::new()),
+            creating: Mutex::new(()),
             watch: crate::turnwatch::TurnWatch::new(),
             apply_deadline: Mutex::new(now),
             tail_budget: AtomicU64::new(u64::MAX),
@@ -1144,7 +1157,8 @@ impl Node {
             let snapshot = p.trim.as_ref().unwrap_or(&rg.snapshot);
             let meta = snapshot.get_metadata().clone();
             let storage =
-                GroupStorage::recovered_from(rg.hard_state, snapshot, &rg.skipped, rg.entries);
+                GroupStorage::recovered_from(rg.hard_state, snapshot, &rg.skipped, rg.entries)
+                    .map_err(|e| RaftError::Storage(format!("group {}: {e}", rg.group)))?;
             node.insert_group(
                 rg.group,
                 storage,
@@ -1153,6 +1167,7 @@ impl Node {
                 meta.index,
                 meta.term,
                 meta.get_conf_state().clone(),
+                None,
             )?;
             if let Some(snap) = p.trim {
                 trims.push(GroupWrite {
@@ -1391,6 +1406,16 @@ impl Node {
         raw.raft.set_randomized_election_timeout(min + extra);
     }
 
+    /// Adds the group's replica. `None` when the node already holds one:
+    /// it is never replaced (SE2200). `start` (a new group's starting
+    /// record, and the slot set once it is durable) travels with the
+    /// replica: the driver's first collect of the group writes the record
+    /// ahead of the group's first ready, whichever turn that is. Queued in
+    /// the inbox instead, a turn that had already taken its inbox could
+    /// reach the new replica (its ticks, a request for its leadership that
+    /// made it campaign) and write its first entry; the starting record
+    /// written by the next turn wiped that entry on disk, and the log
+    /// reopened with a hole after its snapshot point.
     #[allow(clippy::too_many_arguments)]
     fn insert_group(
         &self,
@@ -1401,7 +1426,8 @@ impl Node {
         applied: u64,
         applied_term: u64,
         applied_conf: ConfState,
-    ) -> Result<Arc<Cell>, RaftError> {
+        start: Option<(GroupWrite, Slot<Result<(), RaftError>>)>,
+    ) -> Result<Option<Arc<Cell>>, RaftError> {
         let mut storage = storage;
         // SE890: written entries past a short tail are read back from the
         // log store instead of held.
@@ -1463,12 +1489,15 @@ impl Node {
                 draining: false,
                 removed_at: 0,
                 timer_turn: 0,
+                start: None,
             }),
             progress: Arc::new(Progress::default()),
             restore_gate: Mutex::new(()),
             building_bytes: Arc::new(AtomicU64::new(0)),
         });
         cell.progress.set(applied, applied);
+        let (start, created) = start.unzip();
+        lock(&cell.g).start = start;
         {
             // A replica of this group that left is still having its state
             // dropped: a new one starts once that is done (the leader, or
@@ -1479,10 +1508,22 @@ impl Node {
                     "this node is still dropping the group's previous replica",
                 ));
             }
-            self.write_groups().insert(id, Arc::clone(&cell));
+            match self.write_groups().entry(id) {
+                std::collections::btree_map::Entry::Occupied(_) => return Ok(None),
+                std::collections::btree_map::Entry::Vacant(v) => {
+                    v.insert(Arc::clone(&cell));
+                }
+            }
         }
         lock(&self.inner.active).insert(id);
-        Ok(cell)
+        if let Some(slot) = created {
+            #[cfg(test)]
+            restart_tests::between_insert_and_queue(id);
+            let mut ib = lock(&self.inner.inbox);
+            ib.created.push(slot);
+            ib.dirty.insert(id);
+        }
+        Ok(Some(cell))
     }
 
     fn note_peers(&self, cs: &ConfState) {
@@ -1790,6 +1831,36 @@ impl Node {
         if voters.is_empty() {
             return Err(RaftError::Invalid("a group needs voters".into()));
         }
+        // One creation at a time, the check included (SE2200).
+        let creating = lock(&self.inner.creating);
+        self.create_locked(group, voters, creating)
+    }
+
+    /// [`Node::create_group`] on the driver: `None` while another creation
+    /// runs (its state machine's restore may wait for this driver), and the
+    /// message that asked for the group is then left unstepped; its leader
+    /// sends again.
+    fn try_create_group(
+        &self,
+        group: GroupId,
+        voters: &[NodeId],
+    ) -> Option<Result<Slot<Result<(), RaftError>>, RaftError>> {
+        let creating = match self.inner.creating.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        Some(self.create_locked(group, voters, creating))
+    }
+
+    /// [`Node::create_group`]'s work, `creating` held throughout.
+    fn create_locked(
+        &self,
+        group: GroupId,
+        voters: &[NodeId],
+        creating: MutexGuard<'_, ()>,
+    ) -> Result<Slot<Result<(), RaftError>>, RaftError> {
+        let _creating = creating;
         if self.cell(group).is_some() {
             return Ok(Slot::ready(Ok(())));
         }
@@ -1813,19 +1884,30 @@ impl Node {
         let mut hs = HardState::default();
         hs.term = INIT_TERM;
         hs.commit = INIT_INDEX;
-        let storage = GroupStorage::recovered(hs.clone(), &snap, Vec::new());
-        self.insert_group(group, storage, sm, 0, INIT_INDEX, INIT_TERM, cs)?;
+        let storage = GroupStorage::recovered(hs.clone(), &snap, Vec::new())?;
         let slot = Slot::new();
-        {
-            let mut ib = lock(&self.inner.inbox);
-            ib.writes.push(GroupWrite {
+        let start = GroupWrite {
+            group,
+            snapshot: Some(SnapshotWrite::Install(snap)),
+            hard_state: Some(hs),
+            ..GroupWrite::default()
+        };
+        if self
+            .insert_group(
                 group,
-                snapshot: Some(SnapshotWrite::Install(snap)),
-                hard_state: Some(hs),
-                ..GroupWrite::default()
-            });
-            ib.created.push(slot.clone());
-            ib.dirty.insert(group);
+                storage,
+                sm,
+                0,
+                INIT_INDEX,
+                INIT_TERM,
+                cs,
+                Some((start, slot.clone())),
+            )?
+            .is_none()
+        {
+            // The driver started a replica of it meanwhile (a leader's
+            // first message): that one stands.
+            return Ok(Slot::ready(Ok(())));
         }
         self.inner.wake.notify_one();
         Ok(slot)
@@ -2182,6 +2264,49 @@ impl Node {
             return self.read(group, Vec::new());
         }
         if g.raw.raft.leader_id == raft::INVALID_ID {
+            // A learner (a read copy) never stands for election, so ticking
+            // teaches it nothing: in a quiesced group the leader sends it
+            // nothing until the next write (a read copy restarted while its
+            // unit was quiet stayed leaderless). It asks every voter instead
+            // (SE2181): the leader answers this barrier itself and, woken,
+            // tells this replica who leads with its heartbeats; a follower
+            // forwards the request, which its leader drops (a frame speaks
+            // for its sender only).
+            if !g.raw.raft.promotable() && !g.applied_conf.voters.is_empty() {
+                bump(&self.inner.counters.index_reads, 1);
+                let slot = Slot::new();
+                let ctx = self.inner.next_ctx.fetch_add(1, Ordering::Relaxed);
+                let me = self.inner.id;
+                let voters: BTreeSet<NodeId> = g
+                    .applied_conf
+                    .voters
+                    .iter()
+                    .chain(&g.applied_conf.voters_outgoing)
+                    .copied()
+                    .filter(|v| *v != me)
+                    .collect();
+                for to in voters {
+                    let mut m = Message::default();
+                    m.set_msg_type(MessageType::MsgReadIndex);
+                    m.to = to;
+                    m.from = me;
+                    let mut e = Entry::default();
+                    e.data = ctx.to_le_bytes().to_vec().into();
+                    m.set_entries(vec![e].into());
+                    g.raw.raft.msgs.push(m);
+                }
+                g.reads.insert(
+                    ctx,
+                    ReadReq {
+                        slot: slot.clone(),
+                        query: Vec::new(),
+                    },
+                );
+                self.wake_group(&mut g);
+                drop(g);
+                self.mark_dirty(group);
+                return Ok(slot);
+            }
             // raft-rs drops a follower's ReadIndex with no leader to send
             // it to: say so, so the caller retries. A quiesced group ticks
             // again meanwhile, so it learns (or elects) a leader.
@@ -2623,12 +2748,14 @@ impl Node {
         meta.set_conf_state(g.applied_conf.clone());
         snap.set_metadata(meta);
         g.raw.mut_store().trim(&snap);
-        drop(g);
+        // Queued before the group is let go: two trims queue in the order
+        // they moved the snapshot point (SE2202).
         lock(&self.inner.inbox).writes.push(GroupWrite {
             group,
             snapshot: Some(SnapshotWrite::Checkpoint(snap)),
             ..GroupWrite::default()
         });
+        drop(g);
         self.inner.wake.notify_one();
         true
     }
@@ -3827,6 +3954,7 @@ impl Node {
             let mut batch = WriteBatch {
                 groups: std::mem::take(&mut writes),
             };
+            self.drop_stale_checkpoints(&mut batch.groups);
             let mut need_sync = !batch.is_empty();
             let mut done = Vec::new();
             let entered = host.as_ref().map(tokio::runtime::Handle::enter);
@@ -3912,6 +4040,46 @@ impl Node {
             self.snapshots_on_driver();
         }
         Ok(())
+    }
+
+    /// Drops from `writes` the checkpoint records below their group's
+    /// snapshot point here: a trim queued while the driver installed a
+    /// newer snapshot (the trim was decided before the install and queued
+    /// after the turn took the inbox). Written after the installed
+    /// snapshot's record, its record moved the log's snapshot point back
+    /// below the entries the install left, and the log reopened with a
+    /// hole after it (SE2202). A newer record is written, or queued
+    /// after this one, for whatever moved the point past it.
+    fn drop_stale_checkpoints(&self, writes: &mut Vec<GroupWrite>) {
+        let mut dropped = false;
+        for w in writes.iter_mut() {
+            let Some(SnapshotWrite::Checkpoint(s)) = &w.snapshot else {
+                continue;
+            };
+            let index = s.get_metadata().index;
+            let Some(cell) = self.cell(w.group) else {
+                continue;
+            };
+            let at = lock(&cell.g).raw.store().snapshot_index();
+            if at > index {
+                tracing::debug!(
+                    group = w.group,
+                    index,
+                    snapshot = at,
+                    "raft: a trim below the group's newer snapshot point is not written"
+                );
+                w.snapshot = None;
+                dropped = true;
+            }
+        }
+        if dropped {
+            writes.retain(|w| {
+                w.remove.is_some()
+                    || w.snapshot.is_some()
+                    || !w.entries.is_empty()
+                    || w.hard_state.is_some()
+            });
+        }
     }
 
     /// Step 3 on the loop itself: writes the batch, synced if asked.
@@ -4350,7 +4518,10 @@ impl Node {
             // A fixed membership (the cluster's, or the unit's placement):
             // every member starts the group the same way, whoever hears of
             // it first.
-            return match self.create_group(gid, &voters) {
+            if voters.is_empty() {
+                return None;
+            }
+            return match self.try_create_group(gid, &voters)? {
                 Ok(_) => self.cell(gid),
                 Err(e) => {
                     tracing::warn!(group = gid, error = %e, "raft: could not create a group");
@@ -4381,11 +4552,14 @@ impl Node {
             0,
             0,
             ConfState::default(),
+            None,
         ) {
-            Ok(c) => {
+            Ok(Some(c)) => {
                 lock(&c.g).removed_at = removed_at;
                 Some(c)
             }
+            // A create_group elsewhere started it meanwhile (SE2200).
+            Ok(None) => self.cell(gid),
             Err(e) => {
                 tracing::warn!(group = gid, error = %e, "raft: could not create a replica");
                 None
@@ -4756,6 +4930,12 @@ impl Node {
     ) -> Option<Collected> {
         let mut g = lock(&cell.g);
         let gid = g.id;
+        // A new group's starting record goes ahead of its first ready
+        // (SE2200): what the ready adds lands in it or after it.
+        if let Some(w) = g.start.take() {
+            batch.groups.push(w);
+            *need_sync = true;
+        }
         let off = self.apply_off();
         // The apply thread caught up: raft-rs learns of the writes persisted
         // meanwhile and hands out committed entries again (SE1092).
@@ -6916,3 +7096,6 @@ pub fn max_turn_wait(cfg: &RaftConfig) -> Duration {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod restart_tests;

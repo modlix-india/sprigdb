@@ -9,20 +9,22 @@ sidebar:
 
 SprigDB has its own binary protocol on port 54726. One connection carries many sessions side by side, pipelined requests, row batches with flow control, and cancellation by request. It runs the same SQL, with the same accounts, privileges, row-level security and error numbers, as the MySQL protocol on 3306.
 
-Its language is SDSQL, SprigDB's SQL, for every data model: tables, collections, key-value data, graphs, streams and queues, in one session and one transaction (see [SDSQL for each model](#sdsql-for-each-model)). Connect with `sprig --protocol native`, or from code with a SprigDB driver: Rust (`sprig-driver`), TypeScript and JavaScript (a promise API like `mysql2`'s), Python (DB-API 2.0), Java (JDBC 4.2) and Go (`database/sql`). They are in the repository's `drivers/` folder and are not on package registries yet. The listener is off by default. Driver authors: see the [native protocol reference](native-protocol.md).
+Its language is SDSQL, SprigDB's SQL, for every data model: tables, collections, key-value data, graphs, streams and queues, in one session and one transaction (see [SDSQL for each model](#sdsql-for-each-model)). Connect with `sprig --protocol native`, or from code with a SprigDB driver: Rust (`sprig-driver`), TypeScript and JavaScript (a promise API like `mysql2`'s), Python (DB-API 2.0), Java (JDBC 4.2) and Go (`database/sql`). They are in the repository's `drivers/` folder and are not on package registries yet. The listener is on by default, with TLS required. Driver authors: see the [native protocol reference](native-protocol.md).
 
-## Enable the listener
+## The listener
 
 | Setting | Type | Default | Meaning |
 |---|---|---|---|
-| `listener.native.enabled` | bool | `false` | Serve the native protocol |
+| `listener.native.enabled` | bool | `true` | Serve the native protocol |
 | `listener.native.bind` | text | `0.0.0.0:54726` | Address and port |
 | `listener.native.tls` | text | `required` | `required`, `optional` or `off` |
 | `listener.native.cert` | text | `default` | Certificate bundle |
 | `listener.native.client_cert` | text | `off` | Client certificates: `off`, `optional` or `required` (see [Client certificates](../security/tls.md#client-certificates)) |
 
+To turn it off (no native clients, or the port is needed for something else):
+
 ```sh
-sprigctl settings set listener.native.enabled true --scope global --reason "native protocol trial"
+sprigctl settings set listener.native.enabled false --scope global --reason "no native clients"
 ```
 
 With TLS, the connection is TLS from its first byte, with ALPN `sprig/1`. If port 54726 is taken when the listener starts, the gateway tries again 5 times, a second apart, and then reports the error. Port 54726 is in the range Linux hands out for outgoing connections, so reserve it on the host (`sysctl -w net.ipv4.ip_local_reserved_ports=54726`) to keep it free.

@@ -863,6 +863,20 @@ pub async fn place_once(
     }
 }
 
+/// Adds `d`'s copies to per-node counts of (units held, units homed), as
+/// [`UnitDirectory::counts`] counts them: each voter and each learner (a
+/// read copy, or a move's target) holds one unit; the home is home to it.
+pub fn count_copies(d: &UnitDescriptor, c: &mut BTreeMap<u64, (usize, usize)>) {
+    for n in d
+        .voters
+        .iter()
+        .chain(d.learners.iter().filter(|l| !d.voters.contains(l)))
+    {
+        c.entry(*n).or_default().0 += 1;
+    }
+    c.entry(d.home).or_default().1 += 1;
+}
+
 /// `tenant`'s own unit's descriptor.
 ///
 /// # Errors
@@ -1052,7 +1066,9 @@ impl UnitDirectory {
             .collect()
     }
 
-    /// Per node id: how many units it holds and how many it is home to.
+    /// Per node id: how many units it holds a copy of (voters and learners:
+    /// a read copy stores the whole unit and applies every change, as a
+    /// voter that doesn't lead does; SE2185) and how many it is home to.
     #[must_use]
     pub fn counts(&self) -> BTreeMap<u64, (usize, usize)> {
         let mut c: BTreeMap<u64, (usize, usize)> = BTreeMap::new();
@@ -1062,10 +1078,7 @@ impl UnitDirectory {
             .unwrap_or_else(PoisonError::into_inner)
             .values()
         {
-            for v in &d.voters {
-                c.entry(*v).or_default().0 += 1;
-            }
-            c.entry(d.home).or_default().1 += 1;
+            count_copies(d, &mut c);
         }
         c
     }
@@ -1641,6 +1654,26 @@ mod tests {
             last_move: None,
             ..UnitDescriptor::default()
         }
+    }
+
+    /// SE2185: a node counts the read copies (learners) it holds as units,
+    /// so read copies and voters are placed away from it alike.
+    #[test]
+    fn read_copies_count_as_units_held() {
+        let dir = UnitDirectory::new();
+        dir.put(UnitDescriptor {
+            learners: vec![4, 5],
+            ..desc(7, &[1, 2, 3])
+        });
+        dir.put(UnitDescriptor {
+            learners: vec![4],
+            ..desc(8, &[1, 2, 5])
+        });
+        let c = dir.counts();
+        assert_eq!(c[&1], (2, 2));
+        assert_eq!(c[&3], (1, 0));
+        assert_eq!(c[&4], (2, 0));
+        assert_eq!(c[&5], (2, 0), "a voter of one unit, a read copy of another");
     }
 
     #[test]

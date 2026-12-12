@@ -85,6 +85,7 @@
 //! world.
 
 pub mod clock;
+pub mod dc;
 pub mod ddl;
 pub mod deadlock;
 pub mod engine;

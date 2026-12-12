@@ -20,13 +20,15 @@
 //! keep working (SE2024).
 //!
 //! Module map: [`provider`] (the KEK), [`keyring`] (data keys),
-//! [`ctr`] (the cipher), [`file`] (headers and sealed files).
+//! [`ctr`] (the cipher), [`file`] (headers and sealed files), [`sweep`]
+//! (which key seals each file, SE2220).
 
 pub mod ctr;
 pub mod file;
 pub mod keyring;
 pub mod plain_cache;
 pub mod provider;
+pub mod sweep;
 
 pub use ctr::Ctr;
 pub use file::{
@@ -191,6 +193,62 @@ impl sprig_common::seal::DirSealer for DirKeys {
         let purpose = unit.map_or(Purpose::Node, |u| purpose_of_unit(crate::UnitId(u)));
         std::sync::Arc::new(Sealer::new(Some(k), purpose))
     }
+}
+
+/// `SPRIGDB_KEK_DEV`: `allow` lets a node start with its key-encryption
+/// key inside its engine directory (development only, SE2029).
+pub const KEK_DEV_VAR: &str = "SPRIGDB_KEK_DEV";
+
+/// A node's start check (SE2029): refuses a key-encryption key that would
+/// come from inside the engine directory `dir` (the development default
+/// `kek.key`, or a `SPRIGDB_KEK_FILE` under `dir`), unless
+/// `SPRIGDB_KEK_DEV=allow` or `insecure_cluster` (a test cluster) says
+/// development. A plaintext directory, or `SPRIGDB_KEK`, passes. The engine
+/// library itself (tests, tools) keeps the development default; only the
+/// node's start calls this.
+///
+/// # Errors
+/// `ConfigInvalid`: the KEK is inside the engine directory.
+pub fn check_node_kek(dir: &std::path::Path, insecure_cluster: bool) -> sprig_common::Result<()> {
+    let plain = match std::fs::read_to_string(dir.join(MARKER_NAME)) {
+        Ok(s) => s == MARKER_PLAIN,
+        Err(_) => !enabled_by_env(),
+    };
+    if plain || std::env::var(provider::KEK_VAR).is_ok_and(|v| !v.trim().is_empty()) {
+        return Ok(());
+    }
+    let path = match std::env::var(provider::KEK_FILE_VAR) {
+        Ok(p) if !p.trim().is_empty() => std::path::PathBuf::from(p.trim()),
+        _ => dir.join(provider::KEK_DEFAULT_NAME),
+    };
+    let canon = |p: &std::path::Path| {
+        p.canonicalize().unwrap_or_else(|_| {
+            p.parent().and_then(|d| d.canonicalize().ok()).map_or_else(
+                || p.to_path_buf(),
+                |d| d.join(p.file_name().unwrap_or_default()),
+            )
+        })
+    };
+    if !canon(&path).starts_with(canon(dir)) {
+        return Ok(());
+    }
+    let dev = std::env::var(KEK_DEV_VAR).is_ok_and(|v| v.trim().eq_ignore_ascii_case("allow"));
+    if dev || insecure_cluster {
+        tracing::warn!(kek = %path.display(), "the key-encryption key is inside the engine directory: development only ({KEK_DEV_VAR}=allow)");
+        return Ok(());
+    }
+    Err(sprig_common::SprigError::new(
+        sprig_common::SprigCode::ConfigInvalid,
+        format!(
+            "the key-encryption key is inside the engine directory ({}): a copy of the data \
+             would carry its key. Set {} to a file outside it (a Secret, or a root-only file), \
+             or {} to the key itself; {KEK_DEV_VAR}=allow keeps the key beside the data for \
+             development",
+            path.display(),
+            provider::KEK_FILE_VAR,
+            provider::KEK_VAR
+        ),
+    ))
 }
 
 /// The purpose of a unit's own files (SE2022): its tenant's key; the node

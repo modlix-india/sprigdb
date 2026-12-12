@@ -314,3 +314,142 @@ fn members_keep_a_unit_across_failover_and_restarts_and_others_never_get_it() {
         assert!(!c.holds(id, unit), "node {id}");
     }
 }
+
+/// Adds node `learner` to `unit` as a read copy (a non-voting learner)
+/// through the unit's leader among `voters`.
+fn add_learner(c: &Cluster, unit: UnitId, voters: &[u64], learner: u64) {
+    use sprig_raft::{ConfChangeSingle, ConfChangeType, ConfChangeV2};
+    until("the learner added", || {
+        let leader = voters.iter().copied().find(|id| {
+            c.replicas[id]
+                .node
+                .node()
+                .status(unit.0)
+                .is_some_and(|s| s.is_leader)
+        })?;
+        let mut s = ConfChangeSingle::default();
+        s.set_change_type(ConfChangeType::AddLearnerNode);
+        s.node_id = learner;
+        let mut cc = ConfChangeV2::default();
+        cc.mut_changes().push(s);
+        let slot = c.replicas[&leader]
+            .node
+            .node()
+            .change_membership(unit.0, cc)
+            .ok()?;
+        slot.wait_timeout(WAIT).and_then(Result::ok)
+    });
+}
+
+/// Reads `k` on node `id` until it answers `want`, returning how long that
+/// took and the errors seen before.
+fn read_until(c: &Cluster, id: u64, k: &[u8], want: &[u8]) -> (Duration, Vec<String>) {
+    let start = Instant::now();
+    let mut errors = Vec::new();
+    loop {
+        match c.get(id, k) {
+            Ok(Some(v)) if v.as_ref() == want => return (start.elapsed(), errors),
+            Ok(v) => errors.push(format!("{:?}: read {v:?}", start.elapsed())),
+            Err(e) => errors.push(format!("{:?}: {e}", start.elapsed())),
+        }
+        assert!(
+            start.elapsed() < WAIT,
+            "node {id} never read {k:?}; errors: {errors:#?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A read copy (a learner a leader added, outside the unit's placement)
+/// serves its unit's reads as soon as it has caught up (SE2180). A read
+/// that came before its replica existed was refused at once ("holds no
+/// copy"), and that refusal started the barrier back-off: every read for
+/// the next second failed ("no leader reachable lately"), though the copy
+/// caught up within milliseconds. The bound: 500 ms from the change
+/// applied on the leader to the first read the read copy serves (a small
+/// unit's snapshot and log take tens of ms here), group busy or quiesced.
+#[test]
+fn a_new_read_copy_serves_its_units_reads_within_500_ms() {
+    for quiet in [false, true] {
+        let c = Cluster::new(if quiet { "learner-quiet" } else { "learner" });
+        c.place(A, &ON_A);
+        let unit = Engine::unit_of_tenant(A);
+        for i in 0..30u64 {
+            c.put(&ON_A, &key(A, i), format!("a{i}").as_bytes());
+        }
+        assert_eq!(c.converged(unit, &ON_A).entries, 30);
+        if quiet {
+            // The group quiesces (no heartbeats) before the learner comes.
+            until("the unit to quiesce", || {
+                ON_A.iter()
+                    .all(|id| {
+                        c.replicas[id]
+                            .node
+                            .node()
+                            .status(unit.0)
+                            .is_some_and(|s| s.quiesced)
+                    })
+                    .then_some(())
+            });
+        }
+        add_learner(&c, unit, &ON_A, 4);
+        let (took, errors) = read_until(&c, 4, &key(A, 29), b"a29");
+        eprintln!("quiet={quiet}: the read copy served after {took:?}; errors: {errors:#?}");
+        assert!(
+            took <= Duration::from_millis(500),
+            "quiet={quiet}: the read copy served only after {took:?}; errors: {errors:#?}"
+        );
+        // A write after it is read there too (the read copy follows).
+        c.put(&ON_A, &key(A, 30), b"a30");
+        let (took, errors) = read_until(&c, 4, &key(A, 30), b"a30");
+        assert!(
+            took <= Duration::from_millis(500),
+            "quiet={quiet}: a later write was read only after {took:?}; errors: {errors:#?}"
+        );
+        // Node 4 holds the unit as a learner, never as a voter.
+        let st = c.replicas[&4]
+            .node
+            .node()
+            .status(unit.0)
+            .expect("a replica");
+        assert!(!st.voters.contains(&4), "{st:?}");
+    }
+}
+
+/// A read copy that restarts while its unit is quiet (quiesced: the leader
+/// sends nothing) serves reads again within 2 s: a learner never stands
+/// for election, so unless it asks, nothing tells it who leads.
+#[test]
+fn a_restarted_read_copy_of_a_quiet_unit_serves_reads_within_two_seconds() {
+    let mut c = Cluster::new("learner-restart");
+    c.place(A, &ON_A);
+    let unit = Engine::unit_of_tenant(A);
+    for i in 0..30u64 {
+        c.put(&ON_A, &key(A, i), format!("a{i}").as_bytes());
+    }
+    add_learner(&c, unit, &ON_A, 4);
+    let _ = read_until(&c, 4, &key(A, 29), b"a29");
+    let quiet = |c: &Cluster| {
+        until("the unit to quiesce", || {
+            ON_A.iter()
+                .chain(&[4])
+                .all(|id| {
+                    c.replicas[id]
+                        .node
+                        .node()
+                        .status(unit.0)
+                        .is_some_and(|s| s.quiesced)
+                })
+                .then_some(())
+        });
+    };
+    quiet(&c);
+    c.kill(4);
+    c.start(4);
+    let (took, errors) = read_until(&c, 4, &key(A, 29), b"a29");
+    eprintln!("restarted read copy served after {took:?}; errors: {errors:#?}");
+    assert!(
+        took <= Duration::from_secs(2),
+        "the restarted read copy served only after {took:?}; errors: {errors:#?}"
+    );
+}

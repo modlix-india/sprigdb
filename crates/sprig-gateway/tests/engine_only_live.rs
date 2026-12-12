@@ -664,10 +664,13 @@ const MUST: &[(&str, char)] = &[
     ("COLUMN_PRIVILEGES", 'b'),
     ("APPLICABLE_ROLES", 'b'),
     ("ENABLED_ROLES", 'b'),
-    ("SESSION_VARIABLES", 'b'),
-    ("GLOBAL_VARIABLES", 'b'),
+    // SESSION_VARIABLES, GLOBAL_VARIABLES and SESSION_STATUS: MySQL 8.4 has
+    // them in performance_schema only, so 3306 answers 1109 (checked below,
+    // SE2094).
+    ("SESSION_VARIABLES", 'm'),
+    ("GLOBAL_VARIABLES", 'm'),
     ("SYSTEM_VARIABLES", 'm'),
-    ("SESSION_STATUS", 'b'),
+    ("SESSION_STATUS", 'm'),
 ];
 
 /// What `SELECT * FROM information_schema.<t>` answers: rows, or the error.
@@ -761,6 +764,16 @@ async fn information_schema_on_an_engine_only_tenant() {
         matches!(&r, Err(mysql_async::Error::Server(e)) if e.code == 1109),
         format!("y SEQUENCES is MySQL's 1109: {r:?}"),
     );
+    // MySQL 8.4 removed these from information_schema (SE2094).
+    for t in ["GLOBAL_VARIABLES", "SESSION_VARIABLES", "SESSION_STATUS"] {
+        let r = y
+            .query_drop(format!("SELECT * FROM information_schema.{t}"))
+            .await;
+        check(
+            matches!(&r, Err(mysql_async::Error::Server(e)) if e.code == 1109),
+            format!("y {t} is MySQL's 1109: {r:?}"),
+        );
+    }
     let r: Result<Vec<(String, String)>, _> = m
         .query("SELECT ENGINE, SUPPORT FROM information_schema.ENGINES")
         .await;

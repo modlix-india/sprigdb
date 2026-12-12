@@ -1,0 +1,13 @@
+suite = "snapshot_reshard"
+seed = 2191020512
+failure = "n1 never came back"
+
+[[plan.faults]]
+at_ms = 1962
+kind = "kill"
+node = "n1"
+
+[[plan.faults]]
+at_ms = 3547
+kind = "kill"
+node = "n1"

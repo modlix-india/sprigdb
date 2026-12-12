@@ -27,11 +27,18 @@ fn t(s: u64) -> SystemTime {
 /// A node's key, as a gateway makes it: its public point in a request.
 async fn request(dc: &dyn MetaStore, node: u64) -> KeyPair {
     let k = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    put_request(dc, node, &k, &[]).await;
+    k
+}
+
+/// Publishes `k`'s request for `node`, asking for `dns` names too.
+async fn put_request(dc: &dyn MetaStore, node: u64, k: &KeyPair, dns: &[&str]) {
     let req = KeyRequest {
         node,
         gateway_id: format!("gw{node}"),
         public_key: node_ca::hex(k.public_key_raw()),
         at: 0,
+        dns_names: dns.iter().map(|s| (*s).to_owned()).collect(),
     };
     dc.txn(sprig_meta::Txn {
         when: Vec::new(),
@@ -44,7 +51,6 @@ async fn request(dc: &dyn MetaStore, node: u64) -> KeyPair {
     })
     .await
     .unwrap();
-    k
 }
 
 /// Checks `chain` the way a node's TLS does: against the root, as a client
@@ -248,6 +254,49 @@ fn loop_keys_come_from_requests_and_node_records() {
     assert_eq!(node_of("ca/requests/12"), Some(12));
     assert_eq!(node_of("nodes/7"), Some(7));
     assert_eq!(node_of("ca/certs/7"), None);
+}
+
+#[tokio::test]
+async fn pod_dns_names_are_signed_but_never_another_nodes_id() {
+    let (dc, g) = stores();
+    let c = ca(NODE_CERT_DEFAULT_SECONDS);
+    let pod = "sprigdb-node-3.sprigdb-node-pods.db.svc";
+    let k = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    put_request(dc.as_ref(), 4, &k, &[pod, "node-2"]).await;
+    let IssueOutcome::Issued(cert) = c
+        .issue(dc.as_ref(), g.as_ref(), 4, false, t(0))
+        .await
+        .unwrap()
+    else {
+        panic!("not issued")
+    };
+    assert_eq!(cert.dns_names, [pod]);
+    let leaf = node_ca::first_der(&cert.chain_pem).unwrap();
+    assert!(leaf.windows(6).any(|w| w == b"node-4"));
+    assert!(leaf.windows(pod.len()).any(|w| w == pod.as_bytes()));
+    assert!(
+        !leaf.windows(6).any(|w| w == b"node-2"),
+        "another node's id"
+    );
+    // Same key and names: current. The refused name doesn't make it stale.
+    assert!(matches!(
+        c.issue(dc.as_ref(), g.as_ref(), 4, false, t(60))
+            .await
+            .unwrap(),
+        IssueOutcome::Current(_)
+    ));
+    // The pod's name changes (a new namespace): a new certificate, same key.
+    let moved = "sprigdb-node-3.sprigdb-node-pods.db2.svc";
+    put_request(dc.as_ref(), 4, &k, &[moved]).await;
+    let IssueOutcome::Issued(again) = c
+        .issue(dc.as_ref(), g.as_ref(), 4, false, t(120))
+        .await
+        .unwrap()
+    else {
+        panic!("not re-issued")
+    };
+    assert_eq!(again.dns_names, [moved]);
+    assert_eq!(again.public_key, cert.public_key);
 }
 
 /// A cluster across DCs (N3, SE2100): every DC's nodes trust each other

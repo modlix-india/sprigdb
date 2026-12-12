@@ -407,6 +407,24 @@ pub trait CommitPath: Send + Sync {
     fn map_epoch(&self, _tenant: u64, _object: u32) -> u64 {
         0
     }
+    /// A count that moves whenever any shard map here may have changed: a
+    /// transaction that found its maps held at one count needn't look again
+    /// until it moves (SE2190). Constant where `map_epoch` is.
+    fn map_gen(&self) -> u64 {
+        0
+    }
+    /// Holds back, until the returned value drops, the cutover of every
+    /// split or merge building here that may move rows of `held`'s
+    /// `(tenant, object, shard)` (shard 0: wherever the object's map
+    /// places them) and whose span none of `writes` is in; `None` while
+    /// such a cutover is on its way (SE2190).
+    fn hold_cutovers(
+        &self,
+        _held: &[(u64, u32, u32)],
+        _writes: &mut dyn Iterator<Item = &[u8]>,
+    ) -> Option<Box<dyn Send>> {
+        Some(Box::new(()))
+    }
     /// The highest commit timestamp recovered from the log, if this path
     /// leaves raising the clock to the transaction layer.
     fn recovered_max_ts(&self) -> Option<Ts> {
@@ -471,6 +489,28 @@ impl CommitPath for Engine {
         self.shards()
             .object_map(tenant, object)
             .map_or(0, |m| m.epoch)
+    }
+
+    fn map_gen(&self) -> u64 {
+        self.shards().map_gen()
+    }
+
+    fn hold_cutovers(
+        &self,
+        held: &[(u64, u32, u32)],
+        writes: &mut dyn Iterator<Item = &[u8]>,
+    ) -> Option<Box<dyn Send>> {
+        self.shards()
+            .hold_cutovers(held, writes)
+            // Nothing held (no job building, the common case): a box of
+            // `()` allocates nothing.
+            .map(|h| {
+                if h.is_empty() {
+                    Box::new(()) as Box<dyn Send>
+                } else {
+                    Box::new(h) as Box<dyn Send>
+                }
+            })
     }
 
     fn shared(&self) -> &TxnShared {

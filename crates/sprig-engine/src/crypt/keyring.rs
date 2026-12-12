@@ -311,6 +311,74 @@ impl Keyring {
         Ok(())
     }
 
+    /// Destroys key `id` (SE2220). The newest key of its purpose seals new
+    /// files and is never forgotten; an older one only once no file names
+    /// it ([`Keyring::forget_unused`] checks that). Returns whether it was
+    /// held.
+    ///
+    /// # Errors
+    /// `id` is the newest key of its purpose, or the keyring can't be
+    /// written.
+    pub fn forget_key(&self, id: u64) -> Result<bool> {
+        let mut g = self.lock();
+        let Some(purpose) = g.entries.iter().find(|e| e.id == id).map(|e| e.purpose) else {
+            return Ok(false);
+        };
+        let newest = g
+            .entries
+            .iter()
+            .rev()
+            .find(|e| e.purpose == purpose)
+            .map(|e| e.id);
+        if newest == Some(id) {
+            return Err(err(
+                "the newest key of its purpose seals new files; rotate first, then forget the older one",
+            ));
+        }
+        let mut entries = g.entries.clone();
+        entries.retain(|e| e.id != id);
+        self.persist(g.provider.as_ref(), &entries)?;
+        g.cache.remove(&id);
+        g.entries = entries;
+        Ok(true)
+    }
+
+    /// The keys no file under `root` names, that aren't the newest of
+    /// their purpose: forgotten with `forget`, else only listed (SE2220).
+    /// Returns them with the sweep.
+    ///
+    /// # Errors
+    /// The directory can't be read, or the keyring can't be written.
+    pub fn forget_unused(
+        &self,
+        root: &Path,
+        forget: bool,
+    ) -> Result<(Vec<u64>, super::sweep::SweepReport)> {
+        let report = super::sweep::sweep_dir(root)?;
+        let unused: Vec<u64> = {
+            let g = self.lock();
+            g.entries
+                .iter()
+                .filter(|e| {
+                    !report.names(e.id)
+                        && g.entries
+                            .iter()
+                            .rev()
+                            .find(|x| x.purpose == e.purpose)
+                            .map(|x| x.id)
+                            != Some(e.id)
+                })
+                .map(|e| e.id)
+                .collect()
+        };
+        if forget {
+            for id in &unused {
+                self.forget_key(*id)?;
+            }
+        }
+        Ok((unused, report))
+    }
+
     /// Every stored key's id and purpose, oldest first.
     #[must_use]
     pub fn keys(&self) -> Vec<(u64, Purpose)> {

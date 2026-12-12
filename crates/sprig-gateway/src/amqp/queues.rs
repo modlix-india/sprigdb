@@ -133,6 +133,47 @@ pub(crate) fn messages_on_engine(tenant: u64) -> bool {
     tenant != 0 && engine_tenants().has(tenant)
 }
 
+/// Who leads the engine unit holding queue `object` of `tenant` (SE1653):
+/// its queue slot's shard unit once the tenant's queues are split, else
+/// the tenant's unit. Its leader's gateway owns the queue. A vhost's
+/// forwarder of outbox part `s` (its lease object has bit 62 and the part
+/// above bit 32, SE1657) goes with shard `s`'s unit, part 0 with the
+/// tenant's; temporary queues (bit 63) stay with the tenant's unit.
+pub(crate) fn queue_leader(tenant: u64, object: u64) -> crate::node_engine::UnitLeader {
+    if object < sprig_queues::engine::FORWARDER_OBJECT
+        && crate::node_engine::replicated_from_env()
+        && let Ok(e) = crate::node_engine::engine()
+    {
+        return crate::node_engine::unit_leader(
+            sprig_queues::enginestore::queue_unit(&e, tenant, object).0,
+        );
+    }
+    if let Some(part) = sprig_queues::engine::forwarder_part(object)
+        && let Some(u) = sprig_engine::shards::shard_unit(tenant, part)
+    {
+        return crate::node_engine::unit_leader(u.0);
+    }
+    crate::node_engine::tenant_leader(tenant)
+}
+
+/// `placement.presplit` for a tenant's queues (SE1658), after a durable
+/// queue's declare: the queues object splits by queue slot when it isn't
+/// split yet (a running split of the tenant's unit: the next declare
+/// tries again). A failure leaves the queues whole: logged, the declare
+/// stands.
+async fn presplit_queues(tenant: u64) {
+    if !messages_on_engine(tenant) {
+        return;
+    }
+    let ways = crate::ops::splits::presplit_ways(tenant, None).await;
+    if ways < 2 {
+        return;
+    }
+    if let Err(e) = crate::ops::splits::presplit_queues(tenant, ways).await {
+        tracing::warn!(tenant, ways, error = %e, "presplit: the tenant's queues weren't split; they are served whole");
+    }
+}
+
 /// The node's engine-stored queue messages, opened on first use; `None`
 /// when the engine failed to open.
 pub(crate) fn engine_queues() -> Option<Arc<sprig_queues::enginestore::EngineQueues>> {
@@ -425,6 +466,11 @@ impl MqCatalog for GatewayMq {
             return Err(unavailable(e));
         }
         let version = ch.commit().await.map_err(unavailable)?;
+        if let TopoChange::AddQueue(q) = &c
+            && q.durable
+        {
+            presplit_queues(v.tenant).await;
+        }
         let cat = self
             .catalog(
                 v.tenant,
@@ -675,7 +721,7 @@ impl Leases for EtcdLeases {
         let holder = serde_json::from_slice::<LeaseValue>(&kv.value)
             .map_or_else(|_| "another gateway".to_owned(), |v| v.gateway_id);
         let takeover = holder != self.me;
-        if takeover && !self.may_take_over(tenant) {
+        if takeover && !self.may_take_over(tenant, object) {
             return Ok(Acquired::Held(holder));
         }
         // An earlier process of this gateway (the id is stable across
@@ -724,8 +770,17 @@ impl Leases for EtcdLeases {
         Ok(Acquired::Mine(h.lost.clone()))
     }
 
-    fn may_take_over(&self, tenant: u64) -> bool {
-        crate::node_engine::tenant_leader(tenant) == crate::node_engine::UnitLeader::Here
+    fn may_take_over(&self, tenant: u64, object: u64) -> bool {
+        queue_leader(tenant, object) == crate::node_engine::UnitLeader::Here
+    }
+
+    /// Not while another node is known to lead the object's unit: a
+    /// forwarder part's deletes commit only there (SE1657).
+    fn may_hold(&self, tenant: u64, object: u64) -> bool {
+        !matches!(
+            queue_leader(tenant, object),
+            crate::node_engine::UnitLeader::Node(_)
+        )
     }
 
     async fn holder(&self, tenant: u64, object: u64) -> Result<Option<String>, MqError> {

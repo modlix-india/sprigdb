@@ -152,7 +152,7 @@ Kafka clients connect to the address the node advertises, 127.0.0.1 by default. 
 
 The same node also speaks AMQP on 5672 and Bolt on 7687, with the same login. See [Connect to SprigDB](../connect/overview.md) for every protocol, and for drivers in your language, [Connect from code](connect-from-code.md).
 
-SprigDB's own protocol, on port 54726 (for `sprig --protocol native` and SprigDB's drivers), is off by default, and the quick start leaves it off. See [Native protocol](../connect/native.md) to turn it on.
+SprigDB's own protocol listens on port 54726 too (for `sprig --protocol native` and SprigDB's drivers), with TLS and the node's development certificate. See [Native protocol](../connect/native.md).
 
 TLS is optional on the SQL, MongoDB, Redis and Bolt ports, with a development certificate the node made for itself. These quick-start defaults are for trying SprigDB on your own machine only.
 
@@ -251,7 +251,7 @@ SELECT status, COUNT(*), SUM(total) FROM orders GROUP BY status;
 
 From here on, it's a database. Tenants are isolated from each other: a second tenant's users see none of `acme`'s databases.
 
-The same node also speaks Redis on 45109, MongoDB on 45104, Kafka on 45102, AMQP on 45105, Bolt on 45100, HTTP on 45101 and the native protocol on 45110 (the stack turns it on; a node's default is off). See [Connect to SprigDB](../connect/overview.md).
+The same node also speaks Redis on 45109, MongoDB on 45104, Kafka on 45102, AMQP on 45105, Bolt on 45100, HTTP on 45101 and the native protocol on 45110. See [Connect to SprigDB](../connect/overview.md).
 
 The password `sprig-live-app` is for local development only. Never reuse it.
 
