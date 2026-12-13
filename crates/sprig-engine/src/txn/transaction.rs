@@ -2222,6 +2222,57 @@ impl Txn {
         Ok(rows.into_iter().map(|(k, v)| (k.to_vec(), v)).collect())
     }
 
+    /// [`Txn::scan`] with [`ReadMode::Snapshot`], whose pages read on a
+    /// unit's leader elsewhere carry `filter` (SE2240): bytes of the SQL
+    /// layer the serving node may apply to leave out rows the caller's own
+    /// filter refuses. The caller filters every row it gets again (a node
+    /// that can't apply the filter answers every row), so the rows it keeps
+    /// are those of [`Txn::scan`]. Rows of this node's state, and this
+    /// transaction's own writes, are never filtered here. Besides the rows:
+    /// how many the leaders read and left out (the caller's rows examined).
+    /// A sharded range's batch may hold more than `limit` rows (every row
+    /// up to where it was cut, [`Txn::scan_placed_filtered`]); a batch with
+    /// fewer than `limit` is the range's last.
+    ///
+    /// # Errors
+    /// As for [`Txn::scan`].
+    #[allow(clippy::type_complexity)] // the rows of `scan`, and a count
+    pub fn scan_filtered(
+        &mut self,
+        range: &KeyRange,
+        dir: Dir,
+        limit: usize,
+        filter: &Bytes,
+    ) -> Result<(Vec<(Vec<u8>, Bytes)>, u64)> {
+        /// Clears the thread's filter however the scan ends.
+        struct Scope;
+        impl Drop for Scope {
+            fn drop(&mut self) {
+                SCAN_FILTER.with(|f| *f.borrow_mut() = None);
+            }
+        }
+        SCAN_FILTER.with(|f| *f.borrow_mut() = Some((filter.clone(), 0)));
+        let _scope = Scope;
+        let rows = self.scan(range, dir, limit, ReadMode::Snapshot)?;
+        let left = SCAN_FILTER.with(|f| f.borrow().as_ref().map_or(0, |(_, n)| *n));
+        Ok((rows, left))
+    }
+
+    /// Whether a snapshot scan of `range` reads some of it on a unit's
+    /// leader elsewhere (a filter for [`Txn::scan_filtered`] is worth
+    /// making). False whenever remote reads are off: one call, no lookup.
+    pub fn reads_remotely(&mut self, range: &KeyRange) -> bool {
+        if !self.remote_on {
+            return false;
+        }
+        match self.path.place_range(range) {
+            Some(parts) => parts
+                .iter()
+                .any(|p| p.end.is_some() && self.remote_of(&p.start).is_some()),
+            None => range.end.is_some() && self.remote_of(&range.start).is_some(),
+        }
+    }
+
     /// Snapshot reads of several ranges, each up to `limit` live keys in
     /// ascending order, as [`Txn::scan`] with [`ReadMode::Snapshot`] gives
     /// them one by one, through one store cursor over `outer`, which must
@@ -2304,6 +2355,9 @@ impl Txn {
     ) -> Result<Vec<(Bytes, Bytes)>> {
         if let Some(parts) = self.path.place_range(range) {
             self.prepare_copies(&parts, at);
+            if SCAN_FILTER.with(|f| f.borrow().is_some()) {
+                return self.scan_placed_filtered(parts, range, dir, limit, at);
+            }
             let mut all = Vec::new();
             for r in &parts {
                 let (rows, _) = self.scan_rows(r, dir, limit, at, false)?;
@@ -2316,6 +2370,82 @@ impl Txn {
             .into_iter()
             .filter_map(|r| r.value.map(|v| (r.key, v)))
             .collect())
+    }
+
+    /// [`Txn::scan_at`] of a placed range whose remote pages carry a filter
+    /// ([`Txn::scan_filtered`], SE2240). The parts read here go first: their
+    /// rows aren't filtered, so they set the pace. A part that reached
+    /// `limit` cuts the batch at its last key (the earliest such key, in
+    /// scan order, of all the parts), and the parts read after it read no
+    /// further than the cut, so a leader's filter doesn't read the rest of
+    /// its shard for each batch only for the rows past the cut to be
+    /// dropped. The rows are those up to the cut, in order, so the batch
+    /// may hold more than `limit` rows; without a cut the range is done.
+    fn scan_placed_filtered(
+        &mut self,
+        parts: Vec<KeyRange>,
+        range: &KeyRange,
+        dir: Dir,
+        limit: usize,
+        at: Ts,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        let shard_at = |k: &[u8]| {
+            k.get(8..12)
+                .and_then(|b| b.try_into().ok())
+                .map_or(0, u32::from_be_bytes)
+        };
+        let logical = shard_at(&range.start);
+        let past = |cut: &[u8], k: &[u8]| match dir {
+            Dir::Forward => k > cut,
+            Dir::Reverse => k < cut,
+        };
+        let mut order: Vec<(bool, KeyRange)> = parts
+            .into_iter()
+            .map(|p| (p.end.is_some() && self.remote_of(&p.start).is_some(), p))
+            .collect();
+        order.sort_by_key(|(remote, _)| *remote);
+        let mut cut: Option<Vec<u8>> = None;
+        let mut all = Vec::new();
+        for (_, mut r) in order {
+            if let Some(c) = &cut {
+                let c = crate::shards::with_shard(c, shard_at(&r.start));
+                match dir {
+                    Dir::Forward => {
+                        let mut end = c;
+                        end.push(0);
+                        if r.end.as_ref().is_none_or(|e| end < *e) {
+                            r.end = Some(end);
+                        }
+                    }
+                    Dir::Reverse => {
+                        if c > r.start {
+                            r.start = c;
+                        }
+                    }
+                }
+                if r.end.as_ref().is_some_and(|e| *e <= r.start) {
+                    continue;
+                }
+            }
+            let (rows, exhausted) = self.scan_rows(&r, dir, limit, at, false)?;
+            if !exhausted && let Some(last) = rows.last() {
+                let last = crate::shards::with_shard(&last.key, logical);
+                // The earliest cut holds: past it, a part cut there may
+                // have rows not read yet.
+                if cut
+                    .as_ref()
+                    .is_none_or(|c| past(last.as_slice(), c.as_slice()))
+                {
+                    cut = Some(last);
+                }
+            }
+            all.extend(rows.into_iter().filter_map(|r| r.value.map(|v| (r.key, v))));
+        }
+        let mut rows = merge_placed(all, dir, usize::MAX, &range.start);
+        if let Some(c) = cut {
+            rows.retain(|(k, _)| !past(c.as_slice(), k.as_ref()));
+        }
+        Ok(rows)
     }
 
     /// With remote reads on, before a snapshot scan of `parts` (a placed
@@ -2430,6 +2560,7 @@ impl Txn {
                 dir,
                 limit,
             )
+            .with_filter(SCAN_FILTER.with(|f| f.borrow().as_ref().map(|(b, _)| b.clone())))
         });
         let mut pending = if remote_scan.is_some() {
             Vec::new()
@@ -2537,6 +2668,13 @@ impl Txn {
             self.note_pending(&dep);
         }
         if let (Some(i), Some(r)) = (remote, remote_scan) {
+            if r.filtered > 0 {
+                SCAN_FILTER.with(|f| {
+                    if let Some((_, n)) = f.borrow_mut().as_mut() {
+                        *n = n.saturating_add(r.filtered);
+                    }
+                });
+            }
             let u = &mut self.remote[i];
             u.observed = u.observed.max(r.observed);
         } else {
@@ -4168,6 +4306,15 @@ pub(super) trait Visible {
     fn missed(&self) -> bool {
         false
     }
+}
+
+thread_local! {
+    /// During [`Txn::scan_filtered`] on this thread: the filter its remote
+    /// pages carry and the rows their leaders left out so far (SE2240). The
+    /// scan is one synchronous call on this thread; a field would grow every
+    /// transaction, and every future that holds one.
+    static SCAN_FILTER: std::cell::RefCell<Option<(Bytes, u64)>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Rows of a sharded object read shard by shard, as one scan would give

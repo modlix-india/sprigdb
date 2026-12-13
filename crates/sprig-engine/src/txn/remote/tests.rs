@@ -108,6 +108,7 @@ fn scan_all(e: &Engine, at: &ReadAt, reverse: bool, limit: usize) -> (Vec<(Bytes
             limit,
             resume_after: resume.as_deref(),
             keys_only: false,
+            filter: None,
         };
         let page = rows(e.read_at_scan(at, &req).unwrap());
         pages += 1;
@@ -193,6 +194,7 @@ fn scans_page_in_key_order_both_ways() {
                 limit: 2,
                 resume_after: None,
                 keys_only: true,
+                filter: None,
             },
         )
         .unwrap(),
@@ -244,6 +246,7 @@ fn a_version_inside_the_window_answers_uncertain() {
         limit: 0,
         resume_after: None,
         keys_only: false,
+        filter: None,
     };
     match e.read_at_scan(&w, &req).unwrap().outcome {
         ReadOutcome::Uncertain(u) => assert_eq!(u.ts, ts3),
@@ -950,6 +953,348 @@ fn a_transaction_reads_a_shard_led_elsewhere_through_the_reader() {
     assert_eq!(t.get_snapshot(&ks[0]).unwrap(), None);
     t.rollback();
     assert_eq!(reader.calls.load(Ordering::Relaxed), before);
+}
+
+/// A leader that applies a scan's filter as "the value equals the filter's
+/// bytes" (the engine carries filters it doesn't read), recording each
+/// page's filter and counting the rows its pages read.
+struct Filtering {
+    leader: Engine,
+    seen: Mutex<Vec<Option<Vec<u8>>>>,
+    read: AtomicUsize,
+}
+
+impl UnitReader for Filtering {
+    fn get(&self, at: &ReadAt, keys: &[&[u8]]) -> Result<RemoteRead<Vec<Option<Bytes>>>> {
+        self.leader.read_at_keys(at, keys)
+    }
+    fn scan(&self, at: &ReadAt, req: &ScanReq<'_>) -> Result<RemoteRead<ScanPage>> {
+        self.seen
+            .lock()
+            .unwrap()
+            .push(req.filter.map(<[u8]>::to_vec));
+        let mut r = self.leader.read_at_scan(at, req)?;
+        if let ReadOutcome::Rows(page) = &r.outcome {
+            self.read.fetch_add(page.rows.len(), Ordering::Relaxed);
+        }
+        if let (Some(f), ReadOutcome::Rows(page)) = (req.filter, &mut r.outcome) {
+            page.scanned = page.rows.len();
+            page.rows.retain(|(_, v)| v.as_ref() == f);
+        }
+        Ok(r)
+    }
+}
+
+/// [`Routed`]'s calls, with a [`Filtering`] reader for the shard units.
+struct FilterPath {
+    inner: Routed,
+    reader: Arc<Filtering>,
+    /// A range of table 1 in shard 0 is placed in two parts: shard 0
+    /// (read here) and shard 2 (a unit led elsewhere).
+    split: AtomicBool,
+}
+
+impl CommitPath for FilterPath {
+    fn store(&self) -> &dyn crate::store::SortedStore {
+        self.inner.store()
+    }
+    fn shared(&self) -> &crate::txn::TxnShared {
+        self.inner.shared()
+    }
+    fn propose(
+        &self,
+        payload: Vec<u8>,
+        durability: Option<crate::log::Durability>,
+    ) -> Result<crate::txn::DurableTicket> {
+        self.inner.propose(payload, durability)
+    }
+    fn applied_index(&self) -> u64 {
+        self.inner.applied_index()
+    }
+    fn unit_id(&self) -> u64 {
+        self.inner.unit_id()
+    }
+    fn unit_of(&self, key: &[u8]) -> u64 {
+        self.inner.unit_of(key)
+    }
+    fn notes_unit(&self) -> u64 {
+        self.inner.notes_unit()
+    }
+    fn propose_many(
+        &self,
+        parts: Vec<(u64, Vec<u8>)>,
+        durability: Option<crate::log::Durability>,
+    ) -> Result<Vec<crate::txn::DurableTicket>> {
+        self.inner.propose_many(parts, durability)
+    }
+    fn propose_led(
+        &self,
+        unit: u64,
+        epoch: u64,
+        payload: Vec<u8>,
+        durability: Option<crate::log::Durability>,
+    ) -> Result<crate::txn::DurableTicket> {
+        self.inner.propose_led(unit, epoch, payload, durability)
+    }
+    fn applied_index_of(&self, unit: u64) -> u64 {
+        self.inner.applied_index_of(unit)
+    }
+    fn durable_in_order(&self) -> bool {
+        self.inner.durable_in_order()
+    }
+    fn settle(&self, ticket: &crate::txn::DurableTicket) -> Result<()> {
+        self.inner.settle(ticket)
+    }
+    fn follows(&self) -> bool {
+        true
+    }
+    fn follower_read(&self, unit: u64) -> Result<Option<Ts>> {
+        self.inner.follower_read(unit)
+    }
+    fn place_key(&self, key: &[u8]) -> Option<Vec<u8>> {
+        self.inner.place_key(key)
+    }
+    fn place_range(&self, range: &KeyRange) -> Option<Vec<KeyRange>> {
+        if self.split.load(Ordering::Relaxed)
+            && range.start.get(8..12) == Some(&[0u8; 4][..])
+            && range.start.len() >= 16
+        {
+            let s2 = KeyRange {
+                start: crate::shards::with_shard(&range.start, 2),
+                end: range.end.as_ref().map(|e| crate::shards::with_shard(e, 2)),
+            };
+            return Some(vec![range.clone(), s2]);
+        }
+        self.inner.place_range(range)
+    }
+    fn remote_reads(&self) -> bool {
+        self.inner.remote_reads()
+    }
+    fn remote_reader(&self, unit: u64) -> Option<Arc<dyn UnitReader>> {
+        crate::shards::shard_of_unit(UnitId(unit))
+            .map(|_| Arc::clone(&self.reader) as Arc<dyn UnitReader>)
+    }
+}
+
+#[test]
+fn a_filtered_scan_sends_its_filter_with_each_remote_page_only() {
+    let da = TempDir::new("readat-filter-a");
+    let db = TempDir::new("readat-filter-b");
+    let a = open(&da);
+    let leader = open(&db);
+    let ks: Vec<Vec<u8>> = (0..9).map(|i| key(&format!("r{i}"))).collect();
+    let rows_in: Vec<(&[u8], Option<&str>)> = ks
+        .iter()
+        .enumerate()
+        .map(|(i, k)| (k.as_slice(), Some(if i % 3 == 0 { "x" } else { "y" })))
+        .collect();
+    put(&leader, &rows_in);
+    a.txn_shared().observe(leader.txn_shared().now());
+    let reader = Arc::new(Filtering {
+        leader: leader.clone(),
+        seen: Mutex::new(Vec::new()),
+        read: AtomicUsize::new(0),
+    });
+    let routed = Routed {
+        local: a.clone(),
+        reader: Arc::new(Direct {
+            leader: leader.clone(),
+            calls: AtomicUsize::new(0),
+        }),
+        on: AtomicBool::new(true),
+    };
+    let path = Arc::new(FilterPath {
+        inner: routed,
+        reader: Arc::clone(&reader),
+        split: AtomicBool::new(false),
+    });
+    let p: Arc<dyn CommitPath> = path.clone();
+    let x = b("x");
+    let mut t = Txn::begin_on(Arc::clone(&p), TxnOptions::mariadb());
+    assert!(t.reads_remotely(&shard_range()));
+    // Every page carries the filter; the left-out rows are counted once.
+    let (got, left_out) = t
+        .scan_filtered(&shard_range(), Dir::Forward, usize::MAX, &x)
+        .unwrap();
+    let want: Vec<Vec<u8>> = vec![ks[0].clone(), ks[3].clone(), ks[6].clone()];
+    assert_eq!(got.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>(), want);
+    assert_eq!(left_out, 6);
+    assert!(
+        reader
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|f| f.as_deref() == Some(&b"x"[..]))
+    );
+    // A short batch goes on past pages the filter emptied.
+    let (two, _) = t
+        .scan_filtered(&shard_range(), Dir::Reverse, 2, &x)
+        .unwrap();
+    assert_eq!(
+        two.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>(),
+        vec![ks[6].clone(), ks[3].clone()]
+    );
+    // The transaction's own writes are never filtered by the leader.
+    t.put(ks[1].clone(), b("mine")).unwrap();
+    let (merged, _) = t
+        .scan_filtered(&shard_range(), Dir::Forward, usize::MAX, &x)
+        .unwrap();
+    assert_eq!(merged.len(), 4);
+    assert_eq!(merged[1], (ks[1].clone(), b("mine")));
+    // A plain scan sends none, also right after a filtered one.
+    let stale = t.scan_filtered(&KeyRange::new(key("r5"), key("r1")), Dir::Forward, 10, &x);
+    assert!(stale.is_ok_and(|(r, _)| r.is_empty()));
+    reader.seen.lock().unwrap().clear();
+    let plain = t
+        .scan(&shard_range(), Dir::Forward, usize::MAX, ReadMode::Snapshot)
+        .unwrap();
+    assert_eq!(plain.len(), 9);
+    assert!(reader.seen.lock().unwrap().iter().all(Option::is_none));
+    t.rollback();
+    // A locking scan reads here: no page, no filter.
+    reader.seen.lock().unwrap().clear();
+    let mut t = Txn::begin_on(Arc::clone(&p), TxnOptions::mariadb());
+    let locked = t
+        .scan(
+            &shard_range(),
+            Dir::Forward,
+            usize::MAX,
+            ReadMode::ForUpdate,
+        )
+        .unwrap();
+    assert!(locked.is_empty());
+    t.rollback();
+    // SERIALIZABLE reads nothing remotely.
+    let mut t = Txn::begin_on(
+        Arc::clone(&p),
+        TxnOptions {
+            isolation: Isolation::Serializable,
+            ..TxnOptions::mariadb()
+        },
+    );
+    assert!(!t.reads_remotely(&shard_range()));
+    t.rollback();
+    assert!(reader.seen.lock().unwrap().is_empty());
+    // With remote reads off, nothing is remote.
+    path.inner.on.store(false, Ordering::Relaxed);
+    let mut t = Txn::begin_on(Arc::clone(&p), TxnOptions::mariadb());
+    assert!(!t.reads_remotely(&shard_range()));
+    t.rollback();
+}
+
+/// A filtered scan of a range placed in a part read here and a part on a
+/// leader elsewhere, batch by batch as the SQL layer reads it: the rows of
+/// each batch go up to where the first part that filled the batch
+/// stopped, and the leader's part reads no further, so its rows are read
+/// about once over the whole scan, not once for each batch (SE2240).
+#[test]
+fn a_filtered_scan_of_a_split_range_reads_each_remote_row_about_once() {
+    let da = TempDir::new("readat-cut-a");
+    let db = TempDir::new("readat-cut-b");
+    let a = open(&da);
+    let leader = open(&db);
+    // Rows 0..200: the even ones here (shard 0), the odd ones on the
+    // leader (shard 2), where one in ten passes the filter.
+    let name = |i: usize| format!("r{i:03}");
+    let here: Vec<Vec<u8>> = (0..200)
+        .step_by(2)
+        .map(|i| key_in(TENANT, 0, &name(i)))
+        .collect();
+    let there: Vec<(Vec<u8>, &str)> = (1..200)
+        .step_by(2)
+        .map(|i| {
+            (
+                key_in(TENANT, 2, &name(i)),
+                if i % 20 == 1 { "x" } else { "y" },
+            )
+        })
+        .collect();
+    put(
+        &a,
+        &here
+            .iter()
+            .map(|k| (k.as_slice(), Some("y")))
+            .collect::<Vec<_>>(),
+    );
+    put(
+        &leader,
+        &there
+            .iter()
+            .map(|(k, v)| (k.as_slice(), Some(*v)))
+            .collect::<Vec<_>>(),
+    );
+    a.txn_shared().observe(leader.txn_shared().now());
+    let reader = Arc::new(Filtering {
+        leader: leader.clone(),
+        seen: Mutex::new(Vec::new()),
+        read: AtomicUsize::new(0),
+    });
+    let path = Arc::new(FilterPath {
+        inner: Routed {
+            local: a.clone(),
+            reader: Arc::new(Direct {
+                leader: leader.clone(),
+                calls: AtomicUsize::new(0),
+            }),
+            on: AtomicBool::new(true),
+        },
+        reader: Arc::clone(&reader),
+        split: AtomicBool::new(true),
+    });
+    let shared: Arc<dyn CommitPath> = path.clone();
+    let lo0 = KeyPrefix {
+        tenant: TENANT,
+        shard: 0,
+        object: 1,
+        kind: kind::PRIMARY,
+        index: 0,
+    }
+    .to_vec();
+    let hi0 = crate::keys::prefix_end(&lo0).unwrap();
+    let want: Vec<Vec<u8>> = (0..200)
+        .filter(|i| i % 2 == 0 || i % 20 == 1)
+        .map(|i| key_in(TENANT, 0, &name(i)))
+        .collect();
+    let kept = b("x");
+    for dir in [Dir::Forward, Dir::Reverse] {
+        reader.read.store(0, Ordering::Relaxed);
+        let mut t = Txn::begin_on(Arc::clone(&shared), TxnOptions::mariadb());
+        let (mut lo, mut hi) = (lo0.clone(), hi0.clone());
+        let mut got = Vec::new();
+        let mut batches = 0;
+        loop {
+            let (batch, _) = t
+                .scan_filtered(&KeyRange::new(lo.clone(), hi.clone()), dir, 8, &kept)
+                .unwrap();
+            batches += 1;
+            let full = batch.len() >= 8;
+            got.extend(batch.iter().map(|(k, _)| k.clone()));
+            match batch.last() {
+                Some((k, _)) if full && dir == Dir::Reverse => hi.clone_from(k),
+                Some((k, _)) if full => {
+                    lo.clone_from(k);
+                    lo.push(0);
+                }
+                _ => break,
+            }
+        }
+        t.rollback();
+        let mut want = want.clone();
+        if dir == Dir::Reverse {
+            want.reverse();
+        }
+        assert_eq!(got, want, "{dir:?}");
+        // 100 rows there, read once (the last batch may look once more);
+        // cut at the batch's first `limit` only, each batch read on to
+        // the end of the leader's part.
+        let read = reader.read.load(Ordering::Relaxed);
+        assert!(
+            read <= 110,
+            "{dir:?}: {read} rows read there in {batches} batches"
+        );
+        assert!(batches >= 12, "{dir:?}: {batches} batches");
+    }
 }
 
 #[test]

@@ -31,6 +31,11 @@
 //!   SE2026): every backup of the tenant, every copy of it anywhere, can't
 //!   be read any more. It can't be undone.
 //!
+//! A deleted tenant's backups stay until their retention ends (SE2228):
+//! `backups`, `restore`, `backup-check` and `backup-shred` take
+//! `--tenant-id <id>` in place of the name, which no longer resolves after
+//! `sprigctl tenant delete` (SE2337).
+//!
 //! `<time>`: `now`, an RFC 3339 time (`2026-11-23T10:15:00Z`,
 //! `2026-11-23T15:45:00+05:30`), milliseconds since the epoch, or a
 //! duration ago (`-30s`, `-15m`, `-2h`, `-1d`).
@@ -50,6 +55,27 @@ const ROUTE: &str = "/admin/v1/engine/backups";
 /// to retry.
 const RESTORE_RETRY_FOR: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// The tenant's name, or with [`tenant_id_arg`] its id: a deleted tenant's
+/// backups stay until their retention ends, and its name no longer
+/// resolves (SE2337).
+fn name_or_id() -> Arg {
+    Arg::new("name")
+        .required_unless_present("tenant-id")
+        .conflicts_with("tenant-id")
+        .help("Tenant name")
+}
+
+/// `--tenant-id <id>`, in place of the name.
+fn tenant_id_arg() -> Arg {
+    Arg::new("tenant-id")
+        .long("tenant-id")
+        .value_parser(clap::value_parser!(u64))
+        .help(
+            "The tenant's id instead of its name, as for a deleted tenant (its backups stay \
+             until their retention ends)",
+        )
+}
+
 /// Adds the commands to `sprigctl tenant`.
 pub(crate) fn add_cmds(g: Command) -> Command {
     let name = || Arg::new("name").required(true).help("Tenant name");
@@ -67,18 +93,19 @@ pub(crate) fn add_cmds(g: Command) -> Command {
     .subcommand(
         Command::new("backups")
             .about("List the tenant's backups")
-            .arg(name()),
+            .arg(name_or_id())
+            .arg(tenant_id_arg()),
     )
     .subcommand(
         Command::new("restore")
             .about("Restore the tenant as it stood at a moment into a new tenant")
-            .arg(name())
+            .arg(name_or_id())
+            .arg(tenant_id_arg())
             .arg(to(true))
-            .arg(
-                Arg::new("as")
-                    .long("as")
-                    .help("The new tenant's name (default <tenant>-restored)"),
-            )
+            .arg(Arg::new("as").long("as").help(
+                "The new tenant's name (default <tenant>-restored, or \
+                         tenant-<id>-restored with --tenant-id)",
+            ))
             .arg(
                 Arg::new("retry")
                     .long("retry")
@@ -114,7 +141,8 @@ pub(crate) fn add_cmds(g: Command) -> Command {
     .subcommand(
         Command::new("backup-check")
             .about("Rebuild the tenant as of a moment in a scratch engine and print its checksum")
-            .arg(name())
+            .arg(name_or_id())
+            .arg(tenant_id_arg())
             .arg(to(false)),
     )
     .subcommand(
@@ -123,7 +151,8 @@ pub(crate) fn add_cmds(g: Command) -> Command {
                 "Destroy the tenant's backup keys: every backup of the tenant becomes unreadable, \
                  wherever it is copied (can't be undone)",
             )
-            .arg(name())
+            .arg(name_or_id())
+            .arg(tenant_id_arg())
             .arg(
                 Arg::new("acknowledge-unreadable")
                     .long("acknowledge-unreadable")
@@ -406,10 +435,20 @@ async fn restore(
     sub: &ArgMatches,
     out: Output,
 ) -> Result<(), Failed> {
-    let as_name = sub
-        .get_one::<String>("as")
-        .cloned()
-        .unwrap_or_else(|| format!("{name}-restored"));
+    // The source as the command line names it: a deleted tenant by its id.
+    let by_id = sub.try_get_one::<u64>("tenant-id").ok().flatten().is_some();
+    let source = if by_id {
+        format!("--tenant-id {id}")
+    } else {
+        name.to_owned()
+    };
+    let as_name = sub.get_one::<String>("as").cloned().unwrap_or_else(|| {
+        if by_id {
+            format!("tenant-{id}-restored")
+        } else {
+            format!("{name}-restored")
+        }
+    });
     let exists = c
         .get::<Value>(&format!("/admin/v1/tenants/{as_name}"))
         .await
@@ -474,7 +513,7 @@ async fn restore(
             let hint = if st.is_some_and(|s| !s["unfinished"].is_null()) {
                 format!(
                     "tenant {as_name} refuses clients (39561) until a restore into it \
-                     finishes: retry with `sprigctl tenant restore {name} --to <time> --as \
+                     finishes: retry with `sprigctl tenant restore {source} --to <time> --as \
                      {as_name} --retry`, or leave it empty with `sprigctl tenant \
                      restore-cancel {as_name} --reason <why> --empty`"
                 )
@@ -530,14 +569,22 @@ pub(crate) async fn run(
     sub: &ArgMatches,
     out: Output,
 ) -> Result<(), Failed> {
-    let name = sub.get_one::<String>("name").cloned().unwrap_or_default();
+    // `--tenant-id`: a tenant by its id, as a deleted one (SE2337).
+    let by_id = sub.try_get_one::<u64>("tenant-id").ok().flatten().copied();
+    let name = match by_id {
+        Some(id) => id.to_string(),
+        None => sub.get_one::<String>("name").cloned().unwrap_or_default(),
+    };
     // `restore-status` and `restore-cancel` take no --to (clap panics on
     // an id a command doesn't define).
     let to = match sub.try_get_one::<String>("to").ok().flatten() {
         Some(t) => parse_time(t, now_ms()).map_err(Failed)?,
         None => None,
     };
-    let id = tenant_id(c, &name).await?;
+    let id = match by_id {
+        Some(id) => id,
+        None => tenant_id(c, &name).await?,
+    };
     match cmd {
         "backup" => {
             let deadline = std::time::Instant::now() + RESTORE_RETRY_FOR;
@@ -636,6 +683,72 @@ mod tests {
             .try_get_matches_from(["tenant", "backup-shred", "t2"])
             .unwrap();
         assert!(!m.subcommand().unwrap().1.get_flag("acknowledge-unreadable"));
+    }
+
+    /// SE2337: the commands that read a tenant's backups take a deleted
+    /// tenant's id in place of its name; never both, and one is needed.
+    #[test]
+    fn backup_commands_take_a_tenant_id() {
+        let cmd = add_cmds(Command::new("tenant"));
+        for args in [
+            &[
+                "tenant",
+                "backup-shred",
+                "--tenant-id",
+                "4117",
+                "--acknowledge-unreadable",
+            ][..],
+            &["tenant", "backups", "--tenant-id", "4117"],
+            &["tenant", "backup-check", "--tenant-id", "4117"],
+            &[
+                "tenant",
+                "restore",
+                "--tenant-id",
+                "4117",
+                "--to",
+                "now",
+                "--as",
+                "back",
+            ],
+        ] {
+            let m = cmd
+                .clone()
+                .try_get_matches_from(args)
+                .unwrap_or_else(|e| panic!("{args:?}: {e}"));
+            let sub = m.subcommand().unwrap().1;
+            assert_eq!(sub.try_get_one::<u64>("tenant-id").unwrap(), Some(&4117));
+            assert!(sub.get_one::<String>("name").is_none());
+        }
+        let m = cmd
+            .clone()
+            .try_get_matches_from(["tenant", "backup-shred", "t2", "--acknowledge-unreadable"])
+            .unwrap();
+        assert!(
+            m.subcommand()
+                .unwrap()
+                .1
+                .try_get_one::<u64>("tenant-id")
+                .unwrap()
+                .is_none()
+        );
+        for bad in [
+            &["tenant", "backup-shred", "t2", "--tenant-id", "4117"][..],
+            &["tenant", "backup-shred", "--acknowledge-unreadable"],
+            &["tenant", "backup-shred", "--tenant-id", "acme"],
+        ] {
+            assert!(cmd.clone().try_get_matches_from(bad).is_err(), "{bad:?}");
+        }
+        // The guard stays: without --acknowledge-unreadable, no shred.
+        let m = cmd
+            .clone()
+            .try_get_matches_from(["tenant", "backup-shred", "--tenant-id", "4117"])
+            .unwrap();
+        assert!(!m.subcommand().unwrap().1.get_flag("acknowledge-unreadable"));
+        // `backup` (a new backup) still needs a live tenant's name.
+        assert!(
+            cmd.try_get_matches_from(["tenant", "backup", "--tenant-id", "4117"])
+                .is_err()
+        );
     }
 
     /// SE1960: `restore-status` says what holds the tenant and how to get

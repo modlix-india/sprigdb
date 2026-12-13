@@ -339,6 +339,7 @@ impl TenantServices {
         crate::exec::start_inherited_broadcasts(&svc);
         crate::stream_peer::init(&svc);
         crate::backfill_peer::init(&svc);
+        crate::engine::pushdown::init(&svc);
         crate::stream_outbox::start();
         crate::inherited::lifecycle::start_sweeper(&svc);
         // Members' failed inherited sink deploys, on a timer.

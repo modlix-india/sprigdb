@@ -41,6 +41,18 @@ fn fast() -> RaftConfig {
     }
 }
 
+/// [`fast`] with a leader that stays put under load: 1 s elections and
+/// liveness. The snapshot-path tests count what one leader built and sent;
+/// on a loaded host `fast`'s 100 ms elections moved the leader mid-copy and
+/// a second leader built or sent the snapshot again (SE2346).
+fn steady() -> RaftConfig {
+    RaftConfig {
+        election_ticks: 100,
+        liveness_timeout: Duration::from_secs(1),
+        ..fast()
+    }
+}
+
 fn key(tenant: u64, i: u64) -> Vec<u8> {
     let mut k = KeyPrefix {
         tenant,
@@ -1369,13 +1381,35 @@ fn add_learner(c: &Cluster, unit: UnitId, id: u64) {
     });
 }
 
+/// The voters' snapshot counters together (sums; the peak on the way: the
+/// largest). A test that sends a snapshot reads them from every voter, not
+/// from the leader it started with: on a loaded host the unit's leadership
+/// can move meanwhile, and the new leader builds and sends the snapshot
+/// (the first one then showed "sent in chunks: 0 bytes", SE2345).
+fn voters_stats(c: &Cluster) -> sprig_raft::NodeStats {
+    let mut s = sprig_raft::NodeStats::default();
+    for id in VOTERS {
+        let Some(r) = c.replicas.get(&id) else {
+            continue;
+        };
+        let n = r.node.node().stats();
+        s.snapshots_built += n.snapshots_built;
+        s.snapshot_bytes_sent += n.snapshot_bytes_sent;
+        s.snapshot_window_waits += n.snapshot_window_waits;
+        s.snapshot_transfers_resumed += n.snapshot_transfers_resumed;
+        s.snapshot_bytes_resumed += n.snapshot_bytes_resumed;
+        s.snapshot_on_the_way_peak = s.snapshot_on_the_way_peak.max(n.snapshot_on_the_way_peak);
+    }
+    s
+}
+
 /// Copies `unit` (about `mb` MB, its log trimmed) to a new node 4 as a
 /// learner, its leader sending at most `rate` bytes a second; checks that
 /// the snapshot went as a file in chunks, at the pace, while the leader's
 /// driver kept committing another unit's writes promptly, and that the
 /// copy equals the leader's. Returns how long the copy took.
 fn copy_to_a_new_replica(name: &str, mb: u64, rate: u64) -> Duration {
-    let mut c = Cluster::new(name);
+    let mut c = Cluster::with_config(name, |_| steady());
     let (ua, ub) = (
         Engine::unit_of_tenant(TENANT + 20),
         Engine::unit_of_tenant(TENANT + 21),
@@ -1399,7 +1433,7 @@ fn copy_to_a_new_replica(name: &str, mb: u64, rate: u64) -> Duration {
     for id in VOTERS {
         c.replicas[&id].node.node().set_snapshot_rate(rate);
     }
-    let before = c.replicas[&l].node.node().stats();
+    let before = voters_stats(&c);
     let started = Instant::now();
     add_learner(&c, ua, 4);
     // Meanwhile the leader's other unit commits as usual: the snapshot is
@@ -1422,7 +1456,7 @@ fn copy_to_a_new_replica(name: &str, mb: u64, rate: u64) -> Duration {
         std::thread::sleep(Duration::from_millis(20));
     }
     let took = started.elapsed();
-    let after = c.replicas[&l].node.node().stats();
+    let after = voters_stats(&c);
     let sent = after.snapshot_bytes_sent - before.snapshot_bytes_sent;
     let got = c.replicas[&4].node.node().stats().snapshot_bytes_received;
     eprintln!(
@@ -1491,7 +1525,7 @@ fn a_unit_of_several_gb_goes_in_chunks() {
 /// receive queue until its driver itself stalled at 64 MiB.
 #[test]
 fn a_slow_follower_holds_its_snapshot_sender_back() {
-    let mut c = Cluster::new("slow-follower");
+    let mut c = Cluster::with_config("slow-follower", |_| steady());
     let (ua, ub) = (
         Engine::unit_of_tenant(TENANT + 60),
         Engine::unit_of_tenant(TENANT + 61),
@@ -1516,7 +1550,7 @@ fn a_slow_follower_holds_its_snapshot_sender_back() {
         .node
         .node()
         .set_snapshot_write_delay(Duration::from_millis(50));
-    let before = c.replicas[&l].node.node().stats();
+    let before = voters_stats(&c);
     let started = Instant::now();
     add_learner(&c, ua, 4);
     let want = c.replicas[&l].engine.unit_checksum(ua).unwrap();
@@ -1533,7 +1567,7 @@ fn a_slow_follower_holds_its_snapshot_sender_back() {
         i += 1;
         std::thread::sleep(Duration::from_millis(20));
     }
-    let after = c.replicas[&l].node.node().stats();
+    let after = voters_stats(&c);
     let got = c.replicas[&4].node.node().stats();
     let window = RaftConfig::default().snapshot_window_bytes as u64;
     let chunk = RaftConfig::default().snapshot_chunk_bytes as u64;
@@ -1573,7 +1607,7 @@ fn a_slow_follower_holds_its_snapshot_sender_back() {
 fn no_resume(_id: u64) -> RaftConfig {
     RaftConfig {
         snapshot_resume: false,
-        ..fast()
+        ..steady()
     }
 }
 
@@ -1616,29 +1650,53 @@ fn cut_during_a_copy(name: &str, config: fn(u64) -> RaftConfig, mb: u64) -> CutC
     for id in VOTERS {
         c.replicas[&id].node.node().set_snapshot_rate(16 << 20);
     }
-    let before = c.replicas[&l].node.node().stats();
+    let before = voters_stats(&c);
+    let sent_by = |c: &Cluster| -> Vec<u64> {
+        VOTERS
+            .iter()
+            .map(|id| c.replicas[id].node.node().stats().snapshot_bytes_sent)
+            .collect()
+    };
+    let sent0 = sent_by(&c);
     let started = Instant::now();
     add_learner(&c, ua, 4);
+    // A quarter of the file at node 4. The snapshot is built first, paced
+    // against the log's sync delay (SE1522): on a loaded host that took
+    // longer than `WAIT` (SE2346).
     let quarter = (mb << 20) / 4;
-    until("a quarter of the snapshot at node 4", || {
-        (c.replicas[&4].node.node().stats().snapshot_bytes_received >= quarter).then_some(())
-    });
-    c.net.set_cut(l, 4, true);
+    while c.replicas[&4].node.node().stats().snapshot_bytes_received < quarter {
+        assert!(
+            started.elapsed() < Duration::from_secs(120),
+            "a quarter of the snapshot never reached node 4: {} bytes",
+            c.replicas[&4].node.node().stats().snapshot_bytes_received
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // The link cut is the sender's: on a loaded host the unit's leadership
+    // can move after `lead_both`, and its new leader sends the snapshot.
+    let sent = sent_by(&c);
+    let sender = VOTERS
+        .into_iter()
+        .zip(sent.iter().zip(&sent0))
+        .max_by_key(|(_, (now, was))| **now - **was)
+        .map(|(id, _)| id)
+        .unwrap();
+    c.net.set_cut(sender, 4, true);
     std::thread::sleep(Duration::from_secs(1));
-    c.net.set_cut(l, 4, false);
+    c.net.set_cut(sender, 4, false);
     let want = c.replicas[&l].engine.unit_checksum(ua).unwrap();
     loop {
         if c.replicas[&4].engine.unit_checksum(ua).unwrap() == want {
             break;
         }
         assert!(
-            started.elapsed() < Duration::from_secs(120),
+            started.elapsed() < Duration::from_secs(300),
             "the new replica never caught up"
         );
         std::thread::sleep(Duration::from_millis(20));
     }
     let took = started.elapsed();
-    let after = c.replicas[&l].node.node().stats();
+    let after = voters_stats(&c);
     let r = CutCopy {
         took,
         sent: after.snapshot_bytes_sent - before.snapshot_bytes_sent,
@@ -1660,7 +1718,7 @@ fn cut_during_a_copy(name: &str, config: fn(u64) -> RaftConfig, mb: u64) -> CutC
 #[test]
 fn a_snapshot_transfer_cut_midway_resumes() {
     let over = cut_during_a_copy("cut-restart", no_resume, 48);
-    let resumed = cut_during_a_copy("cut-resume", |_| fast(), 48);
+    let resumed = cut_during_a_copy("cut-resume", |_| steady(), 48);
     assert_eq!(over.resumed, 0, "{over:?}");
     assert!(resumed.resumed >= 1, "{resumed:?}");
     assert!(resumed.saved >= 12 << 20, "{resumed:?}");
@@ -1677,7 +1735,7 @@ fn a_snapshot_transfer_cut_midway_resumes() {
 fn restore_on_driver(_id: u64) -> RaftConfig {
     RaftConfig {
         restore_off_driver: false,
-        ..fast()
+        ..steady()
     }
 }
 
@@ -1685,15 +1743,19 @@ fn restore_on_driver(_id: u64) -> RaftConfig {
 fn restore_off_driver(_id: u64) -> RaftConfig {
     RaftConfig {
         restore_off_driver: true,
-        ..fast()
+        ..steady()
     }
 }
 
 /// While node 4 restores a large unit's snapshot (a 2 s restore), how long
 /// it takes, at worst, to apply each of its leader's commits to another
-/// unit it holds. Returns that, and whether the large unit's copy ended
+/// unit it holds; the same over 2 s with no restore (the host's own lag);
+/// and how long the restore took. Checks that the large unit's copy ended
 /// equal to the leader's.
-fn other_unit_lag_during_a_restore(name: &str, config: fn(u64) -> RaftConfig) -> Duration {
+fn other_unit_lag_during_a_restore(
+    name: &str,
+    config: fn(u64) -> RaftConfig,
+) -> (Duration, Duration, Duration) {
     let mut c = Cluster::with_config(name, config);
     let (ua, ub) = (
         Engine::unit_of_tenant(TENANT + 30),
@@ -1723,6 +1785,20 @@ fn other_unit_lag_during_a_restore(name: &str, config: fn(u64) -> RaftConfig) ->
     until("node 4 following the small unit", || {
         caught_up(&c).then_some(())
     });
+    // The lag with no restore, over 2 s of the same commits.
+    let mut base = Duration::ZERO;
+    let mut i = 1u64;
+    let quiet = Instant::now();
+    while quiet.elapsed() < Duration::from_secs(2) {
+        c.put(ub, &key(TENANT + 31, i), b"w");
+        let t0 = Instant::now();
+        until("node 4 applying the small unit's commit", || {
+            caught_up(&c).then_some(())
+        });
+        base = base.max(t0.elapsed());
+        i += 1;
+        std::thread::sleep(Duration::from_millis(10));
+    }
     // Now its copy of the large unit comes as a snapshot, slow to restore.
     c.replicas[&4]
         .node
@@ -1732,7 +1808,7 @@ fn other_unit_lag_during_a_restore(name: &str, config: fn(u64) -> RaftConfig) ->
     add_learner(&c, ua, 4);
     let started = Instant::now();
     let mut worst = Duration::ZERO;
-    let mut i = 1u64;
+    let first = i;
     while c.replicas[&4].engine.unit_checksum(ua).unwrap() != want {
         assert!(
             started.elapsed() < Duration::from_secs(60),
@@ -1747,9 +1823,10 @@ fn other_unit_lag_during_a_restore(name: &str, config: fn(u64) -> RaftConfig) ->
         i += 1;
         std::thread::sleep(Duration::from_millis(10));
     }
+    let took = started.elapsed();
     eprintln!(
-        "{name}: large unit restored on node 4 after {:?}; {i} commits to the other unit meanwhile, slowest applied there after {worst:?}",
-        started.elapsed()
+        "{name}: large unit restored on node 4 after {took:?}; {} commits to the other unit meanwhile, slowest applied there after {worst:?} ({base:?} with no restore)",
+        i - first
     );
     // The copy follows later writes.
     c.put(ua, &key(TENANT + 30, u64::MAX - 1), b"after");
@@ -1760,7 +1837,7 @@ fn other_unit_lag_during_a_restore(name: &str, config: fn(u64) -> RaftConfig) ->
             == Some(&b"after"[..]))
         .then_some(())
     });
-    worst
+    (worst, base, took)
 }
 
 /// A follower restores a snapshot that came as a file on a thread of its
@@ -1769,15 +1846,21 @@ fn other_unit_lag_during_a_restore(name: &str, config: fn(u64) -> RaftConfig) ->
 /// unit waits for the whole restore.
 #[test]
 fn a_follower_restores_a_snapshot_off_its_driver() {
-    let before = other_unit_lag_during_a_restore("restore-on-driver", restore_on_driver);
+    let (before, _, _) = other_unit_lag_during_a_restore("restore-on-driver", restore_on_driver);
     assert!(
         before >= Duration::from_millis(1500),
         "on the driver the other unit waits for the restore ({before:?})"
     );
-    let after = other_unit_lag_during_a_restore("restore-off-driver", restore_off_driver);
+    // Off the driver the other unit never waits for the restore: its
+    // slowest commit stays under half the restore's own time (on the driver
+    // it waits for nearly all of it). A loaded host stalls one commit now
+    // and then (1 s of a 13.6 s restore, the base 20 ms, SE2345), so the
+    // bound is the restore's length, not the idle host's lag.
+    let (after, base, took) =
+        other_unit_lag_during_a_restore("restore-off-driver", restore_off_driver);
     assert!(
-        after < Duration::from_millis(700),
-        "off the driver the other unit doesn't wait ({after:?})"
+        after < took / 2,
+        "off the driver the other unit doesn't wait ({after:?} of a {took:?} restore; {base:?} with no restore)"
     );
 }
 
@@ -1785,7 +1868,7 @@ fn a_follower_restores_a_snapshot_off_its_driver() {
 fn whole_to_4(_id: u64) -> RaftConfig {
     RaftConfig {
         whole_snapshot_peers: vec![4],
-        ..fast()
+        ..steady()
     }
 }
 
@@ -1811,13 +1894,13 @@ fn a_node_of_an_older_build_gets_snapshots_whole() {
         });
     }
     c.start(4);
-    let before = c.replicas[&l].node.node().stats();
+    let before = voters_stats(&c);
     add_learner(&c, unit, 4);
     let want = c.replicas[&l].engine.unit_checksum(unit).unwrap();
     until("node 4's copy", || {
         (c.replicas[&4].engine.unit_checksum(unit).unwrap() == want).then_some(())
     });
-    let after = c.replicas[&l].node.node().stats();
+    let after = voters_stats(&c);
     assert!(
         after.snapshot_bytes_sent - before.snapshot_bytes_sent >= 4 << 20,
         "the snapshot went"
@@ -2179,7 +2262,7 @@ fn a_snapshot_for_a_lagging_replica_is_sent_and_used_while_writes_and_trims_go_o
         retain_log_bytes: 64 << 10,
         // These test the snapshot path: no unit-size estimate (SE2171).
         unit_bytes: Some(UnitBytes::new(|_| 0)),
-        ..fast()
+        ..steady()
     });
     let tenant = TENANT + 34;
     let unit = Engine::unit_of_tenant(tenant);
@@ -2336,7 +2419,7 @@ fn slow_restore(name: &str, tenant: u64) -> (bool, u64, u64, u64) {
         // These test the snapshot path: no unit-size estimate (SE2171).
         unit_bytes: Some(UnitBytes::new(|_| 0)),
         snapshot_pin_bytes: 64 << 10,
-        ..fast()
+        ..steady()
     });
     let unit = Engine::unit_of_tenant(tenant);
     c.replicas[&1].node.start_unit(unit, &VOTERS).unwrap();
@@ -2446,7 +2529,7 @@ fn a_replica_behind_after_its_restore_catches_up_from_the_log() {
         // These test the snapshot path: no unit-size estimate (SE2171).
         unit_bytes: Some(UnitBytes::new(|_| 0)),
         snapshot_pin_bytes: 64 << 10,
-        ..fast()
+        ..steady()
     });
     let tenant = TENANT + 37;
     let unit = Engine::unit_of_tenant(tenant);

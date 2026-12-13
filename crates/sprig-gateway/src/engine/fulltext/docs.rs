@@ -209,6 +209,7 @@ fn def_of(tenant: u64, object: u32, name: &str, t: &DocText) -> FtDef {
         first: String::new(),
         search: true,
         doc: Some(t.clone()),
+        shard: 0,
     }
 }
 

@@ -73,6 +73,7 @@ pub(crate) mod paramtype;
 pub(crate) mod partition;
 pub(crate) mod plan;
 pub(crate) mod plancache;
+pub(crate) mod pushdown;
 pub(crate) mod queuetable;
 pub(crate) mod redistable;
 pub(crate) mod routine;
@@ -812,6 +813,13 @@ impl Engine {
             .get(&(tenant, object))
             .filter(|c| c.version == def.version && c.sigs == def.index_sigs)
             .map(|c| c.space(tenant, object))
+    }
+
+    /// The cached keyspace of `def` for `tenant`, when this node worked it
+    /// out for this definition ([`Engine::space`] works it out; a read
+    /// served for another node never waits for that, SE2240).
+    pub(crate) fn cached_space(&self, tenant: u64, def: &TableDef) -> Option<Space> {
+        self.cached(tenant, object_of(def).ok()?, def)
     }
 
     /// Whether `sp` is still the table's cached keyspace: a definition

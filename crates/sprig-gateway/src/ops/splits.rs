@@ -73,19 +73,21 @@ pub struct SplitCatalog {
     pub models: Models,
     /// Each SQL table's primary key.
     pub keys: PrimaryKeys,
-    /// The tables keeping index files beside the tenant's unit (a
-    /// `FULLTEXT`, search or `VECTOR` key), with the kind of the first:
-    /// they don't split until those files follow shard units (SE1654).
+    /// The tables keeping index files beside the tenant's unit (a search
+    /// index or a `VECTOR` key), with the kind of the first: they don't
+    /// split until those files follow shard units (SE1654).
     pub index_files: HashMap<u32, &'static str>,
 }
 
 /// The kind of the first index of `def` whose files live beside its unit
-/// (SE1654): `FULLTEXT`, search (`CREATE SEARCH INDEX` over its columns) or
-/// `VECTOR`; `None` when it has none.
+/// (SE1654): search (`CREATE SEARCH INDEX` over its columns) or `VECTOR`;
+/// `None` when it has none.
+///
+/// A `FULLTEXT` key doesn't keep a table whole any more: each shard unit
+/// holds its own index files, and `MATCH` ranks every shard's rows with the
+/// statistics summed over all of them (SE1655).
 pub(crate) fn index_files_kind(def: &crate::engine::table::TableDef) -> Option<&'static str> {
-    if !def.fulltext.is_empty() {
-        Some("FULLTEXT")
-    } else if !def.search.is_empty() {
+    if !def.search.is_empty() {
         Some("search")
     } else if !def.vectors.is_empty() {
         Some("VECTOR")
@@ -94,19 +96,19 @@ pub(crate) fn index_files_kind(def: &crate::engine::table::TableDef) -> Option<&
     }
 }
 
-/// SE1654: full-text, search and vector index files live beside the
-/// tenant's unit (`idx/u<unit>/...`, built from that unit's log) and don't
-/// follow a split, so a table with one doesn't split, and a split table
-/// (or one being split) gets none, until they follow shard units
-/// (SE1655). `subject` names the table as the error shows it; `has` says
-/// what it has or would get.
+/// SE1654: search and vector index files live beside the tenant's unit
+/// (`idx/u<unit>/...`, built from that unit's log) and don't follow a
+/// split, so a table with one doesn't split, and a split table (or one
+/// being split) gets none. `FULLTEXT` keys follow shard units since SE1655.
+/// `subject` names the table as the error shows it; `has` says what it has
+/// or would get.
 pub(crate) fn index_files_refusal(subject: &str, has: &str) -> SprigError {
     SprigError::new(
         SprigCode::SplitNotAllowed,
         format!(
-            "{subject} {has}: SprigDB keeps full-text, search and vector index files beside \
-             the tenant's unit and doesn't spread them over shard units yet, so a table with one \
-             doesn't split, and a split table can't get one"
+            "{subject} {has}: SprigDB keeps search and vector index files beside the tenant's \
+             unit and doesn't spread them over shard units yet, so a table with one doesn't \
+             split, and a split table can't get one"
         ),
     )
 }
@@ -1731,11 +1733,11 @@ mod tests {
     /// index's kind and why, as 39471.
     #[test]
     fn tables_with_index_files_dont_split() {
-        let e = index_files_refusal("object 12", "has a FULLTEXT index");
+        let e = index_files_refusal("object 12", "has a VECTOR index");
         assert_eq!(e.code(), Some(SprigCode::SplitNotAllowed));
         let m = e.to_string();
         assert!(
-            m.contains("object 12 has a FULLTEXT index")
+            m.contains("object 12 has a VECTOR index")
                 && m.contains("index files")
                 && m.contains("doesn't split"),
             "{m}"

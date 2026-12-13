@@ -4083,6 +4083,485 @@ pub mod stream_peer_server {
         const NAME: &'static str = SERVICE_NAME;
     }
 }
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct FullTextShardRequest {
+    /// The index's definition (JSON, as the index's own def.json), its shard
+    /// included.
+    #[prost(string, tag = "1")]
+    pub def_json: ::prost::alloc::string::String,
+    /// The table's layout record as the caller read it (empty: none).
+    #[prost(bytes = "vec", tag = "2")]
+    pub layout: ::prost::alloc::vec::Vec<u8>,
+    /// The query text.
+    #[prost(bytes = "vec", tag = "3")]
+    pub query: ::prost::alloc::vec::Vec<u8>,
+    /// IN BOOLEAN MODE; else natural language.
+    #[prost(bool, tag = "4")]
+    pub boolean: bool,
+    /// Rank only: the statistics summed over every shard.
+    #[prost(message, optional, tag = "5")]
+    pub global: ::core::option::Option<FullTextStats>,
+    /// Rank only: answer the best `top` rows only.
+    #[prost(bool, tag = "6")]
+    pub has_top: bool,
+    #[prost(uint64, tag = "7")]
+    pub top: u64,
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct FullTextTerm {
+    /// The word's term (or a prefix's).
+    #[prost(string, tag = "1")]
+    pub term: ::prost::alloc::string::String,
+    #[prost(bool, tag = "2")]
+    pub prefix: bool,
+    /// Documents holding it: live, and with removed ones not yet merged away.
+    #[prost(uint64, tag = "3")]
+    pub live: u64,
+    #[prost(uint64, tag = "4")]
+    pub raw: u64,
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct FullTextStats {
+    /// Rows in the index.
+    #[prost(uint64, tag = "1")]
+    pub rows: u64,
+    #[prost(message, repeated, tag = "2")]
+    pub terms: ::prost::alloc::vec::Vec<FullTextTerm>,
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct FullTextHit {
+    /// The row's key after its prefix.
+    #[prost(bytes = "vec", tag = "1")]
+    pub key: ::prost::alloc::vec::Vec<u8>,
+    /// Its primary key's values as the index stores them.
+    #[prost(bytes = "vec", tag = "2")]
+    pub pk: ::prost::alloc::vec::Vec<u8>,
+    #[prost(float, tag = "3")]
+    pub score: f32,
+    /// Its age in the shard's log.
+    #[prost(uint64, tag = "4")]
+    pub seq: u64,
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct FullTextStatsReply {
+    #[prost(message, optional, tag = "1")]
+    pub stats: ::core::option::Option<FullTextStats>,
+    /// Not answered: the shard isn't this node's to answer for now (it moved,
+    /// or the node holds no copy); the caller places the search again.
+    #[prost(bool, tag = "2")]
+    pub moved: bool,
+    /// Another refusal: its SprigDB code (0: none), text and whether a retry
+    /// may succeed.
+    #[prost(uint32, tag = "3")]
+    pub code: u32,
+    #[prost(string, tag = "4")]
+    pub message: ::prost::alloc::string::String,
+    #[prost(bool, tag = "5")]
+    pub retryable: bool,
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct FullTextRankReply {
+    #[prost(message, repeated, tag = "1")]
+    pub hits: ::prost::alloc::vec::Vec<FullTextHit>,
+    #[prost(message, optional, tag = "2")]
+    pub stats: ::core::option::Option<FullTextStats>,
+    #[prost(bool, tag = "3")]
+    pub moved: bool,
+    #[prost(uint32, tag = "4")]
+    pub code: u32,
+    #[prost(string, tag = "5")]
+    pub message: ::prost::alloc::string::String,
+    #[prost(bool, tag = "6")]
+    pub retryable: bool,
+}
+/// Generated client implementations.
+pub mod full_text_peer_client {
+    #![allow(
+        unused_variables,
+        dead_code,
+        missing_docs,
+        clippy::wildcard_imports,
+        clippy::let_unit_value,
+    )]
+    use tonic::codegen::*;
+    use tonic::codegen::http::Uri;
+    #[derive(Debug, Clone)]
+    pub struct FullTextPeerClient<T> {
+        inner: tonic::client::Grpc<T>,
+    }
+    impl<T> FullTextPeerClient<T>
+    where
+        T: tonic::client::GrpcService<tonic::body::Body>,
+        T::Error: Into<StdError>,
+        T::ResponseBody: Body<Data = Bytes> + std::marker::Send + 'static,
+        <T::ResponseBody as Body>::Error: Into<StdError> + std::marker::Send,
+    {
+        pub fn new(inner: T) -> Self {
+            let inner = tonic::client::Grpc::new(inner);
+            Self { inner }
+        }
+        pub fn with_origin(inner: T, origin: Uri) -> Self {
+            let inner = tonic::client::Grpc::with_origin(inner, origin);
+            Self { inner }
+        }
+        pub fn with_interceptor<F>(
+            inner: T,
+            interceptor: F,
+        ) -> FullTextPeerClient<InterceptedService<T, F>>
+        where
+            F: tonic::service::Interceptor,
+            T::ResponseBody: Default,
+            T: tonic::codegen::Service<
+                http::Request<tonic::body::Body>,
+                Response = http::Response<
+                    <T as tonic::client::GrpcService<tonic::body::Body>>::ResponseBody,
+                >,
+            >,
+            <T as tonic::codegen::Service<
+                http::Request<tonic::body::Body>,
+            >>::Error: Into<StdError> + std::marker::Send + std::marker::Sync,
+        {
+            FullTextPeerClient::new(InterceptedService::new(inner, interceptor))
+        }
+        /// Compress requests with the given encoding.
+        ///
+        /// This requires the server to support it otherwise it might respond with an
+        /// error.
+        #[must_use]
+        pub fn send_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.inner = self.inner.send_compressed(encoding);
+            self
+        }
+        /// Enable decompressing responses.
+        #[must_use]
+        pub fn accept_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.inner = self.inner.accept_compressed(encoding);
+            self
+        }
+        /// Limits the maximum size of a decoded message.
+        ///
+        /// Default: `4MB`
+        #[must_use]
+        pub fn max_decoding_message_size(mut self, limit: usize) -> Self {
+            self.inner = self.inner.max_decoding_message_size(limit);
+            self
+        }
+        /// Limits the maximum size of an encoded message.
+        ///
+        /// Default: `usize::MAX`
+        #[must_use]
+        pub fn max_encoding_message_size(mut self, limit: usize) -> Self {
+            self.inner = self.inner.max_encoding_message_size(limit);
+            self
+        }
+        /// The first phase: the shard's statistics of the query (its rows, and
+        /// each word's and prefix's document counts). The receiver answers only
+        /// while it holds a copy of the shard and the shard is still one of the
+        /// table's (otherwise `moved`: the caller places the search again), after
+        /// a read barrier.
+        pub async fn stats(
+            &mut self,
+            request: impl tonic::IntoRequest<super::FullTextShardRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::FullTextStatsReply>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/sprig.internal.v1.FullTextPeer/Stats",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("sprig.internal.v1.FullTextPeer", "Stats"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// The second phase: the shard's rows ranked with the statistics summed
+        /// over every shard, best first (only the best `top` when `has_top`), and
+        /// the shard's own statistics as it ranked, so the caller sees whether
+        /// they moved since the first phase.
+        pub async fn rank(
+            &mut self,
+            request: impl tonic::IntoRequest<super::FullTextShardRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::FullTextRankReply>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/sprig.internal.v1.FullTextPeer/Rank",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("sprig.internal.v1.FullTextPeer", "Rank"));
+            self.inner.unary(req, path, codec).await
+        }
+    }
+}
+/// Generated server implementations.
+pub mod full_text_peer_server {
+    #![allow(
+        unused_variables,
+        dead_code,
+        missing_docs,
+        clippy::wildcard_imports,
+        clippy::let_unit_value,
+    )]
+    use tonic::codegen::*;
+    /// Generated trait containing gRPC methods that should be implemented for use with FullTextPeerServer.
+    #[async_trait]
+    pub trait FullTextPeer: std::marker::Send + std::marker::Sync + 'static {
+        /// The first phase: the shard's statistics of the query (its rows, and
+        /// each word's and prefix's document counts). The receiver answers only
+        /// while it holds a copy of the shard and the shard is still one of the
+        /// table's (otherwise `moved`: the caller places the search again), after
+        /// a read barrier.
+        async fn stats(
+            &self,
+            request: tonic::Request<super::FullTextShardRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::FullTextStatsReply>,
+            tonic::Status,
+        >;
+        /// The second phase: the shard's rows ranked with the statistics summed
+        /// over every shard, best first (only the best `top` when `has_top`), and
+        /// the shard's own statistics as it ranked, so the caller sees whether
+        /// they moved since the first phase.
+        async fn rank(
+            &self,
+            request: tonic::Request<super::FullTextShardRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::FullTextRankReply>,
+            tonic::Status,
+        >;
+    }
+    #[derive(Debug)]
+    pub struct FullTextPeerServer<T> {
+        inner: Arc<T>,
+        accept_compression_encodings: EnabledCompressionEncodings,
+        send_compression_encodings: EnabledCompressionEncodings,
+        max_decoding_message_size: Option<usize>,
+        max_encoding_message_size: Option<usize>,
+    }
+    impl<T> FullTextPeerServer<T> {
+        pub fn new(inner: T) -> Self {
+            Self::from_arc(Arc::new(inner))
+        }
+        pub fn from_arc(inner: Arc<T>) -> Self {
+            Self {
+                inner,
+                accept_compression_encodings: Default::default(),
+                send_compression_encodings: Default::default(),
+                max_decoding_message_size: None,
+                max_encoding_message_size: None,
+            }
+        }
+        pub fn with_interceptor<F>(
+            inner: T,
+            interceptor: F,
+        ) -> InterceptedService<Self, F>
+        where
+            F: tonic::service::Interceptor,
+        {
+            InterceptedService::new(Self::new(inner), interceptor)
+        }
+        /// Enable decompressing requests with the given encoding.
+        #[must_use]
+        pub fn accept_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.accept_compression_encodings.enable(encoding);
+            self
+        }
+        /// Compress responses with the given encoding, if the client supports it.
+        #[must_use]
+        pub fn send_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.send_compression_encodings.enable(encoding);
+            self
+        }
+        /// Limits the maximum size of a decoded message.
+        ///
+        /// Default: `4MB`
+        #[must_use]
+        pub fn max_decoding_message_size(mut self, limit: usize) -> Self {
+            self.max_decoding_message_size = Some(limit);
+            self
+        }
+        /// Limits the maximum size of an encoded message.
+        ///
+        /// Default: `usize::MAX`
+        #[must_use]
+        pub fn max_encoding_message_size(mut self, limit: usize) -> Self {
+            self.max_encoding_message_size = Some(limit);
+            self
+        }
+    }
+    impl<T, B> tonic::codegen::Service<http::Request<B>> for FullTextPeerServer<T>
+    where
+        T: FullTextPeer,
+        B: Body + std::marker::Send + 'static,
+        B::Error: Into<StdError> + std::marker::Send + 'static,
+    {
+        type Response = http::Response<tonic::body::Body>;
+        type Error = std::convert::Infallible;
+        type Future = BoxFuture<Self::Response, Self::Error>;
+        fn poll_ready(
+            &mut self,
+            _cx: &mut Context<'_>,
+        ) -> Poll<std::result::Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+        fn call(&mut self, req: http::Request<B>) -> Self::Future {
+            match req.uri().path() {
+                "/sprig.internal.v1.FullTextPeer/Stats" => {
+                    #[allow(non_camel_case_types)]
+                    struct StatsSvc<T: FullTextPeer>(pub Arc<T>);
+                    impl<
+                        T: FullTextPeer,
+                    > tonic::server::UnaryService<super::FullTextShardRequest>
+                    for StatsSvc<T> {
+                        type Response = super::FullTextStatsReply;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::FullTextShardRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as FullTextPeer>::stats(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = StatsSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/sprig.internal.v1.FullTextPeer/Rank" => {
+                    #[allow(non_camel_case_types)]
+                    struct RankSvc<T: FullTextPeer>(pub Arc<T>);
+                    impl<
+                        T: FullTextPeer,
+                    > tonic::server::UnaryService<super::FullTextShardRequest>
+                    for RankSvc<T> {
+                        type Response = super::FullTextRankReply;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::FullTextShardRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as FullTextPeer>::rank(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = RankSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                _ => {
+                    Box::pin(async move {
+                        let mut response = http::Response::new(
+                            tonic::body::Body::default(),
+                        );
+                        let headers = response.headers_mut();
+                        headers
+                            .insert(
+                                tonic::Status::GRPC_STATUS,
+                                (tonic::Code::Unimplemented as i32).into(),
+                            );
+                        headers
+                            .insert(
+                                http::header::CONTENT_TYPE,
+                                tonic::metadata::GRPC_CONTENT_TYPE,
+                            );
+                        Ok(response)
+                    })
+                }
+            }
+        }
+    }
+    impl<T> Clone for FullTextPeerServer<T> {
+        fn clone(&self) -> Self {
+            let inner = self.inner.clone();
+            Self {
+                inner,
+                accept_compression_encodings: self.accept_compression_encodings,
+                send_compression_encodings: self.send_compression_encodings,
+                max_decoding_message_size: self.max_decoding_message_size,
+                max_encoding_message_size: self.max_encoding_message_size,
+            }
+        }
+    }
+    /// Generated gRPC service name
+    pub const SERVICE_NAME: &str = "sprig.internal.v1.FullTextPeer";
+    impl<T> tonic::server::NamedService for FullTextPeerServer<T> {
+        const NAME: &'static str = SERVICE_NAME;
+    }
+}
 /// A transaction as the whole cluster names it (sprig-engine GlobalTxn).
 #[allow(clippy::all)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
@@ -4692,6 +5171,14 @@ pub struct UnitScanRequest {
     /// Keys only, no values (counting, existence checks).
     #[prost(bool, tag = "7")]
     pub keys_only: bool,
+    /// A row filter from the coordinator's SQL layer (N2 M13 step 5, SE2240),
+    /// opaque to the engine; empty: none. The serving node leaves out of the
+    /// page the rows it refuses, after the read at `at` (so the uncertainty
+    /// check still sees every row); `resume` stays the last key read. A node
+    /// that can't apply it (an older build, another definition version)
+    /// answers every row: the coordinator filters the rows again anyway.
+    #[prost(bytes = "vec", tag = "8")]
+    pub filter: ::prost::alloc::vec::Vec<u8>,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -4726,6 +5213,10 @@ pub struct UnitRows {
     pub more: bool,
     #[prost(bytes = "vec", tag = "3")]
     pub resume: ::prost::alloc::vec::Vec<u8>,
+    /// Scan with a `filter` applied: the rows the page read before the filter
+    /// (`rows` holds those it kept); 0 when no filter was applied.
+    #[prost(uint64, tag = "4")]
+    pub scanned: u64,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, ::prost::Message)]

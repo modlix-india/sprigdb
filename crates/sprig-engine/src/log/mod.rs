@@ -382,6 +382,13 @@ impl Ticket {
         u.applied.load(Ordering::Acquire) >= self.index
     }
 
+    /// Whether the entry is in the store now (on a replicated unit, the
+    /// same as durable; on the node's own log, durable comes first).
+    #[must_use]
+    pub fn is_applied_now(&self) -> bool {
+        self.is_applied(&self.unit)
+    }
+
     /// Blocks until the entry is applied to the store.
     ///
     /// # Errors
@@ -552,6 +559,10 @@ struct Shared {
     work: Condvar,
     units: RwLock<HashMap<UnitId, Arc<UnitState>>>,
     counters: Counters,
+    /// Tests: how long the writer waits between waking a group's waiters
+    /// (durable) and applying it to the store, in ms.
+    #[cfg(test)]
+    apply_delay_ms: AtomicU64,
 }
 
 /// raft-engine with one voter, behind [`Consensus`].
@@ -678,6 +689,8 @@ impl LocalLog {
             work: Condvar::new(),
             units: RwLock::new(HashMap::new()),
             counters: Counters::default(),
+            #[cfg(test)]
+            apply_delay_ms: AtomicU64::new(0),
         });
         // raft-engine caches the last log block it read in a per-thread
         // slot keyed only by file number, offset and length, not by engine:
@@ -1027,6 +1040,14 @@ fn replay(sh: &Shared, unit: UnitId) -> Result<()> {
 }
 
 impl LocalLog {
+    /// Tests: holds each group `ms` between its entries turning durable
+    /// and their apply to the store (the window a reader of the store sees
+    /// a durable entry missing in).
+    #[cfg(test)]
+    pub(crate) fn set_apply_delay_ms(&self, ms: u64) {
+        self.sh.apply_delay_ms.store(ms, Ordering::Relaxed);
+    }
+
     /// Gives `unit` its next index, under the queue latch.
     fn next_index(&self, q: &mut Queue, unit: UnitId, state: &UnitState) -> Result<u64> {
         if unit.0 == SYNC_GROUP {
@@ -1353,6 +1374,13 @@ fn write_group(sh: &Shared, group: &mut Vec<Proposal>, relaxed_due: &mut Option<
             u.synced.store(*last, Ordering::Release);
         }
         u.wake();
+    }
+    #[cfg(test)]
+    {
+        let ms = sh.apply_delay_ms.load(Ordering::Relaxed);
+        if ms > 0 {
+            std::thread::sleep(Duration::from_millis(ms));
+        }
     }
     let t = Instant::now();
     let parts: Vec<(UnitId, &[LogEntry])> =

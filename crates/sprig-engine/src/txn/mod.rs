@@ -74,8 +74,8 @@ pub use remote::{ReadAt, ReadOutcome, RemoteRead, ScanPage, ScanReq, Uncertain, 
 pub(crate) use shared::cross::PREPARE as CROSS_PREPARE;
 pub(crate) use shared::cross::prepared_write_keys;
 pub use shared::cross::{
-    CrossEntry, CrossFault, CrossFaults, CrossStage, cross_entry, finish_prepared,
-    has_prepare_records, is_cross_part, renumber_cross, transaction_records,
+    CrossEntry, CrossFault, CrossFaults, CrossStage, cross_entry, delete_dropped_records,
+    finish_prepared, has_prepare_records, is_cross_part, renumber_cross, transaction_records,
 };
 pub use shared::{COMMIT_BATCHING_DEFAULT, TxnShared, TxnStats, commit_batching_override};
 pub use transaction::{

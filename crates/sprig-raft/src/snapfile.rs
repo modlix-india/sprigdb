@@ -694,10 +694,12 @@ pub(crate) struct Snaps {
     pub(crate) expired: std::sync::atomic::AtomicU64,
     /// Complete files whose bytes didn't hash to the offered value.
     pub(crate) damaged: std::sync::atomic::AtomicU64,
-    /// Files being restored, by group: their sender, identity and hash, so
-    /// an offer of the same file meanwhile (the leader's retry window ran
-    /// out during a long restore) hears that it is all here, instead of
-    /// starting the whole transfer again (SE1521).
+    /// Files being restored, or restored last, by group: their sender,
+    /// identity and hash, so an offer of the same file meanwhile or just
+    /// after (the leader's retry window ran out during a long restore)
+    /// hears that it is all here, instead of starting the whole transfer
+    /// again (SE1521, SE2135). Dropped when a restore fails or the replica
+    /// leaves; replaced by the group's next restore.
     pub(crate) restoring: Mutex<HashMap<GroupId, (NodeId, SnapId, u64)>>,
     /// The most chunk bytes that waited for the receive thread at once.
     pub(crate) queued_peak: AtomicU64,

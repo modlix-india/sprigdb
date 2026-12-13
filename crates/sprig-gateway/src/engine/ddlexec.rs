@@ -818,7 +818,7 @@ impl Hook {
                 let Some(object) = found.and_then(|o| u32::try_from(o.0).ok()) else {
                     continue;
                 };
-                // SE1654: a table with full-text or vector indexes stays
+                // SE1654: a table with search or vector indexes stays
                 // whole (the tenant's `placement.presplit` passes it by).
                 if let Some(kind) = found
                     .and_then(|o| ec.tables.get(o))
@@ -987,19 +987,14 @@ impl EngineDdl<'_> {
                 not_on_engine(why.trim_start_matches("table definition not served by the engine: "))
             },
         )?;
-        // SE1654: a split table (or one being split) gets no full-text or
-        // vector key: their index files stay beside the tenant's unit.
+        // SE1654: a split table (or one being split) gets no vector key:
+        // its index files stay beside the tenant's unit. A `FULLTEXT` key
+        // gets one index per shard (SE1655).
         let new_key = d1
-            .fulltext
+            .vectors
             .iter()
-            .map(|k| (&k.name, "FULLTEXT"))
-            .find(|(n, _)| !d0.fulltext.iter().any(|o| o.name.eq_ignore_ascii_case(n)))
-            .or_else(|| {
-                d1.vectors
-                    .iter()
-                    .map(|k| (&k.name, "VECTOR"))
-                    .find(|(n, _)| !d0.vectors.iter().any(|o| o.name.eq_ignore_ascii_case(n)))
-            });
+            .map(|k| (&k.name, "VECTOR"))
+            .find(|(n, _)| !d0.vectors.iter().any(|o| o.name.eq_ignore_ascii_case(n)));
         if let Some((_, kind)) = new_key
             && let Ok(object) = u32::try_from(d0.object.0)
             && let Ok(e) = crate::node_engine::engine()

@@ -508,6 +508,9 @@ pub async fn serve(
     routes = routes.add_service(crate::forward::service::ForwardService::server());
     // SQL stream appends into partition groups this node leads (SE981).
     routes = routes.add_service(crate::stream_peer::StreamPeerService::server());
+    // Full-text searches of shards this node leads, for nodes holding no
+    // copy of them (SE2251).
+    routes = routes.add_service(crate::fulltext_peer::FullTextPeerService::server());
     routes = routes.add_service(crate::deadlock::DeadlockService::server());
     // Reads of units this node leads at another node's read timestamp (S3).
     routes = routes.add_service(crate::unit_peer::UnitPeerService::server());

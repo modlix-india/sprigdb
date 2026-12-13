@@ -227,6 +227,11 @@ pub struct ScanReq<'a> {
     pub resume_after: Option<&'a [u8]>,
     /// Keys only (values left empty).
     pub keys_only: bool,
+    /// A row filter for the serving node (SE2240): bytes of the gateway's
+    /// SQL layer, which the engine only carries. The serving node may leave
+    /// out rows it refuses ([`ScanPage::scanned`] counts what it read);
+    /// one that can't apply it answers every row.
+    pub filter: Option<&'a [u8]>,
 }
 
 /// A scan page's rows.
@@ -238,6 +243,9 @@ pub struct ScanPage {
     pub more: bool,
     /// The last key of the page when `more`.
     pub resume: Option<Bytes>,
+    /// With a [`ScanReq::filter`] applied: the rows the page read before
+    /// the filter left some out; 0 when none was applied.
+    pub scanned: usize,
 }
 
 /// Reads units led by other nodes at a timestamp: the gateway's `UnitPeer`
@@ -1166,6 +1174,10 @@ pub(super) struct RemoteScan {
     more: bool,
     /// The newest observed timestamp of the pages read.
     pub(super) observed: Ts,
+    /// The row filter sent with each page (SE2240).
+    filter: Option<Bytes>,
+    /// Rows the serving node read and its filter left out.
+    pub(super) filtered: u64,
 }
 
 impl RemoteScan {
@@ -1187,7 +1199,15 @@ impl RemoteScan {
             started: false,
             more: true,
             observed: Ts(0),
+            filter: None,
+            filtered: 0,
         }
+    }
+
+    /// Sends `filter` with each page (SE2240).
+    pub(super) fn with_filter(mut self, filter: Option<Bytes>) -> Self {
+        self.filter = filter;
+        self
     }
 
     fn fetch(&mut self) -> Result<()> {
@@ -1197,6 +1217,7 @@ impl RemoteScan {
             limit: self.limit,
             resume_after: self.resume.as_deref(),
             keys_only: false,
+            filter: self.filter.as_deref(),
         };
         let r = self.reader.scan(&self.at, &req)?;
         self.started = true;
@@ -1205,6 +1226,8 @@ impl RemoteScan {
             ReadOutcome::Rows(page) => {
                 self.more = page.more && page.resume.is_some();
                 self.resume = page.resume;
+                let left_out = page.scanned.saturating_sub(page.rows.len());
+                self.filtered += u64::try_from(left_out).unwrap_or(u64::MAX);
                 self.rows.extend(page.rows);
                 Ok(())
             }

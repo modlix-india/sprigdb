@@ -807,7 +807,8 @@ pub(crate) fn drop_tenant_units(tenant: u64) -> usize {
 /// A one-node engine's half of [`drop_tenant_units`] (SE771): its units
 /// are no Raft groups to drop, so each unit of the deleted tenant gets one
 /// entry in its own log deleting its key range (the tenant's shards 0 and
-/// 1 in its own unit, a shard's range in a shard unit). Through the log, so
+/// 1 in its own unit, a shard's range in a shard unit) and its records of
+/// XA branches and commits across units (SE2336). Through the log, so
 /// a restart replays the deletion rather than the rows. Its full-text index
 /// files go too. Returns the units cleared, and the units still holding
 /// its data (a clear that failed, or a replicated unit before replication
@@ -840,9 +841,17 @@ pub(crate) fn drop_tenant_data_here(engine: &Engine, tenant: u64) -> (usize, Vec
         for r in &ranges {
             p.delete_range(Cf::Data, &r.start, r.end.as_deref().unwrap_or_default());
         }
-        let done = engine
-            .consensus()
-            .propose(u, p.into_bytes(), Durability::Local)
+        // And the unit's records of XA branches and commits across units,
+        // kept beside its applied index rather than in its range (SE2336).
+        let done = sprig_engine::txn::delete_dropped_records(engine.store().as_ref(), u.0, &mut p)
+            .and_then(|kept| {
+                if kept > 0 {
+                    tracing::info!(unit = u.0, kept, "engine: a deleted tenant's unit keeps transaction records naming another tenant's units until they resolve");
+                }
+                engine
+                    .consensus()
+                    .propose(u, p.into_bytes(), Durability::Local)
+            })
             .and_then(|t| t.wait_applied());
         match done {
             Ok(()) => n += 1,

@@ -119,6 +119,13 @@ message UnitScanRequest {
   bytes resume_after = 6;
   // Keys only, no values (counting, existence checks).
   bool keys_only = 7;
+  // A row filter from the coordinator's SQL layer (N2 M13 step 5, SE2240),
+  // opaque to the engine; empty: none. The serving node leaves out of the
+  // page the rows it refuses, after the read at `at` (so the uncertainty
+  // check still sees every row); `resume` stays the last key read. A node
+  // that can't apply it (an older build, another definition version)
+  // answers every row: the coordinator filters the rows again anyway.
+  bytes filter = 8;
 }
 
 message UnitRow {
@@ -143,6 +150,9 @@ message UnitRows {
   // Scan only: more rows may follow; continue with `resume_after = resume`.
   bool more = 2;
   bytes resume = 3;
+  // Scan with a `filter` applied: the rows the page read before the filter
+  // (`rows` holds those it kept); 0 when no filter was applied.
+  uint64 scanned = 4;
 }
 
 message UnitReadReply {

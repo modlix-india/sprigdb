@@ -9,7 +9,7 @@ source: the metric macros in the source tree, and docs/metrics-help.toml
 
 Every metric SprigDB records, as exported on each process's telemetry port (`/metrics`, Prometheus text) and through OTLP. Counters end in `_total`; durations are histograms in seconds.
 
-463 metrics in 55 groups.
+468 metrics in 56 groups.
 
 ## `sprig_advisor_*`
 
@@ -254,6 +254,12 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | Metric | Type | Labels | Recorded by | Description |
 |---|---|---|---|---|
 | `sprig_feed_offsets_exhausted_total` | counter | - | sprig-streams | Changes of a tenant with split tables that its Kafka change topics or triggers couldn't number: more than 4,194,304 committed in one millisecond (`ER_SPRIG_FEED_OFFSETS_EXHAUSTED`, SE1688). Should stay at 0. Unit: count. |
+
+## `sprig_fulltext_*`
+
+| Metric | Type | Labels | Recorded by | Description |
+|---|---|---|---|---|
+| `sprig_fulltext_remote_shard_searches_total` | counter | - | sprig-gateway | Calls of a full-text search (`MATCH ... AGAINST` on a split table) answered by the node leading a shard this node holds no copy of: its statistics, then its rows ranked with the statistics of every shard. Unit: count. |
 
 ## `sprig_gateway_*`
 
@@ -637,6 +643,7 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 |---|---|---|---|---|
 | `sprig_snapshot_read_wait_seconds` | histogram | - | sprig-gateway | Time a read at another node's timestamp (`UnitPeer.Get` / `Scan`, on the unit's leader) waited before reading: the leader's lease or majority confirmed, commits across units an earlier leader left prepared finished, and commits at or below the read timestamp published. Unit: seconds. |
 | `sprig_snapshot_remote_reads_total` | counter | `outcome` | sprig-gateway | Snapshot reads of a shard led on another node that a transaction coordinated here sent to the shard's leader (`replication.global_snapshot`), by `outcome`: `remote` (the leader answered), `here` (the shard turned out to be led here), `rerouted` (looked up again after a moved or unknown leader or a lost call), `failed` (no answer within 5 s, or a refusal). Unit: calls. |
+| `sprig_snapshot_scan_filters_sent_total` | counter | - | sprig-gateway | Plain reads of a table's rows by its primary key that sent their `WHERE` with the pages they read on shards led on other nodes (`replication.scan_pushdown`, SE2240); the coordinator filters every row it gets again. Unit: statements. |
 | `sprig_snapshot_uncertainty_aborts_total` | counter | - | sprig-gateway | Transactions coordinated here that ended with 1213 after a read of a shard on its leader elsewhere met a version inside the read view's uncertainty window (`replication.global_snapshot`) and the statement couldn't restart: an earlier statement had read at the view (REPEATABLE READ), or the statement's rows had started going to the client. Unit: transactions. |
 | `sprig_snapshot_uncertainty_restarts_total` | counter | - | sprig-gateway | Statements coordinated here that ran again with their read view moved up after a read of a shard on its leader elsewhere met a version inside the view's uncertainty window (a commit that may have been acknowledged before the view opened, on a node whose clock is ahead; `replication.global_snapshot`). Unit: statements. |
 
@@ -712,6 +719,9 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_unit_peer_participant_seconds` | histogram | `call` | sprig-gateway | Time a coordinator's remote-participant call took (`UnitPeer`, seam S2), by `call`: `lock` (lock waits on the shard's leader included) or `prepare`. Unit: seconds. |
 | `sprig_unit_peer_participant_total` | counter | `call`, `outcome` | sprig-gateway | Remote-participant calls this node made as a transaction's coordinator to the leaders of shards led elsewhere (`UnitPeer`, seam S2, with `replication.remote_participant` on), by `call` (`lock`, `prepare`, `release`, `resolve`, `outcome`) and `outcome`: `ok`, `refused` (the participant's own error, such as a lock wait timeout or a deadlock), `gone` (the node holding the transaction's locks stopped leading the shard: 1213), `sent`, `finished` or `pending` (a resolution not yet applied there), `committed`, `aborted`, `pending` or `failed` (an outcome asked of the anchor's leader). Unit: calls. |
 | `sprig_unit_peer_reads_total` | counter | `outcome` | sprig-gateway | Reads at a timestamp this node served or refused for transactions coordinated on other nodes (`UnitPeer`), by `outcome`: `rows`, `uncertain` (a version inside the read's uncertainty window), `not_led` (this node doesn't lead the unit), `denied` (outside the tenant's scope) or `refused` (another error, such as commits at or below the timestamp not finished within 5 s). Unit: calls. |
+| `sprig_unit_peer_scan_filters_total` | counter | `outcome` | sprig-gateway | Row filters this node got with `UnitPeer` scan pages read for transactions coordinated on other nodes (SE2240), by `outcome`: `applied` (the rows the filter refuses were left out of the page), `stale_definition` (this node's catalog doesn't have the table at the filter's definition version), `no_keyspace` (the table's keyspace isn't worked out here yet; it is worked out in the background) or `undecodable` (a filter of another format). Every outcome but `applied` answers every row. Unit: pages. |
+| `sprig_unit_peer_scan_rows_returned_total` | counter | - | sprig-gateway | Rows this node answered in `UnitPeer` scan pages for transactions coordinated on other nodes, after their row filters (SE2240); with `sprig_unit_peer_scan_rows_scanned_total`, the share of the rows read that crossed the network. Unit: rows. |
+| `sprig_unit_peer_scan_rows_scanned_total` | counter | - | sprig-gateway | Rows this node read for `UnitPeer` scan pages of transactions coordinated on other nodes, before their row filters (SE2240). Unit: rows. |
 | `sprig_unit_shipped_reads_total` | counter | `protocol`, `result` | sprig-gateway | Reads a session on a tenant's leader sent to a copy (`READ_FROM(follower)`, `SET sprig.read_from = follower`, `reads.read_from`, MongoDB `secondary` read preferences), by protocol and `result`: `ok` (the copy answered), `fallback` (the copy couldn't, so the leader answered) or `unavailable` (no copy reachable; the leader answered). Unit: count. |
 
 ## `sprig_vector_*`

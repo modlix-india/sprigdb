@@ -5523,6 +5523,10 @@ impl Node {
         let Some(imp) = g.importer.clone() else {
             return false;
         };
+        // Held from taking the received file to noting it as restored: an
+        // offer of the same file answered on the receive thread meanwhile
+        // finds it in neither place and starts it over (SE2135).
+        let mut restoring = lock(&self.inner.snaps.restoring);
         let Some(mut inc) = self.inner.snaps.take(g.id, id, len, Some(m.from)) else {
             return false;
         };
@@ -5543,8 +5547,9 @@ impl Node {
         // all here (SE1521): a long restore outlasts the leader's retry
         // window, and the leader's next try then sends nothing again.
         if let Some((snap, hash)) = inc.resume {
-            lock(&self.inner.snaps.restoring).insert(g.id, (inc.from, snap, hash));
+            restoring.insert(g.id, (inc.from, snap, hash));
         }
+        drop(restoring);
         let (node, cell, msg, gid) = (self.clone(), Arc::clone(cell), m.clone(), g.id);
         let spawned = std::thread::Builder::new()
             .name(format!("sprig-raft-restore-{gid}"))
@@ -5609,7 +5614,18 @@ impl Node {
             return;
         }
         g.restoring = None;
-        lock(&self.inner.snaps.restoring).remove(&gid);
+        // A restored file stays noted. The leader may still take this
+        // replica for one that needs the snapshot (its retry window ran out
+        // during the restore, and an answer this replica gave from its log
+        // before the install reached it after the restore), and offer the
+        // same file again just after the restore. Answered as all here,
+        // nothing is sent again; before, that offer started the whole file
+        // over (SE2135; engine_repl `a_long_restore_keeps_the_log_its_snapshot_needs`
+        // under load). The group's next restore replaces the note; a failed
+        // restore drops it, as the group needs the file again.
+        if r.outcome.is_err() {
+            lock(&self.inner.snaps.restoring).remove(&gid);
+        }
         if let Err(e) = r.outcome {
             bump(&self.inner.counters.snapshot_restore_failures, 1);
             tracing::error!(

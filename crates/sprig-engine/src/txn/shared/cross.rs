@@ -410,6 +410,48 @@ pub fn finish_prepared(
     Ok(out)
 }
 
+/// Adds to `p` the deletes of what a dropped tenant's `unit` keeps of its
+/// XA branches and commits across units, outside the tenant's key range
+/// (SE2336): its XA prepare records (`xa:`), its prepare records (`tp:`),
+/// and its transaction records (`tr:`) whose units are all of its tenant.
+/// The first two hold row values. A transaction record naming a unit of
+/// another tenant stays: that unit's resolver still reads the outcome
+/// there, and deletes the record once every unit is resolved; it holds the
+/// outcome and the units only. Returns how many records it kept so.
+///
+/// # Errors
+/// The store failed.
+pub fn delete_dropped_records(
+    store: &dyn crate::store::SortedStore,
+    unit: u64,
+    p: &mut Payload,
+) -> Result<usize> {
+    for field in [super::super::xa::FIELD, PREPARE] {
+        let r = KeyRange::prefix(&keys::unit_meta_key(unit, field));
+        p.delete_range(Cf::Data, &r.start, r.end.as_deref().unwrap_or_default());
+    }
+    let tenant = crate::shards::unit_tenant(crate::log::UnitId(unit));
+    let r = KeyRange::prefix(&keys::unit_meta_key(unit, RECORD));
+    let mut kept = 0;
+    let mut it = store.iter(Cf::Data, IterOpts::range(&r));
+    it.seek(&r.start);
+    while it.valid() {
+        let ours = decode_record(it.value()).map_or(true, |(_, units)| {
+            units
+                .iter()
+                .all(|u| crate::shards::unit_tenant(crate::log::UnitId(*u)) == tenant)
+        });
+        if ours {
+            p.delete(Cf::Data, it.key());
+        } else {
+            kept += 1;
+        }
+        it.next();
+    }
+    it.status()?.expect_ready()?;
+    Ok(kept)
+}
+
 /// Whether `payload`, an entry of `unit`'s log, is a late part of a commit
 /// across units (SE1940): the anchor's outcome record, or a participant's
 /// finishing entry (its writes and its prepare record's delete). Such an
@@ -887,6 +929,43 @@ fn has_prepare(path: &dyn CommitPath, unit: u64, key: (u64, u64)) -> Result<bool
         .is_some())
 }
 
+/// The log tickets `t` waits on.
+fn log_parts<'a>(t: &'a DurableTicket, out: &mut Vec<&'a crate::log::Ticket>) {
+    match t {
+        DurableTicket::Log(l) => out.push(l),
+        DurableTicket::Many(ts) => ts.iter().for_each(|t| log_parts(t, out)),
+        DurableTicket::Ready | DurableTicket::Watch(..) => {}
+    }
+}
+
+/// Whether `t`'s entries are in the store, not only durable: the node's
+/// own log wakes durable waiters before it applies the group, and the
+/// steps here read prepare records from the store (a record missing there
+/// means its share is finished; one still there, that it isn't). A
+/// replicated unit's tickets are done only once applied (SE2139).
+fn applied(t: &DurableTicket) -> bool {
+    let mut parts = Vec::new();
+    log_parts(t, &mut parts);
+    parts.iter().all(|l| l.is_applied_now())
+}
+
+/// Waits, after `t` is durable, until its entries are in the store
+/// ([`applied`]). A wait that fails (the log closed, the unit's leadership
+/// lost) leaves it: the entry is durable, and the unit's next leader reads
+/// it back from its own store.
+fn settle_applied(t: &DurableTicket) {
+    if applied(t) {
+        return;
+    }
+    let mut parts = Vec::new();
+    log_parts(t, &mut parts);
+    super::super::mvcc::off_worker(|| {
+        for l in parts {
+            let _ = l.wait_applied();
+        }
+    });
+}
+
 fn put_entry(key: &[u8], value: &[u8]) -> Vec<u8> {
     let mut p = Payload::with_capacity(key.len() + value.len() + 16);
     p.put(Cf::Data, key, value);
@@ -1246,6 +1325,7 @@ impl TxnShared {
         let units = self.cross_units(key);
         let far: Vec<u64> = remote.keys().copied().collect();
         let epoch_of = |u: u64| epochs.iter().find(|(x, _)| *x == u).map_or(0, |(_, e)| *e);
+        let mut prepares = Vec::new();
         let mut waits = match propose_led(
             path,
             anchor,
@@ -1270,7 +1350,10 @@ impl TxnShared {
                 put_entry(&prepare_key(*u, anchor, txid), &encode_prepare(s)),
                 durability,
             ) {
-                Ok(t) => waits = waits.max(t),
+                Ok(t) => {
+                    prepares.push(t.clone());
+                    waits = waits.max(t);
+                }
                 Err(e) => return Err(self.abort_own(path, key, e)),
             }
         }
@@ -1299,6 +1382,9 @@ impl TxnShared {
         if let Err(e) = path.settle(&waits) {
             return Err(self.abort_own(path, key, e));
         }
+        // A share whose resolution below fails is finished later by
+        // reading its prepare record from the store (SE2139).
+        settle_applied(&DurableTicket::all(prepares));
         if self.fault(CrossStage::Prepared) == CrossFault::CoordinatorLost {
             return Err(self.lose(key));
         }
@@ -1795,7 +1881,9 @@ impl TxnShared {
         // 1. Finishing entries proposed earlier: applied, or lost and to
         // be proposed again.
         for (u, (share, t)) in std::mem::take(&mut c.resolving) {
-            if t.is_durable() {
+            // In the store, not only durable: until then a record read
+            // back here would still show the share unfinished (SE2139).
+            if t.is_durable() && applied(&t) {
                 c.done.insert(u);
             } else if t.is_lost() {
                 c.unresolved.insert(u, share);
@@ -2377,7 +2465,13 @@ impl TxnShared {
             put_entry(&prepare_key(unit, key.0, key.1), &record),
             durability,
         )
-        .and_then(|t| path.settle(&t));
+        .and_then(|t| {
+            path.settle(&t)?;
+            // The resolution that follows this answer reads the store for
+            // the record (SE2139).
+            settle_applied(&t);
+            Ok(())
+        });
         if let Err(e) = landed {
             self.part_prepare_failed(key, unit, owner, merged);
             return Err(e);
@@ -2528,7 +2622,9 @@ impl TxnShared {
         let Some(c) = m.get_mut(&key) else { return };
         // 1. Finishing entries proposed earlier: applied, or lost.
         for (u, (share, t)) in std::mem::take(&mut c.resolving) {
-            if t.is_durable() {
+            // In the store, not only durable: until then a record read
+            // back here would still show the share unfinished (SE2139).
+            if t.is_durable() && applied(&t) {
                 c.done.insert(u);
             } else if t.is_lost() {
                 c.unresolved.insert(u, share);

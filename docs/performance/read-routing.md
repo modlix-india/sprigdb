@@ -65,6 +65,8 @@ A read copy holds all of the tenant's data: its split tables' shards and its str
 
 A reader session on a read copy's node reads a split table's shards on that node's own copies, with no hop to the shards' leaders, while the copies keep up with their leaders (each read barrier within about 20 ms). A copy further behind, in another region or still catching up, sends those reads to the leaders at once and is checked again every second. Either way the answer is the one the leaders would give at the session's snapshot. This needs `replication.global_snapshot`, which is on by default.
 
+On a split table, a read of rows by primary key (a key range or the whole table) whose shards are led on other nodes sends its `WHERE` with each page it asks a shard's leader for, and the leader answers only the rows that may match: a filter that keeps 1% of the rows moves about 1% of them between nodes. The node running the statement still filters every row, so answers don't change. Each batch stops where the first shard filled it, and the other shards read no further, so a selective filter doesn't make a leader read the rest of its shard for every batch. `replication.scan_pushdown` (on by default) turns this off. Joins, aggregates, `LIKE`, JSON and other functions, index scans and locking reads still filter on the node running the statement. `sprig_snapshot_scan_filters_sent_total` counts the statements that sent a filter; on the leaders, `sprig_unit_peer_scan_rows_scanned_total` and `sprig_unit_peer_scan_rows_returned_total` count the rows read for other nodes and the rows sent back.
+
 ## Settings
 
 | Setting | Type | Default | Meaning |
@@ -73,6 +75,7 @@ A reader session on a read copy's node reads a split table's shards on that node
 | `reads.nearest_max_lag_ms` | int | 5000 | The bound of `nearest` reads that name none, and of MongoDB secondary reads without `maxStalenessSeconds` |
 | `reads.follower_wait_ms` | int | 100 | How long a bounded read on a copy waits for the copy to catch up before it asks the leader |
 | `placement.read_copies` | int | 0 | Extra read-only copies of each of the tenant's units |
+| `replication.scan_pushdown` | bool | `true` | A split table's primary-key reads send their filter to the leaders of its shards elsewhere (operators only) |
 
 The other `reads.*` settings in the [settings reference](../reference/settings.md) (`reads.routing`, `reads.causal_scope`, `reads.max_replica_lag_ms`, `reads.gtid_wait_timeout_ms` and the Galera ones) were for MariaDB replicas, which SprigDB no longer has: they change nothing.
 

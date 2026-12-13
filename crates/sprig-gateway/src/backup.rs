@@ -38,6 +38,12 @@
 //! `:cancel {tenant, reason, acknowledge_empty: true}` (an operator's
 //! cancel, audited: the tenant is left empty of data with its own catalog
 //! records from before the restore, and usable; on the node leading it).
+//!
+//! A deleted tenant's backups stay until their retention ends (SE2228):
+//! `:list`, `:restore`, `:verify` and `:shred` take its id after the
+//! delete too (SE2337). Its catalog is gone, so its policy is the node's
+//! own scopes' (the DC's and global `backup.location`, else the default
+//! location), with backups off.
 
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -98,6 +104,74 @@ const POLICY_TTL: Duration = Duration::from_secs(30);
 /// How long the last policy read stands in while the catalog can't be read
 /// (it is the tenant's own; after this the tenant waits, its log held).
 const POLICY_STALE_MAX: Duration = Duration::from_secs(600);
+/// How long a tenant found deleted (its directory entry gone) keeps the
+/// node's own policy before it is checked again.
+const DELETED_TTL: Duration = Duration::from_secs(60);
+
+/// Tenants an Admin route found deleted, and when (SE2337).
+fn deleted_tenants() -> &'static std::sync::Mutex<std::collections::HashMap<u64, Instant>> {
+    static DELETED: OnceLock<std::sync::Mutex<std::collections::HashMap<u64, Instant>>> =
+        OnceLock::new();
+    DELETED.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// The policy of data no live tenant owns: the node's own scopes only
+/// (the DC's and global values), backups off.
+fn node_policy(live: &LiveSettings) -> Policy {
+    let dc = live.stores().dc_id().clone();
+    let ctx = SettingCtx::process(&dc);
+    Policy {
+        enabled: false,
+        pitr_days: live.get(&PITR_DAYS, &ctx),
+        daily_keep_days: live.get(&DAILY_KEEP_DAYS, &ctx),
+        location: live.get(&LOCATION, &ctx).into_owned(),
+    }
+}
+
+/// Whether `tenant` was deleted: its directory entry (`tenants/<id>`) is
+/// gone, read linearizably. `false` when it can't be read now.
+fn directory_entry_gone(tenant: u64) -> bool {
+    let Some(t) = TENANTS.get() else {
+        return false;
+    };
+    let Some(svc) = t.svc.upgrade() else {
+        return false;
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    t.rt.spawn(async move {
+        let gone = match svc.global.tier().key(&format!("tenants/{tenant}")) {
+            Ok(key) => matches!(
+                svc.global
+                    .get(&key, sprig_meta::Consistency::Linearizable)
+                    .await,
+                Ok(None)
+            ),
+            Err(_) => false,
+        };
+        let _ = tx.send(gone);
+    });
+    rx.recv_timeout(LOAD_WAIT).unwrap_or(false)
+}
+
+/// Before an Admin route reads `tenant`'s backups: a tenant whose policy
+/// can't be read because it was deleted gets the node's own policy for a
+/// while, so its backups can still be listed, restored and shredded
+/// (SE2337).
+fn note_if_deleted(tenant: u64) {
+    if tenant == 0 || policy(tenant).is_ok() {
+        return;
+    }
+    if directory_entry_gone(tenant) {
+        tracing::info!(
+            tenant,
+            "backups: the tenant was deleted; its backups are read with the node's own policy"
+        );
+        deleted_tenants()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(tenant, Instant::now());
+    }
+}
 
 /// `tenant`'s policy from its catalog: its `backup.*` values, its
 /// ancestors', then the DC's and global ones (SE760). A tenant whose
@@ -118,10 +192,21 @@ fn policy(tenant: u64) -> Result<Policy> {
         let ctx = SettingCtx::process(&dc);
         return Ok(Policy {
             enabled: live.get(&ENABLED, &ctx),
-            pitr_days: live.get(&PITR_DAYS, &ctx),
-            daily_keep_days: live.get(&DAILY_KEEP_DAYS, &ctx),
-            location: live.get(&LOCATION, &ctx).into_owned(),
+            ..node_policy(live)
         });
+    }
+    {
+        // A deleted tenant an Admin route asked about (SE2337).
+        let mut gone = deleted_tenants()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match gone.get(&tenant) {
+            Some(at) if at.elapsed() < DELETED_TTL => return Ok(node_policy(live)),
+            Some(_) => {
+                gone.remove(&tenant);
+            }
+            None => {}
+        }
     }
     let Some(t) = TENANTS.get() else {
         // The tenant catalogs aren't wired yet (the gateway is starting).
@@ -496,6 +581,12 @@ pub fn handle(path: &str, body: &[u8], caller: &str) -> Result<Value> {
     let num = |k: &str| body.get(k).and_then(Value::as_u64);
     let tenant = || num("tenant").ok_or_else(|| bad("'tenant' (a tenant id) is required".into()));
     let svc = service()?;
+    // A deleted tenant's backups are read by its id (SE2337).
+    if matches!(action, ":list" | ":restore" | ":verify" | ":shred")
+        && let Some(t) = num("tenant")
+    {
+        note_if_deleted(t);
+    }
     Ok(match action {
         ":take" => to_json(&svc.backup_now(tenant()?)?),
         ":list" => json!({ "backups": to_json(&svc.list(tenant()?)?) }),

@@ -1,0 +1,85 @@
+// sprig.internal.v1.FullTextPeer: a full-text search of one shard of a
+// split table on the node leading the shard (SE1655, SE2251), for a node
+// that holds no copy of it, gateway to gateway on the peer listener with
+// mutual TLS from the internal CA like GatewayPeer. Never exposed to
+// clients.
+syntax = "proto3";
+
+package sprig.internal.v1;
+
+service FullTextPeer {
+  // The first phase: the shard's statistics of the query (its rows, and
+  // each word's and prefix's document counts). The receiver answers only
+  // while it holds a copy of the shard and the shard is still one of the
+  // table's (otherwise `moved`: the caller places the search again), after
+  // a read barrier.
+  rpc Stats(FullTextShardRequest) returns (FullTextStatsReply);
+  // The second phase: the shard's rows ranked with the statistics summed
+  // over every shard, best first (only the best `top` when `has_top`), and
+  // the shard's own statistics as it ranked, so the caller sees whether
+  // they moved since the first phase.
+  rpc Rank(FullTextShardRequest) returns (FullTextRankReply);
+}
+
+message FullTextShardRequest {
+  // The index's definition (JSON, as the index's own def.json), its shard
+  // included.
+  string def_json = 1;
+  // The table's layout record as the caller read it (empty: none).
+  bytes layout = 2;
+  // The query text.
+  bytes query = 3;
+  // IN BOOLEAN MODE; else natural language.
+  bool boolean = 4;
+  // Rank only: the statistics summed over every shard.
+  FullTextStats global = 5;
+  // Rank only: answer the best `top` rows only.
+  bool has_top = 6;
+  uint64 top = 7;
+}
+
+message FullTextTerm {
+  // The word's term (or a prefix's).
+  string term = 1;
+  bool prefix = 2;
+  // Documents holding it: live, and with removed ones not yet merged away.
+  uint64 live = 3;
+  uint64 raw = 4;
+}
+
+message FullTextStats {
+  // Rows in the index.
+  uint64 rows = 1;
+  repeated FullTextTerm terms = 2;
+}
+
+message FullTextHit {
+  // The row's key after its prefix.
+  bytes key = 1;
+  // Its primary key's values as the index stores them.
+  bytes pk = 2;
+  float score = 3;
+  // Its age in the shard's log.
+  uint64 seq = 4;
+}
+
+message FullTextStatsReply {
+  FullTextStats stats = 1;
+  // Not answered: the shard isn't this node's to answer for now (it moved,
+  // or the node holds no copy); the caller places the search again.
+  bool moved = 2;
+  // Another refusal: its SprigDB code (0: none), text and whether a retry
+  // may succeed.
+  uint32 code = 3;
+  string message = 4;
+  bool retryable = 5;
+}
+
+message FullTextRankReply {
+  repeated FullTextHit hits = 1;
+  FullTextStats stats = 2;
+  bool moved = 3;
+  uint32 code = 4;
+  string message = 5;
+  bool retryable = 6;
+}

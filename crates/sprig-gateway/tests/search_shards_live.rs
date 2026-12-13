@@ -1,16 +1,28 @@
-//! SE1654 (N2 M15 step 7, the refusal first): full-text, search and vector
-//! index files stay beside the tenant's unit, so on three replicated
-//! gateways with placement on:
+//! SE1655 (N2 M15 step 7): a table with a `FULLTEXT` key splits, and
+//! `MATCH ... AGAINST` on it answers as the same table kept whole. On
+//! replicated gateways with placement on (3 by default; `SS_GW` gateways):
 //!
-//! - a table with a `FULLTEXT` or `VECTOR` key doesn't split (39471 naming
-//!   the key's kind);
-//! - a split table gets no `FULLTEXT` key (`ALTER TABLE ... ADD FULLTEXT`,
-//!   `CREATE FULLTEXT INDEX`), no `VECTOR` key and no search index
-//!   (`CREATE SEARCH INDEX`);
-//! - `CREATE TABLE ... SHARDS=2` with a `FULLTEXT` key is refused, while the
-//!   tenant's `placement.presplit` leaves such a table whole (and still
-//!   splits a plain one), and `MATCH` answers the same through every
-//!   gateway.
+//! - a `FULLTEXT` table (2,000 rows of words from a 24-word vocabulary and
+//!   200 English sentences) splits three ways; `CREATE TABLE ... SHARDS=2`
+//!   with a `FULLTEXT` key and the tenant's `placement.presplit` split such
+//!   a table too; a split table gets a `FULLTEXT` key
+//!   (`ALTER TABLE ... ADD FULLTEXT`, `CREATE FULLTEXT INDEX`);
+//! - `VECTOR` keys and search indexes still keep a table whole (39471);
+//! - through every gateway, 30 natural-language and boolean queries give
+//!   the split table the same rows with the same scores (to the bit, as
+//!   the server prints them) as the whole copy, for every row found and
+//!   for `ORDER BY MATCH ... DESC LIMIT 10`, after the split, a re-split
+//!   of one shard and a merge of two neighbours; `WITH QUERY EXPANSION` on
+//!   the split table answers 39420.
+//!
+//! With `SPRIGDB_ENGINE_SHARD_LEADERS=spread` the shards are led on other
+//! nodes than the tenant's unit (read there after a read barrier, or with
+//! `SPRIGDB_TEST_FULLTEXT_REMOTE=led` through the remote call). With
+//! `SS_MOVE=1` (4 gateways, `SPRIGDB_ENGINE_SHARD_PLACEMENT=own`, sessions
+//! anywhere on, shard leaders spread: with home leaders a session on a node
+//! that doesn't lead the tenant runs on its home) every shard of the split table moves off one of the
+//! tenant's voters to the spare node at the end, so that voter holds no
+//! copy of any shard and its sessions search them through the remote call.
 //!
 //! ```sh
 //! export SPRIGDB_ENGINE_INSECURE_CLUSTER=true
@@ -38,12 +50,20 @@ use std::time::{Duration, Instant};
 use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, OptsBuilder, SslOpts};
 use serde_json::{Value, json};
+use sprig_catalog::units;
 use sprig_meta::{EtcdConfig, EtcdStore, MetaStore, Tier};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-const NODES: u64 = 3;
 const DB: &str = "ss_db";
 const ROWS: u64 = 300;
+
+/// The gateways (`SS_GW`, default 3).
+fn nodes() -> u64 {
+    std::env::var("SS_GW")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3)
+}
 
 fn var(k: &str) -> String {
     std::env::var(k).unwrap_or_else(|_| {
@@ -64,7 +84,7 @@ async fn env() -> Env {
     let cfg = EtcdConfig::new(vec![var("SPRIG_LIVE_ETCD")]);
     let global: Arc<dyn MetaStore> =
         Arc::new(EtcdStore::connect(Tier::Global, &cfg).await.unwrap());
-    let gw = (1..=NODES)
+    let gw = (1..=nodes())
         .map(|n| {
             (
                 n,
@@ -169,7 +189,7 @@ impl Env {
                 t0.elapsed() < Duration::from_secs(60),
                 "shards:{action} {body}: {st} {v}"
             );
-            n = n % NODES + 1;
+            n = n % nodes() + 1;
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
     }
@@ -181,7 +201,7 @@ impl Env {
         let size = |v: &Value| {
             v["jobs"].as_array().map_or(0, Vec::len) + v["objects"].as_array().map_or(0, Vec::len)
         };
-        for n in 1..=NODES {
+        for n in 1..=nodes() {
             let (st, v) = http(
                 "POST",
                 &self.gw[&n].1,
@@ -338,15 +358,390 @@ async fn refused(c: &mut Conn, sql: &str, says: &str) {
         .await
         .expect_err(&format!("refused: {sql}"));
     let m = e.to_string();
-    assert!(m.contains(says) && m.contains("index files"), "{sql}: {m}");
+    assert!(m.contains(says), "{sql}: {m}");
     println!("ss: refused as it should be: {sql}\n    -> {m}");
 }
 
-#[tokio::test]
+const VOCAB: [&str; 24] = [
+    "amber", "basil", "cedar", "delta", "ember", "fjord", "grove", "harbor", "indigo", "jasper",
+    "kelp", "lumen", "maple", "nectar", "onyx", "pebble", "quartz", "raven", "sable", "thistle",
+    "umber", "velvet", "willow", "yarrow",
+];
+
+const SENTENCES: [&str; 20] = [
+    "The river runs past the old mill in the morning light",
+    "A garden of roses grows beside the stone wall",
+    "Running water turns the wheel of the mill",
+    "Morning light falls on the quiet harbor town",
+    "The old library keeps maps of every river in the land",
+    "Children play in the garden until the evening bell",
+    "A storm over the harbor kept the boats at home",
+    "Fresh bread from the bakery smells of the morning",
+    "The mill was rebuilt after the great flood",
+    "Light rain fell on the garden all night",
+    "The harbor master counts the boats each evening",
+    "Old maps show a road along the river to the sea",
+    "Water from the mountain spring is cold and clear",
+    "The bakery opens before the morning light",
+    "Roses and thistles grow wild along the stone road",
+    "The library reading room is quiet in the evening",
+    "A bridge of stone crosses the river near the mill",
+    "Boats leave the harbor with the morning tide",
+    "The flood reached the garden wall but not the house",
+    "Evening bells ring over the quiet water",
+];
+
+/// 30 queries: `true` for `IN BOOLEAN MODE`.
+const QUERIES: [(bool, &str); 30] = [
+    (false, "amber"),
+    (false, "basil cedar"),
+    (false, "delta ember fjord"),
+    (false, "harbor"),
+    (false, "quartz raven"),
+    (false, "the river"),
+    (false, "morning light"),
+    (false, "willow yarrow umber"),
+    (false, "kelp"),
+    (false, "maple nectar onyx pebble"),
+    (false, "sable"),
+    (false, "velvet thistle"),
+    (false, "running water"),
+    (false, "garden roses"),
+    (false, "indigo jasper lumen"),
+    (true, "+amber -basil"),
+    (true, "+cedar +delta"),
+    (true, "amb*"),
+    (true, "\"quartz raven\""),
+    (true, "+(maple nectar) -onyx"),
+    (true, "~sable velvet"),
+    (true, ">willow <yarrow"),
+    (true, "+harbor ~indigo"),
+    (true, "lum*"),
+    (true, "\"the river\""),
+    (true, "+light -morning"),
+    (true, "+(kelp grove) +umber"),
+    (true, "-fjord +ember"),
+    (true, "jasper (onyx pebble)"),
+    (true, "+river* water"),
+];
+
+/// The corpus: 2,000 rows of words, 200 sentences; the same every run.
+fn corpus() -> Vec<(u64, String, String)> {
+    let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+    let mut next = |n: usize| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        usize::try_from(x % n as u64).unwrap()
+    };
+    let mut out = Vec::new();
+    for i in 0..2000u64 {
+        let nt = 1 + next(3);
+        let title: Vec<&str> = (0..nt).map(|_| VOCAB[next(VOCAB.len())]).collect();
+        let nb = 3 + next(10);
+        let body: Vec<&str> = (0..nb).map(|_| VOCAB[next(VOCAB.len())]).collect();
+        out.push((i + 1, title.join(" "), body.join(" ")));
+    }
+    for i in 0..200u64 {
+        let s = SENTENCES[usize::try_from(i).unwrap() % SENTENCES.len()];
+        let w = VOCAB[next(VOCAB.len())];
+        out.push((10_001 + i, format!("note {}", i % 7), format!("{s} {w}")));
+    }
+    out
+}
+
+const FT_TABLE: &str =
+    "(id BIGINT PRIMARY KEY, title VARCHAR(200), body TEXT, FULLTEXT KEY ft (title, body))";
+
+/// Inserts `rows` into `t`, 200 to a statement.
+async fn insert(c: &mut Conn, t: &str, rows: &[(u64, String, String)]) {
+    for chunk in rows.chunks(200) {
+        let mut q = format!("INSERT INTO {t} (id, title, body) VALUES ");
+        for (i, (id, a, b)) in chunk.iter().enumerate() {
+            if i > 0 {
+                q.push(',');
+            }
+            let _ = write!(q, "({id},'{a}','{b}')");
+        }
+        // With shard leaders spread a statement over several shards may be
+        // asked to retry while their leadership gathers (39110, nothing
+        // written).
+        let t0 = Instant::now();
+        while let Err(e) = c.query_drop(q.as_str()).await {
+            let m = e.to_string();
+            assert!(
+                t0.elapsed() < Duration::from_secs(60)
+                    && (m.contains("39110") || m.contains("39470") || m.contains("1213")),
+                "insert into {t}: {m}"
+            );
+            println!("ss: insert into {t}: retrying after {m}");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    }
+}
+
+fn against(boolean: bool, q: &str) -> String {
+    let q = q.replace('\'', "''");
+    if boolean {
+        format!("MATCH(title, body) AGAINST ('{q}' IN BOOLEAN MODE)")
+    } else {
+        format!("MATCH(title, body) AGAINST ('{q}')")
+    }
+}
+
+/// `(id, score as the server prints it)` rows of `sql` through `c`, retried
+/// on a retryable error for 60 s (a shard moving, a leader changing).
+async fn rows(c: &mut Conn, sql: &str, what: &str) -> Vec<(u64, String)> {
+    let t0 = Instant::now();
+    loop {
+        match c.query::<(u64, String), _>(sql).await {
+            Ok(v) => return v,
+            Err(e) => {
+                let m = e.to_string();
+                println!("ss: {what}: retrying after {m}");
+                assert!(
+                    t0.elapsed() < Duration::from_secs(60)
+                        && (m.contains("39110") || m.contains("39470") || m.contains("1213")),
+                    "{what}: {sql}: {m}"
+                );
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+        }
+    }
+}
+
+/// Rows by score.
+fn groups(v: &[(u64, String)]) -> BTreeMap<String, BTreeSet<u64>> {
+    let mut g: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+    for (id, s) in v {
+        g.entry(s.clone()).or_default().insert(*id);
+    }
+    g
+}
+
+/// Through every gateway, every query on `split` answers as on `whole`:
+/// every row with its score, and the page of the best 10 (rows tied at its
+/// last score may be others of that score). Returns the rows found.
+async fn compare(env: &Env, whole: &str, split: &str, stage: &str) -> usize {
+    let mut found = 0;
+    let t_stage = Instant::now();
+    // Time spent on each gateway's queries of the whole table and of the
+    // split one (ms), for the stage's line.
+    let mut took = Vec::new();
+    for n in 1..=nodes() {
+        let mut c = env.conn(n, Some(DB)).await;
+        let (mut tw, mut ts) = (Duration::ZERO, Duration::ZERO);
+        for (boolean, q) in QUERIES {
+            let m = against(boolean, q);
+            let all = |t: &str| format!("SELECT id, CAST({m} AS CHAR) FROM {t} WHERE {m}");
+            let t0 = Instant::now();
+            let w = rows(&mut c, &all(whole), stage).await;
+            tw += t0.elapsed();
+            let t0 = Instant::now();
+            let s = rows(&mut c, &all(split), stage).await;
+            ts += t0.elapsed();
+            assert_eq!(
+                groups(&w),
+                groups(&s),
+                "{stage}: gw{n} {q:?}: the rows or scores differ"
+            );
+            found += s.len();
+            let page = |t: &str| {
+                format!(
+                    "SELECT id, CAST({m} AS CHAR) FROM {t} WHERE {m} ORDER BY {m} DESC LIMIT 10"
+                )
+            };
+            let t0 = Instant::now();
+            let w = rows(&mut c, &page(whole), stage).await;
+            tw += t0.elapsed();
+            let t0 = Instant::now();
+            let s = rows(&mut c, &page(split), stage).await;
+            ts += t0.elapsed();
+            let ws: Vec<&String> = w.iter().map(|x| &x.1).collect();
+            let ss: Vec<&String> = s.iter().map(|x| &x.1).collect();
+            assert_eq!(ws, ss, "{stage}: gw{n} {q:?}: the page's scores differ");
+            let (mut wg, mut sg) = (groups(&w), groups(&s));
+            if let Some(last) = w.last() {
+                wg.remove(&last.1);
+                sg.remove(&last.1);
+            }
+            assert_eq!(wg, sg, "{stage}: gw{n} {q:?}: the page's rows differ");
+        }
+        if split != whole {
+            let e = c
+                .query_drop(format!(
+                    "SELECT id FROM {split} WHERE MATCH(title, body) AGAINST ('amber' WITH QUERY \
+                     EXPANSION)"
+                ))
+                .await
+                .expect_err("query expansion on a split table");
+            assert!(e.to_string().contains("39420"), "{stage}: gw{n}: {e}");
+        }
+        drop(c);
+        took.push((tw.as_millis(), ts.as_millis()));
+    }
+    println!(
+        "ss: {stage}: {} queries x {} gateways answer alike ({found} rows) in {:?}; ms per \
+         gateway (whole, split): {took:?}",
+        QUERIES.len(),
+        nodes(),
+        t_stage.elapsed()
+    );
+    found
+}
+
+/// `sprig_fulltext_remote_shard_searches_total` of gateway `n` (its
+/// metrics listener, `SPRIG_LIVE_PORT` + 90 + n).
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+async fn remote_searches(n: u64) -> u64 {
+    let base: u64 = std::env::var("SPRIG_LIVE_PORT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(45_000);
+    let addr = format!("127.0.0.1:{}", base + 90 + n);
+    let Ok(mut s) = tokio::net::TcpStream::connect(&addr).await else {
+        return 0;
+    };
+    let req = format!("GET /metrics HTTP/1.0\r\nHost: {addr}\r\n\r\n");
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut out = Vec::new();
+    let _ = s.read_to_end(&mut out).await;
+    String::from_utf8_lossy(&out)
+        .lines()
+        .filter(|l| l.starts_with("sprig_fulltext_remote_shard_searches_total"))
+        .filter_map(|l| l.rsplit(' ').next()?.parse::<f64>().ok())
+        .map(|v| v as u64)
+        .sum()
+}
+
+/// Every gateway's remote shard searches so far.
+async fn remote_all() -> Vec<u64> {
+    let mut v = Vec::new();
+    for n in 1..=nodes() {
+        v.push(remote_searches(n).await);
+    }
+    v
+}
+
+/// The shards of `object` (`shards:list`'s map).
+async fn shards_of(env: &Env, tenant: u64, object: u64) -> Vec<u32> {
+    env.list(tenant).await["objects"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .find(|o| o["object"].as_u64() == Some(object))
+        .map(|o| {
+            o["map"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|r| r["shard"].as_u64())
+                .map(|s| u32::try_from(s).unwrap())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A split job that `shards:<action>` started, waited for.
+async fn run_job(env: &Env, tenant: u64, action: &str, body: &Value) {
+    let (st, v) = env.shards(action, body).await;
+    assert_eq!(st, 200, "shards:{action} {body}: {v}");
+    env.retired(tenant, v["job"].as_u64().unwrap()).await;
+}
+
+/// Moves every shard of `shards` off one of the tenant's voters (not its
+/// home) to a node holding no copy of the tenant (`SS_MOVE=1`, 4 gateways).
+async fn move_off(tenant: u64, shards: &[u32]) -> u64 {
+    let cfg = EtcdConfig::new(vec![var("SPRIG_LIVE_ETCD")]);
+    let dc_id = sprig_common::ids::DcId::new(
+        std::env::var("SPRIG_LIVE_DC").unwrap_or_else(|_| "dc-a".into()),
+    )
+    .unwrap();
+    let dc: Arc<dyn MetaStore> = Arc::new(EtcdStore::connect(Tier::Dc(dc_id), &cfg).await.unwrap());
+    let d = units::read(dc.as_ref(), tenant).await.unwrap().unwrap();
+    let spare: Vec<u64> = (1..=nodes()).filter(|n| !d.voters.contains(n)).collect();
+    assert!(!spare.is_empty(), "every node holds the tenant: {d:?}");
+    let from = *d.voters.iter().find(|v| **v != d.home).unwrap();
+    let to = spare[0];
+    println!("ss: moving shards {shards:?} off node {from} to node {to}");
+    for &sh in shards {
+        let u = sprig_engine::shards::shard_unit(tenant, sh).unwrap().0;
+        let t0 = Instant::now();
+        loop {
+            match units::start_move_unit(dc.as_ref(), tenant, u, from, to, "test: SE1655").await {
+                Ok(_) => break,
+                Err(e) => {
+                    assert!(
+                        t0.elapsed() < Duration::from_secs(60),
+                        "move of unit {u}: {e}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+            }
+        }
+    }
+    let t0 = Instant::now();
+    for &sh in shards {
+        let u = sprig_engine::shards::shard_unit(tenant, sh).unwrap().0;
+        loop {
+            let d = units::read_unit(dc.as_ref(), tenant, u)
+                .await
+                .unwrap()
+                .unwrap();
+            if d.moving.is_none() && d.voters.contains(&to) && !d.voters.contains(&from) {
+                break;
+            }
+            assert!(
+                t0.elapsed() < Duration::from_secs(180),
+                "unit {u} didn't move: {d:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+    println!("ss: moved in {:?}", t0.elapsed());
+    // The old replicas go with the stale-replica sweep.
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    // What node `from` still holds of the moved units (its own Raft view).
+    let (st, rep) = http(
+        "GET",
+        &var(&format!("SPRIG_LIVE_GW{from}_HTTP")),
+        "/admin/v1/engine/units",
+        None,
+    )
+    .await;
+    println!(
+        "ss: node {from}'s units report: {st}, {} units",
+        rep["units"].as_array().map_or(0, Vec::len)
+    );
+    let moved: Vec<u64> = shards
+        .iter()
+        .map(|&sh| sprig_engine::shards::shard_unit(tenant, sh).unwrap().0)
+        .collect();
+    for u in rep["units"].as_array().cloned().unwrap_or_default() {
+        if u["unit"].as_u64().is_some_and(|x| moved.contains(&x)) {
+            println!(
+                "ss: node {from} still holds unit {}: voters {} learners {} leader {} applied {}",
+                u["unit"], u["voters"], u["learners"], u["leader"], u["applied"]
+            );
+        }
+    }
+    from
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "live: tools/live/stack.sh up 3 with placement on, and a tenant"]
-async fn ss_1_index_files_keep_tables_whole() {
+async fn ss_1_fulltext_tables_split_and_answer_as_whole_tables() {
     let env = env().await;
     let tenant = env.tenant_id().await;
+    println!(
+        "ss: {} gateways; shard leaders {:?}, placement {:?}, remote {:?}",
+        nodes(),
+        std::env::var("SPRIGDB_ENGINE_SHARD_LEADERS").ok(),
+        std::env::var("SPRIGDB_ENGINE_SHARD_PLACEMENT").ok(),
+        std::env::var("SPRIGDB_TEST_FULLTEXT_REMOTE").ok()
+    );
     env.set_tenant("placement.presplit", 0).await;
     let mut c = env.conn(1, None).await;
     c.query_drop(format!("DROP DATABASE IF EXISTS {DB}"))
@@ -355,16 +750,60 @@ async fn ss_1_index_files_keep_tables_whole() {
     c.query_drop(format!("CREATE DATABASE {DB}")).await.unwrap();
     c.query_drop(format!("USE {DB}")).await.unwrap();
 
-    // 1. Tables with index files don't split; a plain one does.
-    let ft = table(
+    // 1. A FULLTEXT table splits; VECTOR keys and search indexes still keep
+    //    a table whole.
+    let rows = corpus();
+    c.query_drop(format!("CREATE TABLE fw {FT_TABLE}"))
+        .await
+        .unwrap();
+    insert(&mut c, "fw", &rows).await;
+    let before = env.objects(tenant).await;
+    c.query_drop(format!("CREATE TABLE fs {FT_TABLE}"))
+        .await
+        .unwrap();
+    insert(&mut c, "fs", &rows[..2000]).await;
+    let t0 = Instant::now();
+    let fs = loop {
+        let new: Vec<u64> = env
+            .objects(tenant)
+            .await
+            .difference(&before)
+            .copied()
+            .collect();
+        if new.len() == 1 {
+            break new[0];
+        }
+        assert!(t0.elapsed() < Duration::from_secs(30), "fs: {new:?}");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    };
+    // The whole table's index on every gateway first (a node that served
+    // it whole builds its shards' indexes as they are born).
+    compare(&env, "fw", "fw", "whole").await;
+    let t0 = Instant::now();
+    run_job(
         &env,
-        &mut c,
         tenant,
-        "CREATE TABLE ft (id BIGINT PRIMARY KEY, body TEXT NOT NULL, FULLTEXT KEY fb (body))",
-        "ft",
-        false,
+        "split",
+        &json!({"tenant": tenant, "object": fs, "ways": 3}),
     )
     .await;
+    println!(
+        "ss: fs (object {fs}) split three ways in {:?}: shards {:?}",
+        t0.elapsed(),
+        shards_of(&env, tenant, fs).await
+    );
+    // Rows written after the split land in the shards.
+    insert(&mut c, "fs", &rows[2000..]).await;
+    compare(&env, "fw", "fs", "split").await;
+    let calls = remote_all().await;
+    println!("ss: remote shard searches per gateway after the split: {calls:?}");
+    if std::env::var("SPRIGDB_TEST_FULLTEXT_REMOTE").is_ok_and(|v| v == "led") {
+        assert!(
+            calls.iter().sum::<u64>() > 0,
+            "the remote path ran: {calls:?}"
+        );
+    }
+
     let vt = table(
         &env,
         &mut c,
@@ -375,6 +814,14 @@ async fn ss_1_index_files_keep_tables_whole() {
         true,
     )
     .await;
+    let (st, v) = env
+        .shards("split", &json!({"tenant": tenant, "object": vt, "ways": 2}))
+        .await;
+    let m = v.to_string();
+    assert!(
+        st == 400 && m.contains("has a VECTOR index") && m.contains("index files"),
+        "split of {vt}: {st} {m}"
+    );
     let pl = table(
         &env,
         &mut c,
@@ -393,46 +840,28 @@ async fn ss_1_index_files_keep_tables_whole() {
         true,
     )
     .await;
-    println!("ss: tenant {tenant}: objects ft {ft}, vt {vt}, pl {pl}, pv {pv}");
-    for (object, kind) in [(ft, "FULLTEXT"), (vt, "VECTOR")] {
-        let (st, v) = env
-            .shards(
-                "split",
-                &json!({"tenant": tenant, "object": object, "ways": 2}),
-            )
-            .await;
-        let m = v.to_string();
-        assert!(
-            st == 400 && m.contains(&format!("has a {kind} index")) && m.contains("index files"),
-            "split of {object}: {st} {m}"
-        );
-        println!("ss: split of {object} refused: {st} {m}");
-    }
     for object in [pl, pv] {
-        let (st, v) = env
-            .shards(
-                "split",
-                &json!({"tenant": tenant, "object": object, "ways": 2}),
-            )
-            .await;
-        assert_eq!(st, 200, "split of {object}: {v}");
-        env.retired(tenant, v["job"].as_u64().unwrap()).await;
+        run_job(
+            &env,
+            tenant,
+            "split",
+            &json!({"tenant": tenant, "object": object, "ways": 2}),
+        )
+        .await;
     }
-    println!("ss: pl and pv split two ways");
-
-    // 2. A split table gets no full-text, vector or search index.
-    refused(
-        &mut c,
-        "ALTER TABLE pl ADD FULLTEXT KEY fx (body)",
-        "is split into shard units",
-    )
-    .await;
-    refused(
-        &mut c,
-        "CREATE FULLTEXT INDEX fx ON pl (body)",
-        "is split into shard units",
-    )
-    .await;
+    // 2. A split table gets a FULLTEXT key, no vector key or search index.
+    c.query_drop("ALTER TABLE pl ADD FULLTEXT KEY fx (body)")
+        .await
+        .unwrap();
+    let want = ROWS.div_ceil(3);
+    for n in 1..=nodes() {
+        let sql = "SELECT COUNT(*) FROM pl WHERE MATCH(body) AGAINST ('alpha')";
+        assert_eq!(env.number(n, sql).await, want, "pl through gateway {n}");
+    }
+    c.query_drop("DROP INDEX fx ON pl").await.unwrap();
+    c.query_drop("CREATE FULLTEXT INDEX fx2 ON pl (body)")
+        .await
+        .unwrap();
     refused(
         &mut c,
         "ALTER TABLE pv ADD VECTOR INDEX (v)",
@@ -445,48 +874,72 @@ async fn ss_1_index_files_keep_tables_whole() {
         "is split into shard units",
     )
     .await;
-    // Other changes of a split table still go (a plain index).
-    c.query_drop("ALTER TABLE pl ADD INDEX kb (body(10))")
+
+    // 3. SHARDS=2 and presplit split a FULLTEXT table.
+    let jobs0 = env.jobs(tenant).await;
+    c.query_drop(format!("CREATE TABLE fh {FT_TABLE} SHARDS=2"))
         .await
         .unwrap();
-
-    // 3. SHARDS with a FULLTEXT key is refused; presplit passes it by.
-    refused(
-        &mut c,
-        "CREATE TABLE fs (id BIGINT PRIMARY KEY, body TEXT NOT NULL, FULLTEXT KEY fb (body)) \
-         SHARDS=2",
-        "asks for SHARDS 2",
-    )
-    .await;
+    let jobs1 = env.jobs(tenant).await;
+    assert_eq!(
+        jobs1.difference(&jobs0).count(),
+        1,
+        "SHARDS=2: {jobs0:?} -> {jobs1:?}"
+    );
     env.set_tenant("placement.presplit", 2).await;
     tokio::time::sleep(Duration::from_secs(3)).await;
-    let jobs0 = env.jobs(tenant).await;
-    c.query_drop(
-        "CREATE TABLE fp (id BIGINT PRIMARY KEY, body TEXT NOT NULL, FULLTEXT KEY fb (body))",
-    )
-    .await
-    .unwrap();
-    let jobs1 = env.jobs(tenant).await;
-    assert_eq!(jobs0, jobs1, "a FULLTEXT table stays whole under presplit");
-    c.query_drop("CREATE TABLE pp (id BIGINT PRIMARY KEY, body TEXT NOT NULL)")
+    c.query_drop(format!("CREATE TABLE fp {FT_TABLE}"))
         .await
         .unwrap();
     let jobs2 = env.jobs(tenant).await;
     assert_eq!(
         jobs2.difference(&jobs1).count(),
         1,
-        "a plain table is still presplit: {jobs1:?} -> {jobs2:?}"
+        "presplit: {jobs1:?} -> {jobs2:?}"
     );
     env.set_tenant("placement.presplit", 0).await;
-    fill(&mut c, "fp", false).await;
-
-    // 4. MATCH over the whole tables answers alike through every gateway.
-    let want = ROWS.div_ceil(3);
-    for t in ["ft", "fp"] {
-        let sql = format!("SELECT COUNT(*) FROM {t} WHERE MATCH(body) AGAINST ('alpha')");
-        for n in 1..=NODES {
-            assert_eq!(env.number(n, &sql).await, want, "{t} through gateway {n}");
-        }
+    for t in ["fh", "fp"] {
+        insert(&mut c, t, &rows).await;
     }
-    println!("ss: MATCH counts {want} 'alpha' rows in ft and fp through every gateway");
+    compare(&env, "fw", "fh", "SHARDS=2").await;
+    compare(&env, "fw", "fp", "presplit").await;
+
+    // 4. A re-split of one shard, then a merge of two neighbours.
+    let s = shards_of(&env, tenant, fs).await;
+    run_job(
+        &env,
+        tenant,
+        "split",
+        &json!({"tenant": tenant, "shard": s[0], "ways": 2}),
+    )
+    .await;
+    let s = shards_of(&env, tenant, fs).await;
+    println!("ss: re-split: shards {s:?}");
+    compare(&env, "fw", "fs", "re-split").await;
+    run_job(
+        &env,
+        tenant,
+        "merge",
+        &json!({"tenant": tenant, "shards": [s[1], s[2]]}),
+    )
+    .await;
+    let s = shards_of(&env, tenant, fs).await;
+    println!("ss: merge: shards {s:?}");
+    compare(&env, "fw", "fs", "merge").await;
+
+    // 5. Every shard of fs off one of the tenant's voters (SS_MOVE=1):
+    //    that node searches them through the remote call.
+    if std::env::var("SS_MOVE").is_ok_and(|v| v == "1") {
+        let from = move_off(tenant, &s).await;
+        let before = remote_searches(from).await;
+        compare(&env, "fw", "fs", "moved").await;
+        let after = remote_searches(from).await;
+        println!(
+            "ss: node {from} (no copy of any shard) searched remotely {} times; all: {:?}",
+            after - before,
+            remote_all().await
+        );
+        assert!(after > before, "node {from} searched its shards remotely");
+    }
+    println!("ss: done");
 }

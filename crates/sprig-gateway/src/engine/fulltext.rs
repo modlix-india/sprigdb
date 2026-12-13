@@ -39,7 +39,7 @@ use sprig_engine::keys::typed;
 use sprig_engine::row::record::{self, Column as RecordColumn, RowSchema};
 use sprig_engine::txn::TxnOptions;
 use sprig_exec::{FtMode, FtSpec, FullText, SqlError};
-use sprig_search::ftindex::{FtStore, Hit, MIN_WRITER_BYTES};
+use sprig_search::ftindex::{FtSnapshot, FtStore, Hit, MIN_WRITER_BYTES};
 use sprig_search::innodb::{self, Analyzer, COLUMN_GAP, DocId, Fold, Parser, Rules};
 
 use super::applyidx::{self, Dispatcher, Handle, IndexStore, Phase};
@@ -138,6 +138,16 @@ pub(crate) struct FtDef {
     /// from each document, and its words' language (`None`: a table's).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub doc: Option<docs::DocText>,
+    /// The shard whose rows the index holds: 0 for a table kept whole (the
+    /// tenant unit's rows); a split table has one index per shard, under
+    /// the shard's unit (SE1655).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub shard: u32,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(v: &u32) -> bool {
+    *v == 0
 }
 
 impl FtDef {
@@ -183,8 +193,8 @@ impl FtDef {
         ))
     }
 
-    fn unit(&self) -> UnitId {
-        sprig_engine::Engine::unit_of_tenant(self.tenant)
+    pub(crate) fn unit(&self) -> UnitId {
+        unit_of_shard(self.tenant, self.shard)
     }
 
     /// `k` for a `FULLTEXT` key, `s` for a search index, `m` for a
@@ -216,6 +226,18 @@ impl FtDef {
             "k" => "",
             m => m,
         };
+        if self.shard > 0 {
+            // A shard's index (SE1655): the shard before the key, the
+            // generation last (failures in a row go by all but it).
+            return format!(
+                "ai/ft/{}/{}/s{}/{mark}{}/{}",
+                self.tenant,
+                self.object,
+                self.shard,
+                hex(&self.key),
+                self.generation
+            );
+        }
         format!(
             "ai/ft/{}/{}/{mark}{}/{}",
             self.tenant,
@@ -225,9 +247,23 @@ impl FtDef {
         )
     }
 
+    /// The rows' key prefix: under the index's shard (a split table's rows
+    /// carry their shard in the key).
     fn prefix(&self) -> Vec<u8> {
-        keys::rows_prefix(self.tenant, self.object, self.row_gen)
+        let p = keys::rows_prefix(self.tenant, self.object, self.row_gen);
+        if self.shard == 0 {
+            p
+        } else {
+            sprig_engine::shards::with_shard(&p, self.shard)
+        }
     }
+}
+
+/// The unit holding shard `shard` of `tenant`'s split objects: the shard's
+/// own unit, or the tenant's for the shards that stay in it.
+pub(crate) fn unit_of_shard(tenant: u64, shard: u32) -> UnitId {
+    sprig_engine::shards::shard_unit(tenant, shard)
+        .unwrap_or_else(|| sprig_engine::Engine::unit_of_tenant(tenant))
 }
 
 fn hex(s: &str) -> String {
@@ -284,6 +320,7 @@ fn wanted(
         first: hex_bytes(&LayoutRecord::first(def).encode()),
         search,
         doc: None,
+        shard: 0,
     })
 }
 
@@ -554,7 +591,15 @@ struct TableIdx {
     /// The keys last synced: name, search index or not, columns (search
     /// indexes change without a new table version).
     keys: Vec<(String, bool, Vec<usize>)>,
+    /// The shards indexed here: `[0]` for a table kept whole; a split
+    /// table's shards this node holds a copy of (SE1655).
+    shards: Vec<u32>,
     indexes: Vec<Arc<FtIndex>>,
+    /// Indexes of shards still in the table's map that this node doesn't
+    /// read now (it holds no copy of them at the moment, or another node
+    /// asked for them): kept, not dropped, until their shard leaves the
+    /// map (SE1655).
+    spare: Vec<Arc<FtIndex>>,
 }
 
 /// A table's keys `MATCH` can use, in order: its `FULLTEXT` keys, then its
@@ -571,6 +616,54 @@ pub(crate) struct Manager {
     d: Arc<Dispatcher>,
     root: PathBuf,
     tables: Mutex<HashMap<(u64, u32), TableIdx>>,
+    /// Searches of shards this node holds no copy of (SE2251); none: every
+    /// unit is held here (one engine, tests).
+    remote: OnceLock<Arc<dyn RemoteShards>>,
+}
+
+/// A search of one shard of a split table on a node that holds it
+/// (SE1655, SE2251): what the index is of, the table's layout record, and
+/// the query.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ShardAsk {
+    /// The index (its `shard` names the shard).
+    pub def: FtDef,
+    /// The table's layout record as the caller read it (empty: none).
+    pub layout: Vec<u8>,
+    /// The query text.
+    pub query: Vec<u8>,
+    /// `IN BOOLEAN MODE`; else natural language.
+    pub boolean: bool,
+}
+
+/// Shards searched on the node leading them, for shards of which this node
+/// holds no copy (SE2251): `stats` is the first phase, `rank` the second
+/// (its rows ranked with the statistics summed over every shard; `top`: only
+/// the best `top`), which also answers the shard's statistics as it ranked,
+/// so the caller sees whether they moved in between.
+pub(crate) trait RemoteShards: Send + Sync {
+    /// Whether this node holds a copy of `unit` (else its shards are asked
+    /// remotely).
+    fn copy_here(&self, unit: UnitId) -> bool;
+
+    /// The shard's statistics of the query.
+    ///
+    /// # Errors
+    /// `ShardMoved` (retryable) when the shard went or moved; else the
+    /// serving node's error.
+    fn stats(&self, ask: &ShardAsk) -> Result<innodb::Stats>;
+
+    /// The shard's rows ranked with `global`, best first, and its own
+    /// statistics as it ranked.
+    ///
+    /// # Errors
+    /// As [`RemoteShards::stats`].
+    fn rank(
+        &self,
+        ask: &ShardAsk,
+        global: &innodb::Stats,
+        top: Option<usize>,
+    ) -> Result<(Vec<Hit>, innodb::Stats)>;
 }
 
 static MANAGER: OnceLock<Arc<Manager>> = OnceLock::new();
@@ -588,6 +681,7 @@ pub(crate) fn start(eng: &sprig_engine::Engine) {
     }
     match Manager::open(eng, true) {
         Ok(m) => {
+            m.set_remote(Arc::new(crate::fulltext_peer::NodeShards));
             let _ = MANAGER.set(m);
         }
         Err(e) => {
@@ -757,6 +851,7 @@ impl Manager {
             d,
             root,
             tables: Mutex::new(HashMap::new()),
+            remote: OnceLock::new(),
         });
         {
             let mut t = lock(&m.tables);
@@ -771,13 +866,133 @@ impl Manager {
                     .or_insert_with(|| TableIdx {
                         version: 0,
                         keys: Vec::new(),
+                        shards: Vec::new(),
                         indexes: Vec::new(),
+                        spare: Vec::new(),
                     })
                     .indexes
                     .push(ix);
             }
         }
+        // A shard born here at a split of a table whose index this node
+        // holds gets its own index at once, built from its rows (SE1655).
+        let weak = Arc::downgrade(&m);
+        let born: sprig_engine::shards::BornListener = Arc::new(move |b| {
+            if let Some(m) = weak.upgrade() {
+                m.born(b.unit);
+            }
+        });
+        eng.on_unit_born(&born);
         Ok(m)
+    }
+
+    /// Searches shards this node holds no copy of through `r` (SE2251).
+    pub(crate) fn set_remote(&self, r: Arc<dyn RemoteShards>) {
+        let _ = self.remote.set(r);
+    }
+
+    fn remote(&self) -> Option<&Arc<dyn RemoteShards>> {
+        self.remote.get()
+    }
+
+    /// Whether this node holds a copy of `unit` (always, without a remote).
+    fn copy_here(&self, unit: UnitId) -> bool {
+        self.remote().is_none_or(|r| r.copy_here(unit))
+    }
+
+    /// The shards of a table whose rows this node indexes: `[0]` for a
+    /// table kept whole (`map` `None`), else the shards of its map this
+    /// node holds a copy of.
+    fn held(&self, tenant: u64, map: Option<&sprig_engine::shards::ObjectMap>) -> Vec<u32> {
+        match map {
+            None => vec![0],
+            Some(m) => {
+                let mut v: Vec<u32> = m
+                    .shards()
+                    .into_iter()
+                    .filter(|s| self.copy_here(unit_of_shard(tenant, *s)))
+                    .collect();
+                v.sort_unstable();
+                v.dedup();
+                v
+            }
+        }
+    }
+
+    /// `unit` was born here at a split's cutover: when it is a shard of a
+    /// table this node indexes, the shard's indexes are made (their builds
+    /// started) like the table's other indexes, off the apply thread.
+    fn born(self: &Arc<Self>, unit: UnitId) {
+        let Some((tenant, shard)) = sprig_engine::shards::shard_of_unit(unit) else {
+            return;
+        };
+        let weak = Arc::downgrade(self);
+        let spawned = std::thread::Builder::new()
+            .name("sprig-ft-born".into())
+            .spawn(move || {
+                // The cutover's map may follow the birth by a moment.
+                let until = std::time::Instant::now() + Duration::from_secs(2);
+                loop {
+                    let Some(m) = weak.upgrade() else {
+                        return;
+                    };
+                    if m.add_shard(tenant, shard) || std::time::Instant::now() >= until {
+                        return;
+                    }
+                    drop(m);
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            });
+        if let Err(e) = spawned {
+            tracing::warn!(unit = unit.0, error = %e, "full-text: a born shard's index is built at its first use");
+        }
+    }
+
+    /// Makes shard `shard`'s indexes of every table of `tenant` whose map
+    /// has the shard and that this node indexes (from the table's other
+    /// indexes' definitions). Returns whether any table's map had it.
+    fn add_shard(&self, tenant: u64, shard: u32) -> bool {
+        let eng = self.d.engine().clone();
+        let mut tables = lock(&self.tables);
+        let mut found = false;
+        for ((t, object), ti) in tables.iter_mut() {
+            if *t != tenant
+                || !eng
+                    .object_map(tenant, *object)
+                    .is_some_and(|m| m.shards().contains(&shard))
+            {
+                continue;
+            }
+            found = true;
+            let mut add: Vec<Arc<FtIndex>> = Vec::new();
+            for x in &ti.indexes {
+                let have = ti
+                    .indexes
+                    .iter()
+                    .chain(&ti.spare)
+                    .chain(add.iter())
+                    .any(|y| {
+                        y.def.shard == shard
+                            && y.def.search == x.def.search
+                            && y.def.key == x.def.key
+                    });
+                if x.def.doc.is_some() || x.handle.phase() == Phase::Stopped || have {
+                    continue;
+                }
+                let mut def = x.def.clone();
+                def.shard = shard;
+                def.generation = 0;
+                let layout = lock(&x.kind.ex).layout.clone();
+                match self.create(def, layout) {
+                    Ok(ix) => add.push(ix),
+                    Err(e) => {
+                        tracing::warn!(tenant, object, shard, error = %e, "full-text: a born shard's index is built at its first use");
+                    }
+                }
+            }
+            ti.spare.extend(add);
+        }
+        found
     }
 
     /// The dispatcher.
@@ -792,7 +1007,8 @@ impl Manager {
 
     /// Brings `def`'s indexes in line with its `FULLTEXT` keys and search
     /// indexes: builds the missing ones (started; not waited for), drops
-    /// the ones that went. Returns them, in [`keys_of`]'s order.
+    /// the ones that went. Returns them, in [`keys_of`]'s order (a split
+    /// table's: per key, one per shard held here, by shard).
     ///
     /// # Errors
     /// An index couldn't be created.
@@ -802,9 +1018,26 @@ impl Manager {
         def: &TableDef,
         sp: &Space,
     ) -> Result<Vec<Arc<FtIndex>>> {
+        let map = self.d.engine().object_map(tenant, sp.object);
+        let held = self.held(tenant, map.as_ref());
+        let in_map = map.map_or_else(|| vec![0], |m| m.shards());
+        self.sync_with(tenant, def, sp, &held, &in_map)
+    }
+
+    /// [`Manager::sync_table`] for the shards `held` (`[0]`: the table is
+    /// whole): a shard that left the table's map or this node has its
+    /// indexes dropped.
+    fn sync_with(
+        &self,
+        tenant: u64,
+        def: &TableDef,
+        sp: &Space,
+        held: &[u32],
+        in_map: &[u32],
+    ) -> Result<Vec<Arc<FtIndex>>> {
         let object = sp.object;
         let mut tables = lock(&self.tables);
-        let count = def.fulltext.len() + def.search.len();
+        let count = (def.fulltext.len() + def.search.len()) * held.len();
         // Rows moved to a new generation (`TRUNCATE TABLE`) under the same
         // definition version: the indexes follow the old, emptied rows
         // (SE1020).
@@ -812,7 +1045,8 @@ impl Manager {
             && t.version == def.version
             && t.indexes.iter().all(|x| x.def.row_gen == sp.layout.row_gen)
             && t.indexes.len() == count
-            && t.keys.len() == count
+            && t.shards == held
+            && t.keys.len() * held.len() == count
             && t.keys
                 .iter()
                 .zip(keys_of(def))
@@ -821,19 +1055,20 @@ impl Manager {
         {
             return Ok(t.indexes.clone());
         }
-        let had = tables
+        let had: Vec<Arc<FtIndex>> = tables
             .remove(&(tenant, object))
-            .map(|t| t.indexes)
+            .map(|t| t.indexes.into_iter().chain(t.spare).collect())
             .unwrap_or_default();
         let mut keep: Vec<Arc<FtIndex>> = Vec::with_capacity(count);
         let mut used = vec![false; had.len()];
         let mut out = Vec::with_capacity(count);
-        for (key, search) in keys_of(def) {
+        for ((key, search), &shard) in keys_of(def).flat_map(|k| held.iter().map(move |s| (k, s))) {
             let Some(mut want) = wanted(tenant, object, def, &sp.layout, key, search) else {
                 return Err(SprigError::internal(
                     "full-text index: a key column without a collation",
                 ));
             };
+            want.shard = shard;
             if let Some(i) = had.iter().enumerate().position(|(i, x)| {
                 !used[i]
                     && x.def.same(&want)
@@ -856,7 +1091,11 @@ impl Manager {
             }
             want.generation = had
                 .iter()
-                .filter(|x| x.def.search == search && x.def.key.eq_ignore_ascii_case(&want.key))
+                .filter(|x| {
+                    x.def.search == search
+                        && x.def.shard == shard
+                        && x.def.key.eq_ignore_ascii_case(&want.key)
+                })
                 .map(|x| x.def.generation + 1)
                 .max()
                 .unwrap_or(0);
@@ -864,12 +1103,29 @@ impl Manager {
             keep.push(Arc::clone(&ix));
             out.push(ix);
         }
+        let mut spare = Vec::new();
         for (i, x) in had.iter().enumerate() {
-            if !used[i] {
+            if used[i] {
+                continue;
+            }
+            // A shard still in the map that this node doesn't read now:
+            // its index stays while it is the definition's.
+            let current = in_map.contains(&x.def.shard)
+                && !held.contains(&x.def.shard)
+                && matches!(x.handle.phase(), Phase::Ready | Phase::Building)
+                && keys_of(def).any(|(k, search)| {
+                    wanted(tenant, object, def, &sp.layout, k, search).is_some_and(|mut w| {
+                        w.shard = x.def.shard;
+                        x.def.same(&w)
+                    })
+                });
+            if current {
+                spare.push(Arc::clone(x));
+            } else {
                 self.drop_index(x);
             }
         }
-        if !keep.is_empty() {
+        if !keep.is_empty() || !spare.is_empty() {
             tables.insert(
                 (tenant, object),
                 TableIdx {
@@ -877,7 +1133,9 @@ impl Manager {
                     keys: keys_of(def)
                         .map(|(k, s)| (k.name.clone(), s, k.cols.clone()))
                         .collect(),
+                    shards: held.to_vec(),
                     indexes: keep,
+                    spare,
                 },
             );
         }
@@ -915,7 +1173,7 @@ impl Manager {
     pub(crate) fn shutdown(&self) {
         let tables = std::mem::take(&mut *lock(&self.tables));
         for t in tables.into_values() {
-            for ix in t.indexes {
+            for ix in t.indexes.into_iter().chain(t.spare) {
                 self.d.stop(&ix.handle);
             }
         }
@@ -941,7 +1199,7 @@ impl Manager {
             .collect();
         for k in gone {
             if let Some(t) = tables.remove(&k) {
-                for ix in &t.indexes {
+                for ix in t.indexes.iter().chain(&t.spare) {
                     self.drop_index(ix);
                 }
             }
@@ -963,6 +1221,192 @@ impl FtIndex {
         }
         let target = d.target(self.def.unit());
         self.handle.sync(d, target, FRESH_WAIT)
+    }
+
+    /// [`FtIndex::ready`] for a shard's index, on any replica of the shard:
+    /// first a read barrier (a replica that doesn't lead the shard applies
+    /// what its leader had committed; a leader checks it still leads), then
+    /// the index covers what this replica applied (a leader: what it
+    /// proposed, as [`FtIndex::ready`]).
+    fn ready_read(&self, d: &Dispatcher) -> Result<()> {
+        let eng = d.engine();
+        let unit = self.def.unit();
+        eng.follower_read(unit)?;
+        if self.handle.phase() == Phase::Building {
+            self.handle.wait_built(BUILD_WAIT)?;
+        }
+        let applied = eng.consensus().applied_index(unit);
+        let target = if eng.leader_epoch(unit) > 0 {
+            d.target(unit).max(applied)
+        } else {
+            applied
+        };
+        self.handle.sync(d, target, FRESH_WAIT)
+    }
+}
+
+/// A shard went from the table's map or from this node (a re-split, a
+/// merge, a move): the caller places the search again.
+fn moved(what: String) -> SprigError {
+    SprigError::new(SprigCode::ShardMoved, what)
+}
+
+/// The table's layout record as this node reads it now (empty: none).
+fn layout_record(eng: &sprig_engine::Engine, tenant: u64, object: u32) -> Result<Vec<u8>> {
+    let mut tx = Tx::begin(eng, TxnOptions::default())?;
+    let raw = tx.get(&keys::layout_key(tenant, object))?;
+    drop(tx);
+    Ok(raw.map(|b| b.to_vec()).unwrap_or_default())
+}
+
+impl Manager {
+    /// Whether this node answers for shard `def.shard` of its table now:
+    /// it holds a copy of the shard's unit, and the shard is in the table's
+    /// map here (where this node has the map), or its unit's span hasn't
+    /// been cut over to other shards.
+    fn answers_for(&self, def: &FtDef) -> Result<()> {
+        let eng = self.d.engine();
+        let unit = def.unit();
+        if !self.copy_here(unit) {
+            return Err(moved(format!(
+                "this node holds no copy of shard {} (unit {})",
+                def.shard, unit.0
+            )));
+        }
+        let gone = match eng.object_map(def.tenant, def.object) {
+            Some(m) => !m.shards().contains(&def.shard),
+            None => eng
+                .split_state(unit)
+                .is_some_and(|st| st.phase == sprig_engine::shards::Phase::Retired),
+        };
+        if gone {
+            return Err(moved(format!(
+                "shard {} of object {} is no longer one of its shards here",
+                def.shard, def.object
+            )));
+        }
+        Ok(())
+    }
+
+    /// The index `def` describes (one shard's, asked by another node),
+    /// made and its build started when missing. `layout`: the table's
+    /// layout record as the asking node read it (empty: none).
+    fn shard_index(&self, def: &FtDef, layout: &[u8]) -> Result<Arc<FtIndex>> {
+        let mut tables = lock(&self.tables);
+        let ti = tables
+            .entry((def.tenant, def.object))
+            .or_insert_with(|| TableIdx {
+                version: 0,
+                keys: Vec::new(),
+                shards: Vec::new(),
+                indexes: Vec::new(),
+                spare: Vec::new(),
+            });
+        for x in ti.indexes.iter().chain(&ti.spare) {
+            if !x.def.same(def) {
+                continue;
+            }
+            match x.handle.phase() {
+                Phase::Ready | Phase::Building => return Ok(Arc::clone(x)),
+                // A failed index answers its error until it is built
+                // again, at most once a minute.
+                Phase::Failed(_) if !x.handle.retry_due() => return Ok(Arc::clone(x)),
+                Phase::Failed(_) | Phase::Stopped => {}
+            }
+        }
+        // The same index failed (and is due again) or stopped: replaced.
+        let stale = |x: &Arc<FtIndex>| x.def.same(def);
+        for x in ti.indexes.iter().chain(&ti.spare).filter(|x| stale(x)) {
+            self.drop_index(x);
+        }
+        ti.indexes.retain(|x| !stale(x));
+        ti.spare.retain(|x| !stale(x));
+        let layout = if layout.is_empty() {
+            unhex(&def.first)
+                .and_then(|b| LayoutRecord::decode(&b))
+                .ok_or_else(|| SprigError::internal("full-text index: no row layout"))?
+                .layout(0)?
+        } else {
+            LayoutRecord::decode(layout)
+                .ok_or_else(|| {
+                    SprigError::internal("full-text index: a table's layout record doesn't decode")
+                })?
+                .layout(0)?
+        };
+        let mut want = def.clone();
+        want.generation = ti
+            .indexes
+            .iter()
+            .chain(&ti.spare)
+            .filter(|x| {
+                x.def.search == def.search && x.def.shard == def.shard && x.def.key == def.key
+            })
+            .map(|x| x.def.generation + 1)
+            .max()
+            .unwrap_or(0);
+        let ix = self.create(want, layout)?;
+        ti.spare.push(Arc::clone(&ix));
+        Ok(ix)
+    }
+
+    /// One shard's index, ready for a search asked by another node, its
+    /// snapshot and the parsed query (SE2251).
+    fn serve(&self, ask: &ShardAsk) -> Result<(FtSnapshot, innodb::Node)> {
+        let def = &ask.def;
+        if def.shard == 0 || def.doc.is_some() {
+            return Err(SprigError::internal(
+                "full-text: a shard's search names no shard of a table",
+            ));
+        }
+        self.answers_for(def)?;
+        let ix = self.shard_index(def, &ask.layout)?;
+        ix.ready_read(&self.d)?;
+        let snap = ix.kind.store.snapshot();
+        // A cutover while it got ready: what it read may be another
+        // shard's now.
+        self.answers_for(def)?;
+        let text = String::from_utf8_lossy(&ask.query);
+        let node = if ask.boolean {
+            innodb::parse_boolean(&text, &ix.kind.an)
+                .map_err(|e| SprigError::internal(format!("full-text query: {}", e.0)))?
+        } else {
+            innodb::parse_natural(&text, &ix.kind.an)
+        };
+        Ok((snap, node))
+    }
+
+    /// The first phase of a shard's search for another node: the shard's
+    /// statistics of the query.
+    ///
+    /// # Errors
+    /// `ShardMoved` when this node doesn't answer for the shard; the
+    /// index's errors.
+    pub(crate) fn serve_stats(&self, ask: &ShardAsk) -> Result<innodb::Stats> {
+        let (snap, node) = self.serve(ask)?;
+        Ok(innodb::stats(&node, &snap))
+    }
+
+    /// The second phase: the shard's rows ranked with `global` (the
+    /// statistics summed over every shard), best first, only the best
+    /// `top` when given, and the shard's own statistics as it ranked.
+    ///
+    /// # Errors
+    /// As [`Manager::serve_stats`].
+    pub(crate) fn serve_rank(
+        &self,
+        ask: &ShardAsk,
+        global: &innodb::Stats,
+        top: Option<usize>,
+    ) -> Result<(Vec<Hit>, innodb::Stats)> {
+        let (snap, node) = self.serve(ask)?;
+        let own = innodb::stats(&node, &snap);
+        let mut ranked = innodb::rank_with(&node, &snap, global);
+        if let Some(n) = top {
+            page(&mut ranked, n, &snap);
+        }
+        let mut hits = snap.hits(&ranked);
+        order(&mut hits, top);
+        Ok((hits, own))
     }
 }
 
@@ -1067,6 +1511,56 @@ pub(crate) struct StmtTable {
     pub tenant: u64,
     pub def: Arc<TableDef>,
     pub sp: Space,
+}
+
+/// Keeps in `ranked` the rows that can be among the first `n` of the
+/// search's order: those scoring above the `n`th best score, and of those
+/// scoring it, the oldest (`seq`) that fill the page.
+fn page(ranked: &mut Vec<(DocId, f32)>, n: usize, snap: &FtSnapshot) {
+    if n >= ranked.len() {
+        return;
+    }
+    // The rows scoring at least the `n`th best score (more where scores
+    // tie: their order is by `seq`, read with the keys).
+    let mut scores: Vec<f32> = ranked.iter().map(|r| r.1).collect();
+    let at = n.saturating_sub(1);
+    scores.select_nth_unstable_by(at, |a, b| b.total_cmp(a));
+    let floor = scores[at];
+    // Above the floor: all of them. At it: the oldest (`seq`) that fill the
+    // page, as the order takes them.
+    let above = ranked
+        .iter()
+        .filter(|r| r.1.total_cmp(&floor).is_gt())
+        .count();
+    let mut tied: Vec<(DocId, f32)> = ranked
+        .iter()
+        .copied()
+        .filter(|r| r.1.total_cmp(&floor).is_eq())
+        .collect();
+    let room = n.saturating_sub(above);
+    if tied.len() > room {
+        let docs: Vec<DocId> = tied.iter().map(|r| r.0).collect();
+        let mut by_seq: Vec<(u64, usize)> = snap
+            .seqs(&docs)
+            .into_iter()
+            .enumerate()
+            .map(|(i, q)| (q, i))
+            .collect();
+        by_seq.sort_unstable();
+        let keep: Vec<(DocId, f32)> = by_seq.iter().take(room).map(|&(_, i)| tied[i]).collect();
+        tied = keep;
+    }
+    ranked.retain(|r| r.1.total_cmp(&floor).is_gt());
+    ranked.extend(tied);
+}
+
+/// The search's order (best score first, then the oldest row), cut to the
+/// first `top`.
+fn order(hits: &mut Vec<Hit>, top: Option<usize>) {
+    hits.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.seq.cmp(&b.seq)));
+    if let Some(n) = top {
+        hits.truncate(n);
+    }
 }
 
 /// One search's answer.
@@ -1216,8 +1710,25 @@ impl StmtSearch {
         let t = self.table(spec).ok_or_else(no_index)?;
         let (key, search) = Self::key(t, spec)?;
         let m = &self.m;
+        // A split table: every shard's rows ranked with the statistics
+        // summed over all of them (SE1655).
+        if let Some(map) = m.d.engine().object_map(t.tenant, t.sp.object) {
+            let run = || self.answer_split(t, spec, key, search, query, top, map);
+            let on_runtime = tokio::runtime::Handle::try_current()
+                .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+            let split = if on_runtime {
+                tokio::task::block_in_place(run)
+            } else {
+                run()
+            }?;
+            if let Some(a) = split {
+                let a = Arc::new(AnswerBox(a));
+                lock(&self.answers).insert(k, Arc::clone(&a));
+                return Ok(a);
+            }
+        }
         let ixs = m
-            .sync_table(t.tenant, &t.def, &t.sp)
+            .sync_with(t.tenant, &t.def, &t.sp, &[0], &[0])
             .map_err(|e| sql_err(&e))?;
         let ix = ixs
             .into_iter()
@@ -1254,48 +1765,11 @@ impl StmtSearch {
             node
         };
         let mut ranked = innodb::rank(&node, &snap);
-        if let Some(n) = top
-            && n < ranked.len()
-        {
-            // The rows scoring at least the `n`th best score (more where
-            // scores tie: their order is by `seq`, read with the keys).
-            let mut scores: Vec<f32> = ranked.iter().map(|r| r.1).collect();
-            let at = n.saturating_sub(1);
-            scores.select_nth_unstable_by(at, |a, b| b.total_cmp(a));
-            let floor = scores[at];
-            // Above the floor: all of them. At it: the oldest (`seq`) that
-            // fill the page, as the order takes them.
-            let above = ranked
-                .iter()
-                .filter(|r| r.1.total_cmp(&floor).is_gt())
-                .count();
-            let mut tied: Vec<(DocId, f32)> = ranked
-                .iter()
-                .copied()
-                .filter(|r| r.1.total_cmp(&floor).is_eq())
-                .collect();
-            let room = n.saturating_sub(above);
-            if tied.len() > room {
-                let docs: Vec<DocId> = tied.iter().map(|r| r.0).collect();
-                let mut by_seq: Vec<(u64, usize)> = snap
-                    .seqs(&docs)
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, q)| (q, i))
-                    .collect();
-                by_seq.sort_unstable();
-                let keep: Vec<(DocId, f32)> =
-                    by_seq.iter().take(room).map(|&(_, i)| tied[i]).collect();
-                tied = keep;
-            }
-            ranked.retain(|r| r.1.total_cmp(&floor).is_gt());
-            ranked.extend(tied);
+        if let Some(n) = top {
+            page(&mut ranked, n, &snap);
         }
         let mut hits = snap.hits(&ranked);
-        hits.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.seq.cmp(&b.seq)));
-        if let Some(n) = top {
-            hits.truncate(n);
-        }
+        order(&mut hits, top);
         let scores = hits.iter().map(|h| (h.key.clone(), h.score)).collect();
         let pk_schema = lock(&ix.kind.ex).pk_schema.clone();
         let a = Arc::new(AnswerBox(Answer {
@@ -1306,6 +1780,189 @@ impl StmtSearch {
         }));
         lock(&self.answers).insert(k, Arc::clone(&a));
         Ok(a)
+    }
+}
+
+/// How long a search of a split table keeps placing itself again while
+/// its shards move (a cutover, a leader change).
+const SPLIT_WAIT: Duration = Duration::from_secs(10);
+/// Rounds a search of a split table runs again when a remote shard's
+/// statistics moved between its two phases; the last round's answer
+/// stands.
+const SPLIT_ROUNDS: u32 = 3;
+
+/// One shard of a split table in a search.
+enum Part {
+    /// An index here, with the snapshot both phases read.
+    Here(FtSnapshot),
+    /// A shard searched on the node leading it, with its first phase's
+    /// statistics.
+    Far(Box<ShardAsk>, innodb::Stats),
+}
+
+impl StmtSearch {
+    /// [`StmtSearch::answer_n`] for a split table (`map`, its shard map as
+    /// this node knows it): the query's statistics of every shard summed,
+    /// then each shard's rows ranked with them, a page per shard, merged.
+    /// `None`: the table is whole again.
+    #[allow(clippy::too_many_arguments)]
+    fn answer_split(
+        &self,
+        t: &StmtTable,
+        spec: &FtSpec,
+        key: &FtKey,
+        search: bool,
+        query: &[u8],
+        top: Option<usize>,
+        map: sprig_engine::shards::ObjectMap,
+    ) -> Result<Option<Answer>, SqlError> {
+        if spec.mode == FtMode::Expansion {
+            return Err(SqlError::new(
+                SprigCode::StatementNotDistributable.number(),
+                "HY000",
+                format!(
+                    "MATCH ... WITH QUERY EXPANSION on `{}`.`{}`, which is split into shards, isn't \
+                     served: its second search takes the words of the whole table's best rows",
+                    spec.schema, spec.table
+                ),
+            ));
+        }
+        let want = wanted(t.tenant, t.sp.object, &t.def, &t.sp.layout, key, search)
+            .ok_or_else(no_index)?;
+        let an = want.analyzer().map_err(|e| sql_err(&e))?;
+        let text = String::from_utf8_lossy(query);
+        let boolean = spec.mode == FtMode::Boolean;
+        let node = if boolean {
+            innodb::parse_boolean(&text, &an).map_err(|e| SqlError::new(1064, "42000", e.0))?
+        } else {
+            innodb::parse_natural(&text, &an)
+        };
+        let pk_schema = extract_of(&want, (*t.sp.layout).clone())
+            .map_err(|e| sql_err(&e))?
+            .pk_schema;
+        let eng = self.m.d.engine().clone();
+        let until = std::time::Instant::now() + SPLIT_WAIT;
+        let mut map = map;
+        let mut round = 0;
+        let hits = loop {
+            round += 1;
+            let last = round >= SPLIT_ROUNDS;
+            match self.split_round(t, &want, &node, query, boolean, top, &map, last) {
+                Ok(Some(h)) => break h,
+                Ok(None) if std::time::Instant::now() < until => {}
+                Ok(None) => {
+                    return Err(sql_err(&moved(format!(
+                        "the shards of `{}`.`{}` kept changing during a full-text search; retry",
+                        spec.schema, spec.table
+                    ))));
+                }
+                Err(e) if e.retryable && std::time::Instant::now() < until => {
+                    tracing::debug!(error = %e, "full-text search of a split table: placed again");
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => return Err(sql_err(&e)),
+            }
+            match eng.object_map(t.tenant, t.sp.object) {
+                Some(m) => map = m,
+                None => return Ok(None),
+            }
+        };
+        let scores = hits.iter().map(|h| (h.key.clone(), h.score)).collect();
+        Ok(Some(Answer {
+            index: want.key.clone(),
+            scores,
+            hits,
+            pk_schema,
+        }))
+    }
+
+    /// One round of [`StmtSearch::answer_split`] over `map`'s shards: the
+    /// hits in the search's order, or `None` when the map or (before the
+    /// `last` round) a remote shard's statistics changed meanwhile.
+    #[allow(clippy::too_many_arguments)]
+    fn split_round(
+        &self,
+        t: &StmtTable,
+        want: &FtDef,
+        node: &innodb::Node,
+        query: &[u8],
+        boolean: bool,
+        top: Option<usize>,
+        map: &sprig_engine::shards::ObjectMap,
+        last: bool,
+    ) -> Result<Option<Vec<Hit>>> {
+        let m = &self.m;
+        let eng = m.d.engine();
+        let held = m.held(t.tenant, Some(map));
+        let ixs: Vec<Arc<FtIndex>> = m
+            .sync_with(t.tenant, &t.def, &t.sp, &held, &map.shards())?
+            .into_iter()
+            .filter(|x| x.def.search == want.search && x.def.key == want.key)
+            .collect();
+        let mut far: Vec<u32> = map
+            .shards()
+            .into_iter()
+            .filter(|s| !held.contains(s))
+            .collect();
+        far.sort_unstable();
+        far.dedup();
+        let mut parts: Vec<Part> = Vec::with_capacity(ixs.len() + far.len());
+        let mut global = innodb::Stats::default();
+        for ix in &ixs {
+            ix.ready_read(m.dispatcher())?;
+            let snap = ix.kind.store.snapshot();
+            global.add(&innodb::stats(node, &snap));
+            parts.push(Part::Here(snap));
+        }
+        let remote = if far.is_empty() {
+            None
+        } else {
+            let r = m.remote().ok_or_else(|| {
+                SprigError::internal("full-text: a shard held elsewhere and no remote search")
+            })?;
+            let layout = layout_record(eng, t.tenant, t.sp.object)?;
+            for s in far {
+                let mut def = want.clone();
+                def.shard = s;
+                let ask = ShardAsk {
+                    def,
+                    layout: layout.clone(),
+                    query: query.to_vec(),
+                    boolean,
+                };
+                let st = r.stats(&ask)?;
+                global.add(&st);
+                parts.push(Part::Far(Box::new(ask), st));
+            }
+            Some(r)
+        };
+        let mut hits = Vec::new();
+        let mut same = true;
+        for p in &parts {
+            match p {
+                Part::Here(snap) => {
+                    let mut ranked = innodb::rank_with(node, snap, &global);
+                    if let Some(n) = top {
+                        page(&mut ranked, n, snap);
+                    }
+                    hits.extend(snap.hits(&ranked));
+                }
+                Part::Far(ask, st) => {
+                    let Some(r) = remote else {
+                        continue;
+                    };
+                    let (h, now) = r.rank(ask, &global, top)?;
+                    same &= now == *st;
+                    hits.extend(h);
+                }
+            }
+        }
+        let epoch = eng.object_map(t.tenant, t.sp.object).map(|x| x.epoch);
+        if epoch != Some(map.epoch) || (!same && !last) {
+            return Ok(None);
+        }
+        order(&mut hits, top);
+        Ok(Some(hits))
     }
 }
 
@@ -1370,5 +2027,7 @@ impl StmtSearch {
     }
 }
 
+#[cfg(test)]
+mod split_tests;
 #[cfg(test)]
 mod tests;

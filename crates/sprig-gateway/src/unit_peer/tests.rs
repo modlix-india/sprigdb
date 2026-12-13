@@ -108,6 +108,7 @@ fn scan_req(e: &Engine, limit: u32, reverse: bool, resume: Vec<u8>) -> UnitScanR
         limit,
         resume_after: resume,
         keys_only: false,
+        filter: Vec::new(),
     }
 }
 
@@ -147,6 +148,25 @@ async fn scans_page_through_a_unit_in_order() {
         want
     );
     assert!(!r.more);
+}
+
+#[tokio::test]
+async fn a_filter_this_node_cannot_apply_answers_every_row() {
+    // No tenant services here, then a filter of another format: every row
+    // of the page comes back, none counted as left out (SE2240).
+    let dir = TempDir::new("filter");
+    let e = open(&dir.0);
+    let ks = put_rows(&e, 5);
+    for filter in [vec![1, 2, 3], vec![99]] {
+        let mut req = scan_req(&e, 0, false, Vec::new());
+        req.filter = filter;
+        let r = rows_of(serve_scan(e.clone(), req).await.unwrap());
+        assert_eq!(
+            r.rows.into_iter().map(|row| row.key).collect::<Vec<_>>(),
+            ks
+        );
+        assert_eq!(r.scanned, 0);
+    }
 }
 
 #[tokio::test]
@@ -339,6 +359,7 @@ fn replies_turn_into_reads() {
             }],
             more: true,
             resume: b"a".to_vec(),
+            scanned: 0,
         })),
         observed: 1,
         waited_us: 0,
@@ -360,6 +381,7 @@ fn replies_turn_into_reads() {
             }],
             more: false,
             resume: Vec::new(),
+            scanned: 0,
         })),
         observed: 1,
         waited_us: 0,

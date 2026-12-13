@@ -490,8 +490,24 @@ fn background_checkpointer_trims_the_log() {
     for i in 0..50 {
         put(&e, i, "x", Durability::Local).wait().unwrap();
     }
-    std::thread::sleep(Duration::from_millis(1500));
-    assert!(e.stats().checkpoints >= 1);
+    // The checkpointer looks every 50 ms here and is due after 10 entries,
+    // but a checkpoint is a store flush and a log sync: on a loaded host one
+    // took longer than the 1.5 s this test used to sleep (the three
+    // engine-lib runs at once that failed together, SE2136). Waited for,
+    // with a limit; past it, one by hand says whether checkpoints work.
+    let started = std::time::Instant::now();
+    while e.stats().checkpoints == 0 {
+        if started.elapsed() > Duration::from_secs(60) {
+            let by_hand = std::time::Instant::now();
+            let r = e.checkpoint();
+            panic!(
+                "no background checkpoint in 60 s; one by hand took {:?}: {r:?}",
+                by_hand.elapsed()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    eprintln!("first background checkpoint after {:?}", started.elapsed());
 }
 
 /// A steady write load checkpoints by the bytes it wrote, long before the
@@ -512,12 +528,28 @@ fn checkpointer_bounds_the_log_by_bytes_written() {
     let value = "v".repeat(16 << 10);
     {
         let e = Engine::open(config()).unwrap();
-        // 16 MiB of payload, in steps the checkpointer's one-second tick
-        // can follow.
+        // 16 MiB of payload in four steps of about 4 MiB (250 values of
+        // 16 KiB), each past the 2 MiB that makes a checkpoint due: after
+        // each step the checkpointer (one-second tick) checkpoints at least
+        // once. Waited for, not slept on: the test used to sleep 1.1 s after
+        // every 125 values (just under 2 MiB) and want 4 checkpoints of 8
+        // steps, and on a loaded host a checkpoint outlasted the sleep and
+        // steps went together (3 checkpoints, SE2136).
+        let mut before = 0;
         for i in 0..1000 {
+            if i % 250 == 0 {
+                before = e.stats().checkpoints;
+            }
             put(&e, i, &value, Durability::Local).wait().unwrap();
-            if i % 125 == 124 {
-                std::thread::sleep(Duration::from_millis(1100));
+            if i % 250 == 249 {
+                let started = std::time::Instant::now();
+                while e.stats().checkpoints == before {
+                    assert!(
+                        started.elapsed() < Duration::from_secs(60),
+                        "no checkpoint within 60 s of 4 MiB written ({before} so far)"
+                    );
+                    std::thread::sleep(Duration::from_millis(20));
+                }
             }
         }
         let s = e.stats();

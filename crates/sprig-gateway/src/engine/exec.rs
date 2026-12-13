@@ -2511,9 +2511,31 @@ async fn visit(
                 o.no_index = true;
             }
             let rev = plan.reverse;
+            // The filter goes with the pages read on shards led elsewhere
+            // (SE2240); every row is filtered here again by `pass`. Boxed:
+            // the statement's future stays as small as it was.
+            let pushed = match filter {
+                Some(fl) if super::pushdown::on() && tx.reads_remotely(&lo, &hi) => {
+                    super::pushdown::encode(fl, def, sp, a).map(Box::new)
+                }
+                _ => None,
+            };
+            if pushed.is_some() {
+                super::pushdown::note_sent();
+            }
             loop {
-                let batch = tx.scan(&lo, &hi, rev, SCAN_BATCH)?;
-                let full = batch.len() == SCAN_BATCH;
+                let batch = match &pushed {
+                    Some(f) => {
+                        // Rows the leaders read and left out were examined.
+                        let (batch, left_out) = tx.scan_pushed(&lo, &hi, rev, SCAN_BATCH, f)?;
+                        o.examined += left_out;
+                        batch
+                    }
+                    None => tx.scan(&lo, &hi, rev, SCAN_BATCH)?,
+                };
+                // A pushed batch of a sharded range may hold more (one cut
+                // where a shard reached the batch, SE2240).
+                let full = batch.len() >= SCAN_BATCH;
                 for (k, raw) in &batch {
                     o.examined += 1;
                     if !pass(k.clone(), raw)? {

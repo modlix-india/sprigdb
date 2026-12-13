@@ -179,6 +179,14 @@ fn internal(e: &SprigError) -> TopicError {
     if e.code() == Some(SprigCode::ShardMoved) {
         return terr(err::NOT_CONTROLLER, e.to_string());
     }
+    // Any other error worth retrying (the unit electing its leader, a
+    // memory or admission limit, a draining gateway): a retriable code, as
+    // data requests answer (`data_err`). Before, UNKNOWN_SERVER_ERROR,
+    // which Kafka clients don't retry, failed a topic change made while
+    // the tenant's unit moved (SE2137).
+    if e.retryable {
+        return terr(err::LEADER_NOT_AVAILABLE, e.to_string());
+    }
     terr(err::UNKNOWN_SERVER_ERROR, e.to_string())
 }
 
@@ -1714,5 +1722,25 @@ impl StreamData for RoutedData {
         )?;
         let next = end_of(&bytes).unwrap_or(offset);
         Ok((b, bytes, next))
+    }
+}
+
+#[cfg(test)]
+mod admin_error_tests {
+    use super::*;
+
+    /// SE2137: a topic change's errors map to Kafka codes a client acts on:
+    /// a moved unit sends it to the controller, any other retryable error is
+    /// retriable, and the rest stay unknown.
+    #[test]
+    fn a_topic_change_answers_retryable_errors_with_retriable_codes() {
+        let moved = SprigError::new(SprigCode::ShardMoved, "moved");
+        assert_eq!(internal(&moved).code, err::NOT_CONTROLLER);
+        let draining = SprigError::new(SprigCode::GatewayDraining, "draining");
+        assert!(draining.retryable);
+        assert_eq!(internal(&draining).code, err::LEADER_NOT_AVAILABLE);
+        let broken = SprigError::internal("broken");
+        assert!(!broken.retryable);
+        assert_eq!(internal(&broken).code, err::UNKNOWN_SERVER_ERROR);
     }
 }

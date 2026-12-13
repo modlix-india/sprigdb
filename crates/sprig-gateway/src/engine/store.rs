@@ -444,6 +444,39 @@ impl Tx {
             .collect())
     }
 
+    /// [`Tx::scan`], whose pages read on a shard's leader elsewhere carry
+    /// `filter` ([`super::pushdown`], SE2240): such a leader may leave out
+    /// rows the filter refuses. The caller filters every row again. Besides
+    /// the rows: how many the leaders read and left out.
+    ///
+    /// # Errors
+    /// The store's.
+    pub(crate) fn scan_pushed(
+        &mut self,
+        lo: &[u8],
+        hi: &[u8],
+        reverse: bool,
+        limit: usize,
+        filter: &Bytes,
+    ) -> Result<(Vec<(Bytes, Bytes)>, u64)> {
+        let dir = if reverse { Dir::Reverse } else { Dir::Forward };
+        let r = KeyRange::new(lo.to_vec(), hi.to_vec());
+        let (rows, left_out) = self.t.scan_filtered(&r, dir, limit, filter)?;
+        Ok((
+            rows.into_iter().map(|(k, v)| (Bytes::from(k), v)).collect(),
+            left_out,
+        ))
+    }
+
+    /// Whether a plain read of `[lo, hi)` reads some of it on a shard's
+    /// leader elsewhere.
+    pub(crate) fn reads_remotely(&mut self, lo: &[u8], hi: &[u8]) -> bool {
+        lo < hi
+            && self
+                .t
+                .reads_remotely(&KeyRange::new(lo.to_vec(), hi.to_vec()))
+    }
+
     /// A locking read of `[lo, hi)`, the rows of a table in key order:
     /// up to `limit` rows that `keep(key, value)` accepts, each as it is
     /// now (the latest committed version, or this transaction's own) and

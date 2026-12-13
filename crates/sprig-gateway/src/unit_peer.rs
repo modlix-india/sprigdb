@@ -124,6 +124,7 @@ pub fn start(stop: sprig_common::CancellationToken) {
         loop {
             if let Ok(e) = node_engine::engine() {
                 participant::apply(&e, &mut part_installed);
+                crate::engine::pushdown::refresh();
                 if !installed {
                     e.set_unit_reader(Some(Arc::new(PeerReader)));
                     installed = true;
@@ -208,6 +209,7 @@ impl UnitReader for PeerReader {
             limit: u32::try_from(req.limit).unwrap_or(u32::MAX),
             resume_after: req.resume_after.map(<[u8]>::to_vec).unwrap_or_default(),
             keys_only: req.keys_only,
+            filter: req.filter.map(<[u8]>::to_vec).unwrap_or_default(),
         });
         blocking(|| route(at, &call, |e| e.read_at_scan(at, req), scan_reply))
     }
@@ -625,6 +627,7 @@ fn scan_reply(reply: UnitReadReply) -> Result<RemoteRead<ScanPage>> {
                 .collect(),
             more: r.more,
             resume: (!r.resume.is_empty()).then(|| Bytes::from(r.resume)),
+            scanned: usize::try_from(r.scanned).unwrap_or(usize::MAX),
         }),
         Some(unit_read_reply::Outcome::Uncertain(u)) => ReadOutcome::Uncertain(uncertain_of_msg(u)),
         None => return Err(SprigError::internal("a unit's leader answered no outcome")),
@@ -904,6 +907,7 @@ pub async fn serve_get(
                 .collect(),
             more: false,
             resume: Vec::new(),
+            scanned: 0,
         })),
         Err(e) => Err(refusal(at.unit, &e).await),
     }
@@ -933,8 +937,15 @@ pub async fn serve_scan(
         return Err(invalid("resume_after is outside the scan's range"));
     }
     led_here(at.unit).await?;
+    // The coordinator's row filter (SE2240), when this node can apply it.
+    let filter = if r.filter.is_empty() || r.keys_only {
+        None
+    } else {
+        crate::engine::pushdown::ready(at.tenant, &r.filter).await
+    };
     let (reverse, limit, keys_only, resume_after) =
         (r.reverse, r.limit as usize, r.keys_only, r.resume_after);
+    let tenant = at.tenant;
     let got = tokio::task::spawn_blocking(move || {
         let req = ScanReq {
             range: &range,
@@ -942,8 +953,19 @@ pub async fn serve_scan(
             limit,
             resume_after: (!resume_after.is_empty()).then_some(resume_after.as_slice()),
             keys_only,
+            filter: None,
         };
-        eng.read_at_scan(&at, &req)
+        let mut r = eng.read_at_scan(&at, &req)?;
+        // After the read at `at`: the uncertainty check saw every row.
+        if let ReadOutcome::Rows(page) = &mut r.outcome {
+            let read = page.rows.len();
+            if let Some(f) = &filter {
+                f.apply(tenant, &mut page.rows);
+                page.scanned = read;
+            }
+            crate::engine::pushdown::note_page(read, page.rows.len());
+        }
+        Ok(r)
     })
     .await
     .map_err(|e| tonic::Status::internal(format!("UnitPeer: read task: {e}")))?;
@@ -959,6 +981,7 @@ pub async fn serve_scan(
                 .collect(),
             more: page.more,
             resume: page.resume.map(|k| k.to_vec()).unwrap_or_default(),
+            scanned: page.scanned as u64,
         })),
         Err(e) => Err(refusal(at.unit, &e).await),
     }

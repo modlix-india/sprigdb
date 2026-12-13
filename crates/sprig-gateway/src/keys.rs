@@ -274,9 +274,10 @@ fn stop_at(_step: &str) {}
 /// shred is refused then, and the next drop pass tries again):
 /// 1. the change log and the stream log forget the tenant's units
 ///    (manifest first, then the files: SE2227), and its index folders go;
-/// 2. the store compacts the tenant's key range down to the last level,
-///    so no SST keeps a row the drop deleted (one shred compacts at a
-///    time);
+/// 2. the store compacts the tenant's key range and its units'
+///    bookkeeping down to the last level, so no SST keeps a row the drop
+///    deleted, nor an XA or commit-across-units record of its units
+///    (SE2336; one shred compacts at a time);
 /// 3. the logs forget again (a batch that was being applied at the drop),
 ///    then the keyring destroys the tenant's keys. The keys go last: they
 ///    are what says the shred is done, so a crash at any step before
@@ -325,6 +326,13 @@ pub(crate) fn shred_tenant(
             sprig_engine::store::Cf::Data,
             &sprig_engine::keys::tenant_range(tenant),
         )?;
+        // Its units' bookkeeping too: the drop deleted their XA and
+        // commit-across-units records there (SE2336).
+        for r in bookkeeping_ranges(tenant) {
+            engine
+                .store()
+                .compact_range(sprig_engine::store::Cf::Data, &r)?;
+        }
         tracing::info!(
             tenant,
             ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -383,6 +391,25 @@ pub(crate) fn shred_tenant(
         "shred: a dropped tenant's data on this node is unreadable and its space reclaimed"
     );
     Ok(done)
+}
+
+/// The key ranges of the bookkeeping of `tenant`'s units, which lies
+/// outside its key range: its own unit's, and every shard unit's it can
+/// have (one range: their ids follow each other).
+fn bookkeeping_ranges(tenant: u64) -> Vec<sprig_engine::keys::KeyRange> {
+    use sprig_engine::keys::{KeyRange, unit_meta_key};
+    use sprig_engine::shards::{MAX_SHARDED_TENANT, SHARD_BITS, SHARD_UNIT};
+    let mut out = vec![KeyRange::prefix(&unit_meta_key(
+        Engine::unit_of_tenant(tenant).0,
+        b"",
+    ))];
+    if tenant < MAX_SHARDED_TENANT {
+        out.push(KeyRange::new(
+            unit_meta_key(SHARD_UNIT | (tenant << SHARD_BITS), b""),
+            unit_meta_key(SHARD_UNIT | ((tenant + 1) << SHARD_BITS), b""),
+        ));
+    }
+    out
 }
 
 /// The tenant's full-text and vector index files (`idx/u<t>`,
@@ -643,16 +670,42 @@ mod shred_tests {
 
     /// The node's engine, change log and stream log, keyring from its file.
     fn open(root: &Path) -> Node {
+        open_as(root, true)
+    }
+
+    /// [`open`], or a plaintext node (`sealed` false), whose store files
+    /// show what they hold in their bytes.
+    fn open_as(root: &Path, sealed: bool) -> Node {
         let dir = root.join("engine");
         std::fs::create_dir_all(&dir).unwrap();
-        let ring = Keyring::open(&dir, Arc::new(LocalKek::from_file(&kek(root)).unwrap())).unwrap();
         let mut c = EngineConfig::new(&dir);
         c.store = StoreKind::Rocks;
         c.checkpoint_interval = Duration::ZERO;
         c.log.sync = sprig_engine::log::SyncMode::Off;
         c.budget.engine_mb = 64;
-        c.encryption = Choice::With(ring);
-        let engine = Engine::open(c).unwrap_or_else(|e| panic!("engine: {e}"));
+        c.encryption = if sealed {
+            let kek = LocalKek::from_file(&kek(root)).unwrap();
+            Choice::With(Keyring::open(&dir, Arc::new(kek)).unwrap())
+        } else {
+            Choice::Off
+        };
+        // The node opened before may still be closing: its change and stream
+        // logs' threads let go of its engine a moment after the drop, and
+        // the store stays locked until then (a busy host: 7 in 60 runs of
+        // the gateway lib, SE2349).
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        let engine = loop {
+            match Engine::open(c.clone()) {
+                Ok(e) => break e,
+                Err(e)
+                    if e.message.contains("lock hold by current process")
+                        && std::time::Instant::now() < until =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("engine: {e}"),
+            }
+        };
         let changes = ChangeLog::open(&engine, dir.join("changes"), ChangeConfig::default())
             .unwrap_or_else(|e| panic!("change log: {e}"));
         let streams = SegLog::open(&engine, dir.join("streams"), SegConfig::default())
@@ -825,6 +878,227 @@ mod shred_tests {
         // And once more: nothing came back.
         assert_shredded(&d, &former);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The keys under `unit`'s bookkeeping field `field`.
+    fn bookkeeping(e: &Engine, unit: u64, field: &[u8]) -> Vec<Vec<u8>> {
+        use sprig_engine::store::{Cf, IterOpts};
+        let r =
+            sprig_engine::keys::KeyRange::prefix(&sprig_engine::keys::unit_meta_key(unit, field));
+        let mut it = e.store().iter(Cf::Data, IterOpts::range(&r));
+        it.seek(&r.start);
+        let mut out = Vec::new();
+        while it.valid() {
+            out.push(it.key().to_vec());
+            it.next();
+        }
+        out
+    }
+
+    /// 2 KiB of pseudo-random bytes from `seed` (xorshift).
+    fn noise(seed: u64) -> Vec<u8> {
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        (0..2048)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x.to_be_bytes()[0]
+            })
+            .collect()
+    }
+
+    /// The store files (`rocksdb/*.sst`) whose bytes hold `marker`.
+    fn files_holding(root: &Path, marker: &[u8]) -> Vec<PathBuf> {
+        std::fs::read_dir(root.join("engine").join("rocksdb"))
+            .unwrap()
+            .filter_map(|f| Some(f.ok()?.path()))
+            .filter(|p| p.extension().is_some_and(|x| x == "sst"))
+            .filter(|p| {
+                std::fs::read(p).is_ok_and(|b| b.windows(marker.len()).any(|w| w == marker))
+            })
+            .collect()
+    }
+
+    /// A transaction record of `unit` (the engine's format: 1, committed,
+    /// its commit timestamp, its units) written through the unit's log.
+    fn transaction_record(e: &Engine, unit: u64, txid: u64, units: &[u64]) {
+        let mut field = b"tr:".to_vec();
+        field.extend_from_slice(&txid.to_be_bytes());
+        let mut v = vec![1u8, 1];
+        v.extend_from_slice(&7u64.to_be_bytes());
+        v.extend_from_slice(&u32::try_from(units.len()).unwrap().to_be_bytes());
+        for u in units {
+            v.extend_from_slice(&u.to_be_bytes());
+        }
+        let mut p = sprig_engine::log::Payload::new();
+        p.put(
+            sprig_engine::store::Cf::Data,
+            &sprig_engine::keys::unit_meta_key(unit, &field),
+            &v,
+        );
+        e.consensus()
+            .propose(
+                sprig_engine::UnitId(unit),
+                p.into_bytes(),
+                sprig_engine::Durability::Local,
+            )
+            .and_then(|t| t.wait_applied())
+            .unwrap();
+    }
+
+    /// SE2336: a one-node drop deletes what the dropped tenant's unit keeps
+    /// of its XA branches and commits across units beside its applied
+    /// index (`xa:` and `tp:` records hold row values), and the shred
+    /// compacts it out of the store's files. A transaction record naming
+    /// another tenant's unit stays for that unit's resolver.
+    #[test]
+    fn a_drop_deletes_the_units_xa_and_cross_unit_records_and_the_shred_compacts_them() {
+        use sprig_engine::txn::{CrossFault, CrossStage};
+        // Row values no compressor shrinks, so the files' bytes hold them
+        // as they are wherever they lie; a window of each is looked for.
+        let xa_value = noise(1);
+        let tp_value = noise(2);
+        let (xa_mark, tp_mark) = (&xa_value[1000..1032], &tp_value[1000..1032]);
+        let d = root("records");
+        let n = open_as(&d, false);
+        for i in 0..ACCOUNTS {
+            put(&n.engine, row(KEPT, i), &100u64.to_be_bytes());
+        }
+        put(&n.engine, row(GONE, 1), b"a row");
+        let unit = Engine::unit_of_tenant(GONE).0;
+        let kept_unit = Engine::unit_of_tenant(KEPT).0;
+        // An XA branch left prepared (its writes are in its `xa:` record).
+        let mut t = n.engine.begin(TxnOptions::default()).unwrap();
+        t.put(row(GONE, 2), Bytes::from(xa_value.clone())).unwrap();
+        t.xa_prepare(b"shred-xid").unwrap().wait().unwrap();
+        // A commit across the two tenants' units whose coordinator stopped
+        // after the prepare: the other tenant's unit, with more writes,
+        // anchors it, and the tenant's unit holds a `tp:` record.
+        n.engine
+            .txn_shared()
+            .set_cross_unit_faults(Some(Arc::new(|s| match s {
+                CrossStage::Prepared => CrossFault::CoordinatorLost,
+                _ => CrossFault::Go,
+            })));
+        let mut t = n.engine.begin(TxnOptions::default()).unwrap();
+        t.put(row(GONE, 3), Bytes::from(tp_value.clone())).unwrap();
+        for i in [1_000, 1_001] {
+            t.put(row(KEPT, i), Bytes::from_static(b"other")).unwrap();
+        }
+        assert!(t.commit().and_then(|c| c.wait()).is_err());
+        n.engine.txn_shared().set_cross_unit_faults(None);
+        // Transaction records: one naming only the tenant's units, one
+        // naming the other tenant's unit too.
+        let shard = sprig_engine::shards::shard_unit(GONE, 2).unwrap().0;
+        transaction_record(&n.engine, unit, 71, &[unit, shard]);
+        transaction_record(&n.engine, unit, 72, &[unit, kept_unit]);
+        // Applied (a prepare waits for the log, not the store), then in
+        // the store's files.
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while (bookkeeping(&n.engine, unit, b"xa:").is_empty()
+            || bookkeeping(&n.engine, unit, b"tp:").is_empty())
+            && std::time::Instant::now() < until
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        n.engine.store().flush_all().unwrap();
+        // The control: the records are there, and in the files.
+        assert_eq!(bookkeeping(&n.engine, unit, b"xa:").len(), 1);
+        assert_eq!(bookkeeping(&n.engine, unit, b"tp:").len(), 1);
+        let records = bookkeeping(&n.engine, unit, b"tr:").len();
+        assert!(records >= 2, "{records}");
+        assert!(
+            !files_holding(&d, xa_mark).is_empty(),
+            "the control: no file holds the XA record"
+        );
+        assert!(
+            !files_holding(&d, tp_mark).is_empty(),
+            "the control: no file holds the prepare record"
+        );
+
+        let kept_records = bookkeeping(&n.engine, kept_unit, b"t");
+        let (cleared, left) = crate::node_engine::drop_tenant_data_here(&n.engine, GONE);
+        assert_eq!((cleared, left.clone()), (1, Vec::new()));
+        assert_eq!(
+            bookkeeping(&n.engine, unit, b"xa:"),
+            Vec::<Vec<u8>>::new(),
+            "the dropped unit's XA prepare records survive the drop"
+        );
+        assert_eq!(
+            bookkeeping(&n.engine, unit, b"tp:"),
+            Vec::<Vec<u8>>::new(),
+            "the dropped unit's prepare records survive the drop"
+        );
+        assert_eq!(
+            bookkeeping(&n.engine, unit, b"tr:").len(),
+            records - 1,
+            "only the record naming the tenant's units alone goes"
+        );
+        let mut naming_kept = b"tr:".to_vec();
+        naming_kept.extend_from_slice(&72u64.to_be_bytes());
+        assert_eq!(bookkeeping(&n.engine, unit, &naming_kept).len(), 1);
+        // The other tenant's records of the commit stay for its resolver.
+        assert_eq!(bookkeeping(&n.engine, kept_unit, b"t"), kept_records);
+        shred_tenant(&n.engine, GONE, &left, Some(&n.changes), Some(&n.streams)).unwrap();
+        // A file the compaction replaced goes once no reader holds it.
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while !(files_holding(&d, xa_mark).is_empty() && files_holding(&d, tp_mark).is_empty())
+            && std::time::Instant::now() < until
+        {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(
+            files_holding(&d, xa_mark),
+            Vec::<PathBuf>::new(),
+            "a store file still holds the XA record's row value"
+        );
+        assert_eq!(
+            files_holding(&d, tp_mark),
+            Vec::<PathBuf>::new(),
+            "a store file still holds the prepare record's row value"
+        );
+        assert_eq!(kept_sum(&n.engine), 100 * u64::from(ACCOUNTS));
+        drop(n);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// SE2336: the records of the tenant's units lie outside its key range
+    /// (so its compaction alone needn't reach them in a large store), and
+    /// inside the bookkeeping ranges the shred also compacts; another
+    /// tenant's units' records lie outside those.
+    #[test]
+    fn the_shred_compacts_every_bookkeeping_range_of_the_tenants_units() {
+        use sprig_engine::keys::{KeyRange, tenant_range, unit_meta_key};
+        use sprig_engine::shards::shard_unit;
+        let inside = |r: &KeyRange, k: &[u8]| {
+            k >= r.start.as_slice() && r.end.as_deref().is_none_or(|e| k < e)
+        };
+        let ranges = bookkeeping_ranges(GONE);
+        let last = (1u32 << sprig_engine::shards::SHARD_BITS) - 1;
+        for unit in [
+            Engine::unit_of_tenant(GONE).0,
+            shard_unit(GONE, 2).unwrap().0,
+            shard_unit(GONE, last).unwrap().0,
+        ] {
+            for field in [&b"xa:x"[..], b"tp:0123456789abcdef", b"tr:01234567"] {
+                let k = unit_meta_key(unit, field);
+                assert!(!inside(&tenant_range(GONE), &k), "{unit:x}");
+                assert!(
+                    ranges.iter().any(|r| inside(r, &k)),
+                    "{unit:x} not compacted"
+                );
+            }
+        }
+        for unit in [
+            Engine::unit_of_tenant(KEPT).0,
+            Engine::unit_of_tenant(GONE - 1).0,
+            shard_unit(KEPT, 2).unwrap().0,
+            shard_unit(GONE - 1, last).unwrap().0,
+        ] {
+            let k = unit_meta_key(unit, b"xa:x");
+            assert!(!ranges.iter().any(|r| inside(r, &k)), "{unit:x} compacted");
+        }
     }
 
     /// The child of [`a_kill_at_each_shred_step_leaves_a_node_that_opens`]:

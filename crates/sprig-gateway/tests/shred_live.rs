@@ -18,6 +18,14 @@
 //! - gateway 2, killed and started again, opens and serves the other
 //!   tenant (acme: its row count is unchanged).
 //!
+//! With `SPRIG_LIVE_BACKUP_DIR` (a stack whose gateways share a backup
+//! location), the tenant is backed up before the delete, and after it
+//! (SE2228, SE2337): `sprigctl tenant backups --tenant-id <id>` lists the
+//! backup; `restore --tenant-id <id>` brings the tenant back as another
+//! tenant with all its rows; `backup-shred --tenant-id <id>` is refused
+//! without `--acknowledge-unreadable`, destroys the backup keys with it,
+//! and a restore check after it on the same gateway fails.
+//!
 //! ```sh
 //! tools/live/stack.sh up 3 && tools/live/stack.sh tenant acme sprig-dev-app
 //! eval "$(tools/live/stack.sh env acme sprig-dev-app | grep -v -- --endpoint | sed 's/^/export /')"
@@ -185,6 +193,89 @@ fn leftovers(dir: &Path, tenant: u64) -> Vec<PathBuf> {
     out
 }
 
+/// SE2337: a deleted tenant's backups are read and shredded by its id.
+async fn deleted_tenants_backups(id: u64, backed_up_ms: u64) {
+    let ids = id.to_string();
+    let (ok, out) = sprigctl(
+        &http(1),
+        &["-o", "json", "tenant", "backups", "--tenant-id", &ids],
+    );
+    assert!(ok, "backups --tenant-id after the delete: {out}");
+    let v: Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}"));
+    let listed = v["backups"].as_array().map_or(0, Vec::len);
+    println!("after the delete: {listed} backup(s) of {id} listed");
+    assert!(listed >= 1, "no backup of the deleted tenant listed: {out}");
+    // Restored as another tenant, with every row.
+    let back = format!("{NAME}-back{}", std::process::id());
+    let at = backed_up_ms.to_string();
+    let (ok, out) = sprigctl(
+        &http(1),
+        &[
+            "tenant",
+            "restore",
+            "--tenant-id",
+            &ids,
+            "--to",
+            &at,
+            "--as",
+            &back,
+        ],
+    );
+    println!(
+        "restore --tenant-id {id} --to {at} --as {back}: {}",
+        out.trim()
+    );
+    assert!(ok, "restore of the deleted tenant: {out}");
+    let mut c = login(&format!("{back}.app"), "SPRIG_LIVE_GW1_MYSQL").await;
+    let until = Instant::now() + Duration::from_secs(60);
+    loop {
+        let r: Result<Option<i64>, _> = c.query_first("SELECT COUNT(*) FROM d.t").await;
+        match r {
+            Ok(Some(n)) => {
+                assert_eq!(n, 2000, "the restored tenant's rows");
+                break;
+            }
+            other if Instant::now() < until => {
+                println!("{back}: {other:?}; again");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            other => panic!("{back}: {other:?}"),
+        }
+    }
+    drop(c);
+    let admin = var("SPRIG_LIVE_ADMIN");
+    let (ok, out) = sprigctl(&admin, &["--yes", "tenant", "delete", &back]);
+    assert!(ok, "delete {back}: {out}");
+    // The guard: no shred without the acknowledgement.
+    let (ok, out) = sprigctl(&http(1), &["tenant", "backup-shred", "--tenant-id", &ids]);
+    assert!(!ok && out.contains("--acknowledge-unreadable"), "{out}");
+    let (ok, out) = sprigctl(
+        &http(1),
+        &[
+            "-o",
+            "json",
+            "tenant",
+            "backup-shred",
+            "--tenant-id",
+            &ids,
+            "--acknowledge-unreadable",
+        ],
+    );
+    assert!(ok, "backup-shred --tenant-id after the delete: {out}");
+    let v: Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}"));
+    println!("backup-shred --tenant-id {id}: {v}");
+    assert!(v["keys_destroyed"].as_u64().unwrap_or(0) >= 1, "{v}");
+    // Unreadable now on the node that shredded: a restore check there
+    // (it runs on that gateway) can't open the backups. Other nodes drop
+    // their cached copy of the keys within 5 minutes (SE2026).
+    let (ok, out) = sprigctl(
+        &http(1),
+        &["tenant", "backup-check", "--tenant-id", &ids, "--to", &at],
+    );
+    println!("backup-check after the shred: {}", out.trim());
+    assert!(!ok, "a restore check after the shred went through: {out}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "live: needs `stack.sh up 3`, SPRIG_LIVE_STATE, SPRIG_LIVE_STACK, SPRIG_LIVE_BIN, SPRIG_LIVE_ADMIN, SPRIG_LIVE_USER, SPRIG_LIVE_PASSWORD; see the header"]
 async fn a_dropped_tenant_is_shredded_on_every_node() {
@@ -259,6 +350,18 @@ async fn a_dropped_tenant_is_shredded_on_every_node() {
             "the control: {} holds no change-log or stream folder of the tenant",
             d.display()
         );
+    }
+    // Its backup, when the stack has a backup location (SE2337).
+    let backups = std::env::var("SPRIG_LIVE_BACKUP_DIR").is_ok_and(|v| !v.is_empty());
+    let mut backed_up_ms = 0;
+    if backups {
+        let (ok, out) = sprigctl(&http(1), &["-o", "json", "tenant", "backup", NAME]);
+        assert!(ok, "tenant backup: {out}");
+        let v: Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}"));
+        backed_up_ms = v["manifest"]["taken_ms"].as_u64().unwrap_or(0);
+        println!("backup of {NAME} taken at {backed_up_ms}");
+        // The archive takes the units' logs up to past the backup.
+        tokio::time::sleep(Duration::from_secs(5)).await;
     }
     if plain {
         let before: usize = dirs.iter().map(|d| holding(&d.join("rocksdb")).len()).sum();
@@ -337,6 +440,9 @@ async fn a_dropped_tenant_is_shredded_on_every_node() {
                 log_files.len()
             );
         }
+    }
+    if backups {
+        deleted_tenants_backups(id, backed_up_ms).await;
     }
     // A node killed and started again opens, and the other tenant reads.
     let gw = gws.get(1).copied().unwrap_or(1);

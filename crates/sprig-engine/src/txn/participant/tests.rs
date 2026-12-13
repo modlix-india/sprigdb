@@ -62,11 +62,13 @@ fn b(s: &str) -> Bytes {
 }
 
 /// Another engine reached in process: it serves `far` units for the engine
-/// it is installed on. `drop_resolves` loses every resolution on the way.
+/// it is installed on. `drop_resolves` loses every resolution on the way
+/// (kept in `dropped`).
 struct InProc {
     to: WeakEngine,
     far: Vec<u64>,
     drop_resolves: AtomicBool,
+    dropped: Mutex<Vec<ResolveReq>>,
     calls: Mutex<Vec<&'static str>>,
 }
 
@@ -76,6 +78,7 @@ impl InProc {
             to: to.downgrade(),
             far,
             drop_resolves: AtomicBool::new(false),
+            dropped: Mutex::new(Vec::new()),
             calls: Mutex::new(Vec::new()),
         })
     }
@@ -120,6 +123,7 @@ impl UnitParticipant for InProc {
     fn resolve(&self, req: ResolveReq, done: Done<bool>) {
         self.note("resolve");
         if self.drop_resolves.load(Ordering::Acquire) {
+            self.dropped.lock().unwrap().push(req);
             return;
         }
         done(self.to().part_resolve(&req).unwrap_or(false));
@@ -245,6 +249,136 @@ fn a_transfer_across_nodes_commits_on_both() {
         !crate::txn::has_prepare_records(&**pr.p.store(), shard_unit(2)).unwrap(),
         "the participant's prepare record is gone"
     );
+}
+
+/// Counts the entries of `unit` that finish a share (delete its prepare
+/// record), as they are applied.
+struct Finishes {
+    unit: u64,
+    n: std::sync::atomic::AtomicUsize,
+}
+
+impl crate::observe::ApplyObserver for Finishes {
+    fn applied(&self, unit: crate::log::UnitId, entries: &[crate::log::LogEntry]) {
+        if unit.0 != self.unit {
+            return;
+        }
+        for e in entries {
+            if crate::txn::cross_entry(unit.0, &e.data).finishes {
+                self.n.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+    }
+}
+
+/// A resolution pushed again (the coordinator re-pushes every 200 ms while
+/// the first is unanswered) that reaches the participant after its
+/// finishing entry is durable and before the store has it. Before: the
+/// participant forgot the share at durable, the second call read the
+/// prepare record still in the store, loaded it again and finished the
+/// share a second time (two finishing entries; a share with notes or plain
+/// writes would apply them twice) (SE2347).
+#[test]
+fn a_resolution_pushed_again_before_the_finish_is_applied_finishes_once() {
+    use crate::log::Consensus;
+    let pr = pair();
+    let (a, x) = (key_in(0, "a"), key_in(2, "x"));
+    seed(&pr.c, &[(a.clone(), "100")]);
+    seed(&pr.p, &[(x.clone(), "5")]);
+    let unit = crate::log::UnitId(shard_unit(2));
+    let finishes = Arc::new(Finishes {
+        unit: unit.0,
+        n: std::sync::atomic::AtomicUsize::new(0),
+    });
+    pr.p.observe(finishes.clone(), u64::MAX - 1).unwrap();
+    // The coordinator's own pushes are lost: the test pushes them.
+    pr.to_p.drop_resolves.store(true, Ordering::Release);
+    let mut t = pr.c.begin(TxnOptions::mariadb()).unwrap();
+    assert_eq!(
+        t.lock_get_blocking(&x, LockRequest::for_update()).unwrap(),
+        Locked::Row(Some(b("5")))
+    );
+    t.put(a.to_vec(), b("90")).unwrap();
+    t.put(x.to_vec(), b("15")).unwrap();
+    t.commit().unwrap().wait().unwrap();
+    let req = pr.to_p.dropped.lock().unwrap()[0].clone();
+    // P's store now trails its log by 300 ms.
+    pr.p.log().set_apply_delay_ms(300);
+    let first = {
+        let (p, req) = (pr.p.clone(), req.clone());
+        std::thread::spawn(move || p.part_resolve(&req).unwrap())
+    };
+    // The finishing entry is durable and not yet in the store...
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while pr.p.log().durable_index(unit) <= pr.p.log().applied_index(unit) {
+        assert!(Instant::now() < deadline, "no finishing entry on its way");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // ...and the participant had a moment to drive its entry.
+    let seen = Instant::now();
+    while pr.p.txn_shared().cross_unit_open() > 0 && seen.elapsed() < Duration::from_millis(100) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        pr.p.log().durable_index(unit) > pr.p.log().applied_index(unit),
+        "the window closed before the second push"
+    );
+    // The push again.
+    assert!(pr.p.part_resolve(&req).unwrap());
+    assert!(first.join().unwrap());
+    pr.p.log().set_apply_delay_ms(0);
+    pr.to_p.drop_resolves.store(false, Ordering::Release);
+    settle_all(&pr);
+    // Everything P's log holds for the unit is in the store (a second
+    // finishing entry would be in the group after the first).
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while pr.p.log().applied_index(unit) < pr.p.log().proposed_index(unit) {
+        assert!(Instant::now() < deadline, "P's log never applied");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(latest(&pr.p, &x), Some(b("15")));
+    assert_eq!(
+        finishes.n.load(Ordering::Acquire),
+        1,
+        "the share was finished more than once"
+    );
+}
+
+/// The participant's prepare record is durable before it is in the store:
+/// its log wakes waiters, then applies. A resolution that came in between
+/// read the record as missing, took the share as finished, and dropped its
+/// writes (the commit stood on the coordinator only). Here every group of
+/// the participant's log reaches its store 300 ms after it is durable.
+/// Before: P kept "5", with no prepare record left and its clock below the
+/// commit.
+#[test]
+fn a_share_prepared_but_not_yet_in_the_store_still_commits() {
+    let pr = pair();
+    let (a, x) = (key_in(0, "a"), key_in(2, "x"));
+    seed(&pr.c, &[(a.clone(), "100")]);
+    seed(&pr.p, &[(x.clone(), "5")]);
+    pr.p.log().set_apply_delay_ms(300);
+    let mut t = pr.c.begin(TxnOptions::mariadb()).unwrap();
+    assert_eq!(
+        t.lock_get_blocking(&x, LockRequest::for_update()).unwrap(),
+        Locked::Row(Some(b("5")))
+    );
+    t.put(a.to_vec(), b("90")).unwrap();
+    t.put(x.to_vec(), b("15")).unwrap();
+    let ticket = t.commit().unwrap();
+    let cts = ticket.cts();
+    ticket.wait().unwrap();
+    settle_all(&pr);
+    pr.p.log().set_apply_delay_ms(0);
+    assert_eq!(latest(&pr.c, &a), Some(b("90")));
+    assert_eq!(latest(&pr.p, &x), Some(b("15")));
+    assert_eq!(pr.to_p.count("prepare"), 1);
+    assert!(pr.p.txn_shared().hlc.now() > cts);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while crate::txn::has_prepare_records(&**pr.p.store(), shard_unit(2)).unwrap() {
+        assert!(Instant::now() < deadline, "the prepare record stayed");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[test]

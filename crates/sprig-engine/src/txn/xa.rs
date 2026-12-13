@@ -60,7 +60,7 @@ pub fn xaer_dupid() -> SprigError {
 }
 
 /// The field name of prepare records among a unit's bookkeeping keys.
-const FIELD: &[u8] = b"xa:";
+pub(crate) const FIELD: &[u8] = b"xa:";
 const RECORD_FORMAT: u8 = 1;
 
 /// The reserved key of `xid`'s prepare record.

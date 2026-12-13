@@ -567,13 +567,14 @@ Options:
 ```text
 List the tenant's backups
 
-Usage: sprigctl tenant backups [OPTIONS] <name>
+Usage: sprigctl tenant backups [OPTIONS] [name]
 
 Arguments:
-  <name>  Tenant name
+  [name]  Tenant name
 
 Options:
       --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
+      --tenant-id <tenant-id>      The tenant's id instead of its name, as for a deleted tenant (its backups stay until their retention ends)
       --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
       --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
       --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
@@ -590,19 +591,20 @@ Options:
 ```text
 Restore the tenant as it stood at a moment into a new tenant
 
-Usage: sprigctl tenant restore [OPTIONS] --to <to> <name>
+Usage: sprigctl tenant restore [OPTIONS] --to <to> [name]
 
 Arguments:
-  <name>  Tenant name
+  [name]  Tenant name
 
 Options:
       --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
+      --tenant-id <tenant-id>      The tenant's id instead of its name, as for a deleted tenant (its backups stay until their retention ends)
       --to <to>                    The moment: now, RFC 3339, ms since the epoch, or -30s/-15m/-2h/-1d
-      --as <as>                    The new tenant's name (default <tenant>-restored)
       --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
+      --as <as>                    The new tenant's name (default <tenant>-restored, or tenant-<id>-restored with --tenant-id)
       --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
-      --retry                      Run the restore again into --as, a tenant an unfinished restore holds
       --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
+      --retry                      Run the restore again into --as, a tenant an unfinished restore holds
       --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
       --dc <dc>                    Data center to act in
   -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
@@ -664,13 +666,14 @@ Options:
 ```text
 Rebuild the tenant as of a moment in a scratch engine and print its checksum
 
-Usage: sprigctl tenant backup-check [OPTIONS] <name>
+Usage: sprigctl tenant backup-check [OPTIONS] [name]
 
 Arguments:
-  <name>  Tenant name
+  [name]  Tenant name
 
 Options:
       --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
+      --tenant-id <tenant-id>      The tenant's id instead of its name, as for a deleted tenant (its backups stay until their retention ends)
       --to <to>                    The moment: now, RFC 3339, ms since the epoch, or -30s/-15m/-2h/-1d
       --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
       --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
@@ -688,14 +691,15 @@ Options:
 ```text
 Destroy the tenant's backup keys: every backup of the tenant becomes unreadable, wherever it is copied (can't be undone)
 
-Usage: sprigctl tenant backup-shred [OPTIONS] <name>
+Usage: sprigctl tenant backup-shred [OPTIONS] [name]
 
 Arguments:
-  <name>  Tenant name
+  [name]  Tenant name
 
 Options:
-      --acknowledge-unreadable     Acknowledge that every backup of the tenant becomes unreadable (required)
       --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
+      --tenant-id <tenant-id>      The tenant's id instead of its name, as for a deleted tenant (its backups stay until their retention ends)
+      --acknowledge-unreadable     Acknowledge that every backup of the tenant becomes unreadable (required)
       --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
       --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
       --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]

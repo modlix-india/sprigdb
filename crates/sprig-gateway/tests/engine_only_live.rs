@@ -2489,6 +2489,46 @@ async fn connect_gw(n: u32, secs: u64) -> Conn {
     }
 }
 
+/// Runs `q` on `c`, a session logged in at gateway `n`, as a client that
+/// follows the documented answers does, for up to 60 s. When the tenant's
+/// unit moves to another node, a session served at `n` closes at a safe
+/// point with 39502 `ER_SPRIG_SESSION_MOVED` (before `q` ran), and a
+/// session `n` forwarded to the old leader just closes (docs: operate/
+/// failover.md); either way it logs in at gateway `n` again, which hands
+/// the session to the unit's leader, and runs `q` there. 39110 (a unit
+/// electing its leader) runs `q` again on the same session. Any other
+/// error is returned.
+async fn run_following(conn: &mut Conn, gw: u32, q: &str) -> mysql_async::Result<()> {
+    let started = std::time::Instant::now();
+    let limit = std::time::Duration::from_secs(60);
+    loop {
+        match conn.query_drop(q).await {
+            Err(mysql_async::Error::Server(e)) if e.code == 39502 && started.elapsed() < limit => {
+                println!("{q}: 39502 at gw{gw} ({}); logging in again", e.message);
+                *conn = connect_gw(gw, 60).await;
+            }
+            Err(mysql_async::Error::Server(e)) if e.code == 39110 && started.elapsed() < limit => {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+            Err(
+                e @ (mysql_async::Error::Io(_)
+                | mysql_async::Error::Driver(mysql_async::DriverError::ConnectionClosed)),
+            ) if started.elapsed() < limit => {
+                println!("{q}: the connection at gw{gw} closed ({e}); logging in again");
+                *conn = connect_gw(gw, 60).await;
+            }
+            done => return done,
+        }
+    }
+}
+
+/// [`run_following`], failing the test on any other error.
+async fn must_following(conn: &mut Conn, gw: u32, q: &str) {
+    run_following(conn, gw, q)
+        .await
+        .unwrap_or_else(|e| panic!("{q}: {e}"));
+}
+
 /// The gateway (1..=3) whose node leads unit `unit` now, as the gateways
 /// report it.
 async fn gateway_leading(unit: u64) -> Option<u32> {
@@ -3091,13 +3131,16 @@ async fn kafka_metadata_finds_sql_streams_on_every_gateway() {
     const FAST: std::time::Duration = std::time::Duration::from_millis(1500);
     settle_leaders("before kafka_metadata_finds_sql_streams_on_every_gateway").await;
     let mut conn = connect_gw(1, 30).await;
-    let _ = conn
-        .query_drop(format!("DROP STREAM {DB}.ev IMMEDIATE CASCADE"))
-        .await;
-    let _ = conn
-        .query_drop(format!("DROP DATABASE IF EXISTS {DB}"))
-        .await;
-    must(&mut conn, &format!("CREATE DATABASE {DB}")).await;
+    // Every statement follows 39502 (the tenant's unit moved: log in
+    // again), as clients do: this test moves the unit's leadership itself.
+    let _ = run_following(
+        &mut conn,
+        1,
+        &format!("DROP STREAM {DB}.ev IMMEDIATE CASCADE"),
+    )
+    .await;
+    let _ = run_following(&mut conn, 1, &format!("DROP DATABASE IF EXISTS {DB}")).await;
+    must_following(&mut conn, 1, &format!("CREATE DATABASE {DB}")).await;
     let home = gateway_leading(tenant_id(&var("SPRIG_LIVE_TENANT")))
         .await
         .expect("no gateway leads the tenant's unit");
@@ -3124,16 +3167,17 @@ async fn kafka_metadata_finds_sql_streams_on_every_gateway() {
     for m in &members {
         let _ = sprigctl(&["tenant", "create", m, "--under", &parent, "--yes"]);
     }
-    must(
+    must_following(
         &mut conn,
+        1,
         &format!("CREATE STREAM {DB}.ev FOR EACH TENANT PARTITIONS 2"),
     )
     .await;
-    let _ = conn.query_drop("GRANT SPRIG_FAN_IN ON *.* TO app").await;
-    must_retrying(
+    let _ = run_following(&mut conn, 1, "GRANT SPRIG_FAN_IN ON *.* TO app").await;
+    must_following(
         &mut conn,
+        1,
         &format!("INSERT INTO {DB}.ev FOR ALL TENANTS (key, value) VALUES ('w', 'warm')"),
-        39110,
     )
     .await;
     let t = std::time::Instant::now();
@@ -3146,7 +3190,7 @@ async fn kafka_metadata_finds_sql_streams_on_every_gateway() {
     }
     let followers: Vec<u32> = (1..=3).filter(|n| *n != home).collect();
     let topic = format!("{DB}.f0");
-    must(&mut conn, &format!("CREATE STREAM {topic} PARTITIONS 3")).await;
+    must_following(&mut conn, 1, &format!("CREATE STREAM {topic} PARTITIONS 3")).await;
     let seen = kafka_seen_at(&followers, &topic, 3, LIMIT).await;
     check(
         &mut problems,
@@ -3197,7 +3241,7 @@ async fn kafka_metadata_finds_sql_streams_on_every_gateway() {
     // is led), looked for on every gateway at once.
     for i in 0..5 {
         let topic = format!("{DB}.s{i}");
-        must(&mut conn, &format!("CREATE STREAM {topic} PARTITIONS 3")).await;
+        must_following(&mut conn, 1, &format!("CREATE STREAM {topic} PARTITIONS 3")).await;
         let seen = kafka_seen_everywhere(&topic, 3, LIMIT).await;
         check(&mut problems, &topic, &seen);
     }
@@ -3232,7 +3276,7 @@ async fn kafka_metadata_finds_sql_streams_on_every_gateway() {
     let mut conn = connect_gw(1, 60).await;
     for i in 5..8 {
         let topic = format!("{DB}.s{i}");
-        must(&mut conn, &format!("CREATE STREAM {topic} PARTITIONS 3")).await;
+        must_following(&mut conn, 1, &format!("CREATE STREAM {topic} PARTITIONS 3")).await;
         let seen = kafka_seen_everywhere(&topic, 3, LIMIT).await;
         check(
             &mut problems,
@@ -3242,7 +3286,9 @@ async fn kafka_metadata_finds_sql_streams_on_every_gateway() {
     }
     // 2b. kill -9 and restart the gateway leading the unit (as a broadcast
     // kill test does): the unit's leadership moves, the old leader comes back
-    // as a follower, and new streams still show up on every gateway.
+    // as a follower (with placement on it takes the unit back about 10 s
+    // after its start, SE1840), and new streams still show up on every
+    // gateway.
     let old_home = gateway_leading(tenant_id(&var("SPRIG_LIVE_TENANT")))
         .await
         .expect("no gateway leads the tenant's unit");
@@ -3276,23 +3322,14 @@ async fn kafka_metadata_finds_sql_streams_on_every_gateway() {
     );
     for i in 8..12 {
         let topic = format!("{DB}.s{i}");
-        let mut made = false;
-        for _ in 0..40 {
-            match conn
-                .query_drop(format!("CREATE STREAM {topic} PARTITIONS 3"))
-                .await
-            {
-                Ok(()) => {
-                    made = true;
-                    break;
-                }
-                Err(e) => {
-                    println!("KM CREATE STREAM {topic}: {e} (retried)");
-                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                }
-            }
-        }
-        assert!(made, "CREATE STREAM {topic} never succeeded");
+        // When the old leader takes the unit back, the session here gets
+        // 39502 and logs in again.
+        must_following(
+            &mut conn,
+            other,
+            &format!("CREATE STREAM {topic} PARTITIONS 3"),
+        )
+        .await;
         let seen = kafka_seen_everywhere(&topic, 3, LIMIT).await;
         check(
             &mut problems,
@@ -3300,10 +3337,19 @@ async fn kafka_metadata_finds_sql_streams_on_every_gateway() {
             &seen,
         );
     }
+    // The old leader takes the unit back about 10 s after its start (with
+    // placement on; nothing moves with it off): wait for that, so the
+    // session here always meets the move.
+    settle_leaders("kafka_metadata: after the leader's restart").await;
     // 3. A producer bootstrapped at gw2 and a consumer bootstrapped at gw3,
     // on a stream they haven't seen before.
     let topic = format!("{DB}.pc");
-    must(&mut conn, &format!("CREATE STREAM {topic} PARTITIONS 3")).await;
+    must_following(
+        &mut conn,
+        other,
+        &format!("CREATE STREAM {topic} PARTITIONS 3"),
+    )
+    .await;
     let made = std::time::Instant::now();
     let mut produced = 0usize;
     let mut produce_errors = Vec::new();
@@ -3460,10 +3506,13 @@ async fn kafka_metadata_finds_sql_streams_on_every_gateway() {
     assert_eq!(made.1, 0, "{made:?}");
     let seen = kafka_seen_everywhere(&made_name, 2, LIMIT).await;
     check(&mut problems, &format!("{made_name} (CreateTopics)"), &seen);
-    let _ = conn
-        .query_drop(format!("DROP STREAM {DB}.ev IMMEDIATE CASCADE"))
-        .await;
-    let _ = conn.query_drop(format!("DROP DATABASE {DB}")).await;
+    let _ = run_following(
+        &mut conn,
+        other,
+        &format!("DROP STREAM {DB}.ev IMMEDIATE CASCADE"),
+    )
+    .await;
+    let _ = run_following(&mut conn, other, &format!("DROP DATABASE {DB}")).await;
     settle_leaders("after kafka_metadata_finds_sql_streams_on_every_gateway").await;
     assert!(problems.is_empty(), "{problems:#?}");
 }

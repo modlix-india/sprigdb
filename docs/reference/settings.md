@@ -9,7 +9,7 @@ source: the settings registry (sprig-settings)
 
 Every setting SprigDB declares, with its default, the scopes that may set it, hard bounds and when a change applies. Settings resolve from the most specific scope: object, database, tenant and its ancestors, cluster, data center, global, then the built-in default. Read them with `SHOW SPRIG SETTINGS`, change them with `ALTER TENANT|DATABASE|TABLE … SPRIG SET (key = value)` or `sprigctl settings`.
 
-588 settings in 57 groups.
+589 settings in 57 groups.
 
 ## `advisor`
 
@@ -677,6 +677,7 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 | `replication.lease_reads` | bool | `true` | dc, global (operator only) | - | live | Unit leaders answer reads under their lease, without asking the other replicas; off: every read confirms leadership with a quorum first (ReadIndex, about one network round trip). Turn off on hosts that stop or live-migrate VMs: a resumed guest's clock doesn't count the stop, and until a peer's message reaches it a resumed leader may answer from a lease that ran out |
 | `replication.max_offset_ms` | int | `250` | dc, global (operator only) | 10 to 10000 | live | Largest clock offset between nodes; above half a node warns, above 80% it leads nothing (and, with replication.global_snapshot on, serves nothing: 38702) until back under half |
 | `replication.remote_participant` | bool | `false` | dc, global (operator only) | - | live | Locks and writes of a shard led on another node go to that node's remote participant, and commits across such shards keep their leaderships where they are (off: the shard's leadership moves to the writing node) |
+| `replication.scan_pushdown` | bool | `true` | dc, global (operator only) | - | live | A plain read of a table's rows by its primary key sends its WHERE with each page it reads on a shard led on another node, which answers only the rows the filter keeps (off: every row comes back and is filtered here) |
 | `replication.sessions_anywhere` | bool | `false` | dc, global (operator only) | - | live | With replication.remote_participant on, a MySQL, MariaDB or native session of a tenant whose units are led on more than one node stays on the node it reached, which coordinates its transactions (off: every session goes to the node leading the tenant's own unit) |
 | `replication.snapshot_mb_per_second` | int | `160` | dc, global (operator only) | 0 to 100000 | live | MB per second a node sends unit snapshots at, over all its transfers (0: no limit) |
 
