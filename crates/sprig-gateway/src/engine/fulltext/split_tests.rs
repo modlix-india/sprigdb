@@ -181,7 +181,29 @@ async fn put(
 
 /// One search's rows and scores (`top`: a page of the best rows), in the
 /// search's order.
+/// [`run_once`], again while the index answers that it didn't catch up in
+/// time (39826, retryable: a client tries again), for up to 60 s: on a busy
+/// host the apply-time index can be more than its 2 s wait behind (SE2375).
 fn run(
+    m: &Arc<Manager>,
+    def: &Arc<TableDef>,
+    sp: &Space,
+    boolean: bool,
+    q: &str,
+    top: Option<usize>,
+) -> Result<Vec<(i64, f32)>, SqlError> {
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        match run_once(m, def, sp, boolean, q, top) {
+            Err(e) if e.code == 39826 && std::time::Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            r => return r,
+        }
+    }
+}
+
+fn run_once(
     m: &Arc<Manager>,
     def: &Arc<TableDef>,
     sp: &Space,

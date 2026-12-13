@@ -92,6 +92,23 @@ fn search(
     search_of(TENANT, m, def, sp, mode, q)
 }
 
+/// Runs `f` again while it answers the retryable 39826 (the index still a
+/// commit behind after the read's 2 s wait, on a loaded host), as a client
+/// must; up to 60 s (SE2375).
+fn fresh<T>(
+    mut f: impl FnMut() -> Result<T, sprig_exec::SqlError>,
+) -> Result<T, sprig_exec::SqlError> {
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        match f() {
+            Err(e) if e.code == 39826 && std::time::Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            r => return r,
+        }
+    }
+}
+
 /// [`search`] of tenant `tenant`'s table.
 fn search_of(
     tenant: u64,
@@ -118,8 +135,7 @@ fn search_of(
         mode,
     };
     s.check(&spec).unwrap_or_else(|e| panic!("{e:?}"));
-    let (name, keys) = s
-        .hits(&spec, q.as_bytes())
+    let (name, keys) = fresh(|| s.hits(&spec, q.as_bytes()))
         .unwrap_or_else(|e| panic!("{e:?}"))
         .unwrap_or_else(|| panic!("no hits"));
     assert_eq!(name, "ft");
@@ -226,8 +242,7 @@ async fn a_page_of_the_best_rows_is_the_start_of_the_whole_answer() {
         )
     };
     for q in ["red apple", "note", "apple pie", "note red"] {
-        let all = stmt()
-            .hits(&spec, q.as_bytes())
+        let all = fresh(|| stmt().hits(&spec, q.as_bytes()))
             .unwrap_or_else(|e| panic!("{e:?}"))
             .unwrap_or_else(|| panic!("no hits"))
             .1;
@@ -412,7 +427,7 @@ fn hits_of(
         }],
     );
     s.check(spec)?;
-    let (name, keys) = s.hits(spec, q.as_bytes())?.unwrap_or_default();
+    let (name, keys) = fresh(|| s.hits(spec, q.as_bytes()))?.unwrap_or_default();
     let mut out = Vec::new();
     for k in &keys {
         let Datum::Int(id) = k[0] else {

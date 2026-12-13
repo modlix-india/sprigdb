@@ -1323,3 +1323,515 @@ fn moments_after_a_split_and_after_a_merge_of_its_targets_restore_each_job() {
         }
     }
 }
+
+/// An entry of object 3's secondary index 1 of `tenant` (a logical key: a
+/// split's map places it on a shard).
+fn index_key(tenant: u64, id: u32) -> Vec<u8> {
+    let mut k = KeyPrefix {
+        tenant,
+        shard: 0,
+        object: 3,
+        kind: kind::SECONDARY,
+        index: 1,
+    }
+    .to_vec();
+    k.extend_from_slice(&id.to_be_bytes());
+    k
+}
+
+/// A row of object 4 of `tenant`, which no split moves (it stays in the
+/// tenant's unit, as the catalog's records do).
+fn home_key(tenant: u64, id: u32) -> Vec<u8> {
+    let mut k = KeyPrefix {
+        tenant,
+        shard: 0,
+        object: 4,
+        kind: kind::PRIMARY,
+        index: 0,
+    }
+    .to_vec();
+    k.extend_from_slice(&id.to_be_bytes());
+    k
+}
+
+/// An online schema change's backfill of index entries `ids` at snapshot
+/// `at` (job 7), each written as a version at `at` through an `Ingest` in
+/// the unit it lands in, as `backfill_peer` writes an index build's
+/// entries or a copying ALTER's next generation.
+fn backfill(e: &sprig_engine::Engine, at: u64, ids: std::ops::Range<u32>) {
+    let entries = ids
+        .map(|i| (index_key(T, i), format!("i{i}").into_bytes()))
+        .collect();
+    e.ingest_logical(T, 7, at, entries).unwrap();
+}
+
+/// A short pause either side of the moment taken.
+fn tick() -> u64 {
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let m = sprig_backup::now_ms();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    m
+}
+
+/// Waits for every unit of tenant `T` (its own, shards 2 and 3).
+fn settle_split(e: &sprig_engine::Engine) {
+    settle(e, T);
+    for s in [2, 3] {
+        settle(e, sprig_engine::shards::shard_unit(T, s).unwrap().0);
+    }
+}
+
+/// A moment after an online index build on a split table published its
+/// index (SE2350): the build's entries are `Ingest` split commands in the
+/// shard units, versions at the backfill's snapshot, with no versioned
+/// write of their own in the log. The old replay held them for a later
+/// versioned entry at or below the moment and dropped them at the first
+/// one above it or at the archive's end, so the restored index lacked
+/// every entry of a shard that took no write between its backfill and the
+/// moment (an index read then misses rows; a copying ALTER's next
+/// generation, written the same way, lost the rows themselves).
+#[test]
+fn a_moment_after_an_online_backfill_of_a_split_table_restores_its_entries() {
+    let d = Dir::new("units-ingest-after");
+    let e = open_engine(&d.0.join("engine"), StoreKind::Rocks);
+    for i in 0..50u32 {
+        commit(&e, &[(key(T, i), Some(format!("v{i}")))]);
+    }
+    settle(&e, T);
+    let svc = BackupService::open(e.clone(), backup_cfg(&d), Arc::new(TestKeys)).unwrap();
+    svc.backup_now(T).unwrap();
+    split_and_cut(&e);
+    let at = e.txn_shared().visible_ts().0;
+    backfill(&e, at, 0..20);
+    // The index goes public: a versioned write in the tenant's unit.
+    commit(&e, &[(home_key(T, 1), Some("public".into()))]);
+    settle_split(&e);
+    let moment = tick();
+    // Rows changed after the moment, in the shard units.
+    for i in 0..10u32 {
+        commit(&e, &[(key(T, i), Some(format!("z{i}")))]);
+    }
+    settle_split(&e);
+    svc.archive_pass(true).unwrap();
+    let rep = svc.restore(T, Some(moment), 9, false).unwrap();
+    assert_eq!(
+        common::get(&e, &home_key(9, 1)).as_deref(),
+        Some(&b"public"[..]),
+        "{rep:?}"
+    );
+    let missing: Vec<u32> = (0..20u32)
+        .filter(|i| {
+            common::get(&e, &index_key(9, *i)).as_deref() != Some(format!("i{i}").as_bytes())
+        })
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "index entries missing: {missing:?}: {rep:?}"
+    );
+    for i in 0..50u32 {
+        assert_eq!(
+            common::get(&e, &key(9, i)).as_deref(),
+            Some(format!("v{i}").as_bytes()),
+            "row {i}: {rep:?}"
+        );
+    }
+}
+
+/// A moment during an online backfill of a split table (SE2350): a
+/// shard's backfill reads at one pinned snapshot for its whole run, so its
+/// `Ingest`s keep coming at that snapshot after the moment, behind the
+/// clients' commits above it. Every `Ingest` at a snapshot at or below the
+/// moment comes back (the entries are the index as of that snapshot, under
+/// every newer version of their keys, and the job's record decides what a
+/// resumed build does with them), wherever it sits in the log; one at a
+/// snapshot above the moment doesn't. The old replay dropped all three.
+#[test]
+fn a_moment_during_an_online_backfill_of_a_split_table_restores_the_entries_at_or_below_it() {
+    let d = Dir::new("units-ingest-during");
+    let e = open_engine(&d.0.join("engine"), StoreKind::Rocks);
+    for i in 0..50u32 {
+        commit(&e, &[(key(T, i), Some(format!("v{i}")))]);
+    }
+    settle(&e, T);
+    let svc = BackupService::open(e.clone(), backup_cfg(&d), Arc::new(TestKeys)).unwrap();
+    svc.backup_now(T).unwrap();
+    split_and_cut(&e);
+    let at = e.txn_shared().visible_ts().0;
+    backfill(&e, at, 0..10);
+    settle_split(&e);
+    let moment = tick();
+    for i in 0..10u32 {
+        commit(&e, &[(key(T, i), Some(format!("z{i}")))]);
+    }
+    // The same pinned snapshot, after the moment.
+    backfill(&e, at, 10..20);
+    // A snapshot after the moment.
+    let later = e.txn_shared().visible_ts().0;
+    assert!(later > sprig_backup::restore::ts_of_ms(moment));
+    backfill(&e, later, 20..30);
+    settle_split(&e);
+    svc.archive_pass(true).unwrap();
+    let rep = svc.restore(T, Some(moment), 9, false).unwrap();
+    let held =
+        |i: u32| common::get(&e, &index_key(9, i)).as_deref() == Some(format!("i{i}").as_bytes());
+    let missing: Vec<u32> = (0..20u32).filter(|i| !held(*i)).collect();
+    assert!(
+        missing.is_empty(),
+        "entries at the snapshot missing: {missing:?}: {rep:?}"
+    );
+    let extra: Vec<u32> = (20..30u32)
+        .filter(|i| common::get(&e, &index_key(9, *i)).is_some())
+        .collect();
+    assert!(
+        extra.is_empty(),
+        "entries after the moment restored: {extra:?}: {rep:?}"
+    );
+    for i in 0..50u32 {
+        assert_eq!(
+            common::get(&e, &key(9, i)).as_deref(),
+            Some(format!("v{i}").as_bytes()),
+            "row {i}: {rep:?}"
+        );
+    }
+}
+
+/// Tests that read `unplaced_left_out`, a process-wide counter, run one at
+/// a time.
+static UNPLACED: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn unplaced_alone() -> std::sync::MutexGuard<'static, ()> {
+    UNPLACED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Proposes `payload` to tenant `T`'s unit and waits until it applies.
+fn propose_raw(e: &sprig_engine::Engine, payload: Vec<u8>) -> u64 {
+    let t = e
+        .consensus()
+        .propose(UnitId(T), payload, sprig_engine::Durability::Local)
+        .unwrap();
+    t.wait().unwrap();
+    while e.consensus().applied_index(t.unit()) < t.index() {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    t.index()
+}
+
+/// A note this test binary gives a time: `TN` and the time in ms.
+fn timed_note(ms: u64) -> Vec<u8> {
+    let mut p = sprig_engine::log::Payload::new();
+    p.note(&[b"TN".as_slice(), &ms.to_be_bytes()].concat());
+    p.into_bytes()
+}
+
+fn timed_note_ms(n: &[u8]) -> Option<u64> {
+    n.strip_prefix(b"TN")
+        .and_then(|r| <[u8; 8]>::try_from(r).ok())
+        .map(u64::from_be_bytes)
+}
+
+/// Entries made only of notes whose owner gives them a time (the stream
+/// log's appends: a partition group's log holds nothing else) are placed
+/// at that time in a moment replay (SE2351). The old replay held them for
+/// a later versioned entry at or below the moment, so a partition group,
+/// which never has one, came back as of its backup at every moment, and a
+/// tenant's own unit lost the appends after its last commit at or below
+/// the moment.
+#[test]
+fn entries_of_notes_are_placed_at_their_time_in_a_moment_replay() {
+    let _alone = unplaced_alone();
+    sprig_engine::log::payload::set_note_time(timed_note_ms);
+    let d = Dir::new("units-notes-moment");
+    let e = open_engine(&d.0.join("engine"), StoreKind::Rocks);
+    for i in 0..10u32 {
+        commit(&e, &[(key(T, i), Some(format!("v{i}")))]);
+    }
+    settle(&e, T);
+    let svc = BackupService::open(e.clone(), backup_cfg(&d), Arc::new(TestKeys)).unwrap();
+    svc.backup_now(T).unwrap();
+    commit(&e, &[(key(T, 0), Some("w0".into()))]);
+    let mut last = 0;
+    for _ in 0..3 {
+        last = propose_raw(&e, timed_note(sprig_backup::now_ms()));
+    }
+    let moment = tick();
+    let after = propose_raw(&e, timed_note(sprig_backup::now_ms()));
+    commit(&e, &[(key(T, 1), Some("w1".into()))]);
+    settle(&e, T);
+    svc.archive_pass(true).unwrap();
+    let before = sprig_backup::restore::unplaced_left_out();
+    let rep = svc.restore(T, Some(moment), 9, false).unwrap();
+    assert_eq!(
+        rep.index, last,
+        "the notes at or before the moment: {rep:?} (next {after})"
+    );
+    assert!(rep.reached, "{rep:?}");
+    assert_eq!(common::get(&e, &key(9, 0)).as_deref(), Some(&b"w0"[..]));
+    assert_eq!(common::get(&e, &key(9, 1)).as_deref(), Some(&b"v1"[..]));
+    assert_eq!(sprig_backup::restore::unplaced_left_out(), before);
+}
+
+/// A split's start, copy steps and abort have no timestamp: held, and
+/// applied in log order with the next entry placed at or below the moment
+/// (SE2350). Here that is a backfill after the abort: the job's steps come
+/// back before it, so the restored source isn't building when it applies
+/// (a backfill meeting a building split is skipped). The old replay
+/// dropped the backfill and the steps.
+#[test]
+fn a_backfill_after_an_aborted_split_restores_at_a_moment_after_it() {
+    use sprig_engine::Durability;
+    use sprig_engine::shards::{SplitCmd, SplitSpec, Target};
+    let d = Dir::new("units-abort-ingest");
+    let e = open_engine(&d.0.join("engine"), StoreKind::Rocks);
+    for i in 0..50u32 {
+        commit(&e, &[(key(T, i), Some(format!("v{i}")))]);
+    }
+    settle(&e, T);
+    let svc = BackupService::open(e.clone(), backup_cfg(&d), Arc::new(TestKeys)).unwrap();
+    svc.backup_now(T).unwrap();
+    let tu = UnitId(T);
+    let wait = |t: &sprig_engine::log::Ticket| {
+        t.wait().unwrap();
+        while e.consensus().applied_index(t.unit()) < t.index() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    };
+    let spec = SplitSpec {
+        job: 1,
+        tenant: T,
+        sources: vec![0],
+        objects: vec![3],
+        targets: vec![
+            Target { lo: 0, shard: 2 },
+            Target {
+                lo: 1 << 63,
+                shard: 3,
+            },
+        ],
+        dist: Vec::new(),
+    };
+    wait(
+        &e.propose_split(tu, &SplitCmd::Build(spec), Durability::Local)
+            .unwrap(),
+    );
+    if let Some((from, to)) = e.next_split_chunk(tu, &[], 2_000).unwrap() {
+        wait(
+            &e.propose_split(tu, &SplitCmd::Chunk { job: 1, from, to }, Durability::Local)
+                .unwrap(),
+        );
+    }
+    wait(
+        &e.propose_split(tu, &SplitCmd::Abort { job: 1 }, Durability::Local)
+            .unwrap(),
+    );
+    assert!(
+        e.split_state(tu)
+            .is_none_or(|s| s.phase != sprig_engine::shards::Phase::Building)
+    );
+    let at = e.txn_shared().visible_ts().0;
+    backfill(&e, at, 0..20);
+    settle(&e, T);
+    let moment = tick();
+    commit(&e, &[(key(T, 0), Some("z0".into()))]);
+    settle(&e, T);
+    svc.archive_pass(true).unwrap();
+    let rep = svc.restore(T, Some(moment), 9, false).unwrap();
+    assert!(
+        e.split_state(UnitId(9))
+            .is_none_or(|s| s.phase != sprig_engine::shards::Phase::Building),
+        "the restored source is still building: {rep:?}"
+    );
+    let missing: Vec<u32> = (0..20u32)
+        .filter(|i| {
+            common::get(&e, &index_key(9, *i)).as_deref() != Some(format!("i{i}").as_bytes())
+        })
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "index entries missing: {missing:?}: {rep:?}"
+    );
+    assert_eq!(common::get(&e, &key(9, 0)).as_deref(), Some(&b"v0"[..]));
+}
+
+/// The audit of a moment replay (SE2352): entries without a timestamp it
+/// leaves out are counted by kind; entries of notes without a time, and
+/// one of no kind it knows (here a bookkeeping field no replay rule names),
+/// are counted in `unplaced_left_out`, and the unknown one, in a debug
+/// build, stops the restore, so a new kind of log entry can't be dropped
+/// unseen.
+#[test]
+fn a_moment_replay_audits_the_entries_it_leaves_out() {
+    use sprig_engine::store::Cf;
+    let _alone = unplaced_alone();
+    let d = Dir::new("units-left-out");
+    let e = open_engine(&d.0.join("engine"), StoreKind::Rocks);
+    for i in 0..10u32 {
+        commit(&e, &[(key(T, i), Some(format!("v{i}")))]);
+    }
+    settle(&e, T);
+    let svc = BackupService::open(e.clone(), backup_cfg(&d), Arc::new(TestKeys)).unwrap();
+    svc.backup_now(T).unwrap();
+    // Kinds the replay knows, left out at the moment after them (nothing
+    // timed follows): a closed timestamp, a queue message and an
+    // observation note, none counted as unplaced.
+    let meta = |f: &[u8]| sprig_engine::keys::unit_meta_key(T, f);
+    let mut p = sprig_engine::log::Payload::new();
+    p.put(Cf::Data, &meta(b"closed_ts"), &1u64.to_be_bytes());
+    propose_raw(&e, p.into_bytes());
+    let mut p = sprig_engine::log::Payload::new();
+    p.put(Cf::Data, &plain_key(T, 0), b"message");
+    propose_raw(&e, p.into_bytes());
+    // An event note alone (a Redis keyspace event): left out by design.
+    let mut p = sprig_engine::log::Payload::new();
+    p.note(&sprig_engine::observe::event::encode(b"k", b"expired"));
+    propose_raw(&e, p.into_bytes());
+    let moment = tick();
+    svc.archive_pass(true).unwrap();
+    let before = sprig_backup::restore::unplaced_left_out();
+    svc.restore(T, Some(moment), 9, false).unwrap();
+    assert_eq!(sprig_backup::restore::unplaced_left_out(), before);
+    // Notes whose owner gives them no time: counted, not a stop.
+    let mut p = sprig_engine::log::Payload::new();
+    p.note(b"not a timed note");
+    propose_raw(&e, p.into_bytes());
+    let moment = tick();
+    svc.archive_pass(true).unwrap();
+    svc.restore(T, Some(moment), 11, false).unwrap();
+    assert_eq!(sprig_backup::restore::unplaced_left_out(), before + 1);
+    let before = before + 1;
+    // A kind it doesn't know.
+    let mut p = sprig_engine::log::Payload::new();
+    p.put(Cf::Data, &meta(b"no-such-field"), b"x");
+    propose_raw(&e, p.into_bytes());
+    let moment = tick();
+    svc.archive_pass(true).unwrap();
+    let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        svc.restore(T, Some(moment), 10, false)
+    }));
+    if cfg!(debug_assertions) {
+        assert!(got.is_err(), "a debug build didn't stop: {got:?}");
+    } else {
+        assert!(got.unwrap().is_ok());
+    }
+    // Each restore replays the archive from the backup: the timeless note
+    // is left out again, with the unknown entry.
+    assert_eq!(sprig_backup::restore::unplaced_left_out(), before + 2);
+}
+
+/// Whether rebuilt or restored unit `u` holds an XA prepare record.
+fn holds_xa(e: &sprig_engine::Engine, u: u64) -> bool {
+    use sprig_engine::store::{Cf, IterOpts};
+    let r = sprig_engine::keys::KeyRange::prefix(&sprig_engine::keys::unit_meta_key(u, b"xa:"));
+    let store = e.store();
+    let mut it = store.iter(Cf::Data, IterOpts::range(&r));
+    it.seek(&r.start);
+    it.valid()
+}
+
+/// An XA branch prepared before the moment and still open at it (its XA
+/// COMMIT comes after) is restored as rolled back, whatever follows its
+/// prepare record in the log (SE2354): no prepare record, none of its
+/// writes. The old replay brought the branch back prepared when a
+/// versioned entry at or below the moment followed it (here a commit),
+/// and left it out when none did.
+#[test]
+fn an_xa_branch_open_at_the_moment_is_restored_as_rolled_back() {
+    use sprig_engine::txn::{CommitPath, Txn, TxnOptions};
+    let d = Dir::new("units-xa-open");
+    let e = open_engine(&d.0.join("engine"), StoreKind::Rocks);
+    for i in 0..10u32 {
+        commit(&e, &[(key(T, i), Some(format!("v{i}")))]);
+    }
+    settle(&e, T);
+    let svc = BackupService::open(e.clone(), backup_cfg(&d), Arc::new(TestKeys)).unwrap();
+    svc.backup_now(T).unwrap();
+    let mut t = e.begin(TxnOptions::default()).unwrap();
+    t.put(key(T, 100), bytes::Bytes::from_static(b"prepared"))
+        .unwrap();
+    t.xa_prepare(b"x1").unwrap().wait().unwrap();
+    // A commit at or below the moment after the prepare record.
+    commit(&e, &[(key(T, 1), Some("w1".into()))]);
+    settle(&e, T);
+    assert!(holds_xa(&e, T));
+    let moment = tick();
+    let path: Arc<dyn CommitPath> = Arc::new(e.clone());
+    Txn::xa_commit(&path, b"x1").unwrap().wait().unwrap();
+    settle(&e, T);
+    svc.archive_pass(true).unwrap();
+    let rep = svc.restore(T, Some(moment), 9, false).unwrap();
+    assert!(
+        !holds_xa(&e, 9),
+        "the open branch came back prepared: {rep:?}"
+    );
+    assert_eq!(common::get(&e, &key(9, 100)), None, "{rep:?}");
+    assert_eq!(common::get(&e, &key(9, 1)).as_deref(), Some(&b"w1"[..]));
+    // At a moment after its commit, the branch's write is there.
+    let later = tick();
+    let rep = svc.restore(T, Some(later), 10, false).unwrap();
+    assert_eq!(
+        common::get(&e, &key(10, 100)).as_deref(),
+        Some(&b"prepared"[..]),
+        "{rep:?}"
+    );
+    assert!(!holds_xa(&e, 10));
+}
+
+/// A queue-only tenant (SE2353): a queue owner's batches are unversioned
+/// writes (messages published, acknowledged as one range delete), one log
+/// entry each, with no versioned entry after them. Each batch carries a
+/// time note now, and a moment restore brings the queue back as of the
+/// moment. The old replay held every batch since the backup for a
+/// versioned entry that never came, and the queue came back as of the
+/// backup. (Batches as `sprig_queues::enginestore` writes them, through
+/// `stamp`.)
+#[test]
+fn a_queue_only_tenant_restores_its_messages_and_acks_at_the_moment() {
+    use sprig_engine::store::Cf;
+    let _alone = unplaced_alone();
+    let d = Dir::new("units-queue-moment");
+    let e = open_engine(&d.0.join("engine"), StoreKind::Rocks);
+    commit(&e, &[(key(T, 0), Some("v0".into()))]);
+    settle(&e, T);
+    let svc = BackupService::open(e.clone(), backup_cfg(&d), Arc::new(TestKeys)).unwrap();
+    svc.backup_now(T).unwrap();
+    let msg = |i: u32| {
+        let mut k = plain_key(T, 0);
+        k.extend_from_slice(&i.to_be_bytes());
+        k
+    };
+    let batch = |f: &dyn Fn(&mut sprig_engine::log::Payload)| {
+        let mut p = sprig_engine::log::Payload::new();
+        f(&mut p);
+        sprig_engine::log::payload::stamp(&mut p);
+        propose_raw(&e, p.into_bytes());
+    };
+    // Ten messages published, the first four acknowledged, before the
+    // moment; five more and two acks after it.
+    for i in 0..10u32 {
+        batch(&|p| p.put(Cf::Data, &msg(i), b"m"));
+    }
+    batch(&|p| p.delete_range(Cf::Data, &msg(0), &msg(4)));
+    let moment = tick();
+    for i in 10..15u32 {
+        batch(&|p| p.put(Cf::Data, &msg(i), b"m"));
+    }
+    batch(&|p| p.delete_range(Cf::Data, &msg(4), &msg(6)));
+    svc.archive_pass(true).unwrap();
+    let before = sprig_backup::restore::unplaced_left_out();
+    let rep = svc.restore(T, Some(moment), 9, false).unwrap();
+    let held = |i: u32| {
+        let mut k = plain_key(9, 0);
+        k.extend_from_slice(&i.to_be_bytes());
+        let s = e.store();
+        s.get(Cf::Data, &k, sprig_engine::store::ReadTier::All)
+            .unwrap()
+            .expect_ready()
+            .unwrap()
+            .is_some()
+    };
+    let got: Vec<u32> = (0..15u32).filter(|i| held(*i)).collect();
+    assert_eq!(got, (4..10).collect::<Vec<_>>(), "{rep:?}");
+    assert!(rep.reached, "{rep:?}");
+    assert_eq!(sprig_backup::restore::unplaced_left_out(), before);
+}

@@ -114,6 +114,12 @@ pub(crate) const CLEARED: &str = "cleared";
 #[cfg(test)]
 pub(crate) static FAIL_BUILDS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
+/// Tests: generation writes into these directories wait this long first,
+/// as on a busy host (rows keep coming while a generation builds).
+#[cfg(test)]
+pub(crate) static SLOW_BUILDS: std::sync::Mutex<Vec<(PathBuf, std::time::Duration)>> =
+    std::sync::Mutex::new(Vec::new());
+
 /// Tests: stop a clear right after its marker, as a kill would.
 #[cfg(test)]
 pub(crate) static STOP_AFTER_MARKER: std::sync::atomic::AtomicBool =
@@ -322,6 +328,18 @@ pub(crate) fn build(
         .any(|d| d == dir)
     {
         return Err(std::io::Error::other("test: no space left on device"));
+    }
+    #[cfg(test)]
+    {
+        let slow = SLOW_BUILDS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .find(|(d, _)| d == dir)
+            .map(|x| x.1);
+        if let Some(t) = slow {
+            std::thread::sleep(t);
+        }
     }
     let staging = dir.join(format!("base-g{seq}.new"));
     let path = base_path(dir, seq);

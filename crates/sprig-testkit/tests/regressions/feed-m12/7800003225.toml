@@ -1,0 +1,21 @@
+suite = "feed-m12"
+seed = 7800003225
+failure = "shards: job 3 on n1: target 6 at the cutover has Some([99, 48, 110, 49, 55, 52]) for a row the source had as [99, 49, 110, 49, 49, 54]"
+
+[[plan.faults]]
+at_ms = 4633
+kind = "link"
+a = "n1"
+b = "n2"
+latency_ms = 217
+jitter_ms = 8
+loss = 0.0
+for_ms = 4268
+
+[[plan.faults]]
+at_ms = 4838
+kind = "skew"
+node = "n2"
+offset_ms = 318
+rate_ppm = 0
+for_ms = 4284

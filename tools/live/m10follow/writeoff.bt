@@ -1,0 +1,53 @@
+// writeoff.bt (par2, 13 Dec; SE2125): what does a RocksDB foreground write wait on when a leader's apply step takes
+// 0.3-1.2 s in its store write (`engine: slow apply step`, store_write_ms) right after a bulk load?
+// move.sh (MS_WTRACE=1) substitutes BIN with the gateway binary's path and runs it with sudo bpftrace.
+// Prints, with wall-clock times (UTC):
+//  WRITE <time> <tid> <comm> <ms>            every rocksdb::DBImpl::WriteImpl call of >= 100 ms, any thread
+//  WOFF  <time> <tid> <comm> <ms> state <s>  every block of >= 20 ms inside such a call, then the blocked thread's
+//                                            kernel stack and its user stack (RocksDB's function names)
+// Ends on SIGINT.
+
+uprobe:BIN:_ZN7rocksdb6DBImpl9WriteImpl*
+{
+  @w0[tid] = nsecs;
+}
+
+uretprobe:BIN:_ZN7rocksdb6DBImpl9WriteImpl*
+/ @w0[tid] /
+{
+  $d = (nsecs - @w0[tid]) / 1000000;
+  if ($d >= 100) {
+    printf("WRITE %s %d %s %d\n", strftime("%H:%M:%S.%f", nsecs), tid, comm, $d);
+  }
+  delete(@w0[tid]);
+}
+
+tracepoint:sched:sched_switch
+/ @w0[args.prev_pid] /
+{
+  @t0[args.prev_pid] = nsecs;
+  @ks[args.prev_pid] = kstack(16);
+  @us[args.prev_pid] = ustack(28);
+  @ps[args.prev_pid] = args.prev_state;
+}
+
+tracepoint:sched:sched_switch
+/ @t0[args.next_pid] /
+{
+  $d = (nsecs - @t0[args.next_pid]) / 1000000;
+  if ($d >= 20) {
+    printf("WOFF %s %d %s %d state %d\n%s%s\n", strftime("%H:%M:%S.%f", nsecs), args.next_pid, args.next_comm, $d,
+      @ps[args.next_pid], @ks[args.next_pid], @us[args.next_pid]);
+  }
+  delete(@t0[args.next_pid]); delete(@ks[args.next_pid]); delete(@us[args.next_pid]); delete(@ps[args.next_pid]);
+}
+
+tracepoint:sched:sched_process_exit
+{
+  delete(@w0[tid]); delete(@t0[tid]); delete(@ks[tid]); delete(@us[tid]); delete(@ps[tid]);
+}
+
+END
+{
+  clear(@w0); clear(@t0); clear(@ks); clear(@us); clear(@ps);
+}

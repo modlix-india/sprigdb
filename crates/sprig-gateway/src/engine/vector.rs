@@ -86,7 +86,7 @@ const MERGE_RETRY: Duration = Duration::from_secs(60);
 const MERGE_RETRY_MAX: Duration = Duration::from_secs(3_600);
 /// A disk form's changes since its file (layer vectors and dead marks)
 /// may reach the file's nodes, and at least this many merge minimums,
-/// while no merge runs; past that the index fails and is built again from
+/// while no merge can start; past that the index fails and is built again from
 /// its rows, so the layer can't grow without bound while merges fail.
 const DELTA_CAP_MERGES: usize = 4;
 /// Plain read errors (not a checksum's) in a row before an index counts
@@ -340,6 +340,12 @@ pub(crate) fn floats_of(d: &Datum) -> Option<Vec<f32>> {
 /// A change waiting to go into the graph.
 type Change = (Vec<u8>, Option<Vec<f32>>);
 
+/// The memory one kept change holds: its key, its vector and the
+/// vectors' own headers.
+fn change_bytes(c: &Change) -> u64 {
+    (c.0.len() + c.1.as_ref().map_or(0, |v| v.len() * 4) + 56) as u64
+}
+
 /// A graph search's keys with the graph's distances, nearest first.
 type Found = Vec<(Arc<[u8]>, f32)>;
 
@@ -348,6 +354,8 @@ struct Compaction {
     job: std::thread::JoinHandle<std::io::Result<Store>>,
     /// The changes made since its copy was taken, in order.
     delta: Vec<Change>,
+    /// The memory `delta` holds, charged with the graph (SE2377).
+    bytes: u64,
     /// Set when the index is cleared, dropped or failed: the job's file is
     /// then never put in place.
     cancel: Arc<std::sync::atomic::AtomicBool>,
@@ -509,6 +517,7 @@ impl VecKind {
         }
         let mut st = lock(&self.state);
         if let Some(c) = st.compaction.as_mut() {
+            c.bytes += changes.iter().map(change_bytes).sum::<u64>();
             c.delta.extend(changes.iter().cloned());
         }
         let mut last: HashMap<&[u8], usize> = HashMap::with_capacity(changes.len());
@@ -543,7 +552,7 @@ impl VecKind {
         }
         // The new vectors' memory is charged before they go in, so a batch
         // the budget can't hold is never kept.
-        let now = self.read_graph().as_ref().map_or(0, Store::charged_bytes) as u64;
+        let now = self.held_bytes(&st);
         let more: u64 = ins
             .iter()
             .map(|(k, v)| (v.len() * 4 + k.len() + 8 * self.def.m + 128) as u64)
@@ -563,8 +572,15 @@ impl VecKind {
 
     /// Charges the graph's size to the index budget.
     fn charge(&self, st: &mut KindState) -> Result<()> {
-        let bytes = self.read_graph().as_ref().map_or(0, Store::charged_bytes) as u64;
+        let bytes = self.held_bytes(st);
         self.charge_to(st, bytes)
+    }
+
+    /// The memory the index holds: its graph, and a running build's copy of
+    /// the changes made since it started (SE2377).
+    fn held_bytes(&self, st: &KindState) -> u64 {
+        let graph = self.read_graph().as_ref().map_or(0, Store::charged_bytes) as u64;
+        graph + st.compaction.as_ref().map_or(0, |c| c.bytes)
     }
 
     /// Room for a transient copy of `bytes` (a save's, a rebuild's, a move
@@ -607,7 +623,11 @@ impl VecKind {
                 return Ok(());
             }
             // The disk form's memory is its least (compressed vectors and the
-            // layer of changes): it is held, never shed; its cache shrinks.
+            // layer of changes): it is held while the node has room; its
+            // cache shrinks. On a node short of memory it is shed too, as a
+            // graph in memory is (below): its layer grows with every write
+            // while a build runs, so writes faster than merges can't grow it
+            // without bound (SE2377).
             let disk = self.read_graph().as_ref().is_some_and(Store::is_disk);
             // Under the node's memory governor the pool's grow already asked
             // for room and every cache before the index pool shrank: a graph
@@ -629,6 +649,13 @@ impl VecKind {
             if !disk && (!mem::node_known() || mem::node_pressed_by(more - from_pool)) {
                 return Err(paged_out(&format!(
                     "the graph on {} needs {} MB",
+                    self.def.column_name,
+                    bytes >> 20
+                )));
+            }
+            if disk && mem::node_known() && mem::node_pressed_by(more - from_pool) {
+                return Err(paged_out(&format!(
+                    "the disk form on {} and its changes need {} MB",
                     self.def.column_name,
                     bytes >> 20
                 )));
@@ -759,16 +786,20 @@ impl VecKind {
         if st.compaction.is_some() {
             return Ok(());
         }
-        self.check_delta(&st)?;
+        // The changes since the file are capped only while no merge can
+        // start (backing off after failed ones, or no room for its copy):
+        // the rows written while a generation was built are its changes
+        // when it is put in place, past the cap at once under a fast load,
+        // and a merge of them starts here instead (SE2348).
         if st.merge_retry_at.is_some_and(|t| Instant::now() < t) {
-            return Ok(());
+            return self.check_delta(&st);
         }
         let threads = self.threads;
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut job_seq = 0;
         let job = {
-            let g = self.read_graph();
-            let Some(g) = g.as_ref() else {
+            let graph = self.read_graph();
+            let Some(g) = graph.as_ref() else {
                 return Ok(());
             };
             let dir = self
@@ -783,7 +814,8 @@ impl VecKind {
                 // the node first).
                 let Some(room) = self.copy_room(&mut st, g.charged_bytes() as u64, "disk form")
                 else {
-                    return Ok(());
+                    drop(graph);
+                    return self.check_delta(&st);
                 };
                 let src = ondisk::source_of(g);
                 let (seq, metric) = (ondisk::next_seq(&dir), self.def.metric());
@@ -831,6 +863,7 @@ impl VecKind {
                 st.compaction = Some(Compaction {
                     job,
                     delta: Vec::new(),
+                    bytes: 0,
                     cancel,
                     seq: job_seq,
                 });
@@ -863,7 +896,7 @@ impl VecKind {
     }
 
     /// Fails the index when its disk form's changes since the file reach
-    /// the cap ([`DELTA_CAP_MERGES`]) while no merge runs.
+    /// the cap ([`DELTA_CAP_MERGES`]) while no merge can start.
     fn check_delta(&self, st: &KindState) -> Result<()> {
         let g = self.read_graph();
         let Some(Store::Disk(d)) = g.as_ref() else {

@@ -992,8 +992,15 @@ impl EngineMsgStore {
         self.scan(p, &end, limit)
     }
 
-    /// Proposes `p` to `unit` (its place in the log is taken now).
-    fn propose(&self, unit: UnitId, p: Payload) -> Result<sprig_engine::log::Ticket, StoreError> {
+    /// Proposes `p` to `unit` (its place in the log is taken now), with a
+    /// time note: the batch's writes carry no version, and a restore to a
+    /// moment places the entry at that time (SE2353).
+    fn propose(
+        &self,
+        unit: UnitId,
+        mut p: Payload,
+    ) -> Result<sprig_engine::log::Ticket, StoreError> {
+        sprig_engine::log::payload::stamp(&mut p);
         self.engine
             .consensus()
             .propose(unit, p.into_bytes(), self.durability)

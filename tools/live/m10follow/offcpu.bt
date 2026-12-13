@@ -1,0 +1,106 @@
+// offcpu.bt (par2, 12 Dec; SE2125): why does a Raft log sync on the leader block ~216 ms? Run with sudo bpftrace.
+// Prints, with wall-clock times:
+//  OFF  <time> <tgid> <tid> <comm> <ms> state <prev_state> waker <comm>  + the blocked thread's kernel stack
+//       for every block of >= 20 ms by a thread whose name starts "sprig-raft-" (sync, log writer, restore, snap)
+//  FSYNC <time> <tgid> <tid> <comm> <ms> dev <dev> ino <ino>   ext4 fsyncs of >= 20 ms, any thread
+//  BIO  <time> <dev> <ms> <bytes> <rwbs>                       block requests of >= 50 ms (loop devices under dm)
+//  JBD2 <time> <dev> tid <t> wait/request_delay/running/locked/flushing/logging ms, blocks   every commit whose
+//       locked + flushing + logging >= 20 ms
+//  WBT  <time> <disk> step <msg> <step> window <ns> bg/normal/max <n>   each writeback-throttling depth change
+//  WBTLAT <time> <disk> <us>                                       each window whose latency went over the target
+//       (only with VOL_WBT_US: OCI's volumes throttle writeback at 75 ms; the harness's dm devices can't)
+// Args: the four gateways' pids (only their threads are traced; BIO and JBD2 lines are host-wide).
+// Ends on SIGINT (move.sh's MS_TRACE stops it).
+
+tracepoint:sched:sched_switch
+/ (pid == $1 || pid == $2 || pid == $3 || pid == $4) && strncmp(args.prev_comm, "sprig-raft-", 11) == 0 /
+{
+  @t0[args.prev_pid] = nsecs;
+  @st[args.prev_pid] = kstack(20);
+  @ps[args.prev_pid] = args.prev_state;
+  @tg[args.prev_pid] = pid;
+}
+
+tracepoint:sched:sched_wakeup
+/ @t0[args.pid] /
+{
+  @wk[args.pid] = comm;
+}
+
+tracepoint:sched:sched_switch
+/ @t0[args.next_pid] /
+{
+  $d = (nsecs - @t0[args.next_pid]) / 1000000;
+  if ($d >= 20) {
+    printf("OFF %s %d %d %s %d state %d waker %s\n%s\n", strftime("%H:%M:%S.%f", nsecs), @tg[args.next_pid],
+      args.next_pid, args.next_comm, $d, @ps[args.next_pid], @wk[args.next_pid], @st[args.next_pid]);
+  }
+  delete(@t0[args.next_pid]); delete(@st[args.next_pid]); delete(@ps[args.next_pid]);
+  delete(@tg[args.next_pid]); delete(@wk[args.next_pid]);
+}
+
+// A thread that exits leaves no switch-in: drop its entries (snapshot threads come and go; without this the maps
+// filled and the trace went quiet after a few seconds, 12 Dec r1).
+tracepoint:sched:sched_process_exit
+{
+  delete(@t0[tid]); delete(@st[tid]); delete(@ps[tid]); delete(@tg[tid]); delete(@wk[tid]);
+}
+
+tracepoint:ext4:ext4_sync_file_enter
+/ pid == $1 || pid == $2 || pid == $3 || pid == $4 /
+{
+  @fs[tid] = nsecs; @fsdev[tid] = args.dev; @fsino[tid] = args.ino;
+}
+
+tracepoint:ext4:ext4_sync_file_exit
+/ @fs[tid] /
+{
+  $d = (nsecs - @fs[tid]) / 1000000;
+  if ($d >= 20) {
+    printf("FSYNC %s %d %d %s %d dev %d ino %d\n", strftime("%H:%M:%S.%f", nsecs), pid, tid, comm, $d, @fsdev[tid], @fsino[tid]);
+  }
+  delete(@fs[tid]); delete(@fsdev[tid]); delete(@fsino[tid]);
+}
+
+tracepoint:block:block_rq_issue
+{
+  @bi[args.dev, args.sector] = nsecs;
+}
+
+tracepoint:block:block_rq_complete
+/ @bi[args.dev, args.sector] /
+{
+  $d = (nsecs - @bi[args.dev, args.sector]) / 1000000;
+  @lat[args.dev] = hist($d);
+  if ($d >= 50) {
+    printf("BIO %s %d %d %d %s\n", strftime("%H:%M:%S.%f", nsecs), args.dev, $d, args.nr_sector * 512, args.rwbs);
+  }
+  delete(@bi[args.dev, args.sector]);
+}
+
+tracepoint:jbd2:jbd2_run_stats
+/ args.locked + args.flushing + args.logging >= 5 /
+{
+  // jiffies; the reader converts with the VM's HZ (printed by move.sh as CONFIG_HZ)
+  printf("JBD2 %s %d tid %d wait %d rqdelay %d running %d locked %d flushing %d logging %d blocks %d\n",
+    strftime("%H:%M:%S.%f", nsecs), args.dev, args.tid, args.wait, args.request_delay, args.running, args.locked,
+    args.flushing, args.logging, args.blocks);
+}
+
+tracepoint:wbt:wbt_step
+{
+  printf("WBT %s %s step %s %d window %d bg %d normal %d max %d\n", strftime("%H:%M:%S.%f", nsecs), args.name,
+    str(args.msg), args.step, args.window, args.bg, args.normal, args.max);
+}
+
+tracepoint:wbt:wbt_lat
+{
+  printf("WBTLAT %s %s %d\n", strftime("%H:%M:%S.%f", nsecs), args.name, args.lat);
+}
+
+END
+{
+  clear(@t0); clear(@st); clear(@ps); clear(@tg); clear(@wk); clear(@fs); clear(@fsdev); clear(@fsino); clear(@bi);
+  print(@lat);
+  clear(@lat);
+}

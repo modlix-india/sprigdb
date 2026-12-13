@@ -1642,6 +1642,142 @@ fn a_row_locked_before_a_merge_cutover_is_not_written_after_it() {
     });
 }
 
+/// SE2360: a replica behind on one source of a merge (its build of the
+/// merge not applied yet) applies the other source's cutover. The target
+/// is half born there: it takes no writes and isn't whole, also after a
+/// reopen, until the late source cuts over here too; then a write commits
+/// above every version of both sources. Before, such a replica (leading
+/// the target in the simulation, with its clock 318 ms behind the late
+/// source's leader) took writes below the late source's versions.
+#[test]
+fn a_merge_target_takes_no_writes_until_every_source_cut_over_here() {
+    let dir = TempDir::new("shards-half-born");
+    let mut e = Engine::open(cfg(dir.path())).unwrap();
+    let tu = UnitId(T);
+    for i in 0..16 {
+        put(&e, key(0, 1, i), "1000").unwrap();
+    }
+    let spec = SplitSpec {
+        job: 12,
+        tenant: T,
+        sources: vec![0],
+        objects: vec![1],
+        targets: vec![
+            Target { lo: 0, shard: 2 },
+            Target {
+                lo: 1 << 63,
+                shard: 3,
+            },
+        ],
+        dist: Vec::new(),
+    };
+    step(&e, tu, &SplitCmd::Build(spec));
+    copy_all(&e, tu, 12, 1 << 20);
+    cutover(&e, tu, 12);
+    let (s2, s3, s6) = (
+        shard_unit(T, 2).unwrap(),
+        shard_unit(T, 3).unwrap(),
+        shard_unit(T, 6).unwrap(),
+    );
+    let merge = SplitSpec {
+        job: 13,
+        tenant: T,
+        sources: vec![2, 3],
+        objects: vec![],
+        targets: vec![Target { lo: 0, shard: 6 }],
+        dist: Vec::new(),
+    };
+    // Only shard 3 builds and cuts over here.
+    step(&e, s3, &SplitCmd::Build(merge.clone()));
+    copy_all(&e, s3, 13, 1 << 20);
+    cutover(&e, s3, 13);
+    let refused = |e: &Engine| {
+        let err = put(e, key(6, 1, 1000), "early").unwrap_err();
+        assert_eq!(err.code(), Some(SprigCode::ShardMoved), "{err:?}");
+        assert!(!e.unit_whole(s6));
+    };
+    refused(&e);
+    drop(e);
+    e = Engine::open(cfg(dir.path())).unwrap();
+    refused(&e);
+    // Shard 2 catches up here: the target is born.
+    step(&e, s2, &SplitCmd::Build(merge.clone()));
+    copy_all(&e, s2, 13, 1 << 20);
+    cutover(&e, s2, 13);
+    assert!(e.unit_whole(s6));
+    let cuts: Vec<u64> = [s2, s3]
+        .iter()
+        .map(|u| {
+            e.split_states(*u)
+                .into_iter()
+                .find(|st| st.spec.job == 13)
+                .unwrap()
+                .cut_ts
+        })
+        .collect();
+    // The birth moved the clock above both sources' cuts, before any write.
+    let now = e.txn_shared().now().0;
+    assert!(cuts.iter().all(|c| now > *c), "clock {now}, cuts {cuts:?}");
+    let mut t = e.begin(TxnOptions::default()).unwrap();
+    t.put(key(6, 1, 1000), b"late".to_vec()).unwrap();
+    let c = t.commit().unwrap();
+    let first = c.cts().0;
+    c.wait().unwrap();
+    assert!(
+        cuts.iter().all(|c| first > *c),
+        "commit {first}, cuts {cuts:?}"
+    );
+}
+
+/// SE2360: a merge given up after one of its sources cut over here (only
+/// an operator's abort of the other source can do it) leaves no target half
+/// born: the abort applies on a source that never built here too.
+#[test]
+fn an_abort_of_a_merge_clears_its_half_born_target() {
+    let dir = TempDir::new("shards-half-born-abort");
+    let e = Engine::open(cfg(dir.path())).unwrap();
+    let tu = UnitId(T);
+    for i in 0..8 {
+        put(&e, key(0, 1, i), "1000").unwrap();
+    }
+    let spec = SplitSpec {
+        job: 14,
+        tenant: T,
+        sources: vec![0],
+        objects: vec![1],
+        targets: vec![
+            Target { lo: 0, shard: 2 },
+            Target {
+                lo: 1 << 63,
+                shard: 3,
+            },
+        ],
+        dist: Vec::new(),
+    };
+    step(&e, tu, &SplitCmd::Build(spec));
+    copy_all(&e, tu, 14, 1 << 20);
+    cutover(&e, tu, 14);
+    let (s2, s3, s6) = (
+        shard_unit(T, 2).unwrap(),
+        shard_unit(T, 3).unwrap(),
+        shard_unit(T, 6).unwrap(),
+    );
+    let merge = SplitSpec {
+        job: 15,
+        tenant: T,
+        sources: vec![2, 3],
+        objects: vec![],
+        targets: vec![Target { lo: 0, shard: 6 }],
+        dist: Vec::new(),
+    };
+    step(&e, s3, &SplitCmd::Build(merge));
+    copy_all(&e, s3, 15, 1 << 20);
+    cutover(&e, s3, 15);
+    assert!(e.shards().half_born(s6));
+    step(&e, s2, &SplitCmd::Abort { job: 15 });
+    assert!(!e.shards().half_born(s6));
+}
+
 /// SE2140 refuses only locks and writes that straddle a cutover: snapshot
 /// reads on either side of it go on, a transaction that only read before
 /// it writes after it, and one whose locks and writes all came after it

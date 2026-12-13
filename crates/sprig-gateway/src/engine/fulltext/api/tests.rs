@@ -153,7 +153,21 @@ fn run(
         .find(|x| x.def.search)
         .unwrap_or_else(|| panic!("no search index"));
     ix.handle.wait_built(Duration::from_secs(30))?;
-    ix.ready(m.dispatcher())?;
+    // The index may still be a commit behind after the read's 2 s wait on a
+    // loaded host: the retryable 39826, retried as a client must, up to
+    // 60 s (SE2375).
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        match ix.ready(m.dispatcher()) {
+            Err(e)
+                if e.code() == Some(sprig_common::SprigCode::SearchWaitTimeout)
+                    && std::time::Instant::now() < until =>
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            r => break r?,
+        }
+    }
     let idx = index();
     Run::new(&ix, t, &idx, q)?.ops(ops)
 }

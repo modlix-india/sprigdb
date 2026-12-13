@@ -999,56 +999,129 @@ async fn deliver_stream(
         };
         by_part.entry(p).or_default().push(r);
     }
-    let a = def.declarer.0;
-    let pkey = producing_key(a, def.object_id, m.0);
-    let mut st = {
-        let mut t = begin(eng)?;
-        let st = t
-            .read_current(&pkey)?
-            .and_then(|b| serde_json::from_slice::<Producing>(&b).ok())
-            .unwrap_or_default();
-        t.rollback();
-        st
-    };
-    if st.stream != topic.stream_id {
+    produce_entry(
+        eng,
+        def.declarer.0,
+        def.object_id,
+        m.0,
+        topic.stream_id,
+        seq,
+        mark,
+        &by_part,
+        |batches| crate::stream_peer::append_routed(eng, entry.publisher, batches),
+    )
+    .await
+}
+
+/// The member's mark (`expect`: 0 for none) and the definition's producer
+/// state for it, as they are now.
+fn mark_and_producer(
+    eng: &EngineStreams,
+    a: u64,
+    def: u64,
+    m: u64,
+) -> Result<(i64, Option<Producing>)> {
+    let mut t = begin(eng)?;
+    // The producer first, then the mark: a delivery moves both in one
+    // commit, so a mark read unmoved means the producer read is the one
+    // that goes with it.
+    let st = t
+        .read_current(&producing_key(a, def, m))?
+        .and_then(|b| serde_json::from_slice::<Producing>(&b).ok());
+    let have = sprig_streams::seg::records::read_offset_on(&mut t, a, &group(def), m, 0, 0)?;
+    t.rollback();
+    Ok((have, st))
+}
+
+/// [`deliver_stream`]'s produce step: entry `seq`'s records `by_part`
+/// into member `m`'s instance `stream`, as definition `def`'s producer,
+/// for a pass that read the member's mark as `mark`; `append` sends the
+/// batches (through each group's leader, live). `false` when the mark had
+/// moved.
+///
+/// A batch's sequences come from the producer state that goes with the
+/// mark the delivery moves, so every try of one entry sends the same
+/// ones. A pass behind another (its mark read before the other's moves,
+/// as a node that led the declarer's unit may still run one after a
+/// leader move) stops before it appends: it would send entry `seq` at the
+/// sequences of a later entry, which the log appends (the entry twice)
+/// and then answers that later entry's batch as a duplicate (never
+/// delivered) (SE2366).
+#[allow(clippy::too_many_arguments)]
+async fn produce_entry<F, Fut>(
+    eng: &EngineStreams,
+    a: u64,
+    def: u64,
+    m: u64,
+    stream: u64,
+    seq: u64,
+    mark: i64,
+    by_part: &BTreeMap<u32, Vec<ProduceRecord>>,
+    append: F,
+) -> Result<bool>
+where
+    F: FnOnce(Vec<KeyedBatch>) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<i64>>>,
+{
+    let expect = if mark <= 1 { 0 } else { mark };
+    let (have, read) = mark_and_producer(eng, a, def, m)?;
+    if have != expect {
+        return Ok(false);
+    }
+    let mut st = read.clone().unwrap_or_default();
+    if st.stream != stream {
         st = Producing {
-            stream: topic.stream_id,
+            stream,
             ..Producing::default()
         };
     }
-    let (batches, next) = producer_batches(
-        &st,
-        producer_id(def.object_id),
-        (m.0, topic.stream_id),
-        &by_part,
-    )?;
-    if let Err(e) = crate::stream_peer::append_routed(eng, entry.publisher, batches).await {
+    let (batches, next) = producer_batches(&st, producer_id(def), (m, stream), by_part)?;
+    if let Err(e) = append(batches).await {
         if crate::stream_peer::producer_refused(&e) {
             // The log keeps no state of this producer that fits (expired
             // over a long stop, or the instance was made again): a new
-            // epoch, from sequence 0, on the next try.
-            let fresh = Producing {
-                stream: topic.stream_id,
-                epoch: st.epoch.saturating_add(1),
-                seqs: BTreeMap::new(),
-            };
+            // epoch, from sequence 0, on the next try. Only over the state
+            // this try used, with the mark where it was: a pass that moved
+            // on (or started the epoch already) keeps its own (SE2366).
             let mut t = begin(eng)?;
-            t.put(pkey, serde_json::to_vec(&fresh).unwrap_or_default())?;
-            commit(t).await?;
-            metrics::counter!("sprig_inherit_broadcast_producer_epochs_total").increment(1);
+            let pkey = Bytes::from(producing_key(a, def, m));
+            t.lock(&pkey, LockRequest::write()).await?;
+            let now = t
+                .read_current(&pkey)?
+                .and_then(|b| serde_json::from_slice::<Producing>(&b).ok());
+            let still =
+                sprig_streams::seg::records::read_offset_on(&mut t, a, &group(def), m, 0, 0)?;
+            if now == read && still == expect {
+                let fresh = Producing {
+                    stream,
+                    epoch: st.epoch.saturating_add(1),
+                    seqs: BTreeMap::new(),
+                };
+                t.put(
+                    pkey.to_vec(),
+                    serde_json::to_vec(&fresh).unwrap_or_default(),
+                )?;
+                commit(t).await?;
+                metrics::counter!("sprig_inherit_broadcast_producer_epochs_total").increment(1);
+            } else {
+                t.rollback();
+            }
         }
         return Err(e);
     }
     let mut t = begin(eng)?;
-    t.put(pkey, serde_json::to_vec(&next).unwrap_or_default())?;
+    t.put(
+        producing_key(a, def, m),
+        serde_json::to_vec(&next).unwrap_or_default(),
+    )?;
     if !sprig_streams::seg::records::move_offset_on(
         &mut t,
         a,
-        &group(def.object_id),
-        m.0,
+        &group(def),
+        m,
         0,
         0,
-        if mark <= 1 { 0 } else { mark },
+        expect,
         i64::try_from(seq + 1).unwrap_or(i64::MAX),
         sprig_streams::seg::now_ms(),
     )
@@ -1255,5 +1328,221 @@ mod tests {
         let c = entry_key(7, 4, 1);
         assert!(a < b && b < c);
         assert!(keyed(7, LOG, kind::META, 4) <= c);
+    }
+
+    /// One partition of a member's instance under the log's own
+    /// idempotence rules ([`PartState`]), and the entries its appended
+    /// batches carried, in order.
+    struct Log {
+        part: std::sync::Mutex<sprig_streams::seg::part::PartState>,
+        appended: std::sync::Mutex<Vec<String>>,
+        _dir: sprig_streams::seg::testing::TempDir,
+    }
+
+    impl Log {
+        fn new() -> Self {
+            let dir = sprig_streams::seg::testing::TempDir::new("bcast-producer");
+            let seal = sprig_engine::crypt::sealer_for_tenant(None, M);
+            Self {
+                part: std::sync::Mutex::new(sprig_streams::seg::part::PartState::new(
+                    dir.path().to_path_buf(),
+                    seal,
+                )),
+                appended: std::sync::Mutex::new(Vec::new()),
+                _dir: dir,
+            }
+        }
+
+        /// The append as the partition's leader answers it.
+        fn append(&self, batches: Vec<KeyedBatch>) -> Result<Vec<i64>> {
+            use sprig_streams::seg::part::Outcome;
+            let mut bases = Vec::new();
+            for (_, mut bytes) in batches {
+                let entry = sprig_streams::seg::testing::records_of(&bytes)
+                    .first()
+                    .and_then(|r| r.2.clone())
+                    .map(|v| String::from_utf8(v).unwrap())
+                    .unwrap();
+                let mut part = self.part.lock().unwrap();
+                match part
+                    .append(&mut bytes, 0, 1, false, 1 << 20, 4096, None)
+                    .unwrap()
+                {
+                    Outcome::Appended { base, .. } => {
+                        self.appended.lock().unwrap().push(entry);
+                        bases.push(base);
+                    }
+                    Outcome::Duplicate { base, .. } => bases.push(base),
+                    Outcome::Refused { code, message } => {
+                        return Err(SprigError::internal(format!(
+                            "stream publish: {message} ({code})"
+                        )));
+                    }
+                }
+            }
+            Ok(bases)
+        }
+
+        fn entries(&self) -> Vec<String> {
+            self.appended.lock().unwrap().clone()
+        }
+    }
+
+    const A: u64 = 41;
+    const DEF: u64 = 9;
+    const M: u64 = 42;
+    const STREAM: u64 = 7;
+
+    struct Bed {
+        eng: EngineStreams,
+        _engine: sprig_engine::Engine,
+        _dir: sprig_streams::seg::testing::TempDir,
+    }
+
+    fn bed() -> Bed {
+        let dir = sprig_streams::seg::testing::TempDir::new("bcast-marks");
+        let mut c = sprig_engine::EngineConfig::new(dir.path().join("engine"));
+        c.store = sprig_engine::StoreKind::Mem;
+        c.log.sync = sprig_engine::log::SyncMode::Off;
+        c.checkpoint_interval = Duration::ZERO;
+        let engine = sprig_engine::Engine::open(c).unwrap();
+        let eng = EngineStreams::open(
+            &engine,
+            dir.path().join("streams"),
+            sprig_streams::seg::SegConfig::default(),
+            sprig_proto_kafka::topics::TopicDefaults::default(),
+        )
+        .unwrap();
+        Bed {
+            eng,
+            _engine: engine,
+            _dir: dir,
+        }
+    }
+
+    /// Entry `seq`'s one record (`b<seq>`), on partition 0.
+    fn records(seq: u64) -> BTreeMap<u32, Vec<ProduceRecord>> {
+        let r = ProduceRecord {
+            key: None,
+            value: Some(format!("b{seq}").into_bytes()),
+            headers: Vec::new(),
+            timestamp_ms: 1,
+        };
+        BTreeMap::from([(0, vec![r])])
+    }
+
+    /// Entry `seq` delivered by a pass that read the member's mark as
+    /// `mark`, its batches sent to `log`.
+    async fn produce(b: &Bed, log: &Log, seq: u64, mark: i64) -> Result<bool> {
+        produce_entry(
+            &b.eng,
+            A,
+            DEF,
+            M,
+            STREAM,
+            seq,
+            mark,
+            &records(seq),
+            |batches| async move { log.append(batches) },
+        )
+        .await
+    }
+
+    /// SE2366: a pass behind another (it read the member's mark before
+    /// the other moved it, as the former leader of the declarer's unit
+    /// may, after a leader move) never sends an entry at a later entry's
+    /// sequences: the log would append it twice and then answer the
+    /// later entry as a duplicate, never delivered (b40 read twice and
+    /// b43 in 5 of 6 members, `broadcast_fan_out_survives_a_kill_of_its_gateway`).
+    #[tokio::test]
+    async fn a_pass_behind_another_never_sends_an_entry_at_a_later_ones_sequence() {
+        let b = bed();
+        let log = Log::new();
+        assert!(produce(&b, &log, 1, 1).await.unwrap());
+        assert!(produce(&b, &log, 2, 2).await.unwrap());
+        // The pass behind: entry 1 again, its mark read as 1.
+        assert!(!produce(&b, &log, 1, 1).await.unwrap());
+        assert!(produce(&b, &log, 3, 3).await.unwrap());
+        assert_eq!(log.entries(), ["b1", "b2", "b3"]);
+    }
+
+    /// The pass behind that read the mark just before the other's moves
+    /// sends the entry at its own sequences: a duplicate, and no mark
+    /// moved twice.
+    #[tokio::test]
+    async fn a_pass_overtaken_while_it_sends_sends_a_duplicate() {
+        let b = bed();
+        let log = &Log::new();
+        let bed = &b;
+        let behind = produce_entry(
+            &b.eng,
+            A,
+            DEF,
+            M,
+            STREAM,
+            1,
+            1,
+            &records(1),
+            |batches| async move {
+                // The other pass delivers entries 1 and 2 meanwhile.
+                assert!(produce(bed, log, 1, 1).await.unwrap());
+                assert!(produce(bed, log, 2, 2).await.unwrap());
+                log.append(batches)
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!behind);
+        assert!(produce(bed, log, 3, 3).await.unwrap());
+        assert_eq!(log.entries(), ["b1", "b2", "b3"]);
+    }
+
+    /// A refusal starts a new producer epoch only over the state the
+    /// refused try used: a pass behind whose old epoch is refused leaves
+    /// the epoch another pass started (and has delivered in) alone, or
+    /// that pass's next entry would go at sequence 0 again, a duplicate
+    /// never delivered.
+    #[tokio::test]
+    async fn a_refusal_behind_another_pass_keeps_its_producer() {
+        let b = bed();
+        let log = &Log::new();
+        let bed = &b;
+        // A producer state the log no longer holds (it expired): sequence
+        // 5 first is refused.
+        let mut t = begin(&b.eng).unwrap();
+        let stale = Producing {
+            stream: STREAM,
+            epoch: 0,
+            seqs: BTreeMap::from([(0, 5)]),
+        };
+        t.put(
+            producing_key(A, DEF, M),
+            serde_json::to_vec(&stale).unwrap(),
+        )
+        .unwrap();
+        commit(t).await.unwrap();
+        let behind = produce_entry(
+            &b.eng,
+            A,
+            DEF,
+            M,
+            STREAM,
+            1,
+            1,
+            &records(1),
+            |batches| async move {
+                // The other pass: refused, a new epoch, entry 1 in it.
+                let e = produce(bed, log, 1, 1).await.unwrap_err();
+                assert!(crate::stream_peer::producer_refused(&e), "{e}");
+                assert!(produce(bed, log, 1, 1).await.unwrap());
+                // This try's batch (epoch 0) now meets epoch 1.
+                log.append(batches)
+            },
+        )
+        .await;
+        let e = behind.unwrap_err();
+        assert!(crate::stream_peer::producer_refused(&e), "{e}");
+        assert!(produce(bed, log, 2, 2).await.unwrap());
+        assert_eq!(log.entries(), ["b1", "b2"]);
     }
 }

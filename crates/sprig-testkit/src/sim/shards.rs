@@ -785,6 +785,36 @@ fn hex(k: &[u8]) -> String {
     })
 }
 
+/// The stored versions of the key whose tail (after `tenant | shard`) is
+/// `tail` in `range` at or below `at`, newest first (up to 6): `(ts,
+/// value)`, `None` for a delete; and how many are above `at`.
+fn versions_of(
+    e: &Engine,
+    range: &KeyRange,
+    tail: &[u8],
+    at: u64,
+) -> (Vec<(u64, Option<String>)>, usize) {
+    let mut out = Vec::new();
+    let mut above = 0;
+    let mut it = e.store().iter(Cf::Data, IterOpts::range(range));
+    it.seek(&range.start);
+    while it.valid() {
+        if let Some((logical, ts)) = keys::split_version(it.key())
+            && logical.len() >= 12
+            && &logical[12..] == tail
+        {
+            if ts.0 > at {
+                above += 1;
+            } else if out.len() < 6 {
+                let v = visible(it.value()).map(|v| String::from_utf8_lossy(&v).into_owned());
+                out.push((ts.0, v));
+            }
+        }
+        it.next();
+    }
+    (out, above)
+}
+
 /// The highest version timestamp in `range`.
 fn max_version(e: &Engine, range: &KeyRange) -> u64 {
     let mut top = 0;
@@ -2069,9 +2099,20 @@ impl ShardCluster {
                             continue;
                         }
                         if after.get(k) != Some(v) {
+                            let tr = keys::shard_range(TENANT, t.shard);
+                            let hist: Vec<String> = lock(&self.rows)
+                                .iter()
+                                .find(|(rid, _)| self.lay.row_tail(**rid) == *k)
+                                .map(|(_, log)| log.hist.iter().rev().take(12).cloned().collect())
+                                .unwrap_or_default();
                             return Err(format!(
-                                "shards: job {} on n{id}: target {} at the cutover has {:?} for a row the source had as {:?}",
-                                spec.job, t.shard, after.get(k), v
+                                "shards: job {} on n{id}: target {} at the cutover has {:?} for a row the source had as {:?} (read at {last}, cut at {cut_ts}; versions at or below it, and how many above: source {:?}, target {:?}; the row's latest writes {hist:?})",
+                                spec.job,
+                                t.shard,
+                                after.get(k).map(|v| String::from_utf8_lossy(v).into_owned()),
+                                String::from_utf8_lossy(v),
+                                versions_of(&e, &span, k, last),
+                                versions_of(&e, &tr, k, last)
                             )
                             .into());
                         }

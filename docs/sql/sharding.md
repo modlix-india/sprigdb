@@ -9,7 +9,7 @@ sidebar:
 
 A tenant's data is one placement unit, and an operator splits a large table into shards with `sprigctl shard split`, by its whole primary key or by a distribution key, alone or with the other tables of a table group, while SQL keeps working unchanged; see [Shards and table groups](../concepts/shards-and-table-groups.md#splitting-a-table).
 
-The only sharding SQL is `CREATE TABLE ... SHARDS = n` (1 to 4): it splits a new, empty table by its whole primary key right after it is made. `SHOW CREATE TABLE` doesn't show the option, and `ALTER TABLE ... SHARDS = n` fails with 1210. There is no `SHARD KEY`, `DISTRIBUTED BY`, table-group or reference-table clause, and no SQL statement splits, merges or moves a shard. A statement reads and writes a split table as it does any other, in one engine transaction, whichever shards hold its rows. A table with a `FULLTEXT`, search or `VECTOR` index can't be split yet, and a split table can't get one (39471).
+The only sharding SQL is `CREATE TABLE ... SHARDS = n` (1 to 4): it splits a new, empty table by its whole primary key right after it is made. `SHOW CREATE TABLE` doesn't show the option, and `ALTER TABLE ... SHARDS = n` fails with 1210. There is no `SHARD KEY`, `DISTRIBUTED BY`, table-group or reference-table clause, and no SQL statement splits, merges or moves a shard. A statement reads and writes a split table as it does any other, in one engine transaction, whichever shards hold its rows. A table with a `FULLTEXT` key can be split, and a split table can get one: `MATCH ... AGAINST` gives the same rows and scores as on the whole table, though it is slower for now, and `WITH QUERY EXPANSION` on a split table fails with 39420. A table with a search or `VECTOR` index can't be split yet, and a split table can't get one (39471).
 
 ## Sessions on several nodes
 
@@ -26,7 +26,8 @@ With `replication.sessions_anywhere` on (off by default; operator only, and it n
 | 39960 | `ER_SPRIG_NOT_ON_ENGINE` | `SPRIG PIN`, `SPRIG UNPIN`, `SPRIG SHOW PINS`, `SPRIG SHOW ADVICE` |
 | 39110 | `ER_SPRIG_SHARD_MOVED` | A write met a split's cut-over; retry |
 | 39470 | `ER_SPRIG_SHARD_BUSY` | A split or merge holds the shard |
-| 39471 | `ER_SPRIG_SPLIT_NOT_ALLOWED` | A split or merge that can't run, a distribution key that doesn't fit the table, or a `FULLTEXT`, search or `VECTOR` index on a table to split or already split |
+| 39471 | `ER_SPRIG_SPLIT_NOT_ALLOWED` | A split or merge that can't run, a distribution key that doesn't fit the table, or a search or `VECTOR` index on a table to split or already split |
+| 39420 | `ER_SPRIG_STATEMENT_NOT_DISTRIBUTABLE` | `MATCH ... WITH QUERY EXPANSION` on a split table |
 | 39424 | `ER_SPRIG_SHARD_MAP_CHANGED` | A split or merge cut over while the transaction held rows of the table; it was rolled back, retry it |
 | 1210 | `ER_WRONG_ARGUMENTS` | `ALTER TABLE ... SHARDS = n` |
 

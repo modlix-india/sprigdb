@@ -80,11 +80,18 @@ A sweep also runs once a day on an encrypted node. Each sweep sets `sprig_encryp
 
 ## Shredding a dropped tenant
 
-Destroying a tenant's backup keys makes every copy of every backup of that tenant unreadable, wherever the copies are. `sprigctl` does it through a node that takes backups:
+When `sprigctl tenant delete` drops a tenant, every node shreds its own copy within a few seconds of the delete: it removes the tenant's change-log, stream and index files, compacts the tenant's rows out of its store files, and then destroys the tenant's data keys. `sprigctl node keys list` then names no key of the tenant on that node. A node that was down during the delete finishes the shred when it next starts. An unencrypted node removes the files and rows the same way; it has no keys to destroy.
+
+One copy lasts a little longer: the node's commit log can hold the tenant's last changes, sealed with the node's own key, until the log is trimmed. On a node that keeps copies for other nodes that is after up to about 64 MiB of later log writes; on a single node, after its next checkpoint (every 30 s).
+
+A drop doesn't touch the tenant's backups: they stay restorable until their retention ends (`sprigctl tenant restore --tenant-id <id>`, see [Backups and moves](../operate/backups-and-moves.md)). Destroying a tenant's backup keys makes every copy of every backup of that tenant unreadable, wherever the copies are. `sprigctl` does it through a node that takes backups, by the tenant's name before the delete or by its id after it:
 
 ```sh
 sprigctl tenant backup-shred acme --acknowledge-unreadable --endpoint "$NODE_ADMIN"
+sprigctl tenant backup-shred --tenant-id 42 --acknowledge-unreadable --endpoint "$NODE_ADMIN"   # after the delete
 ```
+
+By id, a deleted tenant's backups are looked for in the location the node's own `backup.*` settings name. If the tenant had a `backup.location` of its own, shred its backups before the delete. The node that ran the shred can't read the backups from then on; another node may still read them for up to 5 minutes, until its cached copy of the keys expires.
 
 Without `--acknowledge-unreadable` it refuses and says why. The same call on the node's Admin API:
 

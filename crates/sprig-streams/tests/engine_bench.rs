@@ -9,7 +9,9 @@
 //! `SPRIG_BENCH_RECORDS` (per partition, default 50,000), `SPRIG_BENCH_SIZE`
 //! (1024), `SPRIG_BENCH_PARTITIONS` (12), `SPRIG_BENCH_BATCH` (records per
 //! batch, 16 = Kafka's 16 KiB `batch.size`), `SPRIG_BENCH_INFLIGHT` (5),
-//! `SPRIG_BENCH_SYNC` (`full` or `off`).
+//! `SPRIG_BENCH_SYNC` (`full` or `off`), `SPRIG_BENCH_PARTICIPANT` (`on`: the
+//! remote participant's switch on, as on a cluster, so each lookup of the
+//! topic reads the records' generation, SE2365).
 
 #![allow(
     clippy::unwrap_used,
@@ -199,6 +201,8 @@ async fn kafka_produce_and_fetch_on_the_engine() {
         SyncMode::Full
     };
     let e = Engine::open(cfg).unwrap();
+    let participant = std::env::var("SPRIG_BENCH_PARTICIPANT").is_ok_and(|v| v == "on");
+    e.set_remote_participant(participant);
     let eng = Arc::new(
         EngineStreams::open(
             &e,
@@ -327,7 +331,7 @@ async fn kafka_produce_and_fetch_on_the_engine() {
     let p50 = lats.iter().map(|l| l.0).max().unwrap();
     let p99 = lats.iter().map(|l| l.1).max().unwrap();
     println!(
-        "BENCH produce sync={sync} records={total} size={size} partitions={parts} batch={per_batch} inflight={inflight}: {:.1} MB/s, {:.0} records/s, batch latency p50 {:.2} ms p99 {:.2} ms (worst partition)",
+        "BENCH produce sync={sync} participant={participant} records={total} size={size} partitions={parts} batch={per_batch} inflight={inflight}: {:.1} MB/s, {:.0} records/s, batch latency p50 {:.2} ms p99 {:.2} ms (worst partition)",
         mb / secs,
         total as f64 / secs,
         p50.as_secs_f64() * 1000.0,
@@ -386,4 +390,65 @@ async fn kafka_produce_and_fetch_on_the_engine() {
         total as f64 / secs
     );
     tokio::time::sleep(Duration::from_millis(100)).await;
+}
+
+/// What a topic lookup costs on the node that leads the tenant's unit,
+/// with the remote participant's switch off (one node: the cached record)
+/// and on (a cluster: the records' generation read first, SE2365), in
+/// rounds that alternate the two: ns per lookup.
+/// `SPRIG_BENCH_LOOKUPS` (per round, default 200,000).
+#[test]
+#[ignore = "a benchmark: run in release with --ignored --nocapture"]
+fn topic_lookups_on_the_engine() {
+    let n = env("SPRIG_BENCH_LOOKUPS", 200_000);
+    let d = TempDir::new("klookup");
+    let mut cfg = EngineConfig::new(d.path().join("engine"));
+    cfg.log.sync = SyncMode::Off;
+    let e = Engine::open(cfg).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let eng = rt.block_on(async {
+        let eng = EngineStreams::open(
+            &e,
+            d.path().join("streams"),
+            SegConfig::default(),
+            TopicDefaults::default(),
+        )
+        .unwrap();
+        let rec = sprig_streams::seg::records::TopicRecord {
+            name: "bench".into(),
+            stream_id: 0,
+            partitions: 12,
+            retention_ms: None,
+            retention_bytes: None,
+            compact: None,
+            max_message_bytes: None,
+            delete_retention_ms: None,
+            created_ms: 1,
+            key_columns: Vec::new(),
+        };
+        eng.create(41, rec).await.unwrap().unwrap();
+        eng
+    });
+    let mut per = [Vec::new(), Vec::new()];
+    for round in 0..10 {
+        for k in 0..2 {
+            let on = (k + round) % 2 == 1;
+            e.set_remote_participant(on);
+            let t = Instant::now();
+            for _ in 0..n {
+                assert!(eng.topic(41, "bench").unwrap().is_some());
+            }
+            per[usize::from(on)].push(t.elapsed().as_nanos() as f64 / n as f64);
+        }
+    }
+    for v in &mut per {
+        v.sort_by(f64::total_cmp);
+    }
+    println!(
+        "BENCH lookup ns: participant off median {:.0} (min {:.0}), on median {:.0} (min {:.0})",
+        per[0][5], per[0][0], per[1][5], per[1][0]
+    );
 }

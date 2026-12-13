@@ -89,6 +89,17 @@ pub fn encode_append(key: PartKey, now_ms: i64, log_append_time: bool, batch: &[
     v
 }
 
+/// When a stream note was proposed, in milliseconds of its proposer's
+/// clock (an append's, or a restore's batch or mark): a restore to a moment
+/// replays the note when this is at or before the moment (SE2351). `None`
+/// for another owner's note or a malformed one.
+#[must_use]
+pub fn time_ms(n: &[u8]) -> Option<u64> {
+    match decode(n)? {
+        Op::Append { now_ms, .. } | Op::Restore { now_ms, .. } => u64::try_from(now_ms).ok(),
+    }
+}
+
 /// Whether a payload note is a stream append (the notes a replicated
 /// node's log store keeps in note blobs).
 #[must_use]
@@ -158,6 +169,28 @@ pub fn decode(n: &[u8]) -> Option<Op<'_>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A time note (SE2353) isn't the stream log's: today's decoder skips
+    /// it, and a restore into another tenant leaves it as it is.
+    #[test]
+    fn a_time_note_is_not_a_stream_note() {
+        let n = sprig_engine::log::payload::time_note(1234);
+        assert_eq!(decode(&n), None);
+        assert_eq!(retenant(&n, 1, 2), None);
+        assert_eq!(time_ms(&n), None);
+        assert!(!is_append(&n));
+        let a = encode_append(
+            PartKey {
+                tenant: 1,
+                stream: 2,
+                partition: 0,
+            },
+            777,
+            false,
+            b"b",
+        );
+        assert_eq!(time_ms(&a), Some(777));
+    }
 
     #[test]
     fn round_trip() {

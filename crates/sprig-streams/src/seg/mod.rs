@@ -1441,6 +1441,9 @@ impl SegLog {
         // A restore into another tenant replays archived appends under the
         // new tenant (SE1679).
         sprig_engine::log::payload::set_note_retenant(note::retenant);
+        // A restore to a moment replays an entry of stream notes when they
+        // were proposed at or before it (SE2351).
+        sprig_engine::log::payload::set_note_time(note::time_ms);
         let dir = dir.into();
         fs::create_dir_all(&dir).map_err(|e| io_err("create dir", &e))?;
         let manifest = read_manifest(&dir)?;

@@ -49,7 +49,7 @@
 //! node, or this node replaces one of the unit's (re-replication owns the
 //! learners then), nor a learner on a lost node.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -88,6 +88,22 @@ const WARM_TRIES_FOR: Duration = Duration::from_secs(30);
 /// How long a hand-off waits at most for the writes in flight to be applied
 /// before the leadership moves.
 const HAND_OFF_DRAIN: Duration = Duration::from_millis(200);
+/// How long a hand-off may wait for the target to take the leader's entries
+/// quickly before it hands over anyway, in ms (SE2125, SE2128): a target
+/// that just restored a large unit writes that restore and its compactions
+/// at its volume's cap for seconds, and as the leader its log syncs waited
+/// behind them (OCI 12 Dec: 212 ms writer gaps right after the hand-off).
+/// Unset or 0: no wait (as before); at most [`HAND_OFF_SETTLE_MAX`]. Off by
+/// default until an OCI window shows it helps.
+const HAND_OFF_SETTLE_VAR: &str = "SPRIGDB_MOVE_HANDOFF_SETTLE_MS";
+/// The cap on [`HAND_OFF_SETTLE_VAR`].
+const HAND_OFF_SETTLE_MAX: Duration = Duration::from_secs(5);
+/// The target is ready when, for this long, it acked every entry of the
+/// leader within [`TARGET_ACK_LAG`].
+const TARGET_ACK_WINDOW: Duration = Duration::from_millis(500);
+/// An ack slower than this means the target's log syncs still wait on its
+/// volume (a quiet one acks in a few milliseconds).
+const TARGET_ACK_LAG: Duration = Duration::from_millis(30);
 
 fn busy() -> std::sync::MutexGuard<'static, Option<HashSet<u64>>> {
     BUSY.lock().unwrap_or_else(PoisonError::into_inner)
@@ -721,12 +737,131 @@ fn warm(tenant: u64, since_ms: u64) {
     });
 }
 
+/// How quickly a target takes the leader's entries, seen from the leader
+/// (SE2125): when each new last index appeared here, and when the target's
+/// match passed it.
+#[derive(Debug)]
+struct AckWatch {
+    began: Instant,
+    /// Indexes not yet acked, with when they were first seen here.
+    pending: VecDeque<(Instant, u64)>,
+    /// When an entry was last seen slower than [`TARGET_ACK_LAG`].
+    slow_at: Option<Instant>,
+    /// The slowest ack seen (or the oldest still waiting).
+    worst: Duration,
+}
+
+impl AckWatch {
+    fn new(now: Instant) -> Self {
+        Self {
+            began: now,
+            pending: VecDeque::new(),
+            slow_at: None,
+            worst: Duration::ZERO,
+        }
+    }
+
+    /// At `now` the leader's log ends at `last` and the target matches it
+    /// up to `matched`.
+    fn observe(&mut self, now: Instant, last: u64, matched: u64) {
+        if self.pending.back().is_none_or(|&(_, i)| last > i) && last > matched {
+            self.pending.push_back((now, last));
+        }
+        while let Some(&(t, i)) = self.pending.front() {
+            if i > matched {
+                break;
+            }
+            self.saw(now, now.saturating_duration_since(t));
+            self.pending.pop_front();
+        }
+        if let Some(&(t, _)) = self.pending.front() {
+            let waiting = now.saturating_duration_since(t);
+            if waiting > TARGET_ACK_LAG {
+                self.saw(now, waiting);
+            }
+        }
+    }
+
+    fn saw(&mut self, now: Instant, lag: Duration) {
+        self.worst = self.worst.max(lag);
+        if lag > TARGET_ACK_LAG {
+            self.slow_at = Some(now);
+        }
+    }
+
+    /// Watched for a whole window, and no ack in its last window was slow.
+    fn ready(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.began) >= TARGET_ACK_WINDOW
+            && self
+                .slow_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= TARGET_ACK_WINDOW)
+    }
+}
+
+/// The hand-off's wait for its target from [`HAND_OFF_SETTLE_VAR`]'s value:
+/// `None` (no wait) when unset, 0 or not a number; else at most
+/// [`HAND_OFF_SETTLE_MAX`].
+fn settle_max(v: Option<&str>) -> Option<Duration> {
+    let ms = v?.trim().parse::<u64>().ok().filter(|&ms| ms > 0)?;
+    Some(Duration::from_millis(ms).min(HAND_OFF_SETTLE_MAX))
+}
+
+/// Waits, at most `max`, until `to` takes `unit`'s entries quickly
+/// ([`AckWatch`]): writes go on as usual meanwhile. Past `max` the hand-off
+/// goes ahead anyway, so a move never hangs on a slow disk. Counted in
+/// `sprig_move_handoff_waits_total` by `outcome`.
+fn wait_for_target(node: &sprig_raft::Node, unit: u64, to: u64, max: Duration) -> Duration {
+    let began = Instant::now();
+    let mut watch = AckWatch::new(began);
+    let outcome = loop {
+        let now = Instant::now();
+        let (Some(st), Some(m)) = (node.status(unit), node.matched(unit, to)) else {
+            break "unknown";
+        };
+        watch.observe(now, st.last_index, m);
+        if watch.ready(now) {
+            break "ready";
+        }
+        if now.saturating_duration_since(began) >= max {
+            break "timeout";
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    let waited = began.elapsed();
+    metrics::counter!("sprig_move_handoff_waits_total", "outcome" => outcome).increment(1);
+    let waited_ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX);
+    let worst_ack_ms = u64::try_from(watch.worst.as_millis()).unwrap_or(u64::MAX);
+    if outcome == "timeout" {
+        tracing::warn!(
+            unit,
+            to,
+            waited_ms,
+            worst_ack_ms,
+            "move: the target still acked slowly after the hand-off's wait; handing over anyway"
+        );
+    } else {
+        tracing::info!(
+            unit,
+            to,
+            waited_ms,
+            worst_ack_ms,
+            outcome,
+            "move: the hand-off waited for the target to take entries quickly"
+        );
+    }
+    waited
+}
+
 /// Hands `unit`'s leadership to `to` and waits briefly for it to land.
 fn hand_off(unit: u64, to: u64) {
     let Some(raft) = node_engine::engine_raft() else {
         return;
     };
     let node = raft.node();
+    // First, if set, the target must keep up without waiting on its volume
+    // (SE2125).
+    let settled = settle_max(std::env::var(HAND_OFF_SETTLE_VAR).ok().as_deref())
+        .map_or(Duration::ZERO, |max| wait_for_target(node, unit, to, max));
     let started = Instant::now();
     // Until the new leader is known here, a write refused here goes back to
     // its client at once (TRYAGAIN) instead of being retried in place,
@@ -757,6 +892,7 @@ fn hand_off(unit: u64, to: u64) {
         to,
         ms,
         drain_ms = u64::try_from(drained.as_millis()).unwrap_or(u64::MAX),
+        settle_ms = u64::try_from(settled.as_millis()).unwrap_or(u64::MAX),
         "move: the leaving node handed the unit's leadership over"
     );
 }
@@ -883,6 +1019,52 @@ fn remove_learner(unit: u64, l: u64) -> sprig_common::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SE2125: a target that acks within 30 ms for half a second is ready;
+    /// one slow ack (its volume still busy) restarts the window; an entry
+    /// not yet acked past 30 ms counts as slow; an idle unit is ready.
+    #[test]
+    fn a_target_is_ready_once_it_acks_quickly_for_a_window() {
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut w = AckWatch::new(t0);
+        // Entries every 5 ms, acked 5 ms later: ready after the window.
+        for k in 0..200u64 {
+            w.observe(ms(k * 5), k + 1, k);
+        }
+        assert!(w.ready(ms(995)));
+        assert!(w.worst <= Duration::from_millis(10), "{:?}", w.worst);
+        // A busy target: entry 300 at 1000 ms acked only at 1120 ms.
+        let mut w = AckWatch::new(t0);
+        w.observe(ms(1000), 300, 299);
+        w.observe(ms(1040), 300, 299); // still waiting, 40 ms: slow
+        assert!(!w.ready(ms(1040)));
+        w.observe(ms(1120), 301, 300);
+        assert_eq!(w.worst, Duration::from_millis(120));
+        assert!(!w.ready(ms(1500)), "slow at 1120: not before 1620");
+        w.observe(ms(1125), 301, 301);
+        assert!(w.ready(ms(1620)));
+        // No writes at all: ready after the window.
+        let mut w = AckWatch::new(t0);
+        w.observe(ms(0), 50, 50);
+        w.observe(ms(600), 50, 50);
+        assert!(!w.ready(ms(400)));
+        assert!(w.ready(ms(600)));
+        assert_eq!(w.worst, Duration::ZERO);
+    }
+
+    /// SE2125: the hand-off's wait is off unless set; capped at 5 s.
+    #[test]
+    fn the_hand_off_waits_only_when_set() {
+        assert_eq!(settle_max(None), None);
+        assert_eq!(settle_max(Some("0")), None);
+        assert_eq!(settle_max(Some("soon")), None);
+        assert_eq!(
+            settle_max(Some(" 2000 ")),
+            Some(Duration::from_millis(2000))
+        );
+        assert_eq!(settle_max(Some("60000")), Some(HAND_OFF_SETTLE_MAX));
+    }
 
     fn mv(from: u64, to: u64) -> UnitMove {
         UnitMove {

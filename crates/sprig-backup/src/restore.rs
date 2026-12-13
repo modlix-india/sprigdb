@@ -707,7 +707,21 @@ fn finish_cross(engine: &Engine, units: &[(UnitId, Vec<u8>)], bound: u64) -> Res
         all.push((*u, fixes));
     }
     for (u, fixes) in all {
-        let records = sprig_engine::txn::transaction_records(engine.store().as_ref(), u.0)?;
+        let mut records = sprig_engine::txn::transaction_records(engine.store().as_ref(), u.0)?;
+        // An XA branch prepared before the moment and still open at it is
+        // restored as rolled back (SE2354): its prepare record goes, with
+        // the writes it held back. Its outcome is its resource manager's,
+        // and a restored copy is another database the manager never sees;
+        // whether the record came back depended on the entries after it.
+        let xa = xa_records(engine, u)?;
+        if !xa.is_empty() {
+            tracing::info!(
+                unit = u.0,
+                branches = xa.len(),
+                "restore: XA branches open at the moment are rolled back"
+            );
+        }
+        records.extend(xa);
         if fixes.is_empty() && records.is_empty() {
             continue;
         }
@@ -760,6 +774,27 @@ fn finish_cross(engine: &Engine, units: &[(UnitId, Vec<u8>)], bound: u64) -> Res
         );
     }
     Ok(())
+}
+
+/// The keys of the XA prepare records (`xa:`, and a share's `xs:`) left in
+/// rebuilt unit `u` (SE2354).
+///
+/// # Errors
+/// The store failed.
+fn xa_records(engine: &Engine, u: UnitId) -> Result<Vec<Vec<u8>>> {
+    let mut out = Vec::new();
+    for field in [&b"xa:"[..], &b"xs:"[..]] {
+        let r = keys::KeyRange::prefix(&keys::unit_meta_key(u.0, field));
+        let store = engine.store();
+        let mut it = store.iter(Cf::Data, sprig_engine::store::IterOpts::range(&r));
+        it.seek(&r.start);
+        while it.valid() {
+            out.push(it.key().to_vec());
+            it.next();
+        }
+        it.status()?.expect_ready()?;
+    }
+    Ok(out)
 }
 
 /// What rebuilding one unit gave.
@@ -893,6 +928,8 @@ fn replay_unit(
     // Entries without a timestamp waiting for one, and whether each writes
     // a prepare record (those are applied even when the rest is dropped).
     let mut held: Vec<(LogEntry, bool)> = Vec::new();
+    // What the moment left out of `held`, by kind (SE2352).
+    let mut left_out = LeftOut::default();
     let mut batch_bytes = 0usize;
     let flush = |batch: &mut Vec<LogEntry>, bytes: &mut usize| -> Result<()> {
         if !batch.is_empty() {
@@ -949,16 +986,21 @@ fn replay_unit(
             // (SE2296): its source writes nothing after it, so held for a
             // later versioned entry it was dropped, and the restore kept
             // the source's span as of the cutover while the other units
-            // went on to the moment.
-            let (x, cut) = if a.ts == 0 {
-                (
-                    sprig_engine::txn::cross_entry(u, &a.data),
-                    sprig_engine::shards::cutover_ts(UnitId(u), &a.data),
-                )
+            // went on to the moment. An online schema change's backfill
+            // is placed at its snapshot, where its versions are (SE2350),
+            // and an entry of stream notes at when they were proposed
+            // (SE2351).
+            let (x, cut, notes) = if a.ts == 0 {
+                let cut = split_place(u, &a.data);
+                let notes = match cut {
+                    None => crate::payload::notes_ms(&a.data).map(ts_of_ms),
+                    Some(_) => None,
+                };
+                (sprig_engine::txn::cross_entry(u, &a.data), cut, notes)
             } else {
-                (sprig_engine::txn::CrossEntry::default(), None)
+                (sprig_engine::txn::CrossEntry::default(), None, None)
             };
-            let ts = x.committed.or(cut).unwrap_or(a.ts);
+            let ts = x.committed.or(cut).or(notes).unwrap_or(a.ts);
             if x.forgets || (x.finishes && ts == 0 && !x.bare) {
                 need += 1;
                 continue;
@@ -974,6 +1016,7 @@ fn replay_unit(
                         &mut batch_bytes,
                         &mut applied_to,
                         &mut replayed,
+                        &mut left_out,
                     );
                 }
                 reached = true;
@@ -986,7 +1029,9 @@ fn replay_unit(
             // Past the moment: a commit across units whose part (its
             // outcome record, or a participant's finishing entry) came
             // after a later commit in this log is still at or before it,
-            // and so is a cutover at or before it.
+            // and so are a cutover and a backfill at or before it (a
+            // shard's backfill reads at one pinned snapshot for its whole
+            // run, so its entries keep coming after the moment, SE2350).
             if reached
                 && !x.prepares
                 && cut.is_none()
@@ -1036,7 +1081,9 @@ fn replay_unit(
         &mut batch_bytes,
         &mut applied_to,
         &mut replayed,
+        &mut left_out,
     );
+    left_out.report(u, nu);
     flush(&mut batch, &mut batch_bytes)?;
     if live_parts {
         parts = engine.unit_parts(into_unit)?;
@@ -1053,13 +1100,15 @@ fn replay_unit(
 
 /// Drops the entries `held` without a timestamp, except those that write a
 /// prepare record: those go into `batch` (in log order, after everything
-/// in it), for [`finish_cross`] to decide (SE2199).
+/// in it), for [`finish_cross`] to decide (SE2199). Each one dropped is
+/// counted in `left_out` by its kind (SE2352).
 fn keep_prepares(
     held: &mut Vec<(LogEntry, bool)>,
     batch: &mut Vec<LogEntry>,
     batch_bytes: &mut usize,
     applied_to: &mut u64,
     replayed: &mut u64,
+    left_out: &mut LeftOut,
 ) {
     for (h, prepares) in held.drain(..) {
         if prepares {
@@ -1067,7 +1116,101 @@ fn keep_prepares(
             *applied_to = h.index;
             batch.push(h);
             *replayed += 1;
+        } else {
+            left_out.add(&h);
         }
+    }
+}
+
+/// Where a split command without versioned writes stands in time in a
+/// moment replay (SE2350), `None` for every other entry. Every kind is
+/// named here, so a new one must be given its place:
+/// - a cutover: its cut timestamp, above every version in the span
+///   (SE2296);
+/// - an online schema change's backfill (`Ingest`): its snapshot, the
+///   timestamp its versions are written at;
+/// - a job's start, copy steps and abort: none. They are held, and applied
+///   with the next entry placed at or below the moment (the job's own
+///   cutover, a backfill after an abort, a mirrored write), or left out.
+///   Left out, the source stands as before the job, which no timed state
+///   at or below the moment depends on: the targets' keys come only with
+///   the cutover, which brings these back with it.
+fn split_place(u: u64, data: &[u8]) -> Option<u64> {
+    use sprig_engine::shards::SplitCmd;
+    match sprig_engine::shards::split_command(UnitId(u), data)? {
+        SplitCmd::Cutover { cut_ts, .. } => Some(cut_ts),
+        SplitCmd::Ingest { at_ts, .. } => Some(at_ts),
+        SplitCmd::Build(_) | SplitCmd::Chunk { .. } | SplitCmd::Abort { .. } => None,
+    }
+}
+
+/// Entries no replay rule places in time that moment replays left out,
+/// since the process started (SE2352).
+static UNPLACED_LEFT_OUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many entries without versioned writes that no rule of the replay
+/// places in time moment replays left out since the process started
+/// (SE2352): entries of a kind it doesn't know
+/// ([`crate::payload::Untimed::Unknown`]), and entries of notes that should
+/// carry a time and carry none (no note-time hook registered, or notes of
+/// an owner the replay doesn't know: [`crate::payload::Untimed::Notes`]).
+/// The engine's observation notes are left out by design and not counted.
+/// Anything but 0 is a kind of log entry that needs its place in time; a
+/// debug build panics on an unknown kind as well.
+#[must_use]
+pub fn unplaced_left_out() -> u64 {
+    UNPLACED_LEFT_OUT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The entries without a timestamp one unit's moment replay left out, by
+/// kind (SE2352).
+#[derive(Debug, Default)]
+struct LeftOut(std::collections::BTreeMap<crate::payload::Untimed, u64>);
+
+impl LeftOut {
+    /// Counts `e`, left out. An entry of no known kind, or of notes without
+    /// a time, is also counted in [`unplaced_left_out`] and logged as an
+    /// error; one of no known kind, in a debug build, stops the replay:
+    /// every kind of entry a unit's log can hold must have its place in a
+    /// moment replay (SE2350).
+    fn add(&mut self, e: &LogEntry) {
+        use crate::payload::Untimed;
+        let kind = crate::payload::untimed_kind(&e.data);
+        *self.0.entry(kind).or_default() += 1;
+        if matches!(kind, Untimed::Unknown | Untimed::Notes) {
+            UNPLACED_LEFT_OUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let head: Vec<u8> = e.data.iter().copied().take(48).collect();
+            tracing::error!(
+                index = e.index,
+                bytes = e.data.len(),
+                kind = kind.name(),
+                head = ?head,
+                "restore: a moment replay left out a log entry no rule places in time; it needs its place"
+            );
+            debug_assert!(
+                kind != Untimed::Unknown,
+                "a moment replay left out log entry {} of no known kind (no versioned write; its first bytes {head:?}): give it its place in time (SE2350)",
+                e.index
+            );
+        }
+    }
+
+    /// Logs what unit `u` (restored as `nu`) left out, if anything.
+    fn report(&self, u: u64, nu: u64) {
+        if self.0.is_empty() {
+            return;
+        }
+        let kinds: Vec<String> = self
+            .0
+            .iter()
+            .map(|(k, n)| format!("{}={n}", k.name()))
+            .collect();
+        tracing::info!(
+            unit = u,
+            into = nu,
+            left_out = %kinds.join(" "),
+            "restore: entries without a timestamp left out at the moment"
+        );
     }
 }
 
@@ -1619,6 +1762,8 @@ impl LogWriter<'_> {
                 let s = sprig_engine::shards::split_states_range(self.unit);
                 let mut p = Payload::new();
                 p.delete_range(Cf::Data, &s.start, s.end.as_deref().unwrap_or_default());
+                // Placed by its time in a later restore to a moment (SE2353).
+                sprig_engine::log::payload::stamp(&mut p);
                 self.engine
                     .consensus()
                     .propose(self.unit, p.into_bytes(), sprig_engine::Durability::Local)?
@@ -1632,6 +1777,9 @@ impl LogWriter<'_> {
             p.delete_range(Cf::Data, &r.start, r.end.as_deref().unwrap_or_default());
             let s = sprig_engine::shards::split_states_range(self.unit);
             p.delete_range(Cf::Data, &s.start, s.end.as_deref().unwrap_or_default());
+            // A restore of nothing writes no version here: the entry is
+            // placed by its time in a later restore to a moment (SE2353).
+            sprig_engine::log::payload::stamp(&mut p);
             let body = std::mem::replace(&mut self.payload, Payload::new()).into_bytes();
             // Append the puts gathered so far after the range delete.
             let mut bytes = p.into_bytes();

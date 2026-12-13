@@ -245,6 +245,8 @@ WHERE MATCH (name, description) AGAINST ('+shoe -trail' IN BOOLEAN MODE)
 
 On the storage engine the scores are InnoDB's relevance values, whichever index serves `MATCH`, and `WITH QUERY EXPANSION` works as on the servers.
 
+A table with a `FULLTEXT` key can be split into shards ([Sharding](sharding.md)). Each shard keeps its own index, and `MATCH` ranks every shard's rows with the word counts of the whole table, so it answers the same rows and scores as the unsplit table. It is slower for now, more so on a node that doesn't lead the tenant. `WITH QUERY EXPANSION` on a split table fails with 39420 `ER_SPRIG_STATEMENT_NOT_DISTRIBUTABLE`.
+
 As a condition, `MATCH` reads every hit, up to `search.max_window` (default 10,000); more fails with 39827 `ER_SPRIG_SEARCH_WINDOW_EXCEEDED`. A `SELECT` on one table that asks for the best rows of one search (`ORDER BY` the `MATCH` or its alias `DESC`, with a literal `LIMIT`) reads the search a page at a time instead: it is faster on common words and doesn't fail because a word matches too many rows. See [Top results](../data-models/search.md#top-results) for the exact rules.
 
 ### LIKE and SUBSTRING fields
@@ -451,7 +453,7 @@ Standalone vector indexes managed through the Vectors API, and MongoDB's `$vecto
 | 39830 | `ER_SPRIG_SEARCH_INDEX_LIMIT` | The object already has `search.max_indexes_per_object` indexes |
 | 39831 | `ER_SPRIG_SEARCH_NO_PLACEMENT` | No place may hold the index's copies |
 | 39832 (warning) | `ER_SPRIG_SEARCH_STALE_IN_TXN` | A search inside a transaction that wrote the object reads committed data only, without the transaction's own writes |
-| 39420 | `ER_SPRIG_STATEMENT_NOT_DISTRIBUTABLE` | MariaDB `FULLTEXT` relevance compared across shards (`fulltext_relevance`) |
+| 39420 | `ER_SPRIG_STATEMENT_NOT_DISTRIBUTABLE` | `MATCH ... WITH QUERY EXPANSION` on a split table |
 | 39997 | `ER_SPRIG_EMBEDDING_FAILED` | An embedded column's declaration or change refused (see [Embedded columns](#embedded-columns)) |
 
 ## Related

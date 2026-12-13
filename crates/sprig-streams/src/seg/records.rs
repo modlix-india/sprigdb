@@ -10,8 +10,14 @@
 //!   M | 7 | member u64 | stream u64                      -> fan-in topic id u64
 //!   M | 8 | fan-in topic id u64                          -> member u64 | stream u64
 //!   C | 0                                                -> last stream id u64
+//!   C | 1                                                -> topic records' generation u64
 //!   C | 7                                                -> last fan-in topic id u64
 //! ```
+//!
+//! Every create, update and delete of a topic record moves the generation
+//! by one in the same transaction, wherever it runs: a node that keeps the
+//! records cached (the unit's leader) reads it to tell whether another
+//! node changed them through the remote participant (SE2365).
 //!
 //! A fan-in topic id (from [`FIRST_FANIN_ID`]) names, in a reader's
 //! tenant, a member's instance of a stream the reader declares (Kafka's
@@ -101,7 +107,7 @@ fn prefix(tenant: u64, kind: u8, index: u16) -> Vec<u8> {
     .to_vec()
 }
 
-fn topic_key(tenant: u64, name: &str) -> Vec<u8> {
+pub(crate) fn topic_key(tenant: u64, name: &str) -> Vec<u8> {
     let mut k = prefix(tenant, kind::META, TOPICS);
     memcmp::put_bytes(&mut k, name.as_bytes());
     k
@@ -109,6 +115,29 @@ fn topic_key(tenant: u64, name: &str) -> Vec<u8> {
 
 fn counter_key(tenant: u64) -> Vec<u8> {
     prefix(tenant, kind::COUNTERS, 0)
+}
+
+/// The key of the topic records' generation (`C | 1`).
+fn generation_key(tenant: u64) -> Vec<u8> {
+    prefix(tenant, kind::COUNTERS, TOPICS)
+}
+
+fn u64_value(b: &[u8], what: &str) -> Result<u64> {
+    <[u8; 8]>::try_from(b)
+        .map(u64::from_be_bytes)
+        .map_err(|_| bad(what))
+}
+
+/// Moves the topic records' generation of `tenant` by one in `txn`, its
+/// key locked first.
+async fn bump_generation(txn: &mut Txn, tenant: u64) -> Result<()> {
+    let k = Bytes::from(generation_key(tenant));
+    txn.lock(&k, LockRequest::write()).await?;
+    let g = match txn.read_current(&k)? {
+        Some(b) => u64_value(&b, "corrupt topic records' generation")?,
+        None => 0,
+    };
+    txn.put(k.to_vec(), g.wrapping_add(1).to_be_bytes().to_vec())
 }
 
 fn fanin_id_key(reader: u64, member: u64, stream: u64) -> Vec<u8> {
@@ -263,7 +292,22 @@ pub fn read_offset(
     stream: u64,
     partition: i32,
 ) -> Result<i64> {
-    let k = offset_key(tenant, group, 0, stream, partition);
+    read_offset_on(txn, tenant, group, 0, stream, partition)
+}
+
+/// [`read_offset`] of a position on an instance (as [`move_offset_on`]).
+///
+/// # Errors
+/// The engine failed or the record is corrupt.
+pub fn read_offset_on(
+    txn: &mut Txn,
+    tenant: u64,
+    group: &str,
+    instance: u64,
+    stream: u64,
+    partition: i32,
+) -> Result<i64> {
+    let k = offset_key(tenant, group, instance, stream, partition);
     Ok(match txn.read_current(&k)? {
         Some(b) => parse::<OffsetRow>(&b)?.offset,
         None => 0,
@@ -411,6 +455,20 @@ impl StreamRecords {
             .collect()
     }
 
+    /// The generation of a tenant's topic records (0 before the first
+    /// write that moved it): it moves with every create, update and delete.
+    ///
+    /// # Errors
+    /// The engine failed or the value is corrupt.
+    pub fn generation(&self, tenant: u64) -> Result<u64> {
+        let mut t = self.begin()?;
+        let v = t.get_snapshot(&generation_key(tenant))?;
+        t.rollback();
+        v.map_or(Ok(0), |b| {
+            u64_value(&b, "corrupt topic records' generation")
+        })
+    }
+
     /// One topic.
     ///
     /// # Errors
@@ -446,6 +504,7 @@ impl StreamRecords {
         rec.stream_id = last.max(self.first - 1) + 1;
         t.put(c.to_vec(), rec.stream_id.to_be_bytes().to_vec())?;
         t.put(k.to_vec(), json(&rec)?)?;
+        bump_generation(&mut t, tenant).await?;
         Self::commit(t).await?;
         Ok(Some(rec))
     }
@@ -464,6 +523,7 @@ impl StreamRecords {
             return Ok(false);
         }
         t.put(k.to_vec(), json(rec)?)?;
+        bump_generation(&mut t, tenant).await?;
         Self::commit(t).await?;
         Ok(true)
     }
@@ -482,6 +542,7 @@ impl StreamRecords {
         };
         let rec: TopicRecord = parse(&old)?;
         t.delete(k.to_vec())?;
+        bump_generation(&mut t, tenant).await?;
         Self::commit(t).await?;
         Ok(Some(rec))
     }

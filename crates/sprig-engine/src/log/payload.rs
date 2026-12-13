@@ -36,6 +36,59 @@ pub fn retenant_note(note: &[u8], from: u64, to: u64) -> Option<Vec<u8>> {
     NOTE_RETENANT.get().and_then(|f| f(note, from, to))
 }
 
+/// The time a payload note says it was written at, in milliseconds of its
+/// writer's clock: `None` when its owner gives it none. Set once by the
+/// notes' owner (the stream log), SE2351.
+pub type NoteTime = fn(&[u8]) -> Option<u64>;
+
+static NOTE_TIME: std::sync::OnceLock<NoteTime> = std::sync::OnceLock::new();
+
+/// Sets how a note's time is read (the stream log, when it opens).
+pub fn set_note_time(f: NoteTime) {
+    let _ = NOTE_TIME.set(f);
+}
+
+/// The time `note` was written at, in milliseconds, by its owner: `None`
+/// for a note without one (another owner's, or no owner registered). A
+/// restore to a moment places a log entry made only of notes there
+/// (SE2351): it has no versioned write of its own.
+#[must_use]
+pub fn note_time(note: &[u8]) -> Option<u64> {
+    time_note_ms(note).or_else(|| NOTE_TIME.get().and_then(|f| f(note)))
+}
+
+/// What a time note starts with.
+const TIME_NOTE: &[u8; 4] = b"TIM1";
+
+/// A time note (SE2353): `TIM1` and `ms`, big-endian. A writer of entries
+/// without versioned writes (a queue owner's batch, a tenant's drop, a
+/// restore's first entry) adds one, so a restore to a moment can place the
+/// entry at `ms`, when it was proposed. Every reader of notes skips it:
+/// apply ignores notes, the stream log and the change log read only their
+/// own tags.
+#[must_use]
+pub fn time_note(ms: u64) -> Vec<u8> {
+    let mut v = Vec::with_capacity(12);
+    v.extend_from_slice(TIME_NOTE);
+    v.extend_from_slice(&ms.to_be_bytes());
+    v
+}
+
+/// The time of a time note ([`time_note`]); `None` for any other note.
+#[must_use]
+pub fn time_note_ms(note: &[u8]) -> Option<u64> {
+    let ms = note.strip_prefix(&TIME_NOTE[..])?;
+    Some(u64::from_be_bytes(ms.try_into().ok()?))
+}
+
+/// Adds a time note at the wall clock's now to `p` (SE2353).
+pub fn stamp(p: &mut Payload) {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    p.note(&time_note(ms));
+}
+
 pub(crate) const FORMAT: u8 = 1;
 const PUT: u8 = 1;
 const DELETE: u8 = 2;
@@ -368,6 +421,30 @@ pub fn notes(data: &[u8]) -> Result<Vec<&[u8]>> {
 mod tests {
     use super::*;
     use crate::store::BatchOp;
+
+    /// A time note (SE2353) goes through today's readers unchanged: apply
+    /// (`decode_into`) gives the same batch as without it, and the change
+    /// log's and the engine's observation readers don't take it for theirs.
+    /// So a node on a build before SE2353 applies such an entry as before.
+    #[test]
+    fn a_time_note_is_skipped_by_every_reader_of_notes() {
+        let n = time_note(1_797_000_000_123);
+        assert_eq!(time_note_ms(&n), Some(1_797_000_000_123));
+        assert_eq!(note_time(&n), Some(1_797_000_000_123));
+        assert_eq!(time_note_ms(b"TIM1"), None);
+        let mut a = Payload::new();
+        a.put(Cf::Data, b"q1", b"m");
+        a.delete_range(Cf::Data, b"q0", b"q1");
+        let mut b = a.clone();
+        b.note(&n);
+        let (mut ba, mut bb) = (StoreBatch::new(), StoreBatch::new());
+        decode_into(&a.into_bytes(), &mut ba).unwrap();
+        decode_into(&b.clone().into_bytes(), &mut bb).unwrap();
+        assert_eq!(ba.ops(), bb.ops());
+        assert_eq!(notes(&b.into_bytes()).unwrap(), vec![n.as_slice()]);
+        assert!(crate::observe::event::decode(&n).is_none());
+        assert!(crate::observe::hint::decode(&n).is_none());
+    }
 
     #[test]
     fn round_trip() {

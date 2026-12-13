@@ -1192,6 +1192,11 @@ async fn check_bank_stream(
     let (mut commits, mut prev) = (0u64, 0u64);
     let mut was_whole = true;
     for (i, ev) in events.iter().enumerate() {
+        // A schema change's event (the online DDL test) holds no row.
+        if ev["op"] == "ddl" {
+            println!("stream on {on}: event {i} is a DDL: {}", ev["ddl"]);
+            continue;
+        }
         let hlc = event_hlc(ev);
         assert!(
             hlc >= prev,
@@ -2150,4 +2155,533 @@ async fn readable_everywhere(h: &Http, restored: &[String], db: &str, count_sql:
         bad.is_empty() && archive.is_empty(),
         "restored tenants unreadable: {bad:#?}; archive passes failed: {archive:#?}"
     );
+}
+
+/// Declares durable queue `queue` in database (virtual host) `db` over AMQP
+/// on gateway `n`, as `user`.
+async fn declare_queue(n: u64, user: &str, db: &str, queue: &str) {
+    use lapin::options::QueueDeclareOptions;
+    use lapin::types::FieldTable;
+    let url = format!(
+        "amqp://{user}:{}@127.0.0.1:{}/{db}",
+        var("SPRIG_LIVE_PASSWORD"),
+        base() + 100 * n + 5
+    );
+    let conn = lapin::Connection::connect(&url, lapin::ConnectionProperties::default())
+        .await
+        .unwrap_or_else(|e| panic!("AMQP connect to gw{n} as {user}: {e}"));
+    let ch = conn.create_channel().await.unwrap();
+    ch.queue_declare(
+        queue.into(),
+        QueueDeclareOptions {
+            durable: true,
+            ..QueueDeclareOptions::default()
+        },
+        FieldTable::default(),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("declaring queue {queue}: {e}"));
+    drop(conn.close(200, "done".into()).await);
+}
+
+/// The records of stream `nbk_db.ev` as `user` reads them on gateway `n`:
+/// partition -> offset -> value (retried while a restored tenant's login
+/// settles, up to 120 s).
+async fn stream_records(h: &Http, n: u64, user: &str) -> BTreeMap<u64, BTreeMap<u64, String>> {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let (st, v) = sql_as(
+            h,
+            n,
+            user,
+            "nbk_db",
+            "SELECT partition_no, offset_no, value FROM ev",
+        )
+        .await;
+        if st == 200 {
+            let mut out: BTreeMap<u64, BTreeMap<u64, String>> = BTreeMap::new();
+            for r in rows(&v) {
+                // `value` is a LONGBLOB: base64 over HTTP.
+                let raw = text(&r[2]);
+                let value = base64::engine::general_purpose::STANDARD
+                    .decode(&raw)
+                    .map_or(raw, |b| String::from_utf8_lossy(&b).into_owned());
+                out.entry(num(&r[0])).or_default().insert(num(&r[1]), value);
+            }
+            return out;
+        }
+        assert!(Instant::now() < deadline, "reading ev as {user}: {st} {v}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// SE2350, SE2351: moments during and after online schema changes of a
+/// table split four ways, while transfers and stream appends run. An index
+/// build's entries and a copying ALTER's next generation are `Ingest`
+/// split commands in the shard units, with no versioned write of their
+/// own; a partition group's stream appends have none either. The old
+/// replay held such entries for a later versioned entry at or below the
+/// moment and dropped them, so a moment after the rewrite lost the rows of
+/// every shard that took no write between its backfill and the moment, a
+/// moment after the index build lost its entries there, and the streams
+/// came back as of the backup. Each restored moment must hold every
+/// account as the table's change stream had it at the moment; once the
+/// index is public, a read through it the same 64 accounts and total; and
+/// each stream partition the source's records at the same offsets, from
+/// offset 0, with every record acknowledged before the moment and none
+/// sent after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "live: needs `stack.sh up 1|3` with SPRIG_LIVE_BACKUP_DIR, and SPRIG_LIVE_PORT, SPRIG_LIVE_PASSWORD, SPRIG_LIVE_ADMIN, SPRIG_LIVE_BIN, SPRIG_LIVE_STACK; tools/live/README.md"]
+#[allow(clippy::similar_names, clippy::items_after_statements)] // one checker per model
+async fn moments_during_and_after_online_ddl_on_a_split_table_restore_at_the_moment() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    const ACCOUNTS: i64 = 64;
+    let h = http();
+    let name = format!("m8d{}", std::process::id() % 100_000);
+    assert!(stack(&["tenant", &name]), "stack.sh tenant {name}");
+    let user = format!("{name}.app");
+    let tenant = tenant_id(&name);
+    let home = leader_of(&h, tenant).await;
+    sql_by(&h, home, &user, "-", "DROP DATABASE IF EXISTS nbk_db").await;
+    sql_by(&h, home, &user, "-", "CREATE DATABASE nbk_db").await;
+    let before = objects(&h, home, tenant).await;
+    sql_by(&h, home, &user, "nbk_db", "CREATE TABLE acct (id BIGINT NOT NULL PRIMARY KEY, bal BIGINT NOT NULL, pad VARCHAR(200) NOT NULL)").await;
+    let vals: Vec<String> = (0..ACCOUNTS)
+        .map(|i| format!("({i}, 1000, '{}')", "p".repeat(150)))
+        .collect();
+    sql_by(
+        &h,
+        home,
+        &user,
+        "nbk_db",
+        &format!("INSERT INTO acct (id, bal, pad) VALUES {}", vals.join(",")),
+    )
+    .await;
+    let table = *objects(&h, home, tenant)
+        .await
+        .keys()
+        .find(|o| !before.contains_key(o))
+        .expect("the table's object");
+    sql_by(&h, home, &user, "nbk_db", "CREATE STREAM ev PARTITIONS 3").await;
+    // A plain queue is declared over AMQP (SQL's CREATE QUEUE defines only
+    // FOR EACH TENANT queues); the declaration is in the tenant's catalog.
+    declare_queue(home, &user, "nbk_db", "jobs").await;
+    // Tables a TRUNCATE and a DROP empty mid-run (SE2350: their rows go by
+    // a generation switch and versioned deletes, so a moment after either
+    // holds none of them).
+    for t in ["side_t", "side_d"] {
+        sql_by(
+            &h,
+            home,
+            &user,
+            "nbk_db",
+            &format!("CREATE TABLE {t} (id BIGINT NOT NULL PRIMARY KEY, v VARCHAR(20) NOT NULL)"),
+        )
+        .await;
+        let vals: Vec<String> = (0..50).map(|i| format!("({i}, 'old{i}')")).collect();
+        sql_by(
+            &h,
+            home,
+            &user,
+            "nbk_db",
+            &format!("INSERT INTO {t} (id, v) VALUES {}", vals.join(",")),
+        )
+        .await;
+    }
+    let (st, v) = admin(
+        &h,
+        home,
+        "/admin/v1/engine/shards:split",
+        &json!({"tenant": tenant, "object": table, "ways": 4}),
+    )
+    .await;
+    assert_eq!(st, 200, "split: {v}");
+    wait_retired(&h, home, tenant, v["job"].as_u64().unwrap()).await;
+    let (st, v) = admin(
+        &h,
+        home,
+        "/admin/v1/engine/backups:take",
+        &json!({"tenant": tenant}),
+    )
+    .await;
+    assert_eq!(st, 200, "backup: {v}");
+    let stop_stream = Arc::new(AtomicBool::new(false));
+    let stream = Arc::new(Mutex::new(Stream::default()));
+    let reader = tokio::spawn(bank_stream(
+        h.clone(),
+        tenant,
+        user.clone(),
+        false,
+        stop_stream.clone(),
+        stream.clone(),
+    ));
+    let t0 = Instant::now();
+    while stream.lock().unwrap().opens == 0 {
+        assert!(
+            t0.elapsed() < Duration::from_secs(60),
+            "the stream never opened"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut writers = Vec::new();
+    for w in 0..3u64 {
+        let (h, stop, user) = (h.clone(), stop.clone(), user.clone());
+        writers.push(tokio::spawn(async move {
+            let mut ok = 0u64;
+            let mut x = w * 7919 + 1;
+            while !stop.load(Ordering::Relaxed) {
+                x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                let a = (x >> 33) % 64;
+                let b = (a + 1 + (x >> 40) % 63) % 64;
+                let amt = 1 + (x >> 50) % 50;
+                let q = format!("UPDATE acct SET bal = bal + CASE WHEN id = {a} THEN -{amt} ELSE {amt} END WHERE id IN ({a}, {b})");
+                if transfer_once(&h, 1 + w % gateways(), &user, &q).await == Sent::Done {
+                    ok += 1;
+                } else {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+            ok
+        }));
+    }
+    // Stream appends, one record each, never retried: (value, sent, acked).
+    let appended = Arc::new(Mutex::new(Vec::<(String, u64, Option<u64>)>::new()));
+    let appender = {
+        let (h, stop, user, appended) = (h.clone(), stop.clone(), user.clone(), appended.clone());
+        tokio::spawn(async move {
+            let mut n = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                let value = format!("r{n}");
+                let q = format!(
+                    "INSERT INTO ev (key, value, partition_no) VALUES ('k{n}', '{value}', {})",
+                    n % 3
+                );
+                let sent = now_ms();
+                let s = transfer_once(&h, 1 + n % gateways(), &user, &q).await;
+                let acked = (s == Sent::Done).then(now_ms);
+                appended.lock().unwrap().push((value, sent, acked));
+                n += 1;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+    };
+    // Queue messages published, and taken and acknowledged one at a time
+    // behind them (SE2353): (body, publish sent, publish acknowledged,
+    // taken at, ack done).
+    type Q = (String, u64, Option<u64>, Option<u64>, Option<u64>);
+    let queued = Arc::new(Mutex::new(Vec::<Q>::new()));
+    let queuer = {
+        let (h, stop, user, queued) = (h.clone(), stop.clone(), user.clone(), queued.clone());
+        tokio::spawn(async move {
+            let mut n = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                // At most 800 messages waiting, so one browse (up to 1,000)
+                // sees every one at any moment.
+                let waiting = queued
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|e| e.2.is_some() && e.4.is_none())
+                    .count();
+                if waiting < 800 {
+                    let body = format!("j{n}");
+                    let q =
+                        format!("CALL sprig.mq_publish('', 'jobs', '{body}', NULL, 0, 'nbk_db')");
+                    let sent = now_ms();
+                    let ok = transfer_once(&h, 1 + n % gateways(), &user, &q).await == Sent::Done;
+                    queued
+                        .lock()
+                        .unwrap()
+                        .push((body, sent, ok.then(now_ms), None, None));
+                }
+                // Every other round (every round when 800 wait), one message
+                // taken and acknowledged.
+                if n % 2 == 1 || waiting >= 800 {
+                    let taken = now_ms();
+                    let (st, v) = sql_as(
+                        &h,
+                        leader_of(&h, tenant).await,
+                        &user,
+                        "nbk_db",
+                        "CALL sprig.mq_get('jobs', 1, 60000, 'nbk_db')",
+                    )
+                    .await;
+                    if st == 200
+                        && let Some(r) = rows(&v).first()
+                    {
+                        // delivery_token, body, ...
+                        let (token, got) = (text(&r[0]), text(&r[1]));
+                        let (st, _) = sql_as(
+                            &h,
+                            leader_of(&h, tenant).await,
+                            &user,
+                            "nbk_db",
+                            &format!("CALL sprig.mq_ack('{token}')"),
+                        )
+                        .await;
+                        let done = (st == 200).then(now_ms);
+                        let mut g = queued.lock().unwrap();
+                        if let Some(e) = g.iter_mut().find(|e| e.0 == got) {
+                            e.3 = Some(taken);
+                            e.4 = done;
+                        }
+                    }
+                }
+                n += 1;
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+    };
+    let moments = Arc::new(Mutex::new(Vec::new()));
+    let stop_moments = Arc::new(AtomicBool::new(false));
+    let clock = {
+        let (m, s) = (moments.clone(), stop_moments.clone());
+        tokio::spawn(async move {
+            while !s.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                m.lock().unwrap().push(now_ms());
+            }
+        })
+    };
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let ddl = |q: &'static str| {
+        let (h, user) = (h.clone(), user.clone());
+        async move {
+            let n = leader_of(&h, tenant).await;
+            let t = (now_ms(), Instant::now());
+            sql_by(&h, n, &user, "nbk_db", q).await;
+            println!("{q}: {:?}", t.1.elapsed());
+            (t.0, now_ms())
+        }
+    };
+    let ix = ddl("ALTER TABLE acct ADD INDEX ib (bal)").await;
+    let tr = ddl("TRUNCATE TABLE side_t").await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let rw = ddl("ALTER TABLE acct MODIFY COLUMN pad CHAR(180) NOT NULL DEFAULT ''").await;
+    let dr = ddl("DROP TABLE side_d").await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    stop.store(true, Ordering::Relaxed);
+    let mut ok = 0;
+    for w in writers {
+        ok += w.await.unwrap();
+    }
+    appender.await.unwrap();
+    queuer.await.unwrap();
+    stop_moments.store(true, Ordering::Relaxed);
+    clock.await.unwrap();
+    assert!(ok > 0, "no transfer went through");
+    let home = leader_of(&h, tenant).await;
+    let v = sql_by(&h, home, &user, "nbk_db", "SELECT id, bal FROM acct").await;
+    let int = |v: &Value| {
+        v.as_i64()
+            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+            .unwrap_or_else(|| panic!("not a number: {v}"))
+    };
+    let fin: BTreeMap<i64, i64> = rows(&v).iter().map(|r| (int(&r[0]), int(&r[1]))).collect();
+    assert_eq!(
+        (fin.values().sum::<i64>(), fin.len()),
+        (ACCOUNTS * 1000, usize::try_from(ACCOUNTS).unwrap()),
+        "the source after the run"
+    );
+    let mut failures: Vec<String> = check_bank_stream(&stream, &fin, ok, "the leader")
+        .await
+        .iter()
+        .map(|c| format!("HALF in the stream at commit {c}"))
+        .collect();
+    stop_stream.store(true, Ordering::Relaxed);
+    let _ = reader.await;
+    let source = stream_records(&h, home, &user).await;
+    let appended = appended.lock().unwrap().clone();
+    let queued = queued.lock().unwrap().clone();
+    println!(
+        "queue: {} published, {} acknowledged; truncate {tr:?}, drop {dr:?}",
+        queued.iter().filter(|q| q.2.is_some()).count(),
+        queued.iter().filter(|q| q.4.is_some()).count()
+    );
+    println!(
+        "{ok} transfers, {} appends ({} acknowledged), stream {:?}; index build {ix:?}, rewrite {rw:?}",
+        appended.len(),
+        appended.iter().filter(|a| a.2.is_some()).count(),
+        source
+            .iter()
+            .map(|(p, r)| (*p, r.len()))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        archive_failures(&h).await.is_empty(),
+        "archive passes failed"
+    );
+    // Moments from just before the index build to after the rewrite:
+    // about 14, evenly spread.
+    let all: Vec<u64> = moments
+        .lock()
+        .unwrap()
+        .iter()
+        .copied()
+        .filter(|m| *m + 500 >= ix.0 && *m <= dr.1 + 2_500)
+        .collect();
+    let step = all.len().div_ceil(14).max(1);
+    let picked: Vec<u64> = all.iter().copied().step_by(step).collect();
+    let events = stream.lock().unwrap().events.clone();
+    let pid = std::process::id() % 10_000;
+    for (i, m) in picked.iter().enumerate() {
+        let as_name = format!("{name}d{pid}x{i}");
+        let phase = match *m {
+            m if m < ix.0 => "before",
+            m if m <= ix.1 => "index build",
+            m if m < rw.0 => "between",
+            m if m <= rw.1 => "rewrite",
+            _ => "after",
+        };
+        let (sum, n) = restore_bank(&h, tenant, &as_name, *m, None).await;
+        let want = accounts_at(&events, (*m << 16) | 0xFFFF);
+        let got = restored_accounts(&as_name).await;
+        let off: Vec<String> = want
+            .iter()
+            .filter(|(id, bal)| got.get(id) != Some(bal))
+            .map(|(id, bal)| format!("{id}: {:?} want {bal}", got.get(id)))
+            .collect();
+        let ruser = format!("{as_name}.app");
+        // Through the index, once it is public.
+        let mut through = String::from("-");
+        if *m > ix.1 {
+            let v = sql_by(&h, 1, &ruser, "nbk_db", "SELECT COUNT(*), CAST(SUM(bal) AS CHAR) FROM acct FORCE INDEX (ib) WHERE bal > -1000000000").await;
+            let r = rows(&v);
+            let (c, s) = (num(&r[0][0]), text(&r[0][1]));
+            through = format!("{c} {s}");
+            if (c, s.as_str()) != (64, (ACCOUNTS * 1000).to_string().as_str()) {
+                failures.push(format!(
+                    "moment {i} ({m}, {phase}): through the index {c} rows, sum {s}"
+                ));
+            }
+        }
+        // The stream: a prefix of the source's records in each partition,
+        // with every record acknowledged before the moment and none sent
+        // after it.
+        let rs = stream_records(&h, 1, &ruser).await;
+        let mut stream_off = Vec::new();
+        for (p, recs) in &rs {
+            let src = source.get(p).cloned().unwrap_or_default();
+            for (k, (o, val)) in recs.iter().enumerate() {
+                if u64::try_from(k).unwrap() != *o || src.get(o) != Some(val) {
+                    stream_off.push(format!(
+                        "p{p} offset {o}: {val} (source {:?}, at {k})",
+                        src.get(o)
+                    ));
+                    break;
+                }
+            }
+        }
+        let held: BTreeSet<&String> = rs.values().flat_map(BTreeMap::values).collect();
+        let missing = appended
+            .iter()
+            .filter(|(v, _, a)| a.is_some_and(|a| a < *m) && !held.contains(v))
+            .count();
+        let early = appended
+            .iter()
+            .filter(|(v, s, _)| *s > *m && held.contains(v))
+            .count();
+        println!(
+            "moment {i} ({m}, {phase}): sum {sum}, accounts {n}, off {}, index {through}, stream {} records ({missing} missing, {early} after the moment, {} not at the source's offsets)",
+            off.len(),
+            held.len(),
+            stream_off.len()
+        );
+        if (sum, n) != (ACCOUNTS * 1000, ACCOUNTS) {
+            failures.push(format!(
+                "moment {i} ({m}, {phase}): the table came back with sum {sum}, {n} accounts"
+            ));
+        }
+        if !off.is_empty() {
+            failures.push(format!(
+                "moment {i} ({m}, {phase}): {} accounts differ from the stream at the moment: {:?}",
+                off.len(),
+                off.iter().take(6).collect::<Vec<_>>()
+            ));
+        }
+        // The queue: every message published before the moment and not
+        // taken by then is there; none published after it, or acknowledged
+        // before it, is.
+        let (st, v) = sql_as(
+            &h,
+            1,
+            &ruser,
+            "nbk_db",
+            "CALL sprig.mq_browse('jobs', 1000, 'nbk_db')",
+        )
+        .await;
+        // seq, body, ...
+        let in_queue: BTreeSet<String> = if st == 200 {
+            rows(&v).iter().map(|r| text(&r[1])).collect()
+        } else {
+            failures.push(format!(
+                "moment {i} ({m}, {phase}): browsing the queue: {st} {v}"
+            ));
+            BTreeSet::new()
+        };
+        let q_missing = queued
+            .iter()
+            .filter(|q| {
+                q.2.is_some_and(|a| a < *m)
+                    && q.3.is_none_or(|t| t > *m)
+                    && !in_queue.contains(&q.0)
+            })
+            .count();
+        let q_extra = queued
+            .iter()
+            .filter(|q| (q.1 > *m || q.4.is_some_and(|d| d < *m)) && in_queue.contains(&q.0))
+            .count();
+        // A TRUNCATE or DROP at or before the moment: none of the old rows.
+        for (t, at) in [("side_t", tr), ("side_d", dr)] {
+            if *m > at.1 {
+                let (st, v) = sql_as(
+                    &h,
+                    1,
+                    &ruser,
+                    "nbk_db",
+                    &format!("SELECT COUNT(*) FROM {t}"),
+                )
+                .await;
+                let left = if st == 200 { num(&rows(&v)[0][0]) } else { 0 };
+                if left > 0 {
+                    failures.push(format!(
+                        "moment {i} ({m}, {phase}): {t} holds {left} rows after its TRUNCATE/DROP"
+                    ));
+                }
+            } else if *m < at.0 {
+                let v = sql_by(
+                    &h,
+                    1,
+                    &ruser,
+                    "nbk_db",
+                    &format!("SELECT COUNT(*) FROM {t}"),
+                )
+                .await;
+                if num(&rows(&v)[0][0]) != 50 {
+                    failures.push(format!(
+                        "moment {i} ({m}, {phase}): {t} lost rows before its TRUNCATE/DROP: {v}"
+                    ));
+                }
+            }
+        }
+        println!(
+            "moment {i} ({m}, {phase}): queue {} messages ({q_missing} missing, {q_extra} not due)",
+            in_queue.len()
+        );
+        if q_missing > 0 || q_extra > 0 {
+            failures.push(format!(
+                "moment {i} ({m}, {phase}): queue messages missing {q_missing}, not due {q_extra}"
+            ));
+        }
+        if missing > 0 || early > 0 || !stream_off.is_empty() {
+            failures.push(format!(
+                "moment {i} ({m}, {phase}): stream records missing {missing}, after the moment {early}, off the source's offsets {stream_off:?}"
+            ));
+        }
+    }
+    assert!(picked.len() >= 6, "too few moments: {picked:?}");
+    assert!(failures.is_empty(), "online DDL moments: {failures:#?}");
 }

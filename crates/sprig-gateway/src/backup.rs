@@ -749,4 +749,130 @@ mod tests {
         .await
         .unwrap();
     }
+
+    /// SE2351: a moment restore of a tenant with partition groups on (the
+    /// default on a replicated node) brings each stream back at the moment.
+    /// A partition group's log holds only stream appends, entries without a
+    /// versioned write: the old replay held each for a later versioned
+    /// entry that never came, and dropped it, so every moment restore gave
+    /// the streams as of the backup. Each append is placed at when it was
+    /// proposed now.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::too_many_lines)] // the engine, the stream log, the service, three phases
+    async fn a_moment_restore_brings_partition_groups_back_at_the_moment() {
+        use sprig_backup::crypt::{DataKey, KeyProvider, derive};
+        use sprig_engine::{EngineConfig, StoreKind, UnitId};
+        use sprig_streams::seg::{Key as PartKey, SegConfig, SegLog, testing};
+        struct Keys;
+        impl KeyProvider for Keys {
+            fn key_for(&self, tenant: u64) -> Result<DataKey> {
+                derive(&[3u8; 32], tenant)
+            }
+        }
+        let dir = testing::TempDir::new("gw-groups-moment");
+        let mut c = EngineConfig::new(dir.path().join("engine"));
+        c.store = StoreKind::Rocks;
+        c.checkpoint_interval = Duration::ZERO;
+        c.log.sync = sprig_engine::log::SyncMode::Off;
+        c.budget.engine_mb = 64;
+        c.hold_born_logs = true;
+        let e = Engine::open(c).unwrap();
+        let groups = || SegConfig {
+            groups: 2,
+            ..SegConfig::default()
+        };
+        let log = SegLog::open(&e, dir.path().join("streams"), groups()).unwrap();
+        sprig_backup::restore::set_scratch_setup(Arc::new(move |scratch, d| {
+            let log = SegLog::open(scratch, d.join("streams"), groups())?;
+            Ok(Box::new(log) as Box<dyn std::any::Any + Send>)
+        }));
+        let t = 7u64;
+        let key = |tenant: u64, partition: u32| PartKey {
+            tenant,
+            stream: 5,
+            partition,
+        };
+        let row = sprig_engine::keys::KeyPrefix {
+            tenant: t,
+            shard: 0,
+            object: 3,
+            kind: sprig_engine::keys::kind::PRIMARY,
+            index: 0,
+        }
+        .to_vec();
+        let mut tx = e.begin(sprig_engine::txn::TxnOptions::default()).unwrap();
+        tx.put(row.clone(), bytes::Bytes::from_static(b"r"))
+            .unwrap();
+        tx.commit().unwrap().wait().unwrap();
+        let wait = Duration::from_secs(10);
+        let append = |n: usize| {
+            let log = &log;
+            async move {
+                for _ in 0..n {
+                    for p in 0..2 {
+                        let b = testing::batch_bytes(
+                            2,
+                            i64::try_from(sprig_backup::now_ms()).unwrap(),
+                            8,
+                        );
+                        log.append(key(t, p), &b, wait).await.unwrap();
+                    }
+                }
+            }
+        };
+        append(3).await;
+        for p in 0..2 {
+            let u = log.unit_of_part(key(t, p));
+            assert_ne!(u, t, "partition {p} isn't in a partition group");
+            assert!(e.units().iter().any(|(x, _)| *x == UnitId(u)));
+        }
+        let svc = BackupService::open(
+            e.clone(),
+            ServiceConfig {
+                work_dir: dir.path().join("work"),
+                default_location: dir.path().join("backups").display().to_string(),
+                tick: Duration::from_millis(50),
+                archive: sprig_backup::archive::ArchiveConfig::default(),
+                policy: Arc::new(|_| Ok(Policy::default())),
+                daily_hour: Arc::new(|| 0),
+                rate_mb_per_sec: Arc::new(|| 0),
+                leads: None,
+                default_is_local: false,
+            },
+            Arc::new(Keys),
+        )
+        .unwrap();
+        let svc = Arc::new(svc);
+        let s = svc.clone();
+        tokio::task::spawn_blocking(move || s.backup_now(t).unwrap())
+            .await
+            .unwrap();
+        // 4 more batches of 2 records in each partition before the moment,
+        // 3 after it.
+        append(4).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let moment = sprig_backup::now_ms();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        append(3).await;
+        log.flush().unwrap();
+        let s = svc.clone();
+        let rep = tokio::task::spawn_blocking(move || {
+            s.archive_pass(true).unwrap();
+            s.restore(t, Some(moment), 9, false).unwrap()
+        })
+        .await
+        .unwrap();
+        for p in 0..2 {
+            assert_eq!(
+                log.bounds(key(t, p)).high_watermark,
+                20,
+                "the source's partition {p}"
+            );
+            assert_eq!(
+                log.bounds(key(9, p)).high_watermark,
+                14,
+                "the restored partition {p} at the moment: {rep:?}"
+            );
+        }
+    }
 }

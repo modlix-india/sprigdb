@@ -241,6 +241,166 @@ pub fn entry_ts(data: &[u8]) -> u64 {
     ts
 }
 
+/// What an entry without versioned writes is: the kinds a restore's
+/// replay knows how to place in time (SE2350), for its audit of the
+/// entries a moment leaves out (SE2352). An entry of several kinds reads
+/// as its first kind in this order; any operation of no known kind makes
+/// it [`Untimed::Unknown`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Untimed {
+    /// A split's or merge's command (its unit's `split-cmd` field).
+    Split,
+    /// A closed timestamp (`closed_ts`).
+    Closed,
+    /// XA prepare records (`xa:`, and a share's `xs:`).
+    Xa,
+    /// Steps of a commit across units: transaction records (`tr:`) and
+    /// prepare records (`tp:`).
+    Cross,
+    /// Unversioned writes in the tenant's range (queue messages).
+    Plain,
+    /// Range deletes (a dropped tenant's keys).
+    Ranges,
+    /// Notes that should carry a time and carry none: stream notes when no
+    /// owner registered a note time, or notes of an owner the replay
+    /// doesn't know. Counted as left out unplaced (SE2352).
+    Notes,
+    /// The engine's observation notes only: event notes and change hints
+    /// ([`sprig_engine::observe`]), and time notes (an entry with one is
+    /// placed by it, SE2353). They feed the live change log and
+    /// notifications when the entry applies and change no key, so a
+    /// restore, which replays no notifications and rebuilds no change
+    /// history, leaves them out by design.
+    Observe,
+    /// No operation at all.
+    Empty,
+    /// Anything else: a bookkeeping field the replay doesn't know, a key
+    /// without a version outside the unversioned objects, another column
+    /// family, or a payload that doesn't decode. A moment replay that
+    /// leaves such an entry out says so (SE2352).
+    Unknown,
+}
+
+impl Untimed {
+    /// Its name in logs.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Untimed::Split => "split",
+            Untimed::Closed => "closed",
+            Untimed::Xa => "xa",
+            Untimed::Cross => "cross",
+            Untimed::Plain => "plain",
+            Untimed::Ranges => "ranges",
+            Untimed::Notes => "notes",
+            Untimed::Observe => "observe",
+            Untimed::Empty => "empty",
+            Untimed::Unknown => "unknown",
+        }
+    }
+}
+
+/// The unit bookkeeping fields a log entry can write, by kind.
+const FIELDS: [(&[u8], Untimed); 6] = [
+    (b"split-cmd", Untimed::Split),
+    (b"closed_ts", Untimed::Closed),
+    (b"xa:", Untimed::Xa),
+    (b"xs:", Untimed::Xa),
+    (b"tr:", Untimed::Cross),
+    (b"tp:", Untimed::Cross),
+];
+
+/// The kind of `data`, an entry without versioned writes (SE2352).
+#[must_use]
+pub fn untimed_kind(data: &[u8]) -> Untimed {
+    let data_cf = Cf::Data.code();
+    let meta = keys::unit_meta_key(0, b"");
+    let head = &meta[..PREFIX_LEN];
+    let mut kind = Untimed::Empty;
+    let mut unknown = false;
+    let ok = walk(data, |op| {
+        let k = match op {
+            Op::Note(n) => {
+                kind = kind.min(if is_observation(n) {
+                    Untimed::Observe
+                } else {
+                    Untimed::Notes
+                });
+                return;
+            }
+            Op::Range(cf, _, _) => {
+                unknown |= cf != data_cf;
+                kind = kind.min(Untimed::Ranges);
+                return;
+            }
+            Op::Put(cf, k, _) | Op::Delete(cf, k) => {
+                if cf != data_cf {
+                    unknown = true;
+                    return;
+                }
+                k
+            }
+        };
+        if k.len() >= PREFIX_LEN + 8 && k[..PREFIX_LEN] == *head {
+            let field = &k[PREFIX_LEN + 8..];
+            match FIELDS.iter().find(|(f, _)| field.starts_with(f)) {
+                Some((_, u)) => kind = kind.min(*u),
+                None => unknown = true,
+            }
+        } else if k.len() >= PREFIX_LEN && keys::is_unversioned(k) {
+            kind = kind.min(Untimed::Plain);
+        } else {
+            unknown = true;
+        }
+    });
+    if !ok || unknown {
+        Untimed::Unknown
+    } else {
+        kind
+    }
+}
+
+/// Whether note `n` is one of the engine's observation notes (an event
+/// note or a change hint), which follow the entry they ride in.
+fn is_observation(n: &[u8]) -> bool {
+    sprig_engine::log::payload::time_note_ms(n).is_some()
+        || sprig_engine::observe::event::decode(n).is_some()
+        || sprig_engine::observe::hint::decode(n).is_some()
+}
+
+/// When `data`, an entry without versioned writes, was written, in
+/// milliseconds: its time note's (SE2353: a queue owner's batch, a tenant's
+/// drop, a restore's first entry), or, for an entry made only of notes, the
+/// latest of its notes' times ([`sprig_engine::log::payload::note_time`],
+/// SE2351; observation notes beside them follow them). `None` otherwise:
+/// no time note, and something else than notes, no timed note, or a note
+/// whose owner gives it no time.
+#[must_use]
+pub fn notes_ms(data: &[u8]) -> Option<u64> {
+    let mut stamp: Option<u64> = None;
+    let ok = walk(data, |op| {
+        if let Op::Note(n) = op
+            && let Some(ms) = sprig_engine::log::payload::time_note_ms(n)
+        {
+            stamp = stamp.max(Some(ms));
+        }
+    });
+    if ok && stamp.is_some() {
+        return stamp;
+    }
+    let mut at: Option<u64> = None;
+    let mut all = true;
+    let ok = walk(data, |op| match op {
+        Op::Note(n) => match sprig_engine::log::payload::note_time(n) {
+            Some(ms) => at = at.max(Some(ms)),
+            None if is_observation(n) => {}
+            None => all = false,
+        },
+        _ => all = false,
+    });
+    if ok && all { at } else { None }
+}
+
 /// The payload with every key moved to the new tenant. `None` when the
 /// payload is malformed.
 #[must_use]
@@ -324,5 +484,102 @@ mod tests {
         let t9 = keys::tenant_range(9);
         assert_eq!(r.key(&t7.start), t9.start);
         assert_eq!(r.range_end(t7.end.as_deref().unwrap()), t9.end.unwrap());
+    }
+
+    /// Every kind of entry without versioned writes a unit's log holds
+    /// reads as its kind; anything else as unknown (SE2352).
+    #[test]
+    fn untimed_entries_read_as_their_kind() {
+        let meta = |f: &[u8]| keys::unit_meta_key(7, f);
+        let one = |f: &dyn Fn(&mut Payload)| {
+            let mut p = Payload::new();
+            f(&mut p);
+            untimed_kind(&p.into_bytes())
+        };
+        let queue = keys::KeyPrefix {
+            tenant: 7,
+            shard: 0,
+            object: keys::QUEUES_OBJECT,
+            kind: keys::kind::PRIMARY,
+            index: 0,
+        }
+        .to_vec();
+        let row = keys::KeyPrefix {
+            tenant: 7,
+            shard: 0,
+            object: 3,
+            kind: keys::kind::PRIMARY,
+            index: 0,
+        }
+        .to_vec();
+        assert_eq!(
+            one(&|p| p.put(Cf::Data, &meta(b"split-cmd"), b"c")),
+            Untimed::Split
+        );
+        assert_eq!(
+            one(&|p| p.put(Cf::Data, &meta(b"closed_ts"), b"t")),
+            Untimed::Closed
+        );
+        assert_eq!(
+            one(&|p| p.put(Cf::Data, &meta(b"xa:x1"), b"r")),
+            Untimed::Xa
+        );
+        assert_eq!(one(&|p| p.delete(Cf::Data, &meta(b"xs:x1"))), Untimed::Xa);
+        assert_eq!(
+            one(&|p| p.put(Cf::Data, &meta(b"tr:1"), b"r")),
+            Untimed::Cross
+        );
+        assert_eq!(one(&|p| p.delete(Cf::Data, &meta(b"tp:1"))), Untimed::Cross);
+        assert_eq!(one(&|p| p.put(Cf::Data, &queue, b"m")), Untimed::Plain);
+        // A participant's finishing entry with queue messages.
+        assert_eq!(
+            one(&|p| {
+                p.delete(Cf::Data, &meta(b"tp:1"));
+                p.put(Cf::Data, &queue, b"m");
+            }),
+            Untimed::Cross
+        );
+        let t = keys::tenant_range(7);
+        assert_eq!(
+            one(&|p| p.delete_range(Cf::Data, &t.start, t.end.as_deref().unwrap())),
+            Untimed::Ranges
+        );
+        assert_eq!(one(&|p| p.note(b"KS\x01")), Untimed::Notes);
+        // Observation notes are left out by design; beside a note that
+        // needs a time, the entry still needs one.
+        let ev = sprig_engine::observe::event::encode(b"k", b"v");
+        let hint = sprig_engine::observe::hint::encode(
+            b"k",
+            sprig_engine::observe::hint::HintOp::Insert,
+            b"",
+        );
+        assert_eq!(one(&|p| p.note(&ev)), Untimed::Observe);
+        assert_eq!(one(&|p| p.note(&hint)), Untimed::Observe);
+        assert_eq!(
+            one(&|p| {
+                p.note(&ev);
+                p.note(b"KS\x01");
+            }),
+            Untimed::Notes
+        );
+        assert_eq!(one(&|_| {}), Untimed::Empty);
+        // Unknown: a field no rule names, a row key without a version,
+        // the node-local column family, a payload that doesn't decode.
+        assert_eq!(
+            one(&|p| p.put(Cf::Data, &meta(b"new-field"), b"x")),
+            Untimed::Unknown
+        );
+        assert_eq!(one(&|p| p.put(Cf::Data, &row, b"x")), Untimed::Unknown);
+        assert_eq!(one(&|p| p.put(Cf::Local, &queue, b"m")), Untimed::Unknown);
+        assert_eq!(untimed_kind(&[9, 9]), Untimed::Unknown);
+        // A time note places an entry of plain writes or range deletes.
+        let mut p = Payload::new();
+        p.put(Cf::Data, &queue, b"m");
+        p.note(&sprig_engine::log::payload::time_note(1234));
+        assert_eq!(notes_ms(&p.into_bytes()), Some(1234));
+        // A note without a registered time places nothing.
+        let mut p = Payload::new();
+        p.note(b"KS\x01");
+        assert_eq!(notes_ms(&p.into_bytes()), None);
     }
 }

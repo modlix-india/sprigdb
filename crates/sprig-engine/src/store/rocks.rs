@@ -50,6 +50,23 @@ use crate::keys::{self, KeyRange, Ts, VERSION_LEN, strip_version};
 /// default); `off` or `0`: no cap.
 const COMPACTION_MBPS_VAR: &str = "SPRIGDB_ENGINE_COMPACTION_MBPS";
 
+/// Strict write-back (SE2125, SE2127): `on` makes the store's flushes,
+/// compactions and staged restore files wait for the previous 1 MiB's
+/// write-back before queueing the next (RocksDB's `strict_bytes_per_sync`),
+/// so they never have more than about 1 MiB per file queued on the volume
+/// ahead of the Raft log's syncs. Unset or `off`: as before (write-back
+/// started every 1 MiB, never waited for). Off by default until an OCI window
+/// shows it helps.
+const STRICT_WRITEBACK_VAR: &str = "SPRIGDB_ENGINE_STRICT_WRITEBACK";
+
+/// Whether [`STRICT_WRITEBACK_VAR`]'s value turns strict write-back on.
+fn strict_writeback(v: Option<&str>) -> bool {
+    matches!(
+        v.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("on" | "1" | "true")
+    )
+}
+
 /// A cap on RocksDB's flush and compaction writes ([`COMPACTION_MBPS_VAR`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CompactionCap {
@@ -670,6 +687,12 @@ impl RocksStore {
         db_opts.set_max_background_jobs(opts.tuning.background_jobs);
         db_opts.set_max_subcompactions(2);
         db_opts.set_bytes_per_sync(1 << 20);
+        let strict = strict_writeback(std::env::var(STRICT_WRITEBACK_VAR).ok().as_deref());
+        if strict {
+            db_opts.set_strict_bytes_per_sync(true);
+            db_opts.set_wal_bytes_per_sync(1 << 20);
+            tracing::info!(path = %path.display(), "engine: strict write-back on ({STRICT_WRITEBACK_VAR})");
+        }
         // Flush and compaction writes paced (SE1524, SE1539): on a volume
         // with a bandwidth cap (OCI block volumes) an unpaced compaction
         // takes the whole volume for seconds and the node's Raft log syncs
@@ -735,6 +758,7 @@ impl RocksStore {
         // go to disk as they are written, not in one burst of dirty pages
         // that makes the kernel throttle every writer of the host.
         sst_opts.set_bytes_per_sync(1 << 20);
+        sst_opts.set_strict_bytes_per_sync(strict);
         // LZ4 throughout: an SST writer compresses on its caller's thread and
         // would otherwise take the column family's bottom-level zstd (a 3.2 GB
         // staged restore ran at about 56 MB/s). Compactions recompress what
@@ -1244,6 +1268,17 @@ impl StoreIter for RocksIter<'_> {
 #[cfg(test)]
 mod pacing_tests {
     use super::*;
+
+    /// SE2125: strict write-back is off unless set to on, 1 or true.
+    #[test]
+    fn strict_writeback_is_off_unless_set() {
+        assert!(!strict_writeback(None));
+        assert!(!strict_writeback(Some("off")));
+        assert!(!strict_writeback(Some("yes please")));
+        assert!(strict_writeback(Some("on")));
+        assert!(strict_writeback(Some(" TRUE ")));
+        assert!(strict_writeback(Some("1")));
+    }
 
     /// SE1539: unset and `auto` measure the volume; `auto:N`, `N`, `off`
     /// and `0` are taken as given; anything else measures (and warns).

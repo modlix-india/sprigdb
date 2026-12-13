@@ -422,8 +422,9 @@ def probe(name, node):
         t = time.time()
         try:
             if node == -1:
-                # the disk the nodes share: 4 KiB written and fsynced
-                fd = os.open(os.path.join(os.environ["SPRIG_LIVE_STATE"], "fsync-probe"), os.O_WRONLY | os.O_CREAT, 0o644)
+                # 4 KiB written and fsynced: on the leaving leader's own volume when MT_PROBE_DIR (a template with
+                # {n}, the leader's gateway number) is set (par2, 12 Dec), else the stack dir's disk
+                fd = os.open(os.path.join(PROBE_DIR, "fsync-probe"), os.O_WRONLY | os.O_CREAT, 0o644)
                 os.write(fd, b"x" * 4096)
                 os.fsync(fd)
                 os.close(fd)
@@ -473,6 +474,9 @@ def move(to=None, frm=None, secs_before=10, writers=4):
     ths = [threading.Thread(target=fn, args=(w, entry), daemon=True) for w in range(writers)]
     for t in ths:
         t.start()
+    global PROBE_DIR
+    PROBE_DIR = os.environ.get("MT_PROBE_DIR", "").replace("{n}", str(frm)) or os.environ["SPRIG_LIVE_STATE"]
+    say(f"fsync probe on {PROBE_DIR}")
     for nm, nd in (("disk", -1), ("self", 0), (f"gw{entry}", entry), (f"gw{frm}", frm), (f"gw{to}", to)):
         threading.Thread(target=probe, args=(nm, nd), daemon=True).start()
     bulk_kbps = int(os.environ.get("MT_BULK_KBPS", "0"))

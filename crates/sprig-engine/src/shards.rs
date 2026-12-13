@@ -1275,6 +1275,14 @@ pub(crate) fn command_of(unit: UnitId, data: &[u8]) -> Option<SplitCmd> {
     SplitCmd::decode(v).ok()
 }
 
+/// The split command `data` (a log payload of `unit`) carries, if it is
+/// one: for readers of archived logs, such as a restore's replay, which
+/// gives each kind its place in time (SE2350).
+#[must_use]
+pub fn split_command(unit: UnitId, data: &[u8]) -> Option<SplitCmd> {
+    command_of(unit, data)
+}
+
 /// The cut timestamp of `data`, a log payload of `unit`, when it is a
 /// cutover ([`SplitCmd::Cutover`]): taken from the clock once the fence
 /// closed, so it is above every version in the span and the entry's place
@@ -1372,6 +1380,13 @@ pub(crate) struct Shards {
     born: Mutex<BornLog>,
     /// Targets of building sources: not born yet, so they take no writes.
     targets: RwLock<HashMap<UnitId, UnitId>>,
+    /// Targets (to their job) whose birth record here names only some of
+    /// their job's sources (SE2360): a merge's source cut over here while
+    /// another hasn't even started building here (this replica is behind
+    /// on its log). Not born here, so they take no writes and aren't whole:
+    /// this node's clock hasn't been moved above the other source's
+    /// versions, and its copy lacks that source's keys.
+    half_born: RwLock<HashMap<UnitId, u64>>,
     /// Never block a thread on a fence (a stepped engine, the simulator):
     /// refuse as retryable instead.
     no_wait: std::sync::atomic::AtomicBool,
@@ -1512,6 +1527,7 @@ impl Shards {
         let all = keys::unit_meta_key(0, b"");
         let head = all[..all.len() - 8].to_vec();
         let mut found: Vec<(UnitId, SourceState)> = Vec::new();
+        let mut births: Vec<(UnitId, BornRecord)> = Vec::new();
         let range = match only {
             Some(u) => KeyRange::prefix(&keys::unit_meta_key(u.0, SPLIT)),
             None => KeyRange::prefix(&head),
@@ -1520,9 +1536,11 @@ impl Shards {
         it.seek(&range.start);
         while it.valid() {
             let rest = &it.key()[head.len()..];
+            let unit = || UnitId(u64::from_be_bytes(rest[..8].try_into().unwrap_or([0; 8])));
             if rest.len() == 8 + SPLIT.len() + 8 && rest[8..].starts_with(SPLIT) {
-                let unit = UnitId(u64::from_be_bytes(rest[..8].try_into().unwrap_or([0; 8])));
-                found.push((unit, SourceState::decode(it.value())?));
+                found.push((unit(), SourceState::decode(it.value())?));
+            } else if rest.len() == 8 + BORN.len() && &rest[8..] == BORN {
+                births.push((unit(), BornRecord::decode(it.value())?));
             }
             it.next();
         }
@@ -1533,7 +1551,69 @@ impl Shards {
         for (u, s) in found {
             self.set_source(u, s);
         }
+        match only {
+            None => {
+                write(&self.half_born).clear();
+                for (t, rec) in births {
+                    self.note_birth(t, Some(&rec));
+                }
+            }
+            // The unit itself (a target ingested from a snapshot), and the
+            // targets of its jobs.
+            Some(u) => {
+                let mut units = vec![u];
+                for st in self.states(u) {
+                    units.extend(st.spec.target_units());
+                }
+                for t in units {
+                    let rec = match store
+                        .get(
+                            Cf::Data,
+                            &keys::unit_meta_key(t.0, BORN),
+                            crate::store::ReadTier::All,
+                        )?
+                        .expect_ready()?
+                    {
+                        Some(b) => Some(BornRecord::decode(&b)?),
+                        None => None,
+                    };
+                    self.note_birth(t, rec.as_ref());
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// Whether `unit` is a target whose job's sources have cut over here
+    /// only in part (SE2360).
+    pub(crate) fn half_born(&self, unit: UnitId) -> bool {
+        self.any() && read(&self.half_born).contains_key(&unit)
+    }
+
+    /// Records target `t`'s birth record as read back from the store: half
+    /// born while it names only some of the sources of its job (known
+    /// here from a source's state); born, or no birth here, otherwise.
+    fn note_birth(&self, t: UnitId, rec: Option<&BornRecord>) {
+        let partial = rec.and_then(|rec| {
+            let m = read(&self.sources);
+            let spec = m
+                .values()
+                .flatten()
+                .find(|s| s.spec.job == rec.job && s.spec.target_units().contains(&t))
+                .map(|s| s.spec.clone());
+            drop(m);
+            spec.filter(|sp| !sp.sources.iter().all(|x| rec.cut.contains(x)))
+                .map(|_| rec.job)
+        });
+        let mut h = write(&self.half_born);
+        match partial {
+            Some(job) => {
+                h.insert(t, job);
+            }
+            None => {
+                h.remove(&t);
+            }
+        }
     }
 
     /// The sharded object `(tenant, object)`'s map: `None` when it isn't
@@ -2216,6 +2296,15 @@ impl Shards {
                     }
                     let whole = st.spec.sources.iter().all(|x| rec.cut.contains(x));
                     batch.put(Cf::Data, key, rec.encode());
+                    // Half born until every source cut over here (SE2360):
+                    // until then this replica may lack another source's
+                    // keys, and its clock may be below that source's
+                    // versions, so the target takes no writes here.
+                    if whole {
+                        write(&self.half_born).remove(&t);
+                    } else {
+                        write(&self.half_born).insert(t, *job);
+                    }
                     if whole {
                         // A replica whose copy of the target already runs
                         // (it heard from the target's leader before its own
@@ -2253,6 +2342,9 @@ impl Shards {
                 Ok(born)
             }
             SplitCmd::Abort { job } => {
+                // A given-up job's targets are born nowhere: none stays half
+                // born, built here or not (SE2360).
+                write(&self.half_born).retain(|_, j| *j != *job);
                 let Some(s) = self.building(unit) else {
                     return Ok(Vec::new());
                 };
@@ -2342,7 +2434,9 @@ impl Shards {
         if !self.any() {
             return Ok(Admitted(None));
         }
-        if read(&self.targets).contains_key(&unit) && command_of(unit, payload).is_none() {
+        if (read(&self.targets).contains_key(&unit) || self.half_born(unit))
+            && command_of(unit, payload).is_none()
+        {
             return Err(SprigError::new(
                 SprigCode::ShardMoved,
                 "the shard is still being built; retry",
@@ -2845,6 +2939,9 @@ impl crate::Engine {
     pub fn unit_whole(&self, unit: UnitId) -> bool {
         if shard_of_unit(unit).is_none() {
             return true;
+        }
+        if self.shards().half_born(unit) {
+            return false;
         }
         !self
             .split_sources()

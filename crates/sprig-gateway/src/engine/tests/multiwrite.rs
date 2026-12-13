@@ -18,19 +18,24 @@ const WIDE: &str = "CREATE TABLE `wide` (\n  `id` int(11) NOT NULL,\n  `v` varch
 
 const SRC: &str = "CREATE TABLE `src` (\n  `id` int(11) NOT NULL,\n  `s` varchar(100) NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci";
 
+/// The tables, under ids no other `fake()` and no other test uses: the
+/// planner's row counts, statistics and row counters are kept for the
+/// whole process per (tenant, table id), so tables of a shared id (another
+/// test's 20,000-row sbtest1) would turn these tables' plans (SE2376).
 fn fake() -> Fake {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(40_000);
+    let base = NEXT.fetch_add(8, std::sync::atomic::Ordering::Relaxed);
     let mut f = Fake::new();
-    f.tables.insert(
-        "sbtest1".into(),
-        Arc::new(table::parse(ObjectId(10), 1, DB, WITH_K)),
-    );
     for (n, o, sql) in [
-        ("t2", 50, T2),
-        ("t3", 51, T3),
-        ("wide", 52, WIDE),
-        ("src", 53, SRC),
+        ("sbtest1", 0, WITH_K),
+        ("owned", 1, OWNED),
+        ("named", 2, NAMED),
+        ("t2", 3, T2),
+        ("t3", 4, T3),
+        ("wide", 5, WIDE),
+        ("src", 6, SRC),
     ] {
-        let t = table::parse(ObjectId(o), 1, DB, sql);
+        let t = table::parse(ObjectId(base + o), 1, DB, sql);
         assert!(t.is_ok(), "{t:?}");
         f.tables.insert(n.into(), Arc::new(t));
     }
@@ -276,6 +281,32 @@ async fn streamed_writes_answer_as_collected_ones() {
             }
         }
     }
+}
+
+/// The planner keeps a table's row count for the whole process, per
+/// (tenant, table id), for 20 s (`general/storage.rs`), and its statistics
+/// and row counters likewise (`stats.rs`): another test's engine holding a
+/// table of the same id (`sysbench(20_000)`'s sbtest1, counted as large)
+/// must not turn these tables' join around, or a write SE1230 streams
+/// collects (SE2376).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_engines_table_of_the_same_id_turns_no_plan() {
+    // sbtest1 as most engine tests have it (id 10), planned (so counted)
+    // by a join that writes nothing.
+    let (big, bf, _bd) = sysbench(20_000).await;
+    let fill = bind_write(
+        &bf,
+        "UPDATE sbtest1 a JOIN sbtest1 b ON b.id = a.id SET a.pad = 'x' WHERE a.k < 0",
+    )
+    .unwrap();
+    write(&big, &fill, Isolation::RepeatableRead).await.unwrap();
+    let sql =
+        "UPDATE sbtest1 a JOIN t3 b ON b.aid = a.id SET a.pad = CONCAT('n', b.n) WHERE a.id < 1000";
+    let (e, f, _d) = tables().await;
+    let w = bind_write(&f, sql).unwrap();
+    assert!(w.stream.is_some(), "{sql}");
+    let (_, streamed) = write(&e, &w, Isolation::RepeatableRead).await.unwrap();
+    assert!(streamed, "{sql}");
 }
 
 /// On a current-thread runtime (no blocking section to write from) every

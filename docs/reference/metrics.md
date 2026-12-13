@@ -9,7 +9,7 @@ source: the metric macros in the source tree, and docs/metrics-help.toml
 
 Every metric SprigDB records, as exported on each process's telemetry port (`/metrics`, Prometheus text) and through OTLP. Counters end in `_total`; durations are histograms in seconds.
 
-474 metrics in 56 groups.
+475 metrics in 57 groups.
 
 ## `sprig_advisor_*`
 
@@ -450,6 +450,12 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_mongo_transactions_total` | counter | `outcome` | sprig-gateway | MongoDB multi-document transactions; `outcome` is `committed`, `aborted` or `expired` (past `mongo.txn_lifetime_seconds`). Unit: count. |
 | `sprig_mongo_write_conflict_retries_total` | counter | `command` | sprig-gateway | MongoDB writes retried by the gateway after a write conflict (up to `mongo.write_conflict_retries`); `command` is the command. Unit: count. |
 
+## `sprig_move_*`
+
+| Metric | Type | Labels | Recorded by | Description |
+|---|---|---|---|---|
+| `sprig_move_handoff_waits_total` | counter | `outcome` | sprig-gateway | Unit moves whose hand-off waited for the target to take the leader's entries quickly first (only with `SPRIGDB_MOVE_HANDOFF_SETTLE_MS` set); `outcome` is `ready`, `timeout` (handed over anyway after the set wait) or `unknown` (the unit's state wasn't readable). Unit: count. |
+
 ## `sprig_mysql_*`
 
 | Metric | Type | Labels | Recorded by | Description |
@@ -738,7 +744,7 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_vector_builds_running` | gauge | - | sprig-gateway | Vector graphs this node is building now (a first build from the table's rows; declared, automatic and the node's own). Unit: graphs. |
 | `sprig_vector_disk_read_errors_total` | counter | - | sprig-gateway | Reads of a vector index's disk form that failed (a damaged block, or an I/O error); the search answers exactly. A damaged block, or three failed reads in a row, marks the index failed, and it is built again from its rows when next used. Unit: count. |
 | `sprig_vector_graph_bytes` | gauge | `unit` | sprig-gateway | Memory the vector graphs of one engine unit hold on this node, charged to the apply-time index budget; `unit` is the unit (the tenant's id). Unit: bytes. |
-| `sprig_vector_merge_failures_total` | counter | - | sprig-gateway | Generation writes of vector indexes that failed (a move to the disk form, a merge of its changes, a rebuild without removed vectors); the old graph stays and the next try waits 1 minute, doubling to 1 hour. Past as many changes as its file has nodes while no merge runs, an index is built again from its rows. Unit: count. |
+| `sprig_vector_merge_failures_total` | counter | - | sprig-gateway | Generation writes of vector indexes that failed (a move to the disk form, a merge of its changes, a rebuild without removed vectors); the old graph stays and the next try waits 1 minute, doubling to 1 hour. Past as many changes as its file has nodes while no merge can start (merges failing, or no memory for one), an index is built again from its rows. Unit: count. |
 | `sprig_vector_overfetch_retries_total` | counter | - | sprig-gateway | Extra queries vector searches ran to fill `k` results after filtering (limit `vector.max_overfetch`). Unit: count. |
 | `sprig_vector_recall_ratio` | gauge | `index`, `unit` | sprig-gateway | Recall at k of one vector index: the mean over its last 200 sampled searches (`vector.recall_sample_rate`) re-run exactly against the graph's live vectors; `unit` is the engine unit, `index` the index (a `VECTOR INDEX`, an automatic `sprig_auto_v...` graph, or the column's name for the node's own). Below `vector.min_recall` an automatic graph walks wider or is rebuilt; a declared one raises an alert. Unit: 0 to 1. |
 | `sprig_vector_removed_ratio` | gauge | `unit` | sprig-gateway | Share of the nodes in one engine unit's vector graphs that belong to deleted or replaced vectors (a graph is rebuilt past a fifth); `unit` is the unit. Unit: 0 to 1. |

@@ -1651,3 +1651,225 @@ async fn a_new_row_generation_moves_the_index() {
     assert!(Arc::ptr_eq(&again, &moved));
     m.shutdown();
 }
+
+/// SE2348: a generation built slower than rows come in (a bulk load, or
+/// a busy host): the rows written meanwhile are the new disk form's
+/// changes when it is put in place, past the cap at once. A merge of them
+/// starts; the index doesn't fail (it did, and stayed empty until its
+/// next search rebuilt it from its rows).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rows_written_while_a_generation_builds_dont_fail_the_index() {
+    const T9: u64 = 61_306_000_786;
+    let _one = pressure().lock().await;
+    ROOMY.store(true, std::sync::atomic::Ordering::Relaxed);
+    ondisk::TEST_LIMITS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((T9, 1_000, 200));
+    let dir = TempDir::new();
+    let def = def();
+    let mut model = Model::new();
+    let sp = Space::plain(T9, 41, Vec::new(), false, &def);
+    let eng = open(&dir.0);
+    let m = Manager::open_alone(&eng).unwrap_or_else(|e| panic!("{e}"));
+    let ix = m
+        .ensure_column(T9, &def, &sp, 2, Metric::Euclidean)
+        .unwrap_or_else(|e| panic!("{e}"))
+        .unwrap_or_else(|| panic!("no index"));
+    ix.handle
+        .wait_built(Duration::from_secs(60))
+        .unwrap_or_else(|e| panic!("{e}"));
+    // The move to the disk form takes 10 s more than it would.
+    ondisk::SLOW_BUILDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((ix.dir.clone(), Duration::from_secs(10)));
+    let t0 = std::time::Instant::now();
+    let first = rows_of(0, 1_200, 0);
+    put(&eng, &def, &sp, &first).await;
+    note(&mut model, &first);
+    // 3,000 rows while it builds: more than the 1,200 its file holds.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for lo in (1_200..4_200).step_by(500) {
+        let rs = rows_of(lo, lo + 500, 0);
+        put(&eng, &def, &sp, &rs).await;
+        note(&mut model, &rs);
+    }
+    // The index follows the commits on its own: the build may start after
+    // the writes return, so the hook stays until the disk form is in place
+    // (or the index failed, as it did on arrival).
+    until(&eng, &def, &sp, &mut model, "the disk form", &|| {
+        on_disk_form(&ix) || matches!(ix.phase(), Phase::Failed(_))
+    })
+    .await;
+    ondisk::SLOW_BUILDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+    assert!(
+        t0.elapsed() >= Duration::from_secs(10),
+        "the generation wasn't slowed ({:?})",
+        t0.elapsed()
+    );
+    // Commits after it is in place: each one looks at its changes.
+    for i in 0..5 {
+        let r = rows_of(700_000 + i, 700_001 + i, 0);
+        put(&eng, &def, &sp, &r).await;
+        note(&mut model, &r);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(ix.phase(), Phase::Ready);
+    wait_size(&ix, &model, "after a slow generation");
+    check_tenant(&m, T9, &def, &sp, &model, "after a slow generation", 0);
+    m.shutdown();
+    ondisk::TEST_LIMITS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|x| x.0 != T9);
+}
+
+/// A 20 MB engine (2 MB for apply-time indexes) whose index for tenant `t`
+/// is on its disk form with 1,200 rows, and a build of its next generation
+/// running, slowed by `slow` so the changes stay in memory meanwhile.
+async fn disk_form_mid_merge(
+    t: u64,
+    dir: &TempDir,
+    model: &mut Model,
+    slow: Duration,
+) -> (
+    sprig_engine::Engine,
+    Arc<Manager>,
+    Arc<TableDef>,
+    Space,
+    Arc<VecIndex>,
+) {
+    ondisk::TEST_LIMITS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((t, 1_000, 200));
+    let mut cfg = EngineConfig::new(&dir.0);
+    cfg.store = StoreKind::Rocks;
+    cfg.checkpoint_interval = Duration::ZERO;
+    cfg.budget.engine_mb = 20;
+    let eng = sprig_engine::Engine::open(cfg).unwrap_or_else(|e| panic!("{e}"));
+    let def = def();
+    let sp = Space::plain(t, 41, Vec::new(), false, &def);
+    let m = Manager::open_alone(&eng).unwrap_or_else(|e| panic!("{e}"));
+    let ix = m
+        .ensure_column(t, &def, &sp, 2, Metric::Euclidean)
+        .unwrap_or_else(|e| panic!("{e}"))
+        .unwrap_or_else(|| panic!("no index"));
+    ix.handle
+        .wait_built(Duration::from_secs(60))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let first = rows_of(0, 1_200, 0);
+    put(&eng, &def, &sp, &first).await;
+    note(model, &first);
+    until(&eng, &def, &sp, model, "the disk form", &|| {
+        on_disk_form(&ix)
+    })
+    .await;
+    wait_size(&ix, model, "on its disk form");
+    ondisk::SLOW_BUILDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((ix.dir.clone(), slow));
+    // Changes past a merge's share: the next generation starts, slowed.
+    let more = rows_of(1_200, 1_600, 0);
+    put(&eng, &def, &sp, &more).await;
+    note(model, &more);
+    until_with(
+        &eng,
+        &def,
+        &sp,
+        model,
+        "a merge running",
+        &|| lock(&ix.kind.state).compaction.is_some(),
+        95_000,
+        &|id| vec_of(id, 0),
+    )
+    .await;
+    (eng, m, def, sp, ix)
+}
+
+/// SE2377: while a generation builds, a disk form's changes (and the
+/// build's copy of them) grow with every write. Past the engine's index
+/// budget on a node short of memory, the index is shed (paged out) as a
+/// graph in memory is, its memory given back; with room again it comes
+/// back from its file and holds every row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disk_forms_changes_past_the_budget_on_a_pressed_node_page_it_out() {
+    const T10: u64 = 61_306_000_787;
+    let _one = pressure().lock().await;
+    ROOMY.store(true, std::sync::atomic::Ordering::Relaxed);
+    let dir = TempDir::new();
+    let mut model = Model::new();
+    let (eng, m, def, sp, ix) =
+        disk_form_mid_merge(T10, &dir, &mut model, Duration::from_secs(60)).await;
+    // The node runs short while the changes keep coming.
+    PRESSED.store(true, std::sync::atomic::Ordering::Relaxed);
+    let end = std::time::Instant::now() + Duration::from_secs(30);
+    let mut lo = 10_000;
+    while !matches!(ix.phase(), Phase::Failed(_)) && std::time::Instant::now() < end {
+        if lo < 40_000 {
+            let rs = rows_of(lo, lo + 500, 0);
+            put(&eng, &def, &sp, &rs).await;
+            note(&mut model, &rs);
+            lo += 500;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let phase = ix.phase();
+    PRESSED.store(false, std::sync::atomic::Ordering::Relaxed);
+    ondisk::SLOW_BUILDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+    assert!(
+        matches!(phase, Phase::Failed(ref m) if is_paged_out(m)),
+        "{phase:?} after {} rows",
+        model.len()
+    );
+    assert!(
+        lock(&ix.kind.state).compaction.is_none(),
+        "the build's copy kept"
+    );
+    // Room again: back from its file, every row.
+    check_tenant(&m, T10, &def, &sp, &model, "back from its file", 0);
+    m.shutdown();
+    ondisk::TEST_LIMITS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|x| x.0 != T10);
+}
+
+/// SE2377: the same load on a node with room: past the index budget, the
+/// changes wait for the slow build in the node's memory, nothing fails,
+/// and the index ends with every row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disk_forms_changes_past_the_budget_on_a_roomy_node_only_lag() {
+    const T11: u64 = 61_306_000_788;
+    let _one = pressure().lock().await;
+    ROOMY.store(true, std::sync::atomic::Ordering::Relaxed);
+    let dir = TempDir::new();
+    let mut model = Model::new();
+    let (eng, m, def, sp, ix) =
+        disk_form_mid_merge(T11, &dir, &mut model, Duration::from_secs(10)).await;
+    for lo in (10_000..20_000).step_by(500) {
+        let rs = rows_of(lo, lo + 500, 0);
+        put(&eng, &def, &sp, &rs).await;
+        note(&mut model, &rs);
+        assert!(!matches!(ix.phase(), Phase::Failed(_)), "{:?}", ix.phase());
+    }
+    ondisk::SLOW_BUILDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+    wait_size(&ix, &model, "after the load");
+    check_tenant(&m, T11, &def, &sp, &model, "after the load", 0);
+    m.shutdown();
+    ondisk::TEST_LIMITS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|x| x.0 != T11);
+}

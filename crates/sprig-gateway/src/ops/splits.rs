@@ -250,6 +250,139 @@ fn running() -> std::sync::MutexGuard<'static, Option<HashSet<u64>>> {
     RUNNING.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Jobs whose cutovers this node's runner proposes now, and jobs an
+/// operator's abort takes down now (SE2363): the two exclude each other,
+/// so an abort's look at the sources' states holds until its `Abort`s
+/// applied.
+#[derive(Default)]
+struct Latch {
+    cutting: HashSet<u64>,
+    aborting: HashSet<u64>,
+}
+
+static LATCH: Mutex<Option<Latch>> = Mutex::new(None);
+
+fn latch() -> std::sync::MutexGuard<'static, Option<Latch>> {
+    LATCH.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A job's mark in the [`Latch`]; dropping it lifts the mark.
+struct Latched {
+    job: u64,
+    abort: bool,
+}
+
+impl Drop for Latched {
+    fn drop(&mut self) {
+        if let Some(l) = latch().as_mut() {
+            if self.abort {
+                l.aborting.remove(&self.job);
+            } else {
+                l.cutting.remove(&self.job);
+            }
+        }
+    }
+}
+
+/// The runner's mark before it proposes a job's cutovers; `None` while an
+/// abort of the job is under way (the pass ends; the abort gives it up).
+fn begin_cutting(job: u64) -> Option<Latched> {
+    let mut g = latch();
+    let l = g.get_or_insert_with(Latch::default);
+    if l.aborting.contains(&job) {
+        return None;
+    }
+    l.cutting.insert(job);
+    Some(Latched { job, abort: false })
+}
+
+/// How long an abort waits for the runner's cutovers of its job (a few
+/// fenced proposals) before it answers 39470.
+const ABORT_WAIT: Duration = Duration::from_secs(10);
+
+/// An abort's mark: waits up to `wait` while the runner proposes the
+/// job's cutovers here. 39470 (retryable) past it, or while another abort
+/// of the job is under way.
+fn begin_aborting(job: u64, wait: Duration) -> Result<Latched> {
+    let t0 = Instant::now();
+    loop {
+        {
+            let mut g = latch();
+            let l = g.get_or_insert_with(Latch::default);
+            if l.aborting.contains(&job) {
+                return Err(SprigError::new(
+                    SprigCode::ShardBusy,
+                    format!("an abort of job {job} is under way"),
+                ));
+            }
+            if !l.cutting.contains(&job) {
+                l.aborting.insert(job);
+                return Ok(Latched { job, abort: true });
+            }
+        }
+        if t0.elapsed() >= wait {
+            return Err(SprigError::new(
+                SprigCode::ShardBusy,
+                format!("job {job} is cutting over now; retry the abort shortly"),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// `shards:abort`: gives up the job the shard builds, on every source of
+/// the job that builds it (its targets' copies go; the sources serve as
+/// before). Refused with 39471 once a source of the job cut over (SE2363):
+/// a merge whose other source is retired would lose the rows that source
+/// moved into the target (the `Abort` deletes the targets' ranges), so it
+/// finishes instead. Runs on the node leading every source, where the
+/// sources' states are their logs' and this node's runner is the only one
+/// that can cut them over; the [`Latch`] holds that runner off meanwhile.
+fn abort(e: &Engine, tenant: u64, body: &Value) -> Result<Value> {
+    let shard = body.get("shard").and_then(Value::as_u64).unwrap_or(0);
+    let unit =
+        shards::shard_unit(tenant, u32::try_from(shard).unwrap_or(0)).unwrap_or(UnitId(tenant));
+    let st = e
+        .split_state(unit)
+        .filter(|s| s.phase == Phase::Building)
+        .ok_or_else(|| bad("that shard has no split building"))?;
+    let job = st.spec.job;
+    let sources = st.spec.source_units();
+    if sources.iter().any(|u| e.leader_epoch(*u) == 0) {
+        return Err(SprigError::new(
+            SprigCode::ShardMoved,
+            "this node doesn't lead every source shard of the job; send the request to the tenant's home",
+        ));
+    }
+    let _mark = begin_aborting(job, ABORT_WAIT)?;
+    let phases: Vec<Option<Phase>> = sources
+        .iter()
+        .map(|u| {
+            e.split_states(*u)
+                .into_iter()
+                .find(|s| s.spec.job == job)
+                .map(|s| s.phase)
+        })
+        .collect();
+    if let Some(i) = phases.iter().position(|p| *p == Some(Phase::Retired)) {
+        return Err(SprigError::new(
+            SprigCode::SplitNotAllowed,
+            format!(
+                "source shard {} of job {job} already cut over: the job finishes, it can't be aborted \
+                 (its new shards hold that shard's rows)",
+                st.spec.sources[i]
+            ),
+        ));
+    }
+    for (u, p) in sources.iter().zip(&phases) {
+        if *p == Some(Phase::Building) {
+            e.propose_split(*u, &SplitCmd::Abort { job }, Durability::Strict)?
+                .wait_applied()?;
+        }
+    }
+    Ok(json!({"aborted": job}))
+}
+
 fn bad(m: impl Into<String>) -> SprigError {
     SprigError::new(SprigCode::AdminRequestInvalid, m.into())
 }
@@ -394,6 +527,10 @@ fn drive(e: &Engine, spec: &SplitSpec) -> Result<bool> {
     let led_ms = t0.elapsed().as_secs_f64() * 1000.0;
     // Cut every source over, back to back (a merge's second source closes
     // the gap where the first is retired and its target not yet born).
+    // An operator's abort of the job under way here: the pass ends (SE2363).
+    let Some(_cutting) = begin_cutting(spec.job) else {
+        return Ok(false);
+    };
     let mut fence_ms = Vec::new();
     for &u in &sources {
         if e.split_state(u)
@@ -886,22 +1023,7 @@ pub fn handle(path: &str, body: &[u8], cat: Option<&SplitCatalog>) -> Result<Val
             })?,
         ),
         "merge" => merge(&e, tenant, &body),
-        "abort" => {
-            let shard = body.get("shard").and_then(Value::as_u64).unwrap_or(0);
-            let unit = shards::shard_unit(tenant, u32::try_from(shard).unwrap_or(0))
-                .unwrap_or(UnitId(tenant));
-            let st = e
-                .split_state(unit)
-                .filter(|s| s.phase == Phase::Building)
-                .ok_or_else(|| bad("that shard has no split building"))?;
-            e.propose_split(
-                unit,
-                &SplitCmd::Abort { job: st.spec.job },
-                Durability::Strict,
-            )?
-            .wait_applied()?;
-            Ok(json!({"aborted": st.spec.job}))
-        }
+        "abort" => abort(&e, tenant, &body),
         _ => Err(bad(format!("unknown shards action '{action}'"))),
     }
 }
@@ -1817,5 +1939,233 @@ mod tests {
         assert_eq!(points(0, None, 4), vec![0, 1 << 62, 1 << 63, 3 << 62]);
         assert_eq!(points(1 << 63, None, 2), vec![1 << 63, 3 << 62]);
         assert_eq!(points(0, Some(1 << 62), 2), vec![0, 1 << 61]);
+    }
+
+    /// SE2363: a plain engine (every unit led here) with table 1 of tenant
+    /// `ABORT_T` split out of shard 0 into shards 2 and 3, and a merge of
+    /// 2 and 3 into 6 (job 2) built and copied on both sources.
+    mod aborts {
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use sprig_engine::keys::{KeyPrefix, kind, memcmp};
+        use sprig_engine::txn::{ReadMode, TxnOptions};
+        use sprig_engine::{EngineConfig, StoreKind};
+
+        use super::*;
+
+        const ABORT_T: u64 = 61_306_002_363;
+        const ROWS: i32 = 32;
+        const N: usize = 32;
+
+        struct TempDir(PathBuf);
+
+        impl TempDir {
+            fn new() -> Self {
+                static N: AtomicU64 = AtomicU64::new(0);
+                let p = std::env::temp_dir().join(format!(
+                    "sprig-gw-split-abort-{}-{}",
+                    std::process::id(),
+                    N.fetch_add(1, Ordering::Relaxed)
+                ));
+                let _ = std::fs::remove_dir_all(&p);
+                std::fs::create_dir_all(&p).unwrap();
+                Self(p)
+            }
+        }
+
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn open(dir: &std::path::Path) -> Engine {
+            let mut c = EngineConfig::new(dir);
+            c.store = StoreKind::Rocks;
+            c.checkpoint_interval = Duration::ZERO;
+            c.log.sync = sprig_engine::log::SyncMode::Off;
+            c.budget.engine_mb = 64;
+            Engine::open(c).unwrap()
+        }
+
+        fn key(shard: u32, id: i32) -> Vec<u8> {
+            let mut k = KeyPrefix {
+                tenant: ABORT_T,
+                shard,
+                object: 1,
+                kind: kind::PRIMARY,
+                index: 0,
+            }
+            .to_vec();
+            memcmp::put_i32(&mut k, id);
+            k
+        }
+
+        fn unit(shard: u32) -> UnitId {
+            shards::shard_unit(ABORT_T, shard).unwrap_or(UnitId(ABORT_T))
+        }
+
+        fn step(e: &Engine, u: UnitId, cmd: &SplitCmd) {
+            e.propose_split(u, cmd, Durability::Local)
+                .unwrap()
+                .wait_applied()
+                .unwrap();
+        }
+
+        fn copy(e: &Engine, u: UnitId, job: u64) {
+            let mut after = Vec::new();
+            while let Some((from, to)) = e.next_split_chunk(u, &after, 1 << 20).unwrap() {
+                step(
+                    e,
+                    u,
+                    &SplitCmd::Chunk {
+                        job,
+                        from,
+                        to: to.clone(),
+                    },
+                );
+                after = to;
+            }
+        }
+
+        fn cutover(e: &Engine, u: UnitId, job: u64) {
+            e.propose_cutover(u, job, vec![1], 0, Durability::Local)
+                .unwrap()
+                .wait_applied()
+                .unwrap();
+        }
+
+        /// How many of the table's rows read back from `shard`'s keys.
+        fn rows_in(e: &Engine, shard: u32) -> usize {
+            let mut t = e.begin(TxnOptions::default()).unwrap();
+            (0..ROWS)
+                .filter(|i| {
+                    t.get(&key(shard, *i), ReadMode::Snapshot)
+                        .unwrap()
+                        .expect_ready()
+                        .unwrap()
+                        .is_some()
+                })
+                .count()
+        }
+
+        fn merge_spec(job: u64) -> SplitSpec {
+            SplitSpec {
+                job,
+                tenant: ABORT_T,
+                sources: vec![2, 3],
+                objects: vec![],
+                targets: vec![Target { lo: 0, shard: 6 }],
+                dist: Vec::new(),
+            }
+        }
+
+        /// `job`: the merge's id, one per test (the [`Latch`] is the process's).
+        fn setup(e: &Engine, job: u64) {
+            for i in 0..ROWS {
+                let mut t = e.begin(TxnOptions::default()).unwrap();
+                t.put(key(0, i), b"v".to_vec()).unwrap();
+                t.commit().unwrap().wait().unwrap();
+            }
+            let split = SplitSpec {
+                job: 1,
+                tenant: ABORT_T,
+                sources: vec![0],
+                objects: vec![1],
+                targets: vec![
+                    Target { lo: 0, shard: 2 },
+                    Target {
+                        lo: 1 << 63,
+                        shard: 3,
+                    },
+                ],
+                dist: Vec::new(),
+            };
+            step(e, unit(0), &SplitCmd::Build(split));
+            copy(e, unit(0), 1);
+            cutover(e, unit(0), 1);
+            assert_eq!(rows_in(e, 2) + rows_in(e, 3), N);
+            for s in [2, 3] {
+                step(e, unit(s), &SplitCmd::Build(merge_spec(job)));
+                copy(e, unit(s), job);
+            }
+        }
+
+        fn phase(e: &Engine, shard: u32, job: u64) -> Option<Phase> {
+            e.split_states(unit(shard))
+                .into_iter()
+                .find(|s| s.spec.job == job)
+                .map(|s| s.phase)
+        }
+
+        /// An operator's abort that names the merge's source still building
+        /// after the other source cut over is refused (39471): the target
+        /// keeps the rows the retired source moved into it, and the job
+        /// then finishes. Before, the abort deleted the target's whole
+        /// range, those rows with it, and nothing served them any more.
+        #[test]
+        fn an_abort_after_a_merge_source_cut_over_is_refused_and_the_target_keeps_its_rows() {
+            let dir = TempDir::new();
+            let e = open(&dir.0);
+            let job = 2_363_001;
+            setup(&e, job);
+            let from3 = rows_in(&e, 3);
+            assert!(from3 > 0 && from3 < N, "{from3}");
+            cutover(&e, unit(3), job);
+            assert_eq!(phase(&e, 3, job), Some(Phase::Retired));
+            assert_eq!(rows_in(&e, 6), N, "both sources copied");
+            let err = abort(&e, ABORT_T, &json!({"tenant": ABORT_T, "shard": 2})).unwrap_err();
+            assert_eq!(err.code(), Some(SprigCode::SplitNotAllowed), "{err:?}");
+            assert!(err.message.contains("source shard 3"), "{err:?}");
+            assert_eq!(phase(&e, 2, job), Some(Phase::Building));
+            assert_eq!(rows_in(&e, 6), N, "the target kept its rows");
+            cutover(&e, unit(2), job);
+            assert_eq!(phase(&e, 2, job), Some(Phase::Retired));
+            assert_eq!(rows_in(&e, 6), N);
+        }
+
+        /// An abort before any cutover gives the job up on every source,
+        /// not only the one it names (a merge left building on the other
+        /// would be half started), and drops the target's copies.
+        #[test]
+        fn an_abort_before_any_cutover_gives_up_the_job_on_every_source() {
+            let dir = TempDir::new();
+            let e = open(&dir.0);
+            let job = 2_363_002;
+            setup(&e, job);
+            assert_eq!(rows_in(&e, 6), N);
+            let v = abort(&e, ABORT_T, &json!({"tenant": ABORT_T, "shard": 3})).unwrap();
+            assert_eq!(v, json!({"aborted": job}));
+            assert_eq!((phase(&e, 2, job), phase(&e, 3, job)), (None, None));
+            assert_eq!(rows_in(&e, 6), 0);
+            assert_eq!(rows_in(&e, 2) + rows_in(&e, 3), N);
+            // Nothing builds now.
+            let err = abort(&e, ABORT_T, &json!({"tenant": ABORT_T, "shard": 2})).unwrap_err();
+            assert_eq!(err.code(), Some(SprigCode::AdminRequestInvalid), "{err:?}");
+        }
+
+        /// The runner's cutovers and an abort of the same job exclude each
+        /// other: the abort waits for the cutovers (39470 past its wait),
+        /// and a pass finds the abort's mark and cuts nothing over.
+        #[test]
+        fn cutovers_and_an_abort_of_one_job_exclude_each_other() {
+            let job = 9_002_363;
+            let cutting = begin_cutting(job).unwrap();
+            let err = begin_aborting(job, Duration::from_millis(60))
+                .err()
+                .unwrap();
+            assert_eq!(err.code(), Some(SprigCode::ShardBusy), "{err:?}");
+            drop(cutting);
+            let mark = begin_aborting(job, Duration::ZERO).unwrap();
+            assert!(begin_cutting(job).is_none());
+            let err = begin_aborting(job, Duration::ZERO).err().unwrap();
+            assert_eq!(err.code(), Some(SprigCode::ShardBusy), "{err:?}");
+            drop(mark);
+            assert!(begin_cutting(job).is_some());
+            // Another job is free meanwhile.
+            let _c = begin_cutting(job + 1).unwrap();
+            assert!(begin_aborting(job, Duration::ZERO).is_ok());
+        }
     }
 }

@@ -841,6 +841,9 @@ pub(crate) fn drop_tenant_data_here(engine: &Engine, tenant: u64) -> (usize, Vec
         for r in &ranges {
             p.delete_range(Cf::Data, &r.start, r.end.as_deref().unwrap_or_default());
         }
+        // No versioned write: a restore to a moment places the drop by its
+        // time note (SE2353).
+        sprig_engine::log::payload::stamp(&mut p);
         // And the unit's records of XA branches and commits across units,
         // kept beside its applied index rather than in its range (SE2336).
         let done = sprig_engine::txn::delete_dropped_records(engine.store().as_ref(), u.0, &mut p)

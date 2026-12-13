@@ -258,6 +258,12 @@ pub struct EngineStreams {
     /// Tenants whose topic records were read (their policies are set), with
     /// the tenant unit's leader epoch at that read.
     loaded: Mutex<HashMap<u64, u64>>,
+    /// The records' generation ([`StreamRecords::generation`]) read before
+    /// a tenant's last read of its records, where this node trusts what it
+    /// read (it leads the tenant's unit, or the unit isn't replicated):
+    /// another node may still write them through the remote participant
+    /// (SE2365), and a changed generation reads them again.
+    seen: Mutex<HashMap<u64, u64>>,
     /// When a replica that doesn't lead a tenant's unit last read its topic
     /// records: reads within [`FOLLOWER_FRESH`] reuse them (a name not
     /// found reads again).
@@ -345,6 +351,7 @@ impl EngineStreams {
             engine: engine.clone(),
             cache: Mutex::new(HashMap::new()),
             loaded: Mutex::new(HashMap::new()),
+            seen: Mutex::new(HashMap::new()),
             read_at: Mutex::new(HashMap::new()),
             generation: std::sync::atomic::AtomicU64::new(0),
             defaults,
@@ -413,6 +420,14 @@ impl EngineStreams {
         self.load_with(tenant, false)
     }
 
+    /// Whether another node can write this node's records of a tenant
+    /// whose unit it leads (or that isn't replicated): on a cluster, or with
+    /// the remote participant on, a node that doesn't lead the unit commits
+    /// record writes there itself (SE2269). Not on one node.
+    fn written_elsewhere(&self) -> bool {
+        self.engine.is_replicated() || self.engine.remote_participant()
+    }
+
     /// [`EngineStreams::load`]; `again` skips a follower's recent read.
     fn load_with(&self, tenant: u64, again: bool) -> Result<()> {
         let unit = Engine::unit_of_tenant(tenant);
@@ -422,9 +437,17 @@ impl EngineStreams {
         } else {
             0
         };
-        if lock(&self.loaded)
-            .get(&tenant)
-            .is_some_and(|e| *e == epoch && (!replicated || epoch > 0))
+        // Where this node trusts what it read, the records' generation
+        // tells whether another node wrote them since (one point read).
+        let trusts = !replicated || epoch > 0;
+        let generation = if trusts && self.written_elsewhere() {
+            Some(self.records.generation(tenant)?)
+        } else {
+            None
+        };
+        if trusts
+            && lock(&self.loaded).get(&tenant) == Some(&epoch)
+            && generation.is_none_or(|g| lock(&self.seen).get(&tenant) == Some(&g))
         {
             return Ok(());
         }
@@ -462,6 +485,14 @@ impl EngineStreams {
             }
         }
         lock(&self.loaded).insert(tenant, epoch);
+        match generation {
+            Some(g) => {
+                lock(&self.seen).insert(tenant, g);
+            }
+            None => {
+                lock(&self.seen).remove(&tenant);
+            }
+        }
         if replicated && epoch == 0 {
             lock(&self.read_at).insert(tenant, read_started);
         }
@@ -474,17 +505,28 @@ impl EngineStreams {
     /// hide the restored streams for as long as this node leads the unit.
     pub fn forget_tenant(&self, tenant: u64) {
         lock(&self.loaded).remove(&tenant);
+        lock(&self.seen).remove(&tenant);
         lock(&self.read_at).remove(&tenant);
         lock(&self.cache).retain(|(t, _), _| *t != tenant);
     }
 
-    /// Whether a lookup that found nothing should read the records again (a
-    /// follower's reuse of a recent read may predate the topic).
+    /// Whether a lookup that found nothing should read the records again,
+    /// having done so: a follower's reuse of a recent read may predate the
+    /// topic; and where this node trusts its read (it leads the unit), a
+    /// node that doesn't lead it may have committed the record there
+    /// through the remote participant (SE2269), by a write that didn't move
+    /// the generation (a node of an older version). One node alone never
+    /// reads again: its own writes are all it holds.
     fn reread(&self, tenant: u64) -> Result<bool> {
         let unit = Engine::unit_of_tenant(tenant);
-        if !self.engine.is_replicated_unit(unit) || self.engine.leader_epoch(unit) != 0 {
+        if self.engine.is_replicated_unit(unit) && self.engine.leader_epoch(unit) == 0 {
+            self.load_with(tenant, true)?;
+            return Ok(true);
+        }
+        if !self.written_elsewhere() {
             return Ok(false);
         }
+        lock(&self.loaded).remove(&tenant);
         self.load_with(tenant, true)?;
         Ok(true)
     }
@@ -1765,3 +1807,6 @@ mod dc_fence_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod tests;
