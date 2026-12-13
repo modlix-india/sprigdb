@@ -521,6 +521,9 @@ struct Inner {
     flushing: Mutex<()>,
     units_file: Mutex<()>,
     holds: Mutex<Holds>,
+    /// The next flush writes the manifest even with nothing dirty (a unit
+    /// was forgotten, SE2227).
+    rewrite: std::sync::atomic::AtomicBool,
 }
 
 /// Durable consumers' version holds: by name, the commit timestamp whose
@@ -1076,6 +1079,7 @@ impl ChangeLog {
             flushing: Mutex::new(()),
             units_file: Mutex::new(()),
             holds: Mutex::new(holds),
+            rewrite: std::sync::atomic::AtomicBool::new(false),
         });
         // Units first seen after the last manifest, from where they start.
         let mut seen: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
@@ -1410,12 +1414,21 @@ impl ChangeLog {
                 .collect();
             e.set_log_floors(FLOOR, &raise)
         };
-        if !any && files.is_empty() {
+        let forced = self
+            .inner
+            .rewrite
+            .swap(false, std::sync::atomic::Ordering::SeqCst);
+        if !any && !forced && files.is_empty() {
             return raise(floors);
         }
         let restore = |taken: &[(Unit, Vec<(u64, u64)>)]| {
             for (st, _) in taken {
                 lock(st).dirty = true;
+            }
+            if forced {
+                self.inner
+                    .rewrite
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
             }
         };
         let r = (|| -> io::Result<()> {
@@ -1466,6 +1479,101 @@ impl ChangeLog {
             s.floored = true;
         }
         raise(floors)
+    }
+
+    /// Forgets `unit` on this node (a dropped tenant's unit, SE2227): its
+    /// state goes, the manifest without it is written (synced), and only
+    /// then its folder. A crash at any step leaves a manifest that names no
+    /// missing file; a folder the manifest doesn't list is removed by the
+    /// next open before anything reads it, so the open never needs the key
+    /// that sealed its segments. Readers already open keep reading their
+    /// open files. The engine's floor `changes` on the unit stays: the
+    /// caller drops the unit's floors ([`Engine::forget_log_floors_of`]),
+    /// or the next open lists the unit again with no segments. Returns
+    /// whether the log held the unit.
+    ///
+    /// # Errors
+    /// The manifest could not be written (the unit's files are kept; a
+    /// later call removes them).
+    pub fn forget_unit(&self, unit: u64) -> Result<bool> {
+        let held = self
+            .inner
+            .units
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&unit);
+        lock(&self.inner.watches).remove(&unit);
+        if let Some(st) = &held {
+            // An apply already holding the state writes nothing more.
+            let mut s = lock(st);
+            s.failed = true;
+            s.segs.clear();
+        }
+        self.inner
+            .rewrite
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.flush()?;
+        let dir = unit_dir(&self.inner.dir, unit);
+        match fs::remove_dir_all(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io_err("remove a forgotten unit's folder", &e)),
+        }
+        sync_dir(&self.inner.dir).map_err(|e| io_err("sync dir", &e))?;
+        Ok(held.is_some())
+    }
+
+    /// [`ChangeLog::forget_unit`] for every unit of `tenant` (each unit
+    /// whose files its tenant's key seals: its own unit, its shard units,
+    /// its partition groups), held or only left on disk. Returns how many
+    /// it forgot.
+    ///
+    /// # Errors
+    /// See [`ChangeLog::forget_unit`].
+    pub fn forget_tenant(&self, tenant: u64) -> Result<usize> {
+        let mine = |u: u64| {
+            sprig_engine::crypt::purpose_of_unit(UnitId(u))
+                == sprig_engine::crypt::Purpose::Tenant(tenant)
+        };
+        let mut units: std::collections::BTreeSet<u64> = self
+            .inner
+            .units
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .copied()
+            .filter(|u| mine(*u))
+            .collect();
+        if let Ok(rd) = fs::read_dir(&self.inner.dir) {
+            units.extend(rd.flatten().filter_map(|d| {
+                let u = d
+                    .file_name()
+                    .to_str()?
+                    .strip_prefix('u')?
+                    .parse::<u64>()
+                    .ok()?;
+                mine(u).then_some(u)
+            }));
+        }
+        for u in &units {
+            self.forget_unit(*u)?;
+        }
+        Ok(units.len())
+    }
+
+    /// The units the log holds (tests and checks).
+    #[must_use]
+    pub fn units(&self) -> Vec<u64> {
+        let mut u: Vec<u64> = self
+            .inner
+            .units
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .copied()
+            .collect();
+        u.sort_unstable();
+        u
     }
 
     /// Drops whole segments past retention, by age or by the unit's bytes

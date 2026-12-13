@@ -76,6 +76,29 @@ pub(super) struct EngineRun {
     pub(super) streams: bool,
 }
 
+/// A read-only statement over `tx`, run again after an uncertainty
+/// conflict it may restart from ([`GraphTxn::restart_statement`]; its rows
+/// are buffered, so none went to the client yet): before, the client got
+/// the 1213 (SE2262).
+async fn read_on(
+    eg: &Arc<EngineGraph>,
+    tx: &mut GraphTxn,
+    visible: Option<Access>,
+    q: &Query,
+    p: &Params,
+    budgets: &sprig_graph::Budgets,
+) -> Result<sprig_graph::Output> {
+    let mut r = {
+        let mut store = eg.store(tx);
+        run_on(&mut store, visible.clone(), q, p, budgets).await
+    };
+    while !r.as_ref().is_ok_and(|o| o.late_error.is_none()) && tx.restart_statement()? {
+        let mut store = eg.store_again(tx);
+        r = run_on(&mut store, visible.clone(), q, p, budgets).await;
+    }
+    r
+}
+
 impl GwSession {
     /// Runs a statement on a graph stored in the engine.
     #[allow(clippy::too_many_lines)] // auto-commit and transaction, buffered and streamed
@@ -113,17 +136,15 @@ impl GwSession {
                 }));
                 return Ok(StartOrResult::Stream(rx, g.name));
             }
-            let r = {
+            let r = if writes {
                 let mut store = eg.store(&mut tx);
-                if writes {
-                    run_on(&mut store, visible, &q, &p, &budgets).await
-                } else {
-                    hard_time(
-                        budgets.max_time,
-                        run_on(&mut store, visible, &q, &p, &budgets),
-                    )
-                    .await
-                }
+                run_on(&mut store, visible, &q, &p, &budgets).await
+            } else {
+                hard_time(
+                    budgets.max_time,
+                    read_on(&eg, &mut tx, visible, &q, &p, &budgets),
+                )
+                .await
             };
             let out = match r {
                 Ok(o) => {
@@ -167,9 +188,11 @@ impl GwSession {
             }));
             return Ok(StartOrResult::Stream(rx, g.name));
         }
-        let r = {
+        let r = if writes {
             let mut store = eg.store(&mut tx);
             run_on(&mut store, visible, &q, &p, &budgets).await
+        } else {
+            read_on(&eg, &mut tx, visible, &q, &p, &budgets).await
         };
         if let Some(t) = self.tx.as_mut()
             && let Some(et) = t.engine.as_mut()

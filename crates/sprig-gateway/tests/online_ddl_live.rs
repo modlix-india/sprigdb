@@ -25,6 +25,10 @@
 //!   writes: no client write fails or is told 1412; a change whose rows
 //!   don't fit answers 1265 and leaves nothing behind.
 //!
+//! - Outside strict mode a rewrite is built online too (SE2058): the client
+//!   gets the copy's answer, `Records: n  Duplicates: 0  Warnings: w`, the
+//!   first 64 warnings in the table's key order and the count of all.
+//!
 //! - Around a rewrite's switch, a gateway a catalog version behind never
 //!   reads the old generation, nor overwrites what the new definition wrote
 //!   (SE2002): counters incremented and read back through gateways 2 and 3
@@ -645,6 +649,185 @@ async fn a_rewrite_builds_the_next_generation_while_clients_write() {
         .await
         .unwrap_or_else(|e| panic!("ADD INDEX kp after the failed rewrite: {e}"));
     must_retrying(&mut c, &format!("DROP DATABASE {REWRITE_DB}"))
+        .await
+        .unwrap_or_else(|e| panic!("DROP DATABASE: {e}"));
+}
+
+const NON_STRICT_DB: &str = "online_ddl_nonstrict";
+
+/// SE2058: a narrowing in a session without strict mode is built online as
+/// the table's next row generation (its job shows in `SPRIG_DDL_JOBS`), on
+/// a table split four ways when there are three gateways. The client gets
+/// what the one-node copy answered: every row converted (cut to the new
+/// width), `Records: n  Duplicates: 0  Warnings: w` with `w` the rows that
+/// were cut, `SHOW COUNT(*) WARNINGS` `w`, and the first 64 warnings (1265,
+/// in the table's key order; unsplit, each names its row).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "live: needs SPRIG_LIVE_GW1_MARIADB, SPRIG_LIVE_USER, SPRIG_LIVE_PASSWORD; tools/live/README.md"]
+async fn a_non_strict_rewrite_warns_as_the_copy_does() {
+    let rows: u64 = 4_000;
+    let mut c = connect("SPRIG_LIVE_GW1_MARIADB").await;
+    must(&mut c, &format!("DROP DATABASE IF EXISTS {NON_STRICT_DB}")).await;
+    must(&mut c, &format!("CREATE DATABASE {NON_STRICT_DB}")).await;
+    must(&mut c, &format!("USE {NON_STRICT_DB}")).await;
+    must(
+        &mut c,
+        "CREATE TABLE nsr (id INT PRIMARY KEY, pad VARCHAR(40) NOT NULL)",
+    )
+    .await;
+    let mut id = 0u64;
+    while id < rows {
+        let mut q = String::from("INSERT INTO nsr VALUES ");
+        for i in id..(id + 200).min(rows) {
+            if i > id {
+                q.push(',');
+            }
+            if i % 10 == 0 {
+                q.push_str(&format!("({i}, 'long value number {i}')"));
+            } else {
+                q.push_str(&format!("({i}, 'v{i}')"));
+            }
+        }
+        must(&mut c, &q).await;
+        id += 200;
+    }
+    let cut = rows / 10;
+    // Split four ways with three gateways (the shards' leaders as the stack
+    // places them).
+    let split = if let (Some(etcd), Some(_), Some(tenant_name)) = (
+        opt("SPRIG_LIVE_ETCD"),
+        opt("SPRIG_LIVE_GW3_MARIADB"),
+        opt("SPRIG_LIVE_TENANT"),
+    ) {
+        let cfg = EtcdConfig::new(vec![etcd]);
+        let dc_id =
+            sprig_common::ids::DcId::new(opt("SPRIG_LIVE_DC").unwrap_or_else(|| "dc-a".into()))
+                .unwrap();
+        let global: Arc<dyn MetaStore> =
+            Arc::new(EtcdStore::connect(Tier::Global, &cfg).await.unwrap());
+        let dc: Arc<dyn MetaStore> =
+            Arc::new(EtcdStore::connect(Tier::Dc(dc_id), &cfg).await.unwrap());
+        let tenant = tenant_id(global.as_ref(), &tenant_name).await;
+        let home = sprig_catalog::units::read(dc.as_ref(), tenant)
+            .await
+            .unwrap()
+            .expect("the tenant's unit descriptor")
+            .home;
+        let http = var(&format!("SPRIG_LIVE_GW{home}_HTTP"));
+        let t0 = Instant::now();
+        let (st, v) = loop {
+            let (st, v) = http_post(
+                &http,
+                "/admin/v1/engine/shards:split",
+                &json!({"tenant": tenant, "object": "largest", "ways": 4}),
+            )
+            .await;
+            if st == 200 || t0.elapsed() > Duration::from_secs(60) || v["retryable"] != true {
+                break (st, v);
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        };
+        assert_eq!(st, 200, "split: {v}");
+        let job = v["job"].as_u64().unwrap();
+        loop {
+            let (_, l) = http_post(
+                &http,
+                "/admin/v1/engine/shards:list",
+                &json!({"tenant": tenant}),
+            )
+            .await;
+            let jobs = l["jobs"].as_array().cloned().unwrap_or_default();
+            if !jobs.is_empty()
+                && jobs
+                    .iter()
+                    .filter(|j| j["job"].as_u64() == Some(job))
+                    .all(|j| j["phase"] == "retired")
+            {
+                break;
+            }
+            assert!(t0.elapsed() < Duration::from_secs(600), "split: {l}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        println!("split four ways in {:?}", t0.elapsed());
+        true
+    } else {
+        println!("one gateway: the table stays whole");
+        false
+    };
+    // The change's job, watched from another session. A rewrite the engine
+    // doesn't prepare (the one-node copy) shows its job only before
+    // `write_only`, so a prepared one is a rewrite job in `write_only` or
+    // `backfill`.
+    let stop = Arc::new(AtomicBool::new(false));
+    let seen = Arc::new(AtomicBool::new(false));
+    let watcher = {
+        let (stop, seen) = (Arc::clone(&stop), Arc::clone(&seen));
+        tokio::spawn(async move {
+            let mut w = connect("SPRIG_LIVE_GW1_MARIADB").await;
+            while !stop.load(Ordering::Relaxed) {
+                let jobs: Vec<(String, Option<String>)> = w
+                    .query(format!(
+                        "SELECT KIND, STATE FROM information_schema.SPRIG_DDL_JOBS \
+                         WHERE TABLE_SCHEMA = '{NON_STRICT_DB}' AND TABLE_NAME = 'nsr'"
+                    ))
+                    .await
+                    .unwrap_or_default();
+                if jobs.iter().any(|(k, st)| {
+                    k == "rewrite" && matches!(st.as_deref(), Some("write_only" | "backfill"))
+                }) {
+                    seen.store(true, Ordering::Relaxed);
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+    };
+    must(&mut c, "SET SESSION sql_mode = ''").await;
+    let q = "ALTER TABLE nsr MODIFY pad VARCHAR(8) NOT NULL";
+    must_retrying(&mut c, q)
+        .await
+        .unwrap_or_else(|e| panic!("{q}: {e}"));
+    let (info, warnings, affected) = (c.info().into_owned(), c.get_warnings(), c.affected_rows());
+    println!("{q}: affected {affected}, {warnings} warnings, info {info:?}");
+    stop.store(true, Ordering::Relaxed);
+    watcher.await.unwrap();
+    assert!(
+        seen.load(Ordering::Relaxed),
+        "the change wasn't built online (no rewrite job seen)"
+    );
+    assert_eq!(
+        info,
+        format!("Records: {rows}  Duplicates: 0  Warnings: {cut}")
+    );
+    assert_eq!(u64::from(warnings), cut);
+    assert_eq!(affected, rows);
+    let count: Option<u64> = c.query_first("SHOW COUNT(*) WARNINGS").await.unwrap();
+    assert_eq!(count, Some(cut));
+    let listed: Vec<(String, u32, String)> = c.query("SHOW WARNINGS").await.unwrap();
+    assert_eq!(listed.len(), 64);
+    for (i, (level, code, message)) in listed.iter().enumerate() {
+        assert_eq!((level.as_str(), *code), ("Warning", 1265), "{message}");
+        assert!(
+            message.starts_with("Data truncated for column 'pad' at row "),
+            "{message}"
+        );
+        if !split {
+            // Unsplit: row `10 i + 1` of the table, as the copy numbers them.
+            assert_eq!(
+                *message,
+                format!("Data truncated for column 'pad' at row {}", 10 * i + 1)
+            );
+        }
+    }
+    let (all, cut_rows): (u64, u64) = c
+        .query_first("SELECT COUNT(*), SUM(pad = 'long val') FROM nsr")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((all, cut_rows), (rows, cut));
+    let text = create_text(&mut c, "nsr").await;
+    assert!(text.contains("varchar(8)"), "{text}");
+    must(&mut c, "SET SESSION sql_mode = DEFAULT").await;
+    must_retrying(&mut c, &format!("DROP DATABASE {NON_STRICT_DB}"))
         .await
         .unwrap_or_else(|e| panic!("DROP DATABASE: {e}"));
 }

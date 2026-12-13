@@ -1107,6 +1107,33 @@ async fn ops_backups_restore_to_a_moment_across_a_leader_change() {
             "gw{n}'s metrics lack the gauge"
         );
     }
+    // SE2310: the restarted node is the tenant's home, so it takes the
+    // unit's leadership back once it has caught up, and every session of
+    // the tenant elsewhere then closes with 39502 (retryable). Wait here
+    // for that move, so it never lands in a later test's session.
+    settle_home(&h, tenant, l1).await;
+}
+
+/// Waits (at most 60 s) until every gateway sees node `home` lead
+/// `tenant`'s unit: after a leader change, the home node takes the
+/// leadership back when it is up again.
+async fn settle_home(h: &Http, tenant: u64, home: u64) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let mut all = true;
+        for n in 1..=3 {
+            all &= leader_of(h, n, tenant).await == Some(home);
+        }
+        if all {
+            println!("leadership back home: node {home}");
+            return;
+        }
+        if Instant::now() >= deadline {
+            println!("leadership not back on node {home} after 60 s");
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
 }
 
 // ---- SE772, SE773: NULL into NOT NULL under IGNORE; ENUM/SET in INSERT ... SELECT

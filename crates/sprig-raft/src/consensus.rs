@@ -29,8 +29,27 @@ use crate::sm::StateMachine;
 /// leader to confirm what it had committed (an election or two).
 const READ_BARRIER_WAIT: Duration = Duration::from_secs(5);
 
-/// How long one read-barrier request waits before it is sent again.
+/// How long one read-barrier request waits before it is sent again, at
+/// least (and with no round trip measured yet).
 const READ_BARRIER_TRY: Duration = Duration::from_millis(250);
+
+/// The most one read-barrier request waits: at least two tries fit in
+/// [`READ_BARRIER_WAIT`], so a request lost to a leader that died is asked
+/// again of the next one.
+const READ_BARRIER_TRY_CAP: Duration = Duration::from_secs(2);
+
+/// How long one read-barrier request waits, given the replica's latest
+/// measured `ReadIndex` round trip ([`Node::read_rtt`]): twice it, within
+/// [`READ_BARRIER_TRY`] and [`READ_BARRIER_TRY_CAP`] (SE2232). A replica
+/// whose leader answers in less than 125 ms waits 250 ms as before; one
+/// across a 300 ms one-way link waits for the answer instead of asking
+/// again before any could arrive, which failed every exact read there.
+fn try_wait(rtt: Option<Duration>) -> Duration {
+    rtt.map_or(READ_BARRIER_TRY, |r| {
+        r.saturating_mul(2)
+            .clamp(READ_BARRIER_TRY, READ_BARRIER_TRY_CAP)
+    })
+}
 
 /// After a read barrier of a unit gave up (no leader reachable), how long
 /// further reads of it fail at once instead of each waiting again.
@@ -160,6 +179,7 @@ impl Barriers {
         let deadline = Instant::now() + READ_BARRIER_WAIT;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
+            let try_for = left.min(try_wait(self.node.read_rtt(unit.0)));
             let failed = match self.node.read_barrier(unit.0) {
                 // Units placed per unit: a member that doesn't hold its
                 // replica yet starts it and asks the leader as any replica
@@ -200,8 +220,9 @@ impl Barriers {
                 Err(e) => return Err(e.into()),
                 // One attempt waits a short while only: a request sent to a
                 // leader that just died is never answered, and asking again
-                // reaches whichever leader this replica knows by then.
-                Ok(slot) => match slot.wait_timeout(left.min(READ_BARRIER_TRY)) {
+                // reaches whichever leader this replica knows by then. The
+                // while is the measured round trip's (SE2232).
+                Ok(slot) => match slot.wait_timeout(try_for) {
                     Some(Ok(_)) => return Ok(()),
                     Some(Err(e)) if e.is_retryable() => e,
                     Some(Err(e)) => return Err(e.into()),
@@ -589,7 +610,7 @@ impl RaftConsensus {
                 Err(e) => return Err(e.into()),
             };
             let left = deadline.saturating_duration_since(Instant::now());
-            match slot.wait_timeout(left.min(READ_BARRIER_TRY)) {
+            match slot.wait_timeout(left.min(try_wait(self.node.read_rtt(unit.0)))) {
                 Some(Ok(_)) => return Ok(()),
                 // A request raft-rs dropped (a leader that hasn't committed
                 // in its term yet) is asked again.
@@ -1021,5 +1042,25 @@ fn clone_err(e: &sprig_common::SprigError) -> sprig_common::SprigError {
     match e.code() {
         Some(c) => sprig_common::SprigError::new(c, e.to_string()),
         None => sprig_common::SprigError::internal(e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// SE2232: a try waits twice the measured round trip, never less than
+    /// 250 ms (short links behave as before) nor more than 2 s.
+    #[test]
+    fn a_read_barrier_try_waits_for_the_measured_round_trip() {
+        let ms = Duration::from_millis;
+        assert_eq!(try_wait(None), ms(250));
+        assert_eq!(try_wait(Some(ms(0))), ms(250));
+        assert_eq!(try_wait(Some(ms(2))), ms(250));
+        assert_eq!(try_wait(Some(ms(125))), ms(250));
+        assert_eq!(try_wait(Some(ms(300))), ms(600));
+        assert_eq!(try_wait(Some(ms(800))), ms(1600));
+        assert_eq!(try_wait(Some(ms(5000))), ms(2000));
+        assert_eq!(try_wait(Some(Duration::MAX)), ms(2000));
     }
 }

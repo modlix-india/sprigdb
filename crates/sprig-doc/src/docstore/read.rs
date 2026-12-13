@@ -1090,15 +1090,25 @@ impl StoreCursor {
                 let pred = &self.pred;
                 let skip = &mut self.skip;
                 let mut bytes = 0usize;
+                // The batch's index entries, then its documents: one read
+                // that restarts whole after an uncertainty conflict, from
+                // where the batch started (SE2262).
+                let (from, skip_from) = (s.clone(), *skip);
                 let r = crate::collation::scope(self.collation, async {
-                    s.run(&mut t, &coll, pred, &cx, |_, d| {
-                        if *skip > 0 {
-                            *skip -= 1;
-                            return true;
-                        }
-                        bytes += crate::spill::doc_bytes(&d);
-                        out.push(d);
-                        out.len() < n && bytes <= 16 * 1024 * 1024
+                    t.restarting(|t| {
+                        s.clone_from(&from);
+                        *skip = skip_from;
+                        out.clear();
+                        bytes = 0;
+                        s.run(t, &coll, pred, &cx, |_, d| {
+                            if *skip > 0 {
+                                *skip -= 1;
+                                return true;
+                            }
+                            bytes += crate::spill::doc_bytes(&d);
+                            out.push(d);
+                            out.len() < n && bytes <= 16 * 1024 * 1024
+                        })
                     })
                 })
                 .await;
@@ -1268,11 +1278,13 @@ impl DocStore {
             .map(agg::parse_sort)
             .transpose()?
             .unwrap_or_default();
+        // The index's entries, then the documents: one read that restarts
+        // whole after an uncertainty conflict (SE2262).
         let mut docs = match txn {
-            Some(t) => self.text_docs(t, tenant, c, text, rest)?,
+            Some(t) => t.restarting(|t| self.text_docs(t, tenant, c, text, rest))?,
             None => {
                 let mut t = self.begin(false);
-                let r = self.text_docs(&mut t, tenant, c, text, rest);
+                let r = t.restarting(|t| self.text_docs(t, tenant, c, text, rest));
                 t.finish_read().await?;
                 r?
             }
@@ -1314,25 +1326,32 @@ impl DocStore {
     ) -> Result<Vec<Document>, MongoError> {
         let cx = crate::agg::AggExpr { now: self.now() };
         let mut out = Vec::new();
-        let mut bytes = 0usize;
         let mut over = false;
-        let mut scan = Scan::new(plan);
-        let mut take = |_: Vec<u8>, d: Document| {
-            if let Some(m) = max_bytes {
-                bytes += crate::spill::doc_bytes(&d);
-                if bytes > m {
-                    over = true;
-                    return false;
+        // The plan's index entries, then the documents: one read that
+        // restarts whole after an uncertainty conflict (SE2262), each run
+        // from the start.
+        let mut read = |t: &mut DocTxn| {
+            out.clear();
+            over = false;
+            let mut bytes = 0usize;
+            let mut scan = Scan::new(plan);
+            scan.run(t, c, pred, &cx, |_: Vec<u8>, d: Document| {
+                if let Some(m) = max_bytes {
+                    bytes += crate::spill::doc_bytes(&d);
+                    if bytes > m {
+                        over = true;
+                        return false;
+                    }
                 }
-            }
-            out.push(d);
-            true
+                out.push(d);
+                true
+            })
         };
         match txn {
-            Some(t) => scan.run(t, c, pred, &cx, &mut take)?,
+            Some(t) => t.restarting(&mut read)?,
             None => {
                 let mut t = self.begin(false);
-                let r = scan.run(&mut t, c, pred, &cx, &mut take);
+                let r = t.restarting(&mut read);
                 t.finish_read().await?;
                 r?;
             }

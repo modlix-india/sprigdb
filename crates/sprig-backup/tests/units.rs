@@ -800,3 +800,526 @@ fn a_checkpoint_before_the_service_opens_trims_nothing_a_born_target_needs() {
         );
     }
 }
+
+/// The balances of tenant `t`'s bank: four accounts in its own unit
+/// (`key`), four in shard unit 3 (`shard_key`).
+fn bank(e: &sprig_engine::Engine, t: u64) -> Vec<i64> {
+    let bal = |k: &[u8]| {
+        common::get(e, k).map_or(i64::MIN, |b| {
+            String::from_utf8_lossy(&b)
+                .parse::<i64>()
+                .unwrap_or(i64::MIN)
+        })
+    };
+    (0..4u32)
+        .map(|i| bal(&key(t, i)))
+        .chain((0..4u32).map(|i| bal(&shard_key(t, 3, i))))
+        .collect()
+}
+
+/// SE2199: a commit across units comes back on every unit or on none at a
+/// moment its participant's archive holds only the prepare record of: the
+/// participant's finishing entry came after that unit's last pass (its
+/// leader moved away), and the prepare record, an entry without versioned
+/// writes, is the last entry its archive holds before the moment
+/// (`reached`: false) or comes just before an entry after it (`reached`:
+/// true). The replay held it back for a timestamp and dropped it at the
+/// archive's end or at the first entry after the moment, while the anchor's
+/// commit point (in the shard unit) applied: the restored bank lost the
+/// participant's half (10 of 800). Now a prepare record is always replayed
+/// and the restore's finish decides it by the anchor's record.
+#[allow(clippy::many_single_char_names, clippy::similar_names)]
+fn a_commit_whose_participant_archived_only_its_prepare_restores_whole(reached: bool) {
+    use sprig_engine::txn::{CrossFault, CrossStage, TxnOptions};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let d = Dir::new(if reached {
+        "units-torn-r"
+    } else {
+        "units-torn-u"
+    });
+    let e = open_engine(&d.0.join("engine"), StoreKind::Rocks);
+    let own = UnitId(T);
+    let shard = sprig_engine::shards::shard_unit(T, 3).unwrap();
+    let own_led = Arc::new(AtomicBool::new(true));
+    let mut cfg = backup_cfg(&d);
+    let led = Arc::clone(&own_led);
+    cfg.leads = Some(Arc::new(move |u| u != own || led.load(Ordering::SeqCst)));
+    for i in 0..4u32 {
+        commit(&e, &[(key(T, i), Some("100".into()))]);
+        commit(&e, &[(shard_key(T, 3, i), Some("100".into()))]);
+    }
+    settle(&e, T);
+    settle(&e, shard.0);
+    let svc = BackupService::open(e.clone(), cfg, Arc::new(TestKeys)).unwrap();
+    svc.backup_now(T).unwrap();
+    // The coordinator's resolution of the tenant's unit (its participant)
+    // is lost: the commit is visible, its finishing entry comes only with
+    // the next resolver pass.
+    e.txn_shared()
+        .set_cross_unit_faults(Some(Arc::new(move |s| match s {
+            CrossStage::Resolve(u) if u == own.0 => CrossFault::Drop,
+            _ => CrossFault::Go,
+        })));
+    // Account 0 of the tenant's unit pays 5 to each of shard accounts 0
+    // and 1: two writes in the shard unit, so it anchors there.
+    let mut t = e.begin(TxnOptions::default()).unwrap();
+    t.put(key(T, 0), b"90".to_vec()).unwrap();
+    t.put(shard_key(T, 3, 0), b"105".to_vec()).unwrap();
+    t.put(shard_key(T, 3, 1), b"105".to_vec()).unwrap();
+    let c = t.commit().unwrap();
+    let _ = c.wait();
+    e.txn_shared().set_cross_unit_faults(None);
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let moment = sprig_backup::now_ms();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    if reached {
+        // An entry after the moment in the tenant's unit, after the prepare
+        // record, written below the transaction layer (a commit would run
+        // the resolver first, and its finishing entry would come before).
+        let shared = e.txn_shared();
+        shared.observe(shared.now());
+        let at = shared.now();
+        let mut v = Vec::new();
+        sprig_engine::txn::mvcc::encode_value_into(&mut v, Some(b"later"));
+        let mut p = sprig_engine::log::Payload::new();
+        p.put(
+            sprig_engine::Cf::Data,
+            &sprig_engine::keys::versioned(&key(T, 50), at),
+            &v,
+        );
+        e.consensus()
+            .propose(own, p.into_bytes(), sprig_engine::Durability::Local)
+            .unwrap()
+            .wait()
+            .unwrap();
+    }
+    settle(&e, T);
+    settle(&e, shard.0);
+    assert!(
+        sprig_engine::txn::has_prepare_records(e.store().as_ref(), own.0).unwrap(),
+        "the participant was finished before the pass"
+    );
+    svc.archive_pass(true).unwrap();
+    // The tenant's unit's leader moves away: its finishing entry isn't
+    // archived here.
+    own_led.store(false, Ordering::SeqCst);
+    e.resolve_cross_unit();
+    assert_eq!(bank(&e, T), [90, 100, 100, 100, 105, 105, 100, 100]);
+    commit(&e, &[(shard_key(T, 3, 60), Some("later".into()))]);
+    settle(&e, shard.0);
+    svc.archive_pass(true).unwrap();
+    for (into, at) in [(9, Some(moment)), (10, None)] {
+        let rep = svc.restore(T, at, into, false).unwrap();
+        if at.is_some() {
+            assert_eq!(rep.reached, reached, "{rep:?}");
+        }
+        let b = bank(&e, into);
+        assert_eq!(
+            b.iter().sum::<i64>(),
+            800,
+            "tenant {into}: a commit across units came back half: {b:?}; {rep:?}"
+        );
+        // The commit on every unit (it is before the moment and the cut).
+        assert_eq!(
+            b,
+            [90, 100, 100, 100, 105, 105, 100, 100],
+            "tenant {into}: {rep:?}"
+        );
+        assert!(
+            !sprig_engine::txn::has_prepare_records(e.store().as_ref(), into).unwrap(),
+            "tenant {into}: a prepare record was restored"
+        );
+    }
+}
+
+#[test]
+fn a_commit_whose_participant_archived_only_its_prepare_restores_whole_unreached() {
+    a_commit_whose_participant_archived_only_its_prepare_restores_whole(false);
+}
+
+#[test]
+fn a_commit_whose_participant_archived_only_its_prepare_restores_whole_reached() {
+    a_commit_whose_participant_archived_only_its_prepare_restores_whole(true);
+}
+
+/// Whether unit `u` of `e` holds a transaction record (`tr:`) of a commit
+/// across units.
+fn holds_records(e: &sprig_engine::Engine, u: u64) -> bool {
+    use sprig_engine::store::IterOpts;
+    let r = sprig_engine::keys::KeyRange::prefix(&sprig_engine::keys::unit_meta_key(u, b"tr:"));
+    let mut it = e.store().iter(sprig_engine::Cf::Data, IterOpts::range(&r));
+    it.seek(&r.start);
+    it.valid()
+}
+
+/// A key of object `UNVERSIONED_OBJECT_MIN` (plain, unversioned writes) of
+/// `tenant` under shard `shard`.
+fn plain_key(tenant: u64, shard: u32) -> Vec<u8> {
+    let mut k = KeyPrefix {
+        tenant,
+        shard,
+        object: sprig_engine::keys::UNVERSIONED_OBJECT_MIN,
+        kind: kind::PRIMARY,
+        index: 0,
+    }
+    .to_vec();
+    k.extend_from_slice(&1u32.to_be_bytes());
+    k
+}
+
+/// SE2295: a commit point whose anchor share wrote no versioned key (under
+/// S2 with spread shard leaders the tenant's unit anchors with an empty
+/// share when every written unit is led elsewhere; here a commit of plain
+/// writes alone) is placed at its record's commit timestamp. It commits
+/// after the moment. Each unit's log then holds an entry with an older
+/// timestamp, at or before the moment (its timestamp was taken before the
+/// commit, its entry proposed after). The old replay gave the commit point
+/// and the participant's prepare record timestamp 0 and applied both with
+/// that later entry, and the finish refused the restore with 39999 ("unit
+/// …'s commit across units at … is past the moment …", spreadfix1's
+/// failure under spread). Now the commit is absent from both units, and no
+/// prepare record or transaction record is restored.
+#[test]
+#[allow(clippy::many_single_char_names)]
+fn a_commit_point_without_versioned_writes_after_the_moment_is_left_out_on_every_unit() {
+    use sprig_engine::txn::{CrossFault, CrossStage, TxnOptions};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let d = Dir::new("units-zero-anchor");
+    let e = open_engine(&d.0.join("engine"), StoreKind::Rocks);
+    let own = UnitId(T);
+    let shard = sprig_engine::shards::shard_unit(T, 3).unwrap();
+    let shard_led = Arc::new(AtomicBool::new(true));
+    let mut cfg = backup_cfg(&d);
+    let led = Arc::clone(&shard_led);
+    cfg.leads = Some(Arc::new(move |u| u != shard || led.load(Ordering::SeqCst)));
+    for i in 0..4u32 {
+        commit(&e, &[(key(T, i), Some("100".into()))]);
+        commit(&e, &[(shard_key(T, 3, i), Some("100".into()))]);
+    }
+    settle(&e, T);
+    settle(&e, shard.0);
+    let svc = BackupService::open(e.clone(), cfg, Arc::new(TestKeys)).unwrap();
+    svc.backup_now(T).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let moment = sprig_backup::now_ms();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    // The participant's (the shard unit's) resolution is lost, so its
+    // prepare record stays in its log's archived part.
+    e.txn_shared()
+        .set_cross_unit_faults(Some(Arc::new(move |s| match s {
+            CrossStage::Resolve(u) if u == shard.0 => CrossFault::Drop,
+            _ => CrossFault::Go,
+        })));
+    let mut t = e.begin(TxnOptions::default()).unwrap();
+    t.add_plain_put(sprig_engine::Cf::Data, plain_key(T, 0), b"own".to_vec())
+        .unwrap();
+    t.add_plain_put(sprig_engine::Cf::Data, plain_key(T, 3), b"shard".to_vec())
+        .unwrap();
+    let c = t.commit().unwrap();
+    let _ = c.wait();
+    e.txn_shared().set_cross_unit_faults(None);
+    settle(&e, T);
+    settle(&e, shard.0);
+    assert!(
+        sprig_engine::txn::has_prepare_records(e.store().as_ref(), shard.0).unwrap(),
+        "the shard unit is the participant, its prepare record left"
+    );
+    // An entry at the moment in each unit, after the commit's entries.
+    for (u, k) in [(own, key(T, 40)), (shard, shard_key(T, 3, 40))] {
+        let mut v = Vec::new();
+        sprig_engine::txn::mvcc::encode_value_into(&mut v, Some(b"older"));
+        let mut p = sprig_engine::log::Payload::new();
+        let at = sprig_engine::Ts(restore_ts(moment));
+        p.put(
+            sprig_engine::Cf::Data,
+            &sprig_engine::keys::versioned(&k, at),
+            &v,
+        );
+        e.consensus()
+            .propose(u, p.into_bytes(), sprig_engine::Durability::Local)
+            .unwrap()
+            .wait()
+            .unwrap();
+    }
+    settle(&e, T);
+    settle(&e, shard.0);
+    svc.archive_pass(true).unwrap();
+    // The shard's finishing entry comes after its last pass here.
+    shard_led.store(false, Ordering::SeqCst);
+    e.resolve_cross_unit();
+    let rep = svc.restore(T, Some(moment), 9, false).unwrap();
+    let plain = |t: u64, s: u32| {
+        e.store()
+            .get(
+                sprig_engine::Cf::Data,
+                &plain_key(t, s),
+                sprig_engine::store::ReadTier::All,
+            )
+            .unwrap()
+            .expect_ready()
+            .unwrap()
+    };
+    assert_eq!(
+        (plain(9, 0), plain(9, 3)),
+        (None, None),
+        "the commit after the moment came back on some unit: {rep:?}"
+    );
+    assert_eq!(bank(&e, 9), [100; 8], "{rep:?}");
+    let restored = [9, sprig_engine::shards::shard_unit(9, 3).unwrap().0];
+    for u in restored {
+        assert!(
+            !sprig_engine::txn::has_prepare_records(e.store().as_ref(), u).unwrap(),
+            "unit {u}: a prepare record was restored: {rep:?}"
+        );
+        assert!(
+            !holds_records(&e, u),
+            "unit {u}: a transaction record was restored: {rep:?}"
+        );
+    }
+}
+
+/// A moment after a split's cutover, with rows changed through the split's
+/// map since (in its targets), restores the split and those rows
+/// (SE2296). The cutover is its source's last entry and writes no versioned
+/// key: the old replay held it for a later versioned entry of the tenant's
+/// unit, found none (the span is retired: its writes go to the targets) and
+/// dropped it, so the restored table read its source's span as of the
+/// cutover while the targets replayed to the moment (whole only while
+/// nothing else of the table moved; under spread leaders a merge of two
+/// targets cut over too, and the bank came back torn). `abort_first`: a
+/// commit across units with the tenant's unit as a participant is aborted
+/// before the split (SE2297); its finishing entry only deletes the prepare
+/// record, and a replay that skipped it left the record in the restored
+/// source, where the cutover then waited and did nothing.
+fn a_moment_after_a_split_restores_it(abort_first: bool) {
+    use sprig_engine::shards::{Phase, shard_unit};
+    use sprig_engine::txn::{CrossFault, CrossStage, TxnOptions};
+    let d = Dir::new(if abort_first {
+        "units-cut-abort"
+    } else {
+        "units-cut-moment"
+    });
+    let e = open_engine(&d.0.join("engine"), StoreKind::Rocks);
+    for i in 0..50u32 {
+        commit(&e, &[(key(T, i), Some(format!("v{i}")))]);
+    }
+    settle(&e, T);
+    let svc = BackupService::open(e.clone(), backup_cfg(&d), Arc::new(TestKeys)).unwrap();
+    svc.backup_now(T).unwrap();
+    if abort_first {
+        // Two writes in shard unit 5 (it anchors), one in the tenant's unit
+        // (a participant); the coordinator is lost once both prepared, and
+        // a resolver aborts it.
+        let shared = e.txn_shared();
+        shared.set_cross_unit_wait(true);
+        shared.set_cross_unit_faults(Some(Arc::new(|s| match s {
+            CrossStage::Prepared => CrossFault::CoordinatorLost,
+            _ => CrossFault::Go,
+        })));
+        let mut t = e.begin(TxnOptions::default()).unwrap();
+        t.put(key(T, 100), b"lost".to_vec()).unwrap();
+        t.put(shard_key(T, 5, 0), b"lost".to_vec()).unwrap();
+        t.put(shard_key(T, 5, 1), b"lost".to_vec()).unwrap();
+        assert!(t.commit().is_err(), "the lost coordinator committed");
+        shared.set_cross_unit_faults(None);
+        settle(&e, T);
+        assert!(
+            sprig_engine::txn::has_prepare_records(e.store().as_ref(), T).unwrap(),
+            "the tenant's unit isn't a participant"
+        );
+        shared.set_cross_unit_stale_ms(0);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while sprig_engine::txn::has_prepare_records(e.store().as_ref(), T).unwrap() {
+            assert!(std::time::Instant::now() < until, "never aborted");
+            e.resolve_cross_unit();
+            settle(&e, T);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        shared.set_cross_unit_wait(false);
+        assert_eq!(common::get(&e, &key(T, 100)), None);
+    }
+    split_and_cut(&e);
+    assert_eq!(
+        e.split_state(UnitId(T)).map(|s| s.phase),
+        Some(Phase::Retired)
+    );
+    let targets = [shard_unit(T, 2).unwrap(), shard_unit(T, 3).unwrap()];
+    // Rows changed after the cutover (through the map: in the targets).
+    for i in 0..10u32 {
+        commit(&e, &[(key(T, i), Some(format!("w{i}")))]);
+    }
+    for t in targets {
+        settle(&e, t.0);
+    }
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let moment = sprig_backup::now_ms();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    for i in 10..20u32 {
+        commit(&e, &[(key(T, i), Some(format!("x{i}")))]);
+    }
+    for t in targets {
+        settle(&e, t.0);
+    }
+    svc.archive_pass(true).unwrap();
+    let rep = svc.restore(T, Some(moment), 9, false).unwrap();
+    assert_eq!(
+        e.split_state(UnitId(9)).map(|s| s.phase),
+        Some(Phase::Retired),
+        "the split didn't come back: {rep:?}"
+    );
+    for i in 0..50u32 {
+        let want = if i < 10 {
+            format!("w{i}")
+        } else {
+            format!("v{i}")
+        };
+        assert_eq!(
+            common::get(&e, &key(9, i)).as_deref(),
+            Some(want.as_bytes()),
+            "row {i}: {rep:?}"
+        );
+    }
+    assert_eq!(common::get(&e, &key(9, 100)), None, "{rep:?}");
+    assert!(
+        !sprig_engine::txn::has_prepare_records(e.store().as_ref(), 9).unwrap(),
+        "a prepare record was restored: {rep:?}"
+    );
+}
+
+#[test]
+fn a_moment_after_a_split_restores_the_split_and_the_rows_since() {
+    a_moment_after_a_split_restores_it(false);
+}
+
+#[test]
+fn a_moment_after_a_split_past_an_aborted_commit_across_units_restores_the_split() {
+    a_moment_after_a_split_restores_it(true);
+}
+
+/// Merges shards 2 and 3 of tenant `T` (job 2) into shard 6: each source
+/// builds, copies its entries and cuts over; the target is born when both
+/// did.
+fn merge_and_cut(e: &sprig_engine::Engine) {
+    use sprig_engine::Durability;
+    use sprig_engine::shards::{SplitCmd, SplitSpec, Target, shard_unit};
+    let wait = |t: &sprig_engine::log::Ticket| {
+        t.wait().unwrap();
+        while e.consensus().applied_index(t.unit()) < t.index() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    };
+    let spec = SplitSpec {
+        job: 2,
+        tenant: T,
+        sources: vec![2, 3],
+        objects: vec![],
+        targets: vec![Target { lo: 0, shard: 6 }],
+        dist: Vec::new(),
+    };
+    let sources = [shard_unit(T, 2).unwrap(), shard_unit(T, 3).unwrap()];
+    for u in sources {
+        wait(
+            &e.propose_split(u, &SplitCmd::Build(spec.clone()), Durability::Local)
+                .unwrap(),
+        );
+        let mut after = Vec::new();
+        while let Some((from, to)) = e.next_split_chunk(u, &after, 2_000).unwrap() {
+            let cmd = SplitCmd::Chunk {
+                job: 2,
+                from,
+                to: to.clone(),
+            };
+            wait(&e.propose_split(u, &cmd, Durability::Local).unwrap());
+            after = to;
+        }
+    }
+    for u in sources {
+        wait(
+            &e.propose_cutover(u, 2, vec![1], 0, Durability::Local)
+                .unwrap(),
+        );
+    }
+}
+
+/// Restores to a moment between a split and a merge of two of its targets,
+/// and to a moment after the merge, with rows changed after each (SE2296):
+/// each comes back at its moment, through the jobs cut over by then. A
+/// merge's cutovers are its sources' last entries, as a split's is: the
+/// old replay dropped them, and under spread leaders (where a commit point
+/// without versioned writes in the tenant's unit brought the split's
+/// cutover back) the merged range came back as of the merge while the
+/// split's other target went on to the moment (the live bank's torn
+/// restores, sums 63,366 to 64,628).
+#[test]
+fn moments_after_a_split_and_after_a_merge_of_its_targets_restore_each_job() {
+    use sprig_engine::shards::{Phase, shard_unit};
+    let d = Dir::new("units-merge-moment");
+    let e = open_engine(&d.0.join("engine"), StoreKind::Rocks);
+    for i in 0..50u32 {
+        commit(&e, &[(key(T, i), Some(format!("v{i}")))]);
+    }
+    settle(&e, T);
+    let svc = BackupService::open(e.clone(), backup_cfg(&d), Arc::new(TestKeys)).unwrap();
+    svc.backup_now(T).unwrap();
+    let settle_all = |e: &sprig_engine::Engine| {
+        for s in [2, 3, 6] {
+            if let Some(u) = shard_unit(T, s) {
+                settle(e, u.0);
+            }
+        }
+    };
+    let tick = || {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let m = sprig_backup::now_ms();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        m
+    };
+    split_and_cut(&e);
+    for i in 0..10u32 {
+        commit(&e, &[(key(T, i), Some(format!("u{i}")))]);
+    }
+    settle_all(&e);
+    let between = tick();
+    merge_and_cut(&e);
+    for i in 0..5u32 {
+        commit(&e, &[(key(T, i), Some(format!("w{i}")))]);
+    }
+    settle_all(&e);
+    let after = tick();
+    for i in 20..30u32 {
+        commit(&e, &[(key(T, i), Some(format!("x{i}")))]);
+    }
+    settle_all(&e);
+    let six = shard_unit(T, 6).unwrap();
+    assert!(e.units().iter().any(|(u, _)| *u == six), "no merged unit");
+    svc.archive_pass(true).unwrap();
+    for (into, at, merged) in [(9, between, false), (10, after, true)] {
+        let rep = svc.restore(T, Some(at), into, false).unwrap();
+        let phase = |s: u32| {
+            e.split_state(shard_unit(into, s).unwrap())
+                .map(|st| st.phase)
+        };
+        assert_eq!(
+            e.split_state(UnitId(into)).map(|s| s.phase),
+            Some(Phase::Retired),
+            "tenant {into}: the split didn't come back: {rep:?}"
+        );
+        // Before the merge the shards are no job's source.
+        let want_merge = merged.then_some(Phase::Retired);
+        for s in [2, 3] {
+            assert_eq!(phase(s), want_merge, "tenant {into}, shard {s}: {rep:?}");
+        }
+        for i in 0..50u32 {
+            let want = match i {
+                0..5 if merged => format!("w{i}"),
+                0..10 => format!("u{i}"),
+                _ => format!("v{i}"),
+            };
+            assert_eq!(
+                common::get(&e, &key(into, i)).as_deref(),
+                Some(want.as_bytes()),
+                "tenant {into}, row {i}: {rep:?}"
+            );
+        }
+    }
+}

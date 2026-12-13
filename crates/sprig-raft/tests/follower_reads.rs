@@ -23,7 +23,10 @@ use sprig_engine::log::SyncMode;
 use sprig_engine::reads::{self, ReadMode, ReadPolicy};
 use sprig_engine::txn::TxnOptions;
 use sprig_engine::{Engine, EngineConfig, StoreKind, UnitId};
-use sprig_raft::{EngineLogStore, EngineNode, EngineNodeOptions, MemNetwork, RaftConfig};
+use sprig_raft::transport::delay::DelayTransport;
+use sprig_raft::{
+    EngineLogStore, EngineNode, EngineNodeOptions, MemNetwork, RaftConfig, Transport,
+};
 
 const TENANT: u64 = 5151;
 const VOTERS: [u64; 3] = [1, 2, 3];
@@ -38,6 +41,16 @@ fn fast() -> RaftConfig {
         liveness_timeout: Duration::from_millis(150),
         static_voters: VOTERS.to_vec(),
         ..RaftConfig::default()
+    }
+}
+
+/// [`fast`] with timeouts that a 400 ms one-way link doesn't trip: the
+/// far replica must stay a follower that hears its leader.
+fn far_cfg() -> RaftConfig {
+    RaftConfig {
+        election_ticks: 150,
+        liveness_timeout: Duration::from_secs(2),
+        ..fast()
     }
 }
 
@@ -64,6 +77,66 @@ struct Cluster {
     dir: PathBuf,
     net: Arc<MemNetwork>,
     replicas: BTreeMap<u64, Replica>,
+    far: Option<Far>,
+}
+
+/// A replica far from the others: frames to and from node `node` wait
+/// `one_way_ms` (both changeable while the cluster runs), on `rt`'s
+/// runtime.
+struct Far {
+    node: Arc<AtomicU64>,
+    one_way_ms: Arc<AtomicU64>,
+    rt: tokio::runtime::Handle,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Far {
+    fn new() -> Self {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = rt.handle().clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let s = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            rt.block_on(async move {
+                while !s.load(Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            });
+        });
+        Far {
+            node: Arc::new(AtomicU64::new(0)),
+            one_way_ms: Arc::new(AtomicU64::new(0)),
+            rt: handle,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    /// `inner` with node `from`'s frames to or from the far node delayed.
+    fn wrap(&self, from: u64, inner: Arc<dyn Transport>) -> Arc<dyn Transport> {
+        let (node, ms) = (Arc::clone(&self.node), Arc::clone(&self.one_way_ms));
+        DelayTransport::new(inner, self.rt.clone(), move |to| {
+            let far = node.load(Ordering::Relaxed);
+            if far != 0 && (from == far || to == far) {
+                Duration::from_millis(ms.load(Ordering::Relaxed))
+            } else {
+                Duration::ZERO
+            }
+        })
+    }
+}
+
+impl Drop for Far {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
 }
 
 fn until<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
@@ -79,12 +152,17 @@ fn until<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
 
 impl Cluster {
     fn new(name: &str) -> Self {
+        Self::with(name, None)
+    }
+
+    fn with(name: &str, far: Option<Far>) -> Self {
         let dir = std::env::temp_dir().join(format!("sprig-fr-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut c = Cluster {
             dir,
             net: MemNetwork::new(),
             replicas: BTreeMap::new(),
+            far,
         };
         for id in VOTERS {
             c.start(id);
@@ -105,9 +183,16 @@ impl Cluster {
             &engine,
             EngineNodeOptions {
                 id,
-                config: fast(),
+                config: if self.far.is_some() {
+                    far_cfg()
+                } else {
+                    fast()
+                },
                 store,
-                transport: self.net.transport(id),
+                transport: match &self.far {
+                    Some(f) => f.wrap(id, self.net.transport(id)),
+                    None => self.net.transport(id),
+                },
                 clock: Arc::new(SystemClock),
                 seed: id,
                 observer: None,
@@ -445,4 +530,48 @@ fn a_restarted_copy_serves_bounded_reads_of_an_idle_unit_without_round_trips() {
         before,
         "an idle unit's bounded reads asked the leader every time"
     );
+}
+
+/// SE2232: a copy whose frames to and from the other replicas wait 300 ms,
+/// then 400 ms, one way, serves exact reads: each read barrier's try waits
+/// for the measured round trip. Before, every try gave up at 250 ms, no
+/// answer ever arrived in time, and every exact read there failed after
+/// 5 s (39110).
+#[test]
+fn exact_reads_hold_on_a_copy_far_from_its_leader() {
+    let c = Cluster::with("far-copy", Some(Far::new()));
+    let unit = Engine::unit_of_tenant(TENANT + 7);
+    c.replicas[&1].node.start_unit(unit, &VOTERS).unwrap();
+    let l = c.leader(unit);
+    let f = VOTERS.into_iter().find(|id| *id != l).unwrap();
+    let k = key(TENANT + 7, 1);
+    c.put(unit, &k, b"0");
+    let far = c.far.as_ref().unwrap();
+    far.node.store(f, Ordering::Relaxed);
+    for one_way in [300u64, 400] {
+        far.one_way_ms.store(one_way, Ordering::Relaxed);
+        for i in 1..=5u64 {
+            let v = format!("{one_way}-{i}");
+            c.put(unit, &k, v.as_bytes());
+            let e = &c.replicas[&f].engine;
+            let t0 = Instant::now();
+            let got = e
+                .begin(TxnOptions::default())
+                .and_then(|mut t| t.get_snapshot(&k));
+            let took = t0.elapsed();
+            eprintln!(
+                "{one_way} ms one way: exact read {i} on n{f} (leader n{}) in {took:?}: {:?}",
+                c.leader(unit),
+                got.as_ref()
+                    .map(|v| v.as_deref().map(String::from_utf8_lossy))
+            );
+            let got = got.unwrap_or_else(|e| panic!("exact read {i} at {one_way} ms one way: {e}"));
+            assert_eq!(
+                got.as_deref(),
+                Some(v.as_bytes()),
+                "read {i} at {one_way} ms"
+            );
+        }
+    }
+    far.one_way_ms.store(0, Ordering::Relaxed);
 }

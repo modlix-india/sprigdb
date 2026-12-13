@@ -1291,10 +1291,17 @@ async fn a_cleared_disk_form_never_comes_back() {
             &sp,
             &mut model,
             "the rebuild on disk",
+            // Waits for the new generation's base itself: a clear writes
+            // and syncs its marker before it removes the old files and
+            // state, and the index drops its disk form after that, so the
+            // marker, the old disk form and the old state can all be seen
+            // at once, with no base past `old` yet (a busy machine's
+            // flake: the marker's directory sync is slow there).
             &|| {
                 ondisk::cleared_through(&ix.dir) >= old
                     && on_disk_form(&ix)
                     && ix.dir.join(ondisk::STATE).exists()
+                    && ondisk::latest_base(&ix.dir).is_some_and(|(s, _)| s > old)
             },
             2_200_000,
             &|id| vec_of(id, 2),

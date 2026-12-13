@@ -41,9 +41,11 @@ use sprig_proto_amqp::message::{DeliveryId, Message};
 use sprig_proto_amqp::reply_to::{DirectReplyTo, ReplyRelay};
 use sprig_queues::QueueEngine;
 use sprig_queues::engine::{TempRegistry, VhostRef};
+use sprig_queues::enginestore::{QueueRead, QueueReadAnswer, RemoteReads};
 use sprig_queues::relay::{
     Answer, Down, Link, PeerTransport, Placement, QueueRef, Up, WireDelivery, WireMsg,
 };
+use sprig_queues::store::{StoreError, StoredMsg};
 use sprig_queues::topology::TempSet;
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
 
@@ -446,6 +448,296 @@ fn open_pb(q: &QueueRef) -> pb::QueueUp {
 }
 
 // ----------------------------------------------------------------------
+// Reads of a queue's stored messages (SE1659).
+// ----------------------------------------------------------------------
+
+/// A [`StoredMsg`] as protobuf.
+fn stored_pb(m: &StoredMsg) -> pb::QueueStoredMessage {
+    pb::QueueStoredMessage {
+        id: Some(pb::QueueDeliveryId {
+            queue: 0,
+            lane: u32::from(m.lane),
+            pclass: u32::from(m.pclass),
+            seq: m.seq,
+        }),
+        msg_id: m.msg_id.to_vec(),
+        message: Some(pb::QueueMessage {
+            fmt: u32::from(m.fmt),
+            exchange: m.exchange.clone(),
+            routing_key: m.routing_key.clone(),
+            props: m.props.to_vec(),
+            body: m.body.to_vec(),
+            no_ttl: false,
+        }),
+        has_expiry: m.expires_at_ms.is_some(),
+        expires_at_ms: m.expires_at_ms.unwrap_or(0),
+        delivery_count: m.delivery_count,
+        has_deaths: m.deaths.is_some(),
+        deaths: m.deaths.as_ref().map(|d| d.to_vec()).unwrap_or_default(),
+    }
+}
+
+/// A protobuf stored message as a [`StoredMsg`].
+fn stored_of(m: pb::QueueStoredMessage) -> StoredMsg {
+    let id = id_of(m.id);
+    let w = m.message.unwrap_or_default();
+    StoredMsg {
+        lane: id.lane,
+        pclass: id.pclass,
+        seq: id.seq,
+        msg_id: msg_id_of(&m.msg_id),
+        fmt: u8::try_from(w.fmt).unwrap_or(0),
+        exchange: w.exchange,
+        routing_key: w.routing_key,
+        props: Bytes::from(w.props),
+        body: Bytes::from(w.body),
+        expires_at_ms: m.has_expiry.then_some(m.expires_at_ms),
+        delivery_count: m.delivery_count,
+        deaths: m.has_deaths.then(|| Bytes::from(m.deaths)),
+    }
+}
+
+/// A read of queue `queue` of vhost (`tenant`, `db`) as protobuf.
+fn browse_pb(
+    tenant: u64,
+    db: u32,
+    queue: u64,
+    shard: u32,
+    read: QueueRead,
+) -> pb::QueueBrowseRequest {
+    let limit = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+    let at = |lane: u16, pclass: u8, seq: u64| pb::QueueDeliveryId {
+        queue,
+        lane: u32::from(lane),
+        pclass: u32::from(pclass),
+        seq,
+    };
+    let mut r = pb::QueueBrowseRequest {
+        tenant_id: tenant,
+        db_id: db,
+        queue_id: queue,
+        shard,
+        ..pb::QueueBrowseRequest::default()
+    };
+    match read {
+        QueueRead::Browse { after, limit: n } => {
+            r.after = after.map(|(l, p, s)| at(l, p, s));
+            r.limit = limit(n);
+        }
+        QueueRead::Load {
+            lane,
+            after,
+            limit: n,
+        } => {
+            r.kind = 1;
+            r.lane = u32::from(lane);
+            r.after = after.map(|(p, s)| at(lane, p, s));
+            r.limit = limit(n);
+        }
+        QueueRead::Stored => r.kind = 2,
+    }
+    r
+}
+
+/// A protobuf read as a [`QueueRead`].
+fn browse_of(r: &pb::QueueBrowseRequest) -> QueueRead {
+    let limit = usize::try_from(r.limit).unwrap_or(usize::MAX);
+    let after = r.after.map(|a| id_of(Some(a)));
+    match r.kind {
+        0 => QueueRead::Browse {
+            after: after.map(|a| (a.lane, a.pclass, a.seq)),
+            limit,
+        },
+        1 => QueueRead::Load {
+            lane: u16::try_from(r.lane).unwrap_or(0),
+            after: after.map(|a| (a.pclass, a.seq)),
+            limit,
+        },
+        _ => QueueRead::Stored,
+    }
+}
+
+/// How long a read where this node holds no copy keeps looking for the
+/// unit's leader and asking it.
+const BROWSE_WAIT: Duration = Duration::from_secs(10);
+
+/// [`RemoteReads`] over `QueuePeer.Browse`: a read of a queue whose unit
+/// this node holds no copy of goes to the gateway whose engine leads the
+/// unit (where the queue's owner runs), found in this DC's registry.
+#[derive(Clone)]
+pub struct GatewayQueueReads {
+    relay: GatewayRelay,
+    /// The registry's gateways, read at most once a second.
+    gateways: Arc<Mutex<Option<Registered>>>,
+}
+
+/// The registry's gateways, and when they were read.
+type Registered = (Instant, Vec<registry::GatewayRecord>);
+
+impl std::fmt::Debug for GatewayQueueReads {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GatewayQueueReads").finish_non_exhaustive()
+    }
+}
+
+impl GatewayQueueReads {
+    /// Reads over `relay`'s peer channels.
+    #[must_use]
+    pub fn new(relay: GatewayRelay) -> Self {
+        Self {
+            relay,
+            gateways: Arc::default(),
+        }
+    }
+
+    /// The ready gateway whose engine is Raft node `node`.
+    async fn gateway_of(&self, node: u64) -> Result<registry::GatewayRecord, String> {
+        let cached = lock(&self.gateways)
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() < Duration::from_secs(1))
+            .map(|(_, v)| v.clone());
+        let all = if let Some(v) = cached {
+            v
+        } else {
+            let v = registry::list(self.relay.inner.store.as_ref())
+                .await
+                .map_err(|e| e.to_string())?;
+            *lock(&self.gateways) = Some((Instant::now(), v.clone()));
+            v
+        };
+        all.into_iter()
+            .find(|r| {
+                r.raft_node == Some(node)
+                    && r.state == GatewayState::Ready
+                    && r.listeners.contains_key("peer")
+            })
+            .ok_or_else(|| format!("no ready gateway for engine node {node}"))
+    }
+
+    /// One try: the unit's leader now, asked once. `Ok(Err(Fenced))`: the
+    /// shard moved (the caller places the queue again).
+    async fn ask(
+        &self,
+        req: &pb::QueueBrowseRequest,
+    ) -> Result<Result<QueueReadAnswer, StoreError>, String> {
+        let unit = sprig_engine::shards::shard_unit(req.tenant_id, req.shard)
+            .unwrap_or_else(|| sprig_engine::Engine::unit_of_tenant(req.tenant_id));
+        let node = match crate::node_engine::unit_leader(unit.0) {
+            crate::node_engine::UnitLeader::Node(n) => n,
+            other => return Err(format!("unit {}'s leader: {other:?}", unit.0)),
+        };
+        let rec = self.gateway_of(node).await?;
+        let mut c = self.relay.inner.client(&rec)?;
+        let reply = tokio::time::timeout(Duration::from_secs(5), c.browse(*req))
+            .await
+            .map_err(|_| format!("gateway {} didn't answer", rec.gateway_id))?
+            .map_err(|e| format!("gateway {}: {}", rec.gateway_id, e.message()))?
+            .into_inner();
+        if reply.moved {
+            return Ok(Err(StoreError::Fenced));
+        }
+        if let Some(e) = reply.error {
+            return Err(format!("gateway {}: {}", rec.gateway_id, e.text));
+        }
+        metrics::counter!("sprig_queue_remote_reads_total").increment(1);
+        Ok(Ok(if req.kind == 2 {
+            QueueReadAnswer::Count(reply.count)
+        } else {
+            QueueReadAnswer::Msgs(reply.messages.into_iter().map(stored_of).collect())
+        }))
+    }
+
+    /// [`Self::ask`] until it answers or [`BROWSE_WAIT`] passes (a leader
+    /// moving, an election).
+    async fn ask_sure(self, req: pb::QueueBrowseRequest) -> Result<QueueReadAnswer, StoreError> {
+        let t0 = Instant::now();
+        loop {
+            match self.ask(&req).await {
+                Ok(a) => return a,
+                Err(e) if t0.elapsed() >= BROWSE_WAIT => {
+                    return Err(StoreError::Failed(format!(
+                        "a read of queue {} where this node holds no copy of its unit: {e}",
+                        req.queue_id
+                    )));
+                }
+                Err(e) => {
+                    tracing::debug!(queue = req.queue_id, error = %e, "remote queue read: retrying");
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            }
+        }
+    }
+}
+
+/// The runtime remote queue reads from a thread that can't await run on
+/// (the planner's thread may be a worker of any runtime, or none).
+fn read_runtime() -> Result<&'static tokio::runtime::Runtime, StoreError> {
+    static RT: std::sync::OnceLock<Option<tokio::runtime::Runtime>> = std::sync::OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("sprig-queue-read")
+            .enable_all()
+            .build()
+            .ok()
+    })
+    .as_ref()
+    .ok_or_else(|| StoreError::Failed("the queue read runtime could not start".into()))
+}
+
+impl RemoteReads for GatewayQueueReads {
+    fn copy_here(&self, unit: sprig_engine::UnitId) -> bool {
+        // An engine that doesn't replicate holds every unit.
+        crate::node_engine::raft_node()
+            .is_none_or(|n| n.status(unit.0).is_some_and(|st| st.applied > 0))
+    }
+
+    fn read(
+        &self,
+        tenant: u64,
+        db: u32,
+        queue: u64,
+        shard: u32,
+        read: QueueRead,
+    ) -> futures::future::BoxFuture<'static, Result<QueueReadAnswer, StoreError>> {
+        Box::pin(
+            self.clone()
+                .ask_sure(browse_pb(tenant, db, queue, shard, read)),
+        )
+    }
+
+    fn read_blocking(
+        &self,
+        tenant: u64,
+        db: u32,
+        queue: u64,
+        shard: u32,
+        read: QueueRead,
+    ) -> Result<QueueReadAnswer, StoreError> {
+        let fut = self
+            .clone()
+            .ask_sure(browse_pb(tenant, db, queue, shard, read));
+        let rt = read_runtime()?;
+        let wait = move || {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            rt.spawn(async move {
+                let _ = tx.send(fut.await);
+            });
+            rx.recv().map_err(|_| {
+                StoreError::Failed("a remote queue read ended without an answer".into())
+            })?
+        };
+        // Off the runtime's worker when on one: the wait holds no worker.
+        match tokio::runtime::Handle::try_current() {
+            Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                crate::offload::block_in_place(wait)
+            }
+            _ => wait(),
+        }
+    }
+}
+
+// ----------------------------------------------------------------------
 // The service.
 // ----------------------------------------------------------------------
 
@@ -551,6 +843,32 @@ impl QueuePeer for QueuePeerService {
         // name (`DirectReplyTo::deliver`).
         let delivered = self.replies.deliver_relayed(&r.name, m) == Some(true);
         Ok(tonic::Response::new(pb::QueueReplyAck { delivered }))
+    }
+
+    async fn browse(
+        &self,
+        req: tonic::Request<pb::QueueBrowseRequest>,
+    ) -> Result<tonic::Response<pb::QueueBrowseReply>, tonic::Status> {
+        let r = req.into_inner();
+        let read = browse_of(&r);
+        let answer = match super::queues::engine_queues() {
+            Some(q) => {
+                q.store(r.tenant_id, r.db_id)
+                    .read_here(r.queue_id, r.shard, read)
+                    .await
+            }
+            None => Err(StoreError::Failed(
+                "queue messages aren't on this node's engine".into(),
+            )),
+        };
+        let mut out = pb::QueueBrowseReply::default();
+        match answer {
+            Ok(QueueReadAnswer::Msgs(m)) => out.messages = m.iter().map(stored_pb).collect(),
+            Ok(QueueReadAnswer::Count(n)) => out.count = n,
+            Err(StoreError::Fenced) => out.moved = true,
+            Err(e) => out.error = Some(err_pb(&MqError::new(MqCode::OwnerMoved, e.to_string()))),
+        }
+        Ok(tonic::Response::new(out))
     }
 }
 
@@ -1135,6 +1453,63 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::too_many_lines)]
 
     use super::*;
+
+    /// SE1659: a browse request and its stored messages survive protobuf,
+    /// every field.
+    #[test]
+    fn browse_reads_and_stored_messages_round_trip_through_protobuf() {
+        for read in [
+            QueueRead::Browse {
+                after: None,
+                limit: 512,
+            },
+            QueueRead::Browse {
+                after: Some((3, 1, 99)),
+                limit: 10_000,
+            },
+            QueueRead::Load {
+                lane: 2,
+                after: None,
+                limit: 1000,
+            },
+            QueueRead::Load {
+                lane: 2,
+                after: Some((1, u64::MAX - 1)),
+                limit: 1,
+            },
+            QueueRead::Stored,
+        ] {
+            let pb = browse_pb(42, 7, 9, 3, read);
+            assert_eq!(
+                (pb.tenant_id, pb.db_id, pb.queue_id, pb.shard),
+                (42, 7, 9, 3)
+            );
+            assert_eq!(browse_of(&pb), read);
+        }
+        let full = StoredMsg {
+            lane: 3,
+            pclass: 1,
+            seq: 77,
+            msg_id: [5; 16],
+            fmt: 1,
+            exchange: "ex".into(),
+            routing_key: "rk".into(),
+            props: Bytes::from_static(b"props"),
+            body: Bytes::from_static(b"body"),
+            expires_at_ms: Some(-5),
+            delivery_count: 4,
+            deaths: Some(Bytes::from_static(b"x-death")),
+        };
+        let bare = StoredMsg {
+            expires_at_ms: None,
+            deaths: None,
+            delivery_count: 0,
+            ..full.clone()
+        };
+        for m in [full, bare] {
+            assert_eq!(stored_of(stored_pb(&m)), m);
+        }
+    }
 
     #[test]
     fn frames_round_trip_through_protobuf() {

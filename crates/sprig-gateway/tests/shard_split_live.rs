@@ -141,13 +141,25 @@ impl Env {
     }
 
     /// `POST /admin/v1/engine/shards:<action>` on the tenant's home.
+    /// `shards:<action>` on gateway `home`. A retryable 39110 (a job's
+    /// sources still gathering on the home with shard leaders spread,
+    /// SE2033) is asked again for up to a minute, its message printed.
     async fn shards(&self, home: u64, action: &str, body: &Value) -> (u16, Value) {
-        http_post(
-            &self.gw[&home].1,
-            &format!("/admin/v1/engine/shards:{action}"),
-            body,
-        )
-        .await
+        let t0 = Instant::now();
+        loop {
+            let (st, v) = http_post(
+                &self.gw[&home].1,
+                &format!("/admin/v1/engine/shards:{action}"),
+                body,
+            )
+            .await;
+            let retry = st == 409 && v["code"].as_u64() == Some(39110) && v["retryable"] == true;
+            if !retry || t0.elapsed() > Duration::from_secs(60) {
+                return (st, v);
+            }
+            println!("shards:{action} answered {st} {v}; again");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
     }
 }
 

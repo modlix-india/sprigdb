@@ -174,25 +174,46 @@ async fn presplit_queues(tenant: u64) {
     }
 }
 
+static ENGINE_QUEUES: std::sync::OnceLock<Option<Arc<sprig_queues::enginestore::EngineQueues>>> =
+    std::sync::OnceLock::new();
+
+static REMOTE_READS: std::sync::OnceLock<Arc<dyn sprig_queues::enginestore::RemoteReads>> =
+    std::sync::OnceLock::new();
+
+/// Reads of a queue's messages where this node holds no copy of its unit
+/// go through `r` (SE1659): set once at start, before or after the
+/// node's queue stores open.
+pub(crate) fn set_remote_reads(r: Arc<dyn sprig_queues::enginestore::RemoteReads>) {
+    let _ = REMOTE_READS.set(r);
+    if let Some(Some(q)) = ENGINE_QUEUES.get()
+        && let Some(r) = REMOTE_READS.get()
+    {
+        q.set_remote_reads(Arc::clone(r));
+    }
+}
+
 /// The node's engine-stored queue messages, opened on first use; `None`
 /// when the engine failed to open.
 pub(crate) fn engine_queues() -> Option<Arc<sprig_queues::enginestore::EngineQueues>> {
-    static Q: std::sync::OnceLock<Option<Arc<sprig_queues::enginestore::EngineQueues>>> =
-        std::sync::OnceLock::new();
-    Q.get_or_init(|| match crate::node_engine::engine() {
-        Ok(e) => {
-            tracing::info!("queue messages on the storage engine");
-            Some(Arc::new(sprig_queues::enginestore::EngineQueues::new(
-                e,
-                sprig_engine::Durability::Local,
-            )))
-        }
-        Err(e) => {
-            tracing::error!(error = %e, "queue messages on the storage engine not started");
-            None
-        }
-    })
-    .clone()
+    ENGINE_QUEUES
+        .get_or_init(|| match crate::node_engine::engine() {
+            Ok(e) => {
+                tracing::info!("queue messages on the storage engine");
+                let q = Arc::new(sprig_queues::enginestore::EngineQueues::new(
+                    e,
+                    sprig_engine::Durability::Local,
+                ));
+                if let Some(r) = REMOTE_READS.get() {
+                    q.set_remote_reads(Arc::clone(r));
+                }
+                Some(q)
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "queue messages on the storage engine not started");
+                None
+            }
+        })
+        .clone()
 }
 
 impl GatewayMq {

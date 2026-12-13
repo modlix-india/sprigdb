@@ -26,6 +26,7 @@ mod chan_tests;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -76,6 +77,18 @@ const SPLICE_PINGS: (Duration, Duration) = (Duration::from_secs(1), Duration::fr
 /// fails every call in flight on the channel, so they allow 5 s; a
 /// stopped node still fails them in about 7 s instead of 30.
 const RPC_PINGS: (Duration, Duration) = (Duration::from_secs(2), Duration::from_secs(5));
+
+/// HTTP/2 connections per peer node that splices spread over (SE2053):
+/// each new splice takes the next. Every stream of one HTTP/2 connection
+/// shares that connection's stream store and its lock, on both nodes, so
+/// with one connection per node every session handed to a node waited on
+/// one lock: when its holder was held up (the connection task behind
+/// another on a busy node), every forwarded session stopped at once
+/// (SE2051's stalls of 250–460 ms).
+const SPLICE_CONNS: usize = 8;
+
+/// The next splice connection to use, of [`SPLICE_CONNS`].
+static SPLICE_NEXT: AtomicUsize = AtomicUsize::new(0);
 
 /// How long a node whose splice broke or that didn't answer a hand-off is
 /// tried last (SE1842): its tenants' leaders have likely moved, and a
@@ -494,8 +507,9 @@ fn failed(msg: impl Into<String>) -> SprigError {
     SprigError::new(SprigCode::ForwardFailed, msg)
 }
 
-/// Peer-service channels for splices: no per-call timeout (a splice lasts
-/// as long as its connection), one HTTP/2 connection per node.
+/// Peer-service channels: the shared RPC channels, one HTTP/2 connection
+/// per node; the splices', no per-call timeout (a splice lasts as long as
+/// its connection), [`SPLICE_CONNS`] HTTP/2 connections per node.
 struct Channels {
     addrs: Mutex<(Option<Instant>, HashMap<u64, String>)>,
     /// Per node: the peer address and incarnation its record named when
@@ -503,7 +517,8 @@ struct Channels {
     seen: Mutex<HashMap<u64, (String, u64)>>,
     /// The shared RPC channels (remote reads, appends, probes).
     rpc: Mutex<HashMap<String, Channel>>,
-    /// The splices' own channels, with tighter pings (SE1841).
+    /// The splices' own channels, with tighter pings (SE1841), keyed
+    /// `<uri>#<n>` for each of [`SPLICE_CONNS`] (SE2053).
     splices: Mutex<HashMap<String, Channel>>,
 }
 
@@ -576,15 +591,22 @@ pub(crate) fn channel(host: &Host, addr: &str) -> Result<Channel> {
 }
 
 fn rpc_channel(tls: Option<&PeerTls>, addr: &str) -> Result<Channel> {
-    open_channel(tls, addr, &channels().rpc, RPC_PINGS, true)
+    open_channel(tls, addr, "", &channels().rpc, RPC_PINGS, true)
 }
 
-/// The peer channel to `addr` for splices: pings that notice a stopped
-/// node in about 3 s (SE1841).
+/// The peer channel to `addr` for the next splice: one of
+/// [`SPLICE_CONNS`] HTTP/2 connections in turn (SE2053), with pings that
+/// notice a stopped node in about 3 s (SE1841).
 fn splice_channel(host: &Host, addr: &str) -> Result<Channel> {
+    splice_channel_tls(host.tls.as_ref(), addr)
+}
+
+fn splice_channel_tls(tls: Option<&PeerTls>, addr: &str) -> Result<Channel> {
+    let n = SPLICE_NEXT.fetch_add(1, Ordering::Relaxed) % SPLICE_CONNS;
     open_channel(
-        host.tls.as_ref(),
+        tls,
         addr,
+        &format!("#{n}"),
         &channels().splices,
         SPLICE_PINGS,
         false,
@@ -594,18 +616,21 @@ fn splice_channel(host: &Host, addr: &str) -> Result<Channel> {
 /// `own_runtime`: the channel's tasks run on the process's peer channel
 /// runtime ([`sprig_common::peer_io`], SE2044: the shared RPC channels);
 /// otherwise on the caller's runtime (splices, opened only from client
-/// connections' tasks on the main runtime).
+/// connections' tasks on the main runtime). `slot` tells apart the cached
+/// connections to one address (`""`: the only one).
 fn open_channel(
     tls: Option<&PeerTls>,
     addr: &str,
+    slot: &str,
     cache: &Mutex<HashMap<String, Channel>>,
     (every, timeout): (Duration, Duration),
     own_runtime: bool,
 ) -> Result<Channel> {
     let scheme = if tls.is_some() { "https" } else { "http" };
     let uri = format!("{scheme}://{addr}");
+    let key = format!("{uri}{slot}");
     let mut chans = cache.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(ch) = chans.get(&uri) {
+    if let Some(ch) = chans.get(&key) {
         return Ok(ch.clone());
     }
     let mut ep = Endpoint::from_shared(uri.clone())
@@ -633,7 +658,7 @@ fn open_channel(
         Some(c) => ep.connect_with_connector_lazy(c),
         None => ep.connect_lazy(),
     };
-    chans.insert(uri, ch.clone());
+    chans.insert(key, ch.clone());
     Ok(ch)
 }
 
@@ -654,8 +679,14 @@ fn forget_node(addr: &str) {
         cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .retain(|k, _| k.split_once("://").is_none_or(|(_, a)| a != addr));
+            .retain(|k, _| key_addr(k) != Some(addr));
     }
+}
+
+/// The peer address of a channel cache key (`<scheme>://<addr>[#<n>]`).
+fn key_addr(k: &str) -> Option<&str> {
+    let (_, a) = k.split_once("://")?;
+    Some(a.split_once('#').map_or(a, |(a, _)| a))
 }
 
 /// Whether an RPC channel to `addr` is cached (tests).
@@ -666,7 +697,19 @@ fn cached(addr: &str) -> bool {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .keys()
-        .any(|k| k.split_once("://").is_some_and(|(_, a)| a == addr))
+        .any(|k| key_addr(k) == Some(addr))
+}
+
+/// How many splice channels to `addr` are cached (tests).
+#[cfg(test)]
+fn splices_cached(addr: &str) -> usize {
+    channels()
+        .splices
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .keys()
+        .filter(|k| key_addr(k) == Some(addr))
+        .count()
 }
 
 fn splice_tls(t: &TlsInfo) -> SpliceTls {

@@ -33,13 +33,29 @@
 //! of the nodes that answered appended (each a whole batch, never part of
 //! one).
 //!
-//! A retry is only made after a refusal that says nothing was appended
-//! (39110 from the proposal or from the leader's check). A call that fails
-//! in transport, or a wait that times out, is answered as it is: its batch
-//! may still be appended.
+//! Every batch of a publish is a batch of an idempotent producer of this
+//! node's (SE2280): [`RouterProducer`], one per statement at a time, from a
+//! pool, with its sequences per partition. A batch sent again (after a
+//! 39110, a refusal that says nothing was appended, a call that failed in
+//! transport or a wait that timed out) is then the same batch: the
+//! partition's leader answers a duplicate with its first base offset and
+//! appends nothing. Before, plain publishes carried no producer, so a batch
+//! appended under a refusal that said otherwise, or sent again by a client
+//! after an error the statement answered once other nodes had appended
+//! theirs, landed twice.
+//!
+//! Once some of a statement's batches are appended, the rest are sent
+//! again after every retryable failure for up to [`FINISH_WAIT`], so the
+//! statement answers OK with every batch in, or a retryable error with
+//! none (a client's retry is then exactly once). Only a refusal that will
+//! not change (or a minute without the rest's leaders) after some were
+//! appended answers 39442 (not retryable), naming the partitions in and
+//! out: streams are append-only, the appended batches stay (SE2280's
+//! recorded limit).
 
-use std::collections::BTreeMap;
-use std::sync::{Arc, OnceLock};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use sprig_api::proto::internal::stream_peer_client::StreamPeerClient;
@@ -50,7 +66,9 @@ use sprig_api::proto::internal::{
 };
 use sprig_common::ids::TenantId;
 use sprig_common::{Result, SprigCode, SprigError};
+use sprig_proto_kafka::broker::data::ProducerBatch;
 use sprig_streams::seg::Key;
+use sprig_streams::seg::batch::wrap_seq;
 use sprig_streams::seg::kafka::{EngineStreams, encode_records};
 use sprig_streams::seg::sql::{self as ssql, Answer, Plan};
 use tokio::time::Instant;
@@ -61,6 +79,11 @@ use crate::tenant::TenantServices;
 /// How long a publish keeps looking for its groups' leaders (an election's
 /// time, with margin).
 const ROUTE_WAIT: Duration = Duration::from_secs(5);
+
+/// How long a publish whose batches are partly appended keeps sending the
+/// rest (idempotent batches only, SE2280): leader elections, a node's
+/// restart, a call's apply wait.
+const FINISH_WAIT: Duration = Duration::from_secs(60);
 
 /// The pause before looking a moved or unknown leader up again.
 const ROUTE_PAUSE: Duration = Duration::from_millis(100);
@@ -89,27 +112,207 @@ pub async fn run(eng: &EngineStreams, tenant: u64, origin: u64, plan: Plan) -> R
     let Plan::Publish { stream_id, batches } = plan else {
         return ssql::run(eng, tenant, plan).await;
     };
+    let pool = Pool::live();
+    let (producer, encoded, n) = stamp(pool, tenant, stream_id, &batches)?;
+    // The origin's transactional publishes into these partitions that are
+    // still in its outbox land first (SE1026).
+    let keys: Vec<Key> = encoded.iter().map(|(k, _, _)| *k).collect();
+    if let Err(e) = crate::stream_outbox::drain_before(eng, origin, &keys).await {
+        // Nothing of this statement was sent: the producer goes back.
+        pool.give(producer);
+        return Err(e);
+    }
+    send(&Live { eng, origin }, pool, producer, encoded).await?;
+    Ok(Answer::Ok(n))
+}
+
+/// A stamped publish: its producer, each partition's batch with its record
+/// count, and the records in all.
+type Stamped = (RouterProducer, Vec<(Key, Vec<u8>, i32)>, u64);
+
+/// A publish's batches of stream `stream_id` of `tenant` as batches of a
+/// producer from `pool` (SE2280): the producer, each partition's batch
+/// with its record count, and the records in all.
+///
+/// # Errors
+/// A batch could not be encoded.
+fn stamp(
+    pool: &Pool,
+    tenant: u64,
+    stream_id: u64,
+    batches: &[(i32, Vec<sprig_proto_kafka::broker::data::ProduceRecord>)],
+) -> Result<Stamped> {
+    let producer = pool.take();
     let mut n = 0u64;
     let mut encoded = Vec::with_capacity(batches.len());
-    for (p, recs) in &batches {
+    for (p, recs) in batches {
         n += recs.len() as u64;
         let key = Key {
             tenant,
             stream: stream_id,
             partition: u32::try_from(*p).unwrap_or(0),
         };
-        encoded.push((key, encode_records(recs, None)?));
+        let count = i32::try_from(recs.len()).unwrap_or(i32::MAX);
+        let bytes = match encode_records(recs, Some(producer.batch(key, count))) {
+            Ok(b) => b,
+            Err(e) => {
+                pool.give(producer);
+                return Err(e);
+            }
+        };
+        encoded.push((key, bytes, count));
     }
-    // The origin's transactional publishes into these partitions that are
-    // still in its outbox land first (SE1026).
-    let keys: Vec<Key> = encoded.iter().map(|(k, _)| *k).collect();
-    crate::stream_outbox::drain_before(eng, origin, &keys).await?;
-    append_routed(eng, origin, encoded).await?;
-    Ok(Answer::Ok(n))
+    Ok((producer, encoded, n))
+}
+
+/// Sends a publish's stamped batches through `r` ([`routed`]). The
+/// producer goes back to `pool` once every batch was appended; after a
+/// failure it is dropped, since whether its batches were appended may be
+/// unknown, and so its next sequences.
+///
+/// # Errors
+/// [`routed`]'s.
+async fn send(
+    r: &dyn Routes,
+    pool: &Pool,
+    mut producer: RouterProducer,
+    encoded: Vec<(Key, Vec<u8>, i32)>,
+) -> Result<()> {
+    let mut counts = Vec::with_capacity(encoded.len());
+    let batches: Vec<(Key, Vec<u8>)> = encoded
+        .into_iter()
+        .map(|(k, b, c)| {
+            counts.push((k, c));
+            (k, b)
+        })
+        .collect();
+    routed(r, &batches).await?;
+    for (key, count) in counts {
+        producer.appended(key, count);
+    }
+    pool.give(producer);
+    Ok(())
+}
+
+/// Producer ids of routed SQL publishes (SE2280): bit 61 set and bit 62
+/// clear (the stream outbox's have both, broadcast deliveries 62 only;
+/// Kafka clients' `(milliseconds << 16) | broker` reach bit 61 in about a
+/// thousand years), then this node's Raft id (16 bits) and a number
+/// unique to the node (44 bits: milliseconds at the producer's making, or
+/// one past the last).
+const ROUTER_BIT: i64 = 1 << 61;
+
+/// Idle router producers a node keeps.
+const POOL_MAX: usize = 256;
+
+/// A router producer's longest life: well inside the partitions'
+/// producer expiry (7 days), so its state is never gone when it comes
+/// back with a sequence above 0.
+const PRODUCER_LIFE: Duration = Duration::from_secs(600);
+
+/// An idempotent producer of this node for its routed SQL publishes
+/// (SE2280). One statement holds it at a time, so per partition its
+/// batches reach the partition's leader one after another, each with the
+/// sequence after the last one appended; a batch sent again is a
+/// duplicate there. Returned to the pool only after every batch of the
+/// statement was appended (its next sequences are then known).
+#[derive(Debug)]
+pub(crate) struct RouterProducer {
+    id: i64,
+    next: HashMap<Key, i32>,
+    born: std::time::Instant,
+}
+
+/// Idle router producers of node `node` (one per process; tests make
+/// their own).
+#[derive(Debug)]
+pub(crate) struct Pool {
+    node: u64,
+    idle: Mutex<Vec<RouterProducer>>,
+}
+
+impl Pool {
+    /// A pool of node `node`'s producers.
+    pub(crate) fn new(node: u64) -> Self {
+        Self {
+            node,
+            idle: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// This process's pool.
+    fn live() -> &'static Self {
+        static POOL: OnceLock<Pool> = OnceLock::new();
+        POOL.get_or_init(|| Self::new(node_engine::raft_id_from_env().unwrap_or(0)))
+    }
+
+    fn idle(&self) -> std::sync::MutexGuard<'_, Vec<RouterProducer>> {
+        self.idle.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// An idle producer, or a new one.
+    pub(crate) fn take(&self) -> RouterProducer {
+        let now = std::time::Instant::now();
+        let mut p = self.idle();
+        while let Some(x) = p.pop() {
+            if now.duration_since(x.born) < PRODUCER_LIFE {
+                return x;
+            }
+        }
+        drop(p);
+        RouterProducer::fresh(self.node)
+    }
+
+    /// `p` back (dropped when the pool is full or `p` is old).
+    pub(crate) fn give(&self, p: RouterProducer) {
+        if p.born.elapsed() >= PRODUCER_LIFE {
+            return;
+        }
+        let mut idle = self.idle();
+        if idle.len() < POOL_MAX {
+            idle.push(p);
+        }
+    }
+}
+
+impl RouterProducer {
+    /// A producer never used, of node `node`.
+    fn fresh(node: u64) -> Self {
+        static LAST: AtomicI64 = AtomicI64::new(0);
+        let now = sprig_streams::seg::now_ms();
+        let n = LAST
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |l| {
+                Some(now.max(l + 1))
+            })
+            .map_or(now, |l| now.max(l + 1));
+        let node = i64::try_from(node & 0xffff).unwrap_or(0);
+        Self {
+            id: ROUTER_BIT | (node << 44) | (n & ((1 << 44) - 1)),
+            next: HashMap::new(),
+            born: std::time::Instant::now(),
+        }
+    }
+
+    /// The producer fields of its next batch of `count` records into `key`.
+    fn batch(&self, key: Key, count: i32) -> ProducerBatch {
+        ProducerBatch {
+            producer_id: self.id,
+            epoch: 0,
+            base_sequence: self.next.get(&key).copied().unwrap_or(0),
+            count,
+        }
+    }
+
+    /// Its batch of `count` records into `key` was appended.
+    fn appended(&mut self, key: Key, count: i32) {
+        let at = self.next.entry(key).or_insert(0);
+        *at = wrap_seq(*at, count);
+    }
 }
 
 /// Who appends a batch now.
-enum Route {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Route {
     Here,
     Node(u64),
     Unknown,
@@ -127,27 +330,151 @@ fn moved(e: &SprigError) -> bool {
     e.code() == Some(SprigCode::ShardMoved)
 }
 
+/// Whether a batch whose step failed with `e` is sent again. After a 39110
+/// nothing was appended. Every other retryable failure (a call that failed
+/// in transport, a wait that timed out: 39946; a refusal such as a 1213;
+/// an unknown commit outcome) may have left it appended, so it is sent
+/// again only when it is an
+/// idempotent producer's batch, which the leader then answers as a
+/// duplicate (SE2280).
+fn resend(e: &SprigError, idempotent: bool) -> bool {
+    moved(e) || (idempotent && (e.retryable || e.code() == Some(SprigCode::CommitOutcomeUnknown)))
+}
+
+/// Whether `batch` (a stored magic-2 batch) is an idempotent producer's.
+fn has_producer(batch: &[u8]) -> bool {
+    sprig_streams::seg::batch::Head::parse(batch).is_some_and(|h| h.producer_id >= 0)
+}
+
+/// The error a routed append answers when `e` stopped it: `e` itself while
+/// none of its batches is in or may be in (`maybe`: a step of it failed
+/// in a way that may have appended it); else 39442 (not retryable) naming
+/// the partitions appended, those that may be, and the rest, since a
+/// client sending the statement again would append those again. A
+/// retryable answer so always means nothing of the statement is in.
+fn stopped(
+    e: SprigError,
+    out: &[Option<i64>],
+    maybe: &[bool],
+    batches: &[(Key, Vec<u8>)],
+) -> SprigError {
+    if out.iter().all(Option::is_none) && !maybe.iter().any(|m| *m) {
+        return e;
+    }
+    let (mut ins, mut unsure, mut outs) = (Vec::new(), Vec::new(), Vec::new());
+    for (((k, _), b), m) in batches.iter().zip(out).zip(maybe) {
+        if b.is_some() {
+            ins.push(k.partition);
+        } else if *m {
+            unsure.push(k.partition);
+        } else {
+            outs.push(k.partition);
+        }
+    }
+    let (tenant, stream) = batches
+        .first()
+        .map_or((0, 0), |(k, _)| (k.tenant, k.stream));
+    metrics::counter!("sprig_stream_appends_forwarded_total", "result" => "partial").increment(1);
+    tracing::warn!(
+        tenant,
+        stream,
+        appended = ?ins,
+        maybe_appended = ?unsure,
+        not_appended = ?outs,
+        error = %e.message,
+        "a stream publish was appended in part (39442): the client was told not to retry"
+    );
+    SprigError::new(
+        SprigCode::PartialCommit,
+        format!(
+            "ER_SPRIG_PARTIAL_COMMIT: the publish appended its records to partitions {ins:?} of \
+             stream {stream}, may have appended those to {unsure:?} and didn't append those to \
+             {outs:?} ({}); sending the statement again would append some twice",
+            e.message
+        ),
+    )
+}
+
+/// Where a routed append's batches go: the live cluster's leaders, or a
+/// model of them (tests).
+#[async_trait::async_trait]
+pub(crate) trait Routes: Sync {
+    /// Who appends `key`'s batches now.
+    fn route(&self, key: Key) -> Route;
+    /// Proposes `batches` on this node and waits for them: each base.
+    async fn here(&self, batches: &[(Key, Vec<u8>)]) -> Result<Vec<i64>>;
+    /// `StreamPeer.Append` of `batches` (one stream's) to node `node`.
+    async fn call(&self, node: u64, batches: &[(Key, Vec<u8>)]) -> Result<Vec<i64>>;
+}
+
+/// The live cluster, for a session of tenant `origin`.
+struct Live<'a> {
+    eng: &'a EngineStreams,
+    origin: u64,
+}
+
+#[async_trait::async_trait]
+impl Routes for Live<'_> {
+    fn route(&self, key: Key) -> Route {
+        route(self.eng, key)
+    }
+    async fn here(&self, batches: &[(Key, Vec<u8>)]) -> Result<Vec<i64>> {
+        append_here(self.eng, batches).await
+    }
+    async fn call(&self, node: u64, batches: &[(Key, Vec<u8>)]) -> Result<Vec<i64>> {
+        call(node, self.origin, batches).await
+    }
+}
+
 /// Appends `batches` (one tenant's stream, at most one per partition)
 /// through each batch's group leader, for a session of tenant `origin`;
 /// each batch's base offset, in order.
 ///
 /// # Errors
 /// 39110 when a group has no reachable leader for [`ROUTE_WAIT`]; the
-/// leader's refusal; the append's.
+/// leader's refusal; the append's; 39442 when some batches were appended
+/// and others not.
 pub async fn append_routed(
     eng: &EngineStreams,
     origin: u64,
     batches: Vec<(Key, Vec<u8>)>,
 ) -> Result<Vec<i64>> {
-    let deadline = Instant::now() + ROUTE_WAIT;
+    routed(&Live { eng, origin }, &batches).await
+}
+
+/// [`append_routed`] over `r`.
+pub(crate) async fn routed(r: &dyn Routes, batches: &[(Key, Vec<u8>)]) -> Result<Vec<i64>> {
+    routed_with(r, batches, true).await
+}
+
+/// [`routed`]; `partial`: a failure after some batches were appended
+/// answers 39442 ([`stopped`]; off only in the tests' model of the code
+/// before SE2280).
+async fn routed_with(
+    r: &dyn Routes,
+    batches: &[(Key, Vec<u8>)],
+    partial: bool,
+) -> Result<Vec<i64>> {
+    let stopped = |e: SprigError, out: &[Option<i64>], maybe: &[bool]| {
+        if partial {
+            stopped(e, out, maybe, batches)
+        } else {
+            e
+        }
+    };
+    let idempotent = batches.iter().all(|(_, b)| has_producer(b));
+    let started = Instant::now();
     let mut out: Vec<Option<i64>> = vec![None; batches.len()];
+    // Batches a failed step may have left appended (its answer was lost or
+    // came back wrong): sent again, they are duplicates if so.
+    let mut maybe = vec![false; batches.len()];
     let mut todo: Vec<usize> = (0..batches.len()).collect();
     loop {
         let mut here = Vec::new();
         let mut by_node: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
         let mut again = Vec::new();
         for i in todo {
-            match route(eng, batches[i].0) {
+            match r.route(batches[i].0) {
                 Route::Here => here.push(i),
                 Route::Node(n) => by_node.entry(n).or_default().push(i),
                 Route::Unknown => again.push(i),
@@ -156,46 +483,63 @@ pub async fn append_routed(
         let mut last: Option<SprigError> = None;
         if !here.is_empty() {
             let mine: Vec<(Key, Vec<u8>)> = here.iter().map(|i| batches[*i].clone()).collect();
-            match append_here(eng, &mine).await {
+            match r.here(&mine).await {
                 Ok(bases) => {
                     for (i, b) in here.iter().zip(bases) {
                         out[*i] = Some(b);
                     }
                 }
-                Err(e) if moved(&e) => {
+                Err(e) if resend(&e, idempotent) => {
+                    for i in &here {
+                        maybe[*i] = true;
+                    }
                     again.extend(here);
                     last = Some(e);
                 }
-                Err(e) => return Err(e),
+                Err(e) => return Err(stopped(e, &out, &maybe)),
             }
         }
-        let calls = by_node.into_iter().map(|(node, idx)| {
-            let batches = &batches;
-            async move {
-                let r = call(node, origin, &idx, batches).await;
-                (idx, r)
-            }
+        let calls = by_node.into_iter().map(|(node, idx)| async move {
+            let theirs: Vec<(Key, Vec<u8>)> = idx.iter().map(|i| batches[*i].clone()).collect();
+            let r = r.call(node, &theirs).await;
+            (idx, r)
         });
-        for (idx, r) in futures::future::join_all(calls).await {
-            match r {
+        let mut failed: Option<SprigError> = None;
+        for (idx, res) in futures::future::join_all(calls).await {
+            match res {
                 Ok(bases) => {
                     for (i, b) in idx.iter().zip(bases) {
                         out[*i] = Some(b);
                     }
                 }
-                Err(e) if moved(&e) => {
+                Err(e) if resend(&e, idempotent) => {
+                    for i in &idx {
+                        maybe[*i] = true;
+                    }
                     again.extend(idx);
                     last = Some(e);
                 }
-                Err(e) => return Err(e),
+                // The other calls' answers are counted first.
+                Err(e) => failed = failed.or(Some(e)),
             }
+        }
+        if let Some(e) = failed {
+            return Err(stopped(e, &out, &maybe));
         }
         if again.is_empty() {
             return Ok(out.into_iter().map(|b| b.unwrap_or(-1)).collect());
         }
-        if Instant::now() + ROUTE_PAUSE > deadline {
+        // Once some batches are in, the rest are sent until they land too
+        // (each a duplicate if it already did), for longer: the statement
+        // then answers as a whole (SE2280).
+        let wait = if idempotent && (out.iter().any(Option::is_some) || maybe.iter().any(|m| *m)) {
+            FINISH_WAIT
+        } else {
+            ROUTE_WAIT
+        };
+        if Instant::now() + ROUTE_PAUSE > started + wait {
             let key = batches[again[0]].0;
-            return Err(last.unwrap_or_else(|| {
+            let e = last.unwrap_or_else(|| {
                 SprigError::new(
                     SprigCode::ShardMoved,
                     format!(
@@ -203,7 +547,8 @@ pub async fn append_routed(
                         key.stream, key.partition
                     ),
                 )
-            }));
+            });
+            return Err(stopped(e, &out, &maybe));
         }
         metrics::counter!("sprig_stream_appends_rerouted_total").increment(1);
         tokio::time::sleep(ROUTE_PAUSE).await;
@@ -230,19 +575,19 @@ async fn append_here(eng: &EngineStreams, batches: &[(Key, Vec<u8>)]) -> Result<
     let mut bases = Vec::with_capacity(pending.len());
     for p in pending {
         bases.push(eng.outcome(p, deadline).await.map_err(|e| {
+            if e.code == sprig_proto_kafka::protocol::err::REQUEST_TIMED_OUT {
+                // Not applied in time: it may still be (retryable; an
+                // idempotent batch sent again is a duplicate).
+                return SprigError::new(SprigCode::StreamSequencingTimeout, e.message);
+            }
             SprigError::internal(format!("stream publish: {} ({})", e.message, e.code))
         })?);
     }
     Ok(bases)
 }
 
-/// `StreamPeer.Append` to node `node` with the batches at `idx`.
-async fn call(
-    node: u64,
-    origin: u64,
-    idx: &[usize],
-    batches: &[(Key, Vec<u8>)],
-) -> Result<Vec<i64>> {
+/// `StreamPeer.Append` to node `node` with `batches`.
+async fn call(node: u64, origin: u64, batches: &[(Key, Vec<u8>)]) -> Result<Vec<i64>> {
     let host = crate::forward::host().ok_or_else(|| {
         SprigError::new(
             SprigCode::ShardMoved,
@@ -252,15 +597,15 @@ async fn call(
     })?;
     let addr = crate::forward::peer_addr(host, node).await?;
     let ch = crate::forward::channel(host, &addr)?;
-    let first = batches[idx[0]].0;
+    let first = batches[0].0;
     let mut req = tonic::Request::new(StreamAppendRequest {
         tenant_id: first.tenant,
         stream_id: first.stream,
-        batches: idx
+        batches: batches
             .iter()
-            .map(|i| StreamAppendBatch {
-                partition: batches[*i].0.partition,
-                batch: batches[*i].1.clone(),
+            .map(|(k, b)| StreamAppendBatch {
+                partition: k.partition,
+                batch: b.clone(),
             })
             .collect(),
         origin_tenant_id: origin,
@@ -288,7 +633,7 @@ async fn call(
             ));
         }
     };
-    if r.code == 0 && r.base_offsets.len() == idx.len() {
+    if r.code == 0 && r.base_offsets.len() == batches.len() {
         metrics::counter!("sprig_stream_appends_forwarded_total", "result" => "ok").increment(1);
         return Ok(r.base_offsets);
     }
@@ -426,6 +771,15 @@ impl StreamPeer for StreamPeerService {
         let r = request.into_inner();
         let from = r.from_gateway.clone();
         let reply = match serve(r).await {
+            Ok(_) if test_fault() => {
+                let e = sprig_engine::txn::errors::deadlock();
+                StreamAppendReply {
+                    base_offsets: Vec::new(),
+                    code: number_of(&e),
+                    message: format!("{} (SPRIGDB_TEST_STREAM_PEER_FAULT)", e.message),
+                    retryable: true,
+                }
+            }
             Ok(base_offsets) => StreamAppendReply {
                 base_offsets,
                 ..StreamAppendReply::default()
@@ -484,6 +838,36 @@ impl StreamPeer for StreamPeerService {
         };
         Ok(tonic::Response::new(reply))
     }
+}
+
+/// Test only: with `SPRIGDB_TEST_STREAM_PEER_FAULT=<n>` (n > 0) every n-th
+/// forwarded append this node served answers a retryable 1213 after its
+/// batches were appended, as a refusal that came back late would (live
+/// tests of SE2280's exactly once). Honoured only with
+/// `SPRIGDB_ENGINE_INSECURE_CLUSTER=true` (test stacks); ignored, with a
+/// warning, anywhere else.
+fn test_fault() -> bool {
+    static EVERY: OnceLock<u64> = OnceLock::new();
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = *EVERY.get_or_init(|| {
+        let n = std::env::var("SPRIGDB_TEST_STREAM_PEER_FAULT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        if n == 0 {
+            return 0;
+        }
+        let test = std::env::var("SPRIGDB_ENGINE_INSECURE_CLUSTER")
+            .is_ok_and(|v| v.eq_ignore_ascii_case("true"));
+        if test {
+            tracing::warn!(every = n, "forwarded stream appends answer a retryable 1213 after appending, every n-th (SPRIGDB_TEST_STREAM_PEER_FAULT, test)");
+            n
+        } else {
+            tracing::warn!("SPRIGDB_TEST_STREAM_PEER_FAULT is ignored: it is honoured only on test clusters (SPRIGDB_ENGINE_INSECURE_CLUSTER=true)");
+            0
+        }
+    });
+    n > 0 && SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % n == n - 1
 }
 
 /// The receiver's checks, then the append (see the module docs).
@@ -550,3 +934,6 @@ async fn serve(r: StreamAppendRequest) -> Result<Vec<i64>> {
     }
     append_here(&eng, &batches).await
 }
+
+#[cfg(test)]
+mod tests;

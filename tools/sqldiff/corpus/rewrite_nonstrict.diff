@@ -1,0 +1,33 @@
+# A narrowing ALTER TABLE outside strict mode (SE2058): the OK packet (Records,
+# Duplicates, Warnings), SHOW WARNINGS in row order, the counts past 64, notes.
+# On SprigDB these are built online as the table's next row generation.
+x:DROP TABLE IF EXISTS nsr
+x:DROP TABLE IF EXISTS nsr2
+x:CREATE TABLE nsr (id INT PRIMARY KEY, pad VARCHAR(20) NOT NULL, n INT NOT NULL)
+x:INSERT INTO nsr VALUES (1,'short',1),(2,'a much longer value',2),(3,'x',300),(4,'another long one',40000),(5,'ok',5)
+q:SET SESSION sql_mode = ''
+q:ALTER TABLE nsr MODIFY pad VARCHAR(8) NOT NULL
+q:SHOW WARNINGS
+q:SHOW COUNT(*) WARNINGS
+q:SELECT * FROM nsr ORDER BY id
+q:ALTER TABLE nsr MODIFY n TINYINT NOT NULL
+q:SHOW WARNINGS
+q:SELECT * FROM nsr ORDER BY id
+q:ALTER TABLE nsr MODIFY pad VARCHAR(8) NULL
+q:SHOW WARNINGS
+q:ALTER TABLE nsr MODIFY pad CHAR(3) NOT NULL, MODIFY n TINYINT UNSIGNED NOT NULL
+q:SHOW WARNINGS
+q:SELECT * FROM nsr ORDER BY id
+x:CREATE TABLE nsr2 (id INT PRIMARY KEY, pad VARCHAR(20) NOT NULL)
+x:INSERT INTO nsr2 VALUES (1,'value number 1'),(2,'value number 2'),(3,'value number 3'),(4,'value number 4'),(5,'value number 5'),(6,'value number 6'),(7,'value number 7'),(8,'value number 8'),(9,'value number 9'),(10,'value number 10'),(11,'value number 11'),(12,'value number 12'),(13,'value number 13'),(14,'value number 14'),(15,'value number 15'),(16,'value number 16'),(17,'value number 17'),(18,'value number 18'),(19,'value number 19'),(20,'value number 20'),(21,'value number 21'),(22,'value number 22'),(23,'value number 23'),(24,'value number 24'),(25,'value number 25'),(26,'value number 26'),(27,'value number 27'),(28,'value number 28'),(29,'value number 29'),(30,'value number 30'),(31,'value number 31'),(32,'value number 32'),(33,'value number 33'),(34,'value number 34'),(35,'value number 35'),(36,'value number 36'),(37,'value number 37'),(38,'value number 38'),(39,'value number 39'),(40,'value number 40'),(41,'value number 41'),(42,'value number 42'),(43,'value number 43'),(44,'value number 44'),(45,'value number 45'),(46,'value number 46'),(47,'value number 47'),(48,'value number 48'),(49,'value number 49'),(50,'value number 50'),(51,'value number 51'),(52,'value number 52'),(53,'value number 53'),(54,'value number 54'),(55,'value number 55'),(56,'value number 56'),(57,'value number 57'),(58,'value number 58'),(59,'value number 59'),(60,'value number 60'),(61,'value number 61'),(62,'value number 62'),(63,'value number 63'),(64,'value number 64'),(65,'value number 65'),(66,'value number 66'),(67,'value number 67'),(68,'value number 68'),(69,'value number 69'),(70,'value number 70'),(71,'value number 71'),(72,'value number 72'),(73,'value number 73'),(74,'value number 74'),(75,'value number 75'),(76,'value number 76'),(77,'value number 77'),(78,'value number 78'),(79,'value number 79'),(80,'value number 80'),(81,'value number 81'),(82,'value number 82'),(83,'value number 83'),(84,'value number 84'),(85,'value number 85'),(86,'value number 86'),(87,'value number 87'),(88,'value number 88'),(89,'value number 89'),(90,'value number 90'),(91,'value number 91'),(92,'value number 92'),(93,'value number 93'),(94,'value number 94'),(95,'value number 95'),(96,'value number 96'),(97,'value number 97'),(98,'value number 98'),(99,'value number 99'),(100,'value number 100')
+q:ALTER TABLE nsr2 MODIFY pad VARCHAR(5) NOT NULL
+q:SHOW COUNT(*) WARNINGS
+q:SELECT @@warning_count
+q:SHOW WARNINGS
+q:SHOW WARNINGS LIMIT 60, 10
+q:SELECT COUNT(*), MIN(pad), MAX(pad) FROM nsr2
+q:SET SESSION sql_mode = DEFAULT
+q:ALTER TABLE nsr2 MODIFY pad VARCHAR(3) NOT NULL
+q:SELECT COUNT(*) FROM nsr2 WHERE LENGTH(pad) = 5
+x:DROP TABLE IF EXISTS nsr
+x:DROP TABLE IF EXISTS nsr2

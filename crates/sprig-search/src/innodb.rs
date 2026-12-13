@@ -38,7 +38,7 @@
 //! ignored except quotes (phrases, proximity): all words and phrases are
 //! optional and no prefix searches are made.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 /// `InnoDB`'s default stop words (`information_schema.INNODB_FT_DEFAULT_STOPWORD`
@@ -827,6 +827,9 @@ fn within<'p>(words: &[&PhraseWord], n: u32, at: &dyn Fn(&str) -> &'p Vec<u32>) 
 
 struct Ranker<'a> {
     p: &'a dyn Postings,
+    /// Statistics summed over every part of the index (SE1655): `n` and
+    /// each term's `df` come from them, not from `p`.
+    global: Option<&'a Stats>,
     n: u64,
     /// The query is one plain word: its live document count is its `df`.
     simple: bool,
@@ -876,6 +879,11 @@ impl Ranker<'_> {
                 self.p.raw_df(term)
             };
             (docs, df)
+        };
+        let df = match self.global.and_then(|g| g.terms.get(&k)) {
+            Some(&(live, _)) if self.simple => live,
+            Some(&(_, raw)) => raw,
+            None => df,
         };
         let r = self.r.get(&k).copied().unwrap_or(1);
         let i = idf(self.n, df, r);
@@ -1054,6 +1062,64 @@ impl Ranker<'_> {
 /// the servers give them). A row not listed scores 0.
 #[must_use]
 pub fn rank(query: &Node, p: &dyn Postings) -> Vec<(DocId, f32)> {
+    rank_in(query, p, None)
+}
+
+/// What relevance reads from an index for one query, beyond each row's
+/// own words: the rows in the index, and each word's (and prefix's) live
+/// and raw document counts. Summed over the parts of an index split
+/// across shards ([`Stats::add`]), they score each part's rows as the
+/// whole index would ([`rank_with`], SE1655).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Stats {
+    /// Rows in the index.
+    pub n: u64,
+    /// Per (term, prefix): the live and the raw document counts.
+    pub terms: BTreeMap<(String, bool), (usize, usize)>,
+}
+
+impl Stats {
+    /// Adds another part's counts.
+    pub fn add(&mut self, o: &Stats) {
+        self.n += o.n;
+        for (k, (live, raw)) in &o.terms {
+            let e = self.terms.entry(k.clone()).or_default();
+            e.0 += live;
+            e.1 += raw;
+        }
+    }
+}
+
+/// `query`'s statistics in `p` (one part of an index).
+#[must_use]
+pub fn stats(query: &Node, p: &dyn Postings) -> Stats {
+    let mut r = HashMap::new();
+    repeats(query, &mut r);
+    let mut out = Stats {
+        n: p.num_docs(),
+        terms: BTreeMap::new(),
+    };
+    for (term, prefix) in r.into_keys() {
+        let counts = if prefix {
+            let x = p.prefix_docs(&term);
+            (x.df, x.raw_df)
+        } else {
+            (p.docs(&term).len(), p.raw_df(&term))
+        };
+        out.terms.insert((term, prefix), counts);
+    }
+    out
+}
+
+/// [`rank`] of one part of an index with the statistics of the whole
+/// (every part's [`stats`] summed): each row scores as it would in the
+/// whole index (SE1655).
+#[must_use]
+pub fn rank_with(query: &Node, p: &dyn Postings, global: &Stats) -> Vec<(DocId, f32)> {
+    rank_in(query, p, Some(global))
+}
+
+fn rank_in(query: &Node, p: &dyn Postings, global: Option<&Stats>) -> Vec<(DocId, f32)> {
     let mut r = HashMap::new();
     repeats(query, &mut r);
     let simple = matches!(query, Node::Group(ops)
@@ -1061,7 +1127,8 @@ pub fn rank(query: &Node, p: &dyn Postings) -> Vec<(DocId, f32)> {
             && matches!(&ops[0], (Op::Opt, Node::Word { prefix: false, .. })));
     let mut ranker = Ranker {
         p,
-        n: p.num_docs(),
+        global,
+        n: global.map_or_else(|| p.num_docs(), |g| g.n),
         simple,
         r,
         cache: HashMap::new(),

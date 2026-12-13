@@ -611,6 +611,11 @@ pub async fn run(ctx: RoleContext) -> Result<()> {
         None => sprig_proto_amqp::reply_to::DirectReplyTo::new(u32::from(sessions.slot())),
     };
     replies.set_relay(Arc::new(queue_relay.clone()));
+    // SQL reads of a queue whose unit this node holds no copy of go to the
+    // gateway leading it (SE1659).
+    amqp::queues::set_remote_reads(Arc::new(amqp::peer::GatewayQueueReads::new(
+        queue_relay.clone(),
+    )));
     let amqp_queues = Arc::new(match &tenants {
         // The queue engine over the catalog.
         Some(t) => amqp::GatewayQueues::with_engine(

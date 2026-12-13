@@ -761,3 +761,90 @@ fn restarting_gives_up_where_a_statement_could_not_restart() {
     );
     assert!(!t.state().is_open);
 }
+
+/// Two reads: the tenant's own unit, then the shard led elsewhere.
+fn mine_then_y(t: &mut Txn) -> Result<(Option<Bytes>, Option<Bytes>)> {
+    let mine = t.get_snapshot(&lkey("mine"))?;
+    Ok((mine, t.get_snapshot(&skey("y"))?))
+}
+
+/// The form of [`Txn::restarting`] for a read that awaits (SE2262): the
+/// caller takes a mark, and after the read failed asks
+/// [`Txn::restart_read`] whether to run it again. It refuses when a result
+/// went back before the mark, and after a write.
+#[test]
+fn restart_read_runs_a_read_again_from_its_mark() {
+    let (p, _) = own_pair("own-mark");
+    let mut t = p.begin(rc());
+    let mark = t.read_mark();
+    let mut runs = 0;
+    let v = loop {
+        runs += 1;
+        match mine_then_y(&mut t) {
+            Ok(v) => break v,
+            Err(e) => assert!(t.restart_read(mark).unwrap(), "{e}"),
+        }
+    };
+    assert_eq!(v, (Some(b("a0")), Some(b("2"))));
+    assert_eq!(runs, 2, "one restart of the whole read");
+    assert_eq!(restarts(&p), 1);
+    // A failure that is no uncertainty conflict: nothing to restart.
+    assert!(!t.restart_read(mark).unwrap());
+    t.rollback();
+
+    // A result went back before the mark: no restart, the 1213 stays.
+    let (p, _) = own_pair("own-mark-late");
+    let mut t = p.begin(rc());
+    assert_eq!(t.get_snapshot(&lkey("mine")).unwrap(), Some(b("a0")));
+    let mark = t.read_mark();
+    let err = t.get_snapshot(&skey("y")).unwrap_err();
+    assert!(is_1213(&err), "{err}");
+    assert!(!t.restart_read(mark).unwrap());
+    assert_eq!(restarts(&p), 0);
+    t.rollback();
+
+    // After a write: no restart either.
+    let (p, _) = own_pair("own-mark-wrote");
+    let mut t = p.begin(rc());
+    let mark = t.read_mark();
+    t.put(lkey("w"), b("1")).unwrap();
+    let err = mine_then_y(&mut t).unwrap_err();
+    assert!(is_1213(&err), "{err}");
+    assert!(!t.restart_read(mark).unwrap());
+    assert_eq!(restarts(&p), 0);
+    t.rollback();
+}
+
+/// The test path the callers' tests use ([`crate::txn::testing::UncertainReads`]):
+/// the chosen read answers uncertain once, the second read of a
+/// transaction then fails with 1213, and [`Txn::restarting`] reads both
+/// again (SE2262).
+#[test]
+fn the_uncertain_reads_path_fails_the_chosen_read_once() {
+    let dir = TempDir::new("unc-path");
+    let clock = Arc::new(Manual(AtomicU64::new(T0)));
+    let e = engine(&dir, &clock);
+    put(&e, &lkey("mine"), "a0");
+    put(&e, &skey("y"), "1");
+    let path = crate::txn::testing::UncertainReads::new(e.clone());
+    let begin = || Txn::begin_on(Arc::clone(&path) as Arc<dyn CommitPath>, rc());
+    let mut t = begin();
+    path.fail_read(2);
+    let err = mine_then_y(&mut t).unwrap_err();
+    assert!(is_1213(&err), "{err}");
+    t.rollback();
+    let mut t = begin();
+    path.fail_read(2);
+    let before = path.reads();
+    let v = t.restarting(mine_then_y).unwrap();
+    assert_eq!(v, (Some(b("a0")), Some(b("1"))));
+    assert_eq!(path.reads() - before, 4, "two reads, twice");
+    assert_eq!(path.restarts(), 1);
+    t.rollback();
+    // The first read failing restarts itself (SE2260).
+    let mut t = begin();
+    path.fail_read(1);
+    assert_eq!(t.get_snapshot(&skey("y")).unwrap(), Some(b("1")));
+    assert_eq!(path.restarts(), 2);
+    t.rollback();
+}

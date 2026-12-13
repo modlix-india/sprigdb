@@ -1,0 +1,54 @@
+suite = "raft_frozen_counter"
+seed = 347337319
+failure = "SE2133: group 1: n1 used a lease of term 9 at 27.033s, past its end 24.443326531s (frozen before its counter was calibrated, after a restart; the calibration at the first turn after the thaw hid the stop)"
+
+[[plan.faults]]
+at_ms = 2291
+kind = "partition"
+a = ["n2"]
+b = ["n1", "n3", "n4", "n5"]
+for_ms = 3576
+
+[[plan.faults]]
+at_ms = 2614
+kind = "partition"
+a = ["n4"]
+b = ["n1", "n2", "n3", "n5"]
+for_ms = 4705
+
+[[plan.faults]]
+at_ms = 5268
+kind = "one_way"
+from = ["n1", "n2", "n3", "n5"]
+to = ["n4"]
+for_ms = 5404
+
+[[plan.faults]]
+at_ms = 14101
+kind = "kill"
+node = "n5"
+
+[[plan.faults]]
+at_ms = 18861
+kind = "one_way"
+from = ["n1", "n2", "n3", "n4"]
+to = ["n5"]
+for_ms = 2121
+
+[[plan.faults]]
+at_ms = 20711
+kind = "kill"
+node = "n1"
+
+[[plan.faults]]
+at_ms = 23669
+kind = "partition"
+a = ["n1"]
+b = ["n2", "n3", "n4", "n5"]
+for_ms = 5308
+
+[[plan.faults]]
+at_ms = 23669
+kind = "freeze"
+node = "n1"
+for_ms = 3364

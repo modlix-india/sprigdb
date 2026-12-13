@@ -1649,6 +1649,36 @@ impl SegLog {
         gone.len()
     }
 
+    /// [`SegLog::forget_unit`] for every unit that holds partitions of
+    /// `tenant` (a dropped tenant, SE2227). Returns how many partitions
+    /// went.
+    pub fn forget_tenant(&self, tenant: u64) -> usize {
+        let units: std::collections::BTreeSet<u64> = self
+            .inner
+            .parts
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .filter(|k| k.tenant == tenant)
+            .map(|k| self.inner.unit_of_part(k))
+            .collect();
+        let n = units.into_iter().map(|u| self.forget_unit(u)).sum();
+        // The tenant's folder goes too once the manifest lists none of its
+        // partitions (leftovers in it are files nothing reads).
+        let none_left = !self
+            .inner
+            .parts
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .any(|k| k.tenant == tenant);
+        if none_left {
+            let _ = fs::remove_dir_all(self.inner.dir.join(format!("t{tenant}")));
+            sync_dir(&self.inner.dir);
+        }
+        n
+    }
+
     /// The partition groups in force (see [`SegConfig::groups`]).
     #[must_use]
     pub fn groups(&self) -> u32 {

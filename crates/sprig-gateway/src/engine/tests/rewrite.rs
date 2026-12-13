@@ -54,11 +54,24 @@ async fn change(
     rw: Option<&Arc<Mutex<Rewrite>>>,
     state: Option<Option<GenState>>,
 ) -> sprig_common::Result<Option<u64>> {
+    change_as(e, f, text, sql, rw, state, &sess()).await
+}
+
+/// [`change`] in session `s`.
+#[allow(clippy::option_option)] // as change's
+async fn change_as(
+    e: &Engine,
+    f: &mut Fake,
+    text: &str,
+    sql: &str,
+    rw: Option<&Arc<Mutex<Rewrite>>>,
+    state: Option<Option<GenState>>,
+    s: &Session,
+) -> sprig_common::Result<Option<u64>> {
     let d0 = def_of(f);
     let d1 = table::parse(d0.object, d0.version + 1, DB, text).unwrap();
     let a = alter::read(sql).unwrap();
-    let s = sess();
-    let run = e.alter_stage(TENANT.0, &d0, &d1, &a, &s);
+    let run = e.alter_stage(TENANT.0, &d0, &d1, &a, s);
     let staged = match (rw, state) {
         (Some(rw), _) => REWRITE.scope(Arc::clone(rw), run).await,
         (None, Some(st)) => GEN_STATE.scope(st, run).await,
@@ -90,6 +103,11 @@ async fn rows_now(e: &Engine, f: &Fake) -> Vec<Vec<Datum>> {
 /// Prepares the rewrite to `text` (`sql`) and publishes `delete_only` then
 /// `write_only`, with the table's job record.
 async fn prepare(e: &Engine, f: &mut Fake, text: &str, sql: &str) {
+    prepare_as(e, f, text, sql, &sess()).await;
+}
+
+/// [`prepare`], the statement run in session `s`.
+async fn prepare_as(e: &Engine, f: &mut Fake, text: &str, sql: &str, s: &Session) {
     let object = u32::try_from(def_of(f).object.0).unwrap();
     assert!(
         e.put_new_ddl_job(TENANT.0, &DdlJob::rewrite(object))
@@ -101,7 +119,7 @@ async fn prepare(e: &Engine, f: &mut Fake, text: &str, sql: &str) {
         ..Rewrite::default()
     }));
     let before = def_of(f);
-    let r = change(e, f, text, sql, Some(&rw), None).await;
+    let r = change_as(e, f, text, sql, Some(&rw), None, s).await;
     assert!(r.is_err(), "a prepared rewrite publishes nothing");
     assert!(rw.lock().unwrap().prepared, "{r:?}");
     // Nothing published: the session's definition stays.
@@ -559,4 +577,104 @@ fn the_state_reads_from_the_primary_key_of_stored_text_only() {
     let shown = crate::engine::define::render(&crate::engine::show::visible(def, false));
     assert!(!shown.contains("sprig_state"), "{shown}");
     assert!(shown.contains("PRIMARY KEY (`id`),"), "{shown}");
+}
+
+/// SE2058: outside strict mode a narrowing is built online too. The
+/// backfill counts the warnings its conversions raise and lists the first
+/// 64 in key order; the switch reports them; a writer's conversion meanwhile
+/// raises nothing that counts and fails nothing.
+#[tokio::test]
+async fn a_non_strict_rewrite_counts_its_warnings_and_reports_them_at_the_switch() {
+    let (e, mut f, _d) = sysbench(120).await;
+    let mut lax = sess();
+    lax.env.strict = false;
+    // `pad-1` .. `pad-9` fit five characters; `pad-10` and on are cut.
+    let target = padded("char(5) NOT NULL DEFAULT ''");
+    let sql = "ALTER TABLE sbtest1 MODIFY pad char(5) NOT NULL DEFAULT ''";
+    prepare_as(&e, &mut f, &target, sql, &lax).await;
+    let dw = def_of(&f);
+    let object = u32::try_from(dw.object.0).unwrap();
+    let version = dw.version;
+    let current = move || Some(version);
+    let b = e
+        .backfill_noting(
+            TENANT.0,
+            &dw,
+            nextgen::ROWS,
+            16,
+            Duration::ZERO,
+            &current,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(b.rows, 120);
+    assert_eq!(b.conds.len(), 64);
+    assert_eq!(b.more, 111 - 64, "every cut row counts");
+    for (i, c) in b.conds.iter().enumerate() {
+        assert_eq!(
+            (c.level, c.code),
+            (crate::engine::assign::Level::Warning, 1265)
+        );
+        assert_eq!(
+            c.message,
+            format!("Data truncated for column 'pad' at row {}", i + 10),
+            "in key order"
+        );
+    }
+    // A writer's value that doesn't fit: cut, the write goes on, and the
+    // change neither fails nor counts it.
+    run(
+        &e,
+        &f,
+        "UPDATE sbtest1 SET pad = 'muchtoolong' WHERE id = 3",
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(
+        e.ddl_job(TENANT.0, object)
+            .unwrap()
+            .unwrap()
+            .failed
+            .is_none()
+    );
+    e.verify_next(TENANT.0, &dw, 64).await.unwrap();
+    // The switch reports what the backfill counted.
+    let d0 = def_of(&f);
+    let d1 = table::parse(d0.object, d0.version + 1, DB, &target).unwrap();
+    let a = alter::read(sql).unwrap();
+    let rw = Arc::new(Mutex::new(Rewrite {
+        switch: true,
+        rows: b.rows,
+        conds: b.conds.clone(),
+        more: b.more,
+        ..Rewrite::default()
+    }));
+    let staged = REWRITE
+        .scope(Arc::clone(&rw), e.alter_stage(TENANT.0, &d0, &d1, &a, &lax))
+        .await
+        .unwrap();
+    assert_eq!(staged.conds, b.conds);
+    assert_eq!(staged.more, b.more);
+    e.alter_apply(staged, &d1).await.unwrap();
+    f.tables.insert("sbtest1".into(), Arc::new(Ok(d1)));
+    let o = run(
+        &e,
+        &f,
+        "SELECT pad FROM sbtest1 WHERE id IN (3, 9, 10, 120) ORDER BY id",
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        o.rows,
+        vec![
+            vec![s("mucht")],
+            vec![s("pad-9")],
+            vec![s("pad-1")],
+            vec![s("pad-1")]
+        ]
+    );
 }

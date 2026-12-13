@@ -433,6 +433,93 @@ pub fn is_cross_part(unit: u64, payload: &[u8]) -> bool {
     })
 }
 
+/// What an entry of a unit's log does in the protocol of commits across
+/// units, as a restore's replay needs to know it (SE2199).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)] // independent facts of one entry, each read on its own
+pub struct CrossEntry {
+    /// The highest commit timestamp a transaction record the entry writes
+    /// says `COMMITTED` at: it is a commit point. A commit point whose
+    /// anchor share has no versioned write has no other timestamp.
+    pub committed: Option<u64>,
+    /// It writes a prepare record: a participant's share, applied later by
+    /// its finishing entry, or by a restore from its anchor's outcome.
+    pub prepares: bool,
+    /// It deletes a prepare record: a participant's finishing entry.
+    pub finishes: bool,
+    /// It deletes a transaction record (every participant had finished).
+    pub forgets: bool,
+    /// It deletes prepare records and does nothing else: the finishing
+    /// entry of a share without writes, or of an abort. Its outcome is the
+    /// same whether a restore applies it or its finish decides the prepare
+    /// record (SE2297).
+    pub bare: bool,
+}
+
+/// [`CrossEntry`] of `payload`, an entry of `unit`'s log.
+#[must_use]
+pub fn cross_entry(unit: u64, payload: &[u8]) -> CrossEntry {
+    let mut out = CrossEntry::default();
+    let mut b = crate::store::StoreBatch::new();
+    if crate::log::payload::decode_into(payload, &mut b).is_err() {
+        return out;
+    }
+    let tr = keys::unit_meta_key(unit, RECORD);
+    let tp = keys::unit_meta_key(unit, PREPARE);
+    let mut other = false;
+    for o in b.ops() {
+        match o {
+            crate::store::BatchOp::Put {
+                cf: Cf::Data,
+                key,
+                value,
+            } if key.starts_with(&tr) => {
+                other = true;
+                if let Ok((Outcome::Committed(ts), _)) = decode_record(value) {
+                    out.committed = out.committed.max(Some(ts.0));
+                }
+            }
+            crate::store::BatchOp::Put {
+                cf: Cf::Data, key, ..
+            } if key.starts_with(&tp) => {
+                other = true;
+                out.prepares = true;
+            }
+            crate::store::BatchOp::Delete { cf: Cf::Data, key } if key.starts_with(&tp) => {
+                out.finishes = true;
+            }
+            crate::store::BatchOp::Delete { cf: Cf::Data, key } if key.starts_with(&tr) => {
+                out.forgets = true;
+                other = true;
+            }
+            _ => other = true,
+        }
+    }
+    out.bare = out.finishes && !other;
+    out
+}
+
+/// The keys of the transaction records left in `unit` (a restore deletes
+/// them once it has finished every prepare record, SE2199).
+///
+/// # Errors
+/// The store failed.
+pub fn transaction_records(
+    store: &dyn crate::store::SortedStore,
+    unit: u64,
+) -> Result<Vec<Vec<u8>>> {
+    let r = keys::KeyRange::prefix(&keys::unit_meta_key(unit, RECORD));
+    let mut it = store.iter(Cf::Data, IterOpts::range(&r));
+    it.seek(&r.start);
+    let mut out = Vec::new();
+    while it.valid() {
+        out.push(it.key().to_vec());
+        it.next();
+    }
+    it.status()?.expect_ready()?;
+    Ok(out)
+}
+
 /// Renumbers a commit-across-units bookkeeping entry for a restore under
 /// other ids (SE1940): `field` is the key after the unit's bookkeeping
 /// prefix. A prepare record (`tp:anchor txid`) gets its anchor through
@@ -2843,6 +2930,65 @@ mod tests {
 
     fn b(s: &str) -> Bytes {
         Bytes::copy_from_slice(s.as_bytes())
+    }
+
+    /// SE2199: a restore reads a commit point's timestamp from its record
+    /// when the anchor share wrote no versioned key, and tells prepare
+    /// records, finishing entries and records' deletions apart.
+    #[test]
+    fn a_restore_reads_each_cross_unit_step_of_an_entry() {
+        let (u, other) = (12, 13);
+        let point = put_entry(
+            &record_key(u, 4),
+            &encode_record(Outcome::Committed(Ts(77)), &[u, other]),
+        );
+        assert_eq!(
+            cross_entry(u, &point),
+            CrossEntry {
+                committed: Some(77),
+                ..CrossEntry::default()
+            }
+        );
+        // Another unit's record, and records not committed, give nothing.
+        assert_eq!(cross_entry(other, &point), CrossEntry::default());
+        for o in [Outcome::Pending, Outcome::Aborted] {
+            let e = put_entry(&record_key(u, 4), &encode_record(o, &[u, other]));
+            assert_eq!(cross_entry(u, &e), CrossEntry::default());
+        }
+        let prep = put_entry(
+            &prepare_key(other, u, 4),
+            &encode_prepare(&Share::default()),
+        );
+        assert!(cross_entry(other, &prep).prepares);
+        let fin = delete_entry(&prepare_key(other, u, 4));
+        assert_eq!(
+            cross_entry(other, &fin),
+            CrossEntry {
+                finishes: true,
+                bare: true,
+                ..CrossEntry::default()
+            }
+        );
+        // A finishing entry with a write of its share is not bare.
+        let mut p = Payload::with_capacity(64);
+        p.put(Cf::Data, b"\x00\x00\x00\x00\x00\x00\x00\x07plain", b"v");
+        p.delete(Cf::Data, &prepare_key(other, u, 4));
+        assert_eq!(
+            cross_entry(other, &p.into_bytes()),
+            CrossEntry {
+                finishes: true,
+                ..CrossEntry::default()
+            }
+        );
+        let gone = delete_entry(&record_key(u, 4));
+        assert_eq!(
+            cross_entry(u, &gone),
+            CrossEntry {
+                forgets: true,
+                ..CrossEntry::default()
+            }
+        );
+        assert_eq!(cross_entry(u, b"\x09junk"), CrossEntry::default());
     }
 
     #[test]

@@ -543,6 +543,28 @@ impl<U: Unit> Drop for RoundGuard<'_, U> {
     }
 }
 
+/// Reads `keys` in `b` (keys it doesn't hold: snapshot reads at one view),
+/// all again after an uncertainty conflict they may restart from
+/// ([`Batch::restart_reads`], SE2262). A key whose read failed otherwise
+/// reads as missing; `false` with the values when one did.
+fn read_all<B: Batch>(b: &mut B, keys: &[Bytes]) -> (Vec<Option<Bytes>>, bool) {
+    'again: loop {
+        let mut out = Vec::with_capacity(keys.len());
+        let mut whole = true;
+        for k in keys {
+            match b.get(k) {
+                Ok(v) => out.push(v),
+                Err(_) if b.restart_reads().unwrap_or(false) => continue 'again,
+                Err(_) => {
+                    whole = false;
+                    out.push(None);
+                }
+            }
+        }
+        return (out, whole);
+    }
+}
+
 /// The reply every command of a batch gets when the engine failed it.
 fn failed(e: &StoreError) -> Frame {
     if e.retryable {
@@ -725,33 +747,58 @@ impl<U: Unit> EngineDb<U> {
         let flags = self.recording();
         let mut events = Vec::new();
         let mut misses = Vec::new();
-        for (i, (c, n)) in cmds.iter().zip(names).enumerate() {
-            cx.resp3 = resp3.get(i).copied().unwrap_or(false);
-            // `SELECT` inside `EXEC`: the commands after it use that
-            // database.
-            if n == "select" {
-                replies.push(match select_arg(c, &self.all) {
-                    Ok(s) => {
-                        cx.space = s;
-                        Frame::ok()
+        let uids_from = cx.uids.clone();
+        // The commands' reads run again whole after an uncertainty conflict
+        // met before anything was written (SE2262): before, a conflict on
+        // any read but the batch's first failed the batch with a retryable
+        // error, and every retry in a fresh transaction could meet it again.
+        loop {
+            let ran = (|| {
+                for (i, (c, n)) in cmds.iter().zip(names).enumerate() {
+                    cx.resp3 = resp3.get(i).copied().unwrap_or(false);
+                    // `SELECT` inside `EXEC`: the commands after it use that
+                    // database.
+                    if n == "select" {
+                        replies.push(match select_arg(c, &self.all) {
+                            Ok(s) => {
+                                cx.space = s;
+                                Frame::ok()
+                            }
+                            Err(f) => f,
+                        });
+                        continue;
                     }
-                    Err(f) => f,
-                });
-                continue;
+                    if flags == 0 {
+                        replies.push(exec::run(&mut cx, n, c)?);
+                        continue;
+                    }
+                    let mut absent = Vec::new();
+                    crate::notify::keymiss(&mut cx, n, c, flags, &mut absent)?;
+                    let before = crate::notify::before(&mut cx, n, c)?;
+                    let r = exec::run(&mut cx, n, c)?;
+                    crate::notify::after(&mut cx, before, n, c, &r, flags, &mut events)?;
+                    if !r.is_error() {
+                        misses.append(&mut absent);
+                    }
+                    replies.push(r);
+                }
+                Ok::<(), StoreError>(())
+            })();
+            match ran {
+                Ok(()) => break,
+                Err(e) => {
+                    if !cx.b.restart_reads()? {
+                        return Err(e);
+                    }
+                    cx.space = self.space;
+                    cx.touched.clear();
+                    cx.events.clear();
+                    cx.uids.clone_from(&uids_from);
+                    replies.clear();
+                    events.clear();
+                    misses.clear();
+                }
             }
-            if flags == 0 {
-                replies.push(exec::run(&mut cx, n, c)?);
-                continue;
-            }
-            let mut absent = Vec::new();
-            crate::notify::keymiss(&mut cx, n, c, flags, &mut absent)?;
-            let before = crate::notify::before(&mut cx, n, c)?;
-            let r = exec::run(&mut cx, n, c)?;
-            crate::notify::after(&mut cx, before, n, c, &r, flags, &mut events)?;
-            if !r.is_error() {
-                misses.append(&mut absent);
-            }
-            replies.push(r);
         }
         let mut touched = std::mem::take(&mut cx.touched);
         touched.sort_unstable();
@@ -966,21 +1013,27 @@ impl<U: Unit> EngineDb<U> {
                 None
             }
         };
-        let mut out = Vec::with_capacity(keys.len());
-        for k in keys {
-            let meta = self.space.meta(k);
+        let metas: Vec<Bytes> = keys.iter().map(|k| self.space.meta(k)).collect();
+        let mut tokens = Vec::with_capacity(keys.len());
+        for meta in &metas {
             // A write in flight: let it finish, else the EXEC fails.
-            let mut token = self.versions.token(&meta);
+            let mut token = self.versions.token(meta);
             for _ in 0..WATCH_SETTLE {
                 if token != BUSY {
                     break;
                 }
                 tokio::task::yield_now().await;
-                token = self.versions.token(&meta);
+                token = self.versions.token(meta);
             }
-            let exp = b
-                .as_mut()
-                .and_then(|b| b.get(&meta).ok().flatten())
+            tokens.push(token);
+        }
+        // Each read after its key's token, as before; one read of them all.
+        let vals = b
+            .as_mut()
+            .map_or_else(|| vec![None; metas.len()], |b| read_all(b, &metas).0);
+        let mut out = Vec::with_capacity(keys.len());
+        for ((k, token), v) in keys.iter().zip(tokens).zip(vals) {
+            let exp = v
                 .and_then(|v| crate::layout::Meta::decode(&v))
                 .filter(|m| !m.expired(now))
                 .and_then(|m| m.exp);
@@ -1080,14 +1133,23 @@ impl<U: Unit> EngineDb<U> {
             return out;
         };
         let now = self.unit.now_ms();
-        for i in 0..r.n {
-            if c[r.keys_at + r.n + i].as_ref() != b"$" {
-                continue;
-            }
-            let last = b
-                .get(&self.space.meta(&c[r.keys_at + i]))
-                .ok()
-                .flatten()
+        let dollars: Vec<usize> = (0..r.n)
+            .filter(|i| c[r.keys_at + r.n + i].as_ref() == b"$")
+            .collect();
+        let metas: Vec<Bytes> = dollars
+            .iter()
+            .map(|i| self.space.meta(&c[r.keys_at + i]))
+            .collect();
+        // One read of them all (SE2262). A read that failed leaves every `$`
+        // to the command: before, it read as a missing stream, `0-0`, so the
+        // read answered entries from the stream's start.
+        let (vals, whole) = read_all(&mut b, &metas);
+        if !whole {
+            let _ = b.commit();
+            return out;
+        }
+        for (i, v) in dollars.into_iter().zip(vals) {
+            let last = v
                 .and_then(|v| crate::layout::Meta::decode(&v))
                 .filter(|m| !m.expired(now))
                 .and_then(|m| match m.body {
@@ -1568,5 +1630,76 @@ mod retry_tests {
             "answered {late:?} after the new leader was known"
         );
         unit.set_led_elsewhere(false);
+    }
+}
+
+#[cfg(test)]
+mod restart_tests {
+    use sprig_engine::Engine;
+    use sprig_engine::config::{EngineConfig, StoreKind};
+    use sprig_engine::txn::CommitPath;
+    use sprig_engine::txn::testing::UncertainReads;
+
+    use super::*;
+    use crate::engine_unit::EngineUnit;
+
+    fn cmd(s: &str) -> Vec<Bytes> {
+        s.split(' ')
+            .map(|a| Bytes::copy_from_slice(a.as_bytes()))
+            .collect()
+    }
+
+    /// A batch whose second or later snapshot read meets an uncertainty
+    /// conflict (each read made to fail in turn, through the engine's test
+    /// path) reads again in the same transaction at the moved view, once,
+    /// and answers what it does without one (SE2262). Before, the batch
+    /// failed with a retryable error and ran again in a fresh transaction,
+    /// which can meet the same version again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_batchs_reads_restart_whole_after_an_uncertainty_conflict() {
+        let d = std::env::temp_dir().join(format!("redis-unc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let mut c = EngineConfig::new(&d);
+        c.store = StoreKind::Mem;
+        let engine = Engine::open(c).unwrap();
+        let path = UncertainReads::new(engine.clone());
+        let unit = Arc::new(EngineUnit::new(Arc::clone(&path) as Arc<dyn CommitPath>));
+        let all: Arc<[Space]> = (0..16).map(|d| Space::redis(9, d)).collect();
+        let db = EngineDb::new(
+            Arc::clone(&unit),
+            all[0],
+            Arc::clone(&all),
+            Uids::new(Arc::clone(&unit), 9),
+            Versions::new(),
+            Arc::new(Waiters::default()),
+        );
+        let w = [
+            cmd("HSET h f1 v1 f2 v2 f3 v3"),
+            cmd("RPUSH l a b c d"),
+            cmd("SADD s x y z"),
+        ];
+        let w: Vec<&[Bytes]> = w.iter().map(Vec::as_slice).collect();
+        db.run_batch(&w).await;
+        let r = [
+            cmd("HGETALL h"),
+            cmd("LRANGE l 0 -1"),
+            cmd("SMEMBERS s"),
+            cmd("HGET h f2"),
+        ];
+        let r: Vec<&[Bytes]> = r.iter().map(Vec::as_slice).collect();
+        let before = path.reads();
+        let clean = format!("{:?}", db.run_batch(&r).await);
+        let reads = path.reads() - before;
+        assert!(reads >= 2, "{reads} reads");
+        for n in 1..=reads {
+            path.fail_read(n);
+            let restarts = path.restarts();
+            let got = format!("{:?}", db.run_batch(&r).await);
+            assert_eq!(got, clean, "read {n} of {reads}");
+            assert_eq!(path.restarts(), restarts + 1, "read {n} of {reads}");
+        }
+        drop(db);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

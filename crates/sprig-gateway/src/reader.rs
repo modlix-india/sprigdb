@@ -619,14 +619,7 @@ pub fn replica_ready(tenant: u64) -> bool {
     let Some(node) = crate::node_engine::raft_node() else {
         return true;
     };
-    let ready = |unit: u64| {
-        node.status(unit).is_some_and(|st| {
-            (!st.voters.is_empty() || !st.learners.is_empty())
-                && st.leader.is_some()
-                && st.applied > 0
-                && st.committed.saturating_sub(st.applied) <= READY_LAG
-        })
-    };
+    let ready = |unit: u64| caught_up(&node, unit);
     if !ready(tenant) {
         return false;
     }
@@ -642,6 +635,37 @@ pub fn replica_ready(tenant: u64) -> bool {
                 .is_some_and(|d| d.voters.contains(&me) || d.learners.contains(&me))
             || ready(u)
     })
+}
+
+/// Whether `node`'s replica of `unit` knows its group's configuration and
+/// leader and has applied nearly all it knows committed.
+fn caught_up(node: &sprig_raft::Node, unit: u64) -> bool {
+    node.status(unit).is_some_and(|st| {
+        (!st.voters.is_empty() || !st.learners.is_empty())
+            && st.leader.is_some()
+            && st.applied > 0
+            && st.committed.saturating_sub(st.applied) <= READY_LAG
+    })
+}
+
+/// Whether a reader session's statement reads `unit` (a shard unit) on this
+/// node's own replica instead of on the unit's leader (SE2230): the
+/// descriptor places a copy here (a voter or a read copy) and the replica
+/// has caught up as [`replica_ready`] asks of a tenant's units. The read
+/// itself still waits for the copy to hold its timestamp, and goes to the
+/// leader when it can't (`sprig_engine::txn::remote`). False where nothing
+/// replicates.
+#[must_use]
+pub fn copy_ready(unit: u64) -> bool {
+    let Some(node) = crate::node_engine::raft_node() else {
+        return false;
+    };
+    let me = node.id();
+    caught_up(&node, unit)
+        && crate::node_engine::unit_directory().is_none_or(|dir| {
+            crate::node_engine::descriptor_of(&dir, unit)
+                .is_some_and(|d| d.voters.contains(&me) || d.learners.contains(&me))
+        })
 }
 
 /// The token a session on this node can hand to a reader elsewhere: every

@@ -661,3 +661,176 @@ fn shards_is_a_creation_option() {
     let e = alter(&d, "alter table s1 shards=2", &cx()).unwrap_err();
     assert!(e.message.contains("SHARDS in ALTER TABLE"), "{}", e.message);
 }
+
+/// SE2315–SE2317: a functional key part's hidden column, as the MySQL
+/// port's text rewrite writes it (`sprig_sql::compat::fxindex`): the
+/// column it reads can't be renamed on 3306 (3837); it goes, with its
+/// hidden check, once no key uses it; `CREATE INDEX` over an expression
+/// adds them with `ADD CONSTRAINT IF NOT EXISTS`. As mysql:8.4.11 and
+/// mariadb:11.8.9 answer.
+#[test]
+#[allow(clippy::too_many_lines)] // one table per case, as mysql:8.4.11 answers
+fn functional_key_parts_follow_their_index() {
+    use sprig_sql::compat::fxindex::{fx_check_name, fx_column, rewrite, rewrite_with};
+    let my = Ctx {
+        mysql: true,
+        db_cs: ("utf8mb4".into(), "utf8mb4_0900_ai_ci".into()),
+    };
+    let lex = sprig_sql::lex::LexOptions::mysql84();
+    let made = |sql: &str| {
+        let text = String::from_utf8(rewrite(sql.as_bytes(), &lex).unwrap()).unwrap();
+        match create(&text, &my) {
+            Ok(Created::Def(d)) => d,
+            _ => panic!("{text}"),
+        }
+    };
+    let known: std::collections::BTreeMap<String, String> =
+        [("s".to_owned(), "varchar(20)".to_owned())]
+            .into_iter()
+            .collect();
+    let typed =
+        |sql: &str| String::from_utf8(rewrite_with(sql.as_bytes(), &lex, &known).unwrap()).unwrap();
+    let answer = |d: &super::Def, q: &str, c: &Ctx| {
+        alter(d, q, c)
+            .err()
+            .map(|e| (e.protocol().mysql_errno, e.message))
+    };
+
+    // Renames of the column a cast reads.
+    let ts = made(
+        "CREATE TABLE ts (id INT PRIMARY KEY, s VARCHAR(30), t INT, INDEX ((CAST(s AS SIGNED))))",
+    );
+    let refused = Some((
+        3837,
+        "Column 's' has a functional index dependency and cannot be dropped or renamed.".to_owned(),
+    ));
+    for q in [
+        "alter table ts rename column s to s2",
+        "alter table ts rename column s to s",
+        "alter table ts rename column S to s2",
+        "alter table ts change s s2 varchar(30)",
+        "alter table ts change column S s2 varchar(30)",
+        "alter table ts rename column t to t2, rename column s to s2",
+    ] {
+        assert_eq!(answer(&ts, q, &my), refused, "{q}");
+    }
+    for q in [
+        "alter table ts change s S varchar(30)",
+        "alter table ts change s s varchar(40)",
+        "alter table ts modify s varchar(40)",
+        "alter table ts rename column t to t2",
+        "alter table ts drop index functional_index, rename column s to s2",
+    ] {
+        assert_eq!(answer(&ts, q, &my), None, "{q}");
+    }
+    // 3307 renames it inside the expression, as MariaDB does.
+    assert_eq!(
+        answer(&ts, "alter table ts rename column s to s2", &cx()),
+        None
+    );
+
+    // The hidden column and its check go with the last index over them.
+    let c = fx_column("CAST(s AS CHAR(2))");
+    let ck = fx_check_name(&c);
+    let has = |d: &super::Def, col: &str| {
+        (
+            d.col(col).is_some(),
+            d.checks
+                .iter()
+                .any(|k| k.name.eq_ignore_ascii_case(&fx_check_name(col))),
+        )
+    };
+    let tc = made(
+        "CREATE TABLE tc (id INT PRIMARY KEY, s VARCHAR(20), \
+         INDEX a ((CAST(s AS CHAR(2)))), INDEX b ((CAST(s AS CHAR(2)))))",
+    );
+    assert_eq!(has(&tc, &c), (true, true));
+    assert!(tc.checks.iter().any(|k| k.name == ck));
+    let one = alter(&tc, "drop index a on tc", &my).unwrap();
+    assert_eq!(has(&one, &c), (true, true), "index b still reads them");
+    for (q, port) in [
+        ("drop index b on tc", &my),
+        ("alter table tc drop index b", &my),
+        ("drop index b on tc", &cx()),
+    ] {
+        let none = alter(&one, q, port).unwrap();
+        assert_eq!(has(&none, &c), (false, false), "{q}");
+        assert_eq!(none.cols.len(), 2, "{q}");
+    }
+    // An index and the column it reads, dropped together; the column
+    // alone is still refused (1054, which the gateway answers as 3837).
+    let tu = made(
+        "CREATE TABLE tu (id INT PRIMARY KEY, s VARCHAR(30), t INT, INDEX i ((CAST(s AS SIGNED))))",
+    );
+    let u = alter(&tu, "alter table tu drop index i, drop column s", &my).unwrap();
+    let names: Vec<&str> = u.cols.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["id", "t"]);
+    assert!(u.checks.is_empty(), "{:?}", u.checks);
+    assert_eq!(
+        answer(&tu, "alter table tu drop column s", &my).map(|e| e.0),
+        Some(1054)
+    );
+    // Dropped and added again over the same expression in one statement.
+    let tv =
+        made("CREATE TABLE tv (id INT PRIMARY KEY, s VARCHAR(20), INDEX a ((CAST(s AS CHAR(2)))))");
+    let again = typed("ALTER TABLE tv DROP INDEX a, ADD INDEX j ((CAST(s AS CHAR(2))))");
+    let v = alter(&tv, &again, &my).unwrap();
+    assert_eq!(has(&v, &c), (true, true), "{again}");
+    assert!(v.key("j").is_some() && v.key("a").is_none());
+
+    // CREATE INDEX on a table: `ADD CONSTRAINT IF NOT EXISTS`.
+    let none = alter(&one, "drop index b on tc", &my).unwrap();
+    let ci = typed("CREATE INDEX i2 ON tc ((CAST(s AS CHAR(3))))");
+    assert!(ci.contains("ADD CONSTRAINT IF NOT EXISTS"), "{ci}");
+    let d = alter(&none, &ci, &my).unwrap_or_else(|e| panic!("{ci}: {}", e.message));
+    let c3 = fx_column("CAST(s AS CHAR(3))");
+    assert_eq!(has(&d, &c3), (true, true));
+    // A second index over the same expression keeps that column's check.
+    let d2 = alter(
+        &d,
+        &typed("CREATE INDEX i3 ON tc ((CAST(s AS CHAR(3))))"),
+        &my,
+    )
+    .unwrap();
+    assert_eq!(d2.checks, d.checks);
+    assert!(d2.key("i2").is_some() && d2.key("i3").is_some());
+    let d3 = alter(&d2, "drop index i2 on tc", &my).unwrap();
+    assert_eq!(has(&d3, &c3), (true, true), "i3 still reads them");
+
+    // MariaDB's form: a named check only; a name taken leaves the check.
+    let Ok(Created::Def(t)) = create(
+        "create table t (id int primary key, a int, constraint c1 check (a > 0))",
+        &cx(),
+    ) else {
+        panic!()
+    };
+    let kept = alter(
+        &t,
+        "alter table t add constraint if not exists c1 check (a > 5)",
+        &cx(),
+    )
+    .unwrap();
+    assert_eq!(render(&kept), render(&t));
+    let added = alter(
+        &t,
+        "alter table t add constraint if not exists c2 check (a < 9)",
+        &cx(),
+    )
+    .unwrap();
+    assert!(
+        render(&added).contains("CONSTRAINT `c2` CHECK (`a` < 9)"),
+        "{}",
+        render(&added)
+    );
+    for q in [
+        "alter table t add constraint if not exists u1 unique (a)",
+        "alter table t add constraint if not exists check (a > 1)",
+        "alter table t add constraint if exists c3 check (a > 1)",
+    ] {
+        assert_eq!(answer(&t, q, &cx()).map(|e| e.0), Some(1064), "{q}");
+    }
+    assert_eq!(
+        answer(&t, "alter table t add constraint c1 check (a > 1)", &cx()).map(|e| e.0),
+        Some(1826)
+    );
+}

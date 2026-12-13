@@ -1186,17 +1186,25 @@ impl DocStore {
         let p = super::layout::coll_records(tenant, None);
         let end = super::layout::after_prefix(&p);
         let mut t = self.begin(false);
-        let counter = t.get(&super::layout::coll_counter(tenant));
-        let rows = t.scan(&p, &end, sprig_engine::txn::Dir::Forward, usize::MAX);
+        // The counter and the records: one read that restarts whole
+        // (SE2262).
+        let read = t.restarting(|t| {
+            let counter = t.get(&super::layout::coll_counter(tenant))?;
+            Ok((
+                counter,
+                t.scan(&p, &end, sprig_engine::txn::Dir::Forward, usize::MAX)?,
+            ))
+        });
         t.rollback();
-        let n = counter?
+        let (counter, rows) = read?;
+        let n = counter
             .and_then(|v| <[u8; 4]>::try_from(&v[..]).ok())
             .map_or(1, u32::from_be_bytes);
         let mut out = GraphCatalog {
             next_object: super::layout::Space::new(tenant, n).object,
             colls: std::collections::HashMap::new(),
         };
-        for (_, v) in rows? {
+        for (_, v) in rows {
             let Ok(rec) = Document::from_reader(&mut &v[..]) else {
                 continue;
             };

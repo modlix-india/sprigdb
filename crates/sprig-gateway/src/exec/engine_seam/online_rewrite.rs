@@ -9,8 +9,9 @@
 //! job       the table's job record (kind rewrite); a table with a job in
 //!           flight takes the usual path
 //! prepare   the statement runs with engine::ddl::REWRITE set: a change the
-//!           engine would copy online (strict mode, an explicit primary key
-//!           it keeps, no partitioning, full-text or vector keys) records
+//!           engine would copy online (an explicit primary key it keeps, no
+//!           partitioning, full-text or vector keys; outside strict mode
+//!           too, SE2058) records
 //!           the next generation and publishes nothing; any other change
 //!           runs as usual and its answer is the client's
 //! states    the old definition published with the primary key's state
@@ -27,7 +28,9 @@
 //! switch    the statement runs again, in REWRITE's switch mode: the built
 //!           generation becomes the table's, the catalog publishes the new
 //!           definition, the old generation is collected; the client gets
-//!           the statement's OK (Records: the rows the backfill wrote)
+//!           the statement's OK (Records: the rows the backfill wrote; Warnings: the
+//!           conditions their conversions raised, the first 64 listed in key
+//!           order, SE2058)
 //! ```
 //!
 //! A failure (a value that doesn't convert, a duplicate, a writer's mark,
@@ -198,10 +201,9 @@ impl PassSession {
             return None;
         }
         let eng = crate::engine::engine().ok()?;
-        match eng
-            .put_new_ddl_job(tenant.0, &crate::engine::ddljob::DdlJob::rewrite(object))
-            .await
-        {
+        let new_job = crate::engine::ddljob::DdlJob::rewrite(object);
+        let job = new_job.job;
+        match eng.put_new_ddl_job(tenant.0, &new_job).await {
             Ok(true) => {}
             // Another change of the table is in flight: the usual path.
             Ok(false) => {
@@ -222,36 +224,27 @@ impl PassSession {
             }
             return Some(self.rewrite_answer(ran, status, out).await);
         }
-        let beat = Arc::new(tokio::sync::Notify::new());
-        {
-            let stop = Arc::clone(&beat);
-            tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        () = stop.notified() => return,
-                        () = tokio::time::sleep(crate::engine::ddljob::BEAT) => {}
-                    }
-                    match eng.beat_ddl_job(tenant.0, object).await {
-                        Ok(true) => {}
-                        Ok(false) => return,
-                        Err(e) => {
-                            tracing::debug!(%tenant, object, error = %e, "online rewrite heartbeat not written");
-                        }
-                    }
-                }
-            });
-        }
+        // The job's heartbeat while the statement runs (SE1660); a statement
+        // dropped before its switch leaves the job to be taken over and
+        // rolled back (SE2056).
+        let mut beat =
+            crate::engine::ddljob::Heartbeat::start(eng, tenant.0, object, job, "online rewrite");
         tracing::info!(%tenant, db, table, "online rewrite: the next generation is prepared");
         let mysql = self.persona == sprig_proto_mysql::Persona::MySql84;
         let built = self
             .rewrite_build(&svc, tenant, &db, &table, object, mysql)
             .await;
         let result = match built {
-            Ok(rows) => {
-                // Switch.
+            Ok((rows, conds, more)) => {
+                // Switch: from here the statement carries the job to its
+                // end (a takeover now would race the switch's own catalog
+                // job).
+                beat.keep();
                 let rw = Arc::new(Mutex::new(Rewrite {
                     switch: true,
                     rows,
+                    conds,
+                    more,
                     ..Rewrite::default()
                 }));
                 let ran = self.rewrite_run(cx, text, out, &rw).await;
@@ -265,7 +258,7 @@ impl PassSession {
             }
             Err(e) => Err(e),
         };
-        beat.notify_one();
+        beat.finish();
         match result {
             Ok(ran) => {
                 if let Err(e) = eng.end_ddl_job(tenant.0, object, "ok").await {
@@ -372,7 +365,8 @@ impl PassSession {
     }
 
     /// The states and the backfill of a prepared rewrite of `db`.`table`;
-    /// gives the rows written.
+    /// gives the rows written, and the first notes and warnings their
+    /// conversions raised with how many more (outside strict mode, SE2058).
     async fn rewrite_build(
         &mut self,
         svc: &Arc<TenantServices>,
@@ -381,7 +375,7 @@ impl PassSession {
         table: &str,
         object: u32,
         mysql: bool,
-    ) -> Result<u64> {
+    ) -> Result<(u64, Vec<crate::engine::assign::Condition>, u64)> {
         use crate::engine::ddljob::JobState;
         let eng = crate::engine::engine()?;
         for (state, job_state) in [
@@ -408,8 +402,8 @@ impl PassSession {
             let cat = cache.cached(tenant)?;
             crate::autoindex::ddl::table_def(&svc2, &cat, &d, &t).map(|x| x.version)
         };
-        let (rows, _) = eng
-            .backfill_at(
+        let filled = eng
+            .backfill_noting(
                 tenant.0,
                 &def,
                 crate::engine::nextgen::ROWS,
@@ -420,7 +414,8 @@ impl PassSession {
                 None,
             )
             .await?;
-        tracing::info!(%tenant, db, table, rows, "online rewrite: the next generation's rows are written");
+        let rows = filled.rows;
+        tracing::info!(%tenant, db, table, rows, conditions = filled.conds.len() as u64 + filled.more, "online rewrite: the next generation's rows are written");
         eng.verify_next(tenant.0, &def, BATCH).await?;
         // Every node holds `backfilled` before the switch (SE2002): a
         // statement still at it once the switch is in sees the switch at
@@ -431,7 +426,7 @@ impl PassSession {
         if let Some(ts) = self.tenant.as_deref_mut() {
             ts.changed(v);
         }
-        Ok(rows)
+        Ok((rows, filled.conds, filled.more))
     }
 }
 

@@ -3,6 +3,8 @@
 //! deadlock service, which answers `Confirm` without an engine).
 
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use sprig_api::proto::internal::DeadlockConfirmRequest;
@@ -10,7 +12,7 @@ use sprig_api::proto::internal::deadlock_peer_client::DeadlockPeerClient;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
-use super::{cached, learn, rpc_channel};
+use super::{SPLICE_CONNS, cached, learn, rpc_channel, splice_channel_tls, splices_cached};
 use crate::registry::{GatewayRecord, GatewayState, Load};
 
 /// What a call after the peer is back may take: well under any call's
@@ -22,6 +24,8 @@ const SOON: Duration = Duration::from_secs(2);
 struct Peer {
     stop: CancellationToken,
     task: tokio::task::JoinHandle<()>,
+    /// TCP connections accepted.
+    accepted: Arc<AtomicUsize>,
 }
 
 impl Peer {
@@ -30,6 +34,8 @@ impl Peer {
             tonic::service::Routes::new(crate::deadlock::DeadlockService::server()).prepare();
         let stop = CancellationToken::new();
         let s = stop.clone();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let n = Arc::clone(&accepted);
         let task = tokio::spawn(async move {
             let mut conns = tokio::task::JoinSet::new();
             loop {
@@ -40,6 +46,7 @@ impl Peer {
                         Err(_) => continue,
                     },
                 };
+                n.fetch_add(1, Ordering::SeqCst);
                 let svc = hyper_util::service::TowerToHyperService::new(routes.clone());
                 conns.spawn(async move {
                     let _ = hyper_util::server::conn::auto::Builder::new(
@@ -54,7 +61,11 @@ impl Peer {
             conns.abort_all();
             while conns.join_next().await.is_some() {}
         });
-        Peer { stop, task }
+        Peer {
+            stop,
+            task,
+            accepted,
+        }
     }
 
     async fn kill(self) {
@@ -231,4 +242,31 @@ fn a_peer_killed_and_restarted_on_its_port_answers_the_first_call_soon() {
         assert_eq!(restarted, vec![a.clone()]);
         peer.kill().await;
     });
+}
+
+/// SE2051's cause: every session handed to a node went over one HTTP/2
+/// connection, whose stream store is behind one lock on both nodes, so a
+/// hold-up of that connection stopped every forwarded session at once.
+/// Splices now take [`SPLICE_CONNS`] connections in turn (SE2053).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn splices_to_one_node_spread_over_several_connections() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let peer = Peer::serve(listener);
+    ready(addr).await;
+    let before = peer.accepted.load(Ordering::SeqCst);
+    let a = addr.to_string();
+    let chans: Vec<_> = (0..2 * SPLICE_CONNS)
+        .map(|_| splice_channel_tls(None, &a).unwrap())
+        .collect();
+    for ch in chans {
+        confirm(ch, SOON).await.unwrap();
+    }
+    assert_eq!(splices_cached(&a), SPLICE_CONNS, "cached splice channels");
+    assert_eq!(
+        peer.accepted.load(Ordering::SeqCst) - before,
+        SPLICE_CONNS,
+        "TCP connections the splices opened"
+    );
+    peer.kill().await;
 }

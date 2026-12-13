@@ -1275,6 +1275,19 @@ pub(crate) fn command_of(unit: UnitId, data: &[u8]) -> Option<SplitCmd> {
     SplitCmd::decode(v).ok()
 }
 
+/// The cut timestamp of `data`, a log payload of `unit`, when it is a
+/// cutover ([`SplitCmd::Cutover`]): taken from the clock once the fence
+/// closed, so it is above every version in the span and the entry's place
+/// in time. A restore to a moment places the entry there (SE2296): it has
+/// no versioned write of its own.
+#[must_use]
+pub fn cutover_ts(unit: UnitId, data: &[u8]) -> Option<u64> {
+    match command_of(unit, data)? {
+        SplitCmd::Cutover { cut_ts, .. } => Some(cut_ts),
+        _ => None,
+    }
+}
+
 // ----- the registry ------------------------------------------------------------
 
 /// A source's gate: proposals into its span count themselves in while

@@ -10,6 +10,7 @@ use bytes::Bytes;
 use sprig_common::SprigError;
 use sprig_engine::Engine;
 use sprig_engine::keys::KeyRange;
+use sprig_engine::txn::remote::ReadMark;
 use sprig_engine::txn::{
     CommitPath, CommitTicket, Dir, Isolation, LockRequest, ReadMode, Txn, TxnOptions, Wait,
 };
@@ -112,6 +113,9 @@ pub struct EngineBatch {
     held: Vec<Bytes>,
     /// Every read is a current read (a script's batch).
     latest: bool,
+    /// Where the batch's reads start, after its locks
+    /// ([`Batch::restart_reads`]).
+    mark: ReadMark,
 }
 
 impl EngineUnit {
@@ -135,10 +139,12 @@ impl Unit for EngineUnit {
                 .await
                 .map_err(|e| conv(&e))?;
         }
+        let mark = txn.read_mark();
         Ok(EngineBatch {
             txn,
             held: keys,
             latest: false,
+            mark,
         })
     }
 
@@ -248,6 +254,10 @@ impl Batch for EngineBatch {
 
     fn read_latest(&mut self) {
         self.latest = true;
+    }
+
+    fn restart_reads(&mut self) -> StoreResult<bool> {
+        self.txn.restart_read(self.mark).map_err(|e| conv(&e))
     }
 
     fn put(&mut self, key: Bytes, value: Bytes) -> StoreResult<()> {

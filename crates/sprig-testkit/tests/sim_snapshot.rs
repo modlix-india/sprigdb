@@ -166,6 +166,50 @@ fn global_snapshot_reads_see_acknowledged_transfers_under_skew() {
     }
 }
 
+/// SE2230: the global-snapshot bank with every read run as a reader
+/// session's statement (a read policy in scope, exact or bounded) and the
+/// home's copies of the shards owned elsewhere offered as ready copies, so
+/// the engine's copy path decides every remote read (with scans readying
+/// the copies side by side). Those copies were written at setup only and
+/// units here aren't replicated, so the copy must never answer from them:
+/// every invariant holds as without copies (a stale copy read breaks the
+/// total, or misses an acknowledged transfer).
+#[test]
+fn copy_reads_never_answer_from_a_stale_copy() {
+    let totals = Arc::new(Mutex::new((0u64, SnapshotRunStats::default())));
+    let cfg = SnapshotSimConfig {
+        spread: true,
+        global_snapshot: true,
+        copy_reads: true,
+        skew_ms: 100,
+        drift_ppm: 500,
+        beyond_bound: 0.0,
+        ..SnapshotSimConfig::default()
+    };
+    let plan_cfg = SnapshotSimConfig {
+        max_offset_ms: 200,
+        ..cfg.clone()
+    };
+    let t = Arc::clone(&totals);
+    Sim::new("snapshot_copies")
+        .seeds(200)
+        .max_time(Duration::from_secs(600))
+        .run_with_faults(
+            move |rng| SnapshotCluster::plan(rng, &plan_cfg),
+            move |world, plan| body(world, plan, cfg.clone(), Some(Arc::clone(&t))),
+        );
+    let t = totals.lock().unwrap();
+    eprintln!("sim snapshot copies: {} runs, totals {:?}", t.0, t.1);
+    if t.0 >= 10 {
+        let s = &t.1;
+        assert!(
+            s.acked_cross > 0 && s.reads > 0 && s.reads_overlapped > 0,
+            "a part of the workload never ran: {s:?}"
+        );
+        assert!(s.copy_offers > 0, "no read was offered a copy: {s:?}");
+    }
+}
+
 /// Seam S2 (N2 M13 step 3, SE1621 to SE1626): the same bank with spread
 /// owners and the global snapshot, and transfers between shards owned by
 /// different nodes coordinated on the home through the remote participant

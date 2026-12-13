@@ -673,27 +673,22 @@ async fn finish(
     let eng = crate::engine::engine()?;
     let mut object = None;
     // The job's heartbeat while it runs (SE1660): a quiet job is taken
-    // over by the node leading the tenant.
-    let beat = std::sync::Arc::new(tokio::sync::Notify::new());
+    // over by the node leading the tenant; a build whose statement went
+    // away is taken over here too (SE2056).
+    let mut beat: Option<crate::engine::ddljob::Heartbeat> = None;
     let r = async {
         // delete_only → write_only behind the barrier first (SE1661).
         let def = to_write_only(svc, tenant, db, table, built).await?;
         object = crate::engine::object_of(&def).ok();
         if let Some(o) = object {
-            let stop = Arc::clone(&beat);
-            tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        () = stop.notified() => return,
-                        () = tokio::time::sleep(crate::engine::ddljob::BEAT) => {}
-                    }
-                    match eng.beat_ddl_job(tenant.0, o).await {
-                        Ok(true) => {}
-                        Ok(false) => return,
-                        Err(e) => tracing::debug!(%tenant, object = o, error = %e, "online build heartbeat not written"),
-                    }
-                }
-            });
+            let job = eng.ddl_job(tenant.0, o).ok().flatten().map_or(0, |j| j.job);
+            beat = Some(crate::engine::ddljob::Heartbeat::start(
+                eng,
+                tenant.0,
+                o,
+                job,
+                "online build",
+            ));
         }
         let cache = svc.cache.clone();
         let (d, t) = (db.to_owned(), table.to_owned());
@@ -724,8 +719,11 @@ async fn finish(
         crate::autoindex::ddl::alter_published(svc, tenant, db, table, &clause, WAIT, false).await
     }
     .await;
-    beat.notify_one();
-    if r.is_err()
+    if let Some(b) = beat.take() {
+        b.finish();
+    }
+    if let Err(e) = &r
+        && leadership_moved(e)
         && let Some(o) = object
         && crate::node_engine::table_led_elsewhere(tenant.0, o)
     {
@@ -754,6 +752,19 @@ async fn finish(
         tracing::warn!(%tenant, db, table, error = %e, "an online build mark wasn't removed");
     }
     r
+}
+
+/// Whether a build's error is a leadership move, after which the next
+/// leader carries the build on: never a refusal of the build itself (a
+/// unique index over duplicates, 1062), which drops it. With shard leaders
+/// spread a split table is always led elsewhere in part, so that alone
+/// can't tell a move (SE2282).
+fn leadership_moved(e: &SprigError) -> bool {
+    use sprig_common::SprigCode;
+    matches!(
+        e.code(),
+        Some(SprigCode::ShardMoved | SprigCode::NotLeader | SprigCode::CommitOutcomeUnknown)
+    ) || (e.protocol().mysql_errno == 1213 && e.message.contains("leader changed"))
 }
 
 /// `ALTER TABLE db.table ALTER INDEX k NOT IGNORED` for indexes `names`:
@@ -870,7 +881,9 @@ pub(in crate::exec) fn resume_once(svc: &Arc<TenantServices>, cat: &TenantCatalo
     let now = crate::engine::ddljob::now_ms();
     let mut work = Vec::new();
     for job in jobs {
-        if !job.abandoned(now) {
+        // A quiet owner's, or one of this process whose statement went
+        // away (SE2056).
+        if !job.abandoned(now) && !crate::engine::ddljob::released(tenant.0, &job) {
             continue;
         }
         let (object, names) = (job.object, job.indexes.clone());
@@ -947,4 +960,33 @@ pub(in crate::exec) fn resume_once(svc: &Arc<TenantServices>, cat: &TenantCatalo
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sprig_common::SprigCode;
+
+    #[test]
+    fn only_a_leadership_move_leaves_a_build_to_the_next_leader() {
+        let dup = SprigError::standard(1062, *b"23000", "Duplicate entry '1' for key 'ua'");
+        assert!(
+            !leadership_moved(&dup),
+            "a unique index over duplicates drops"
+        );
+        assert!(!leadership_moved(&SprigError::internal("store")));
+        assert!(leadership_moved(&SprigError::new(
+            SprigCode::ShardMoved,
+            "moved; retry"
+        )));
+        assert!(leadership_moved(&SprigError::new(
+            SprigCode::NotLeader,
+            "not leader"
+        )));
+        assert!(leadership_moved(&sprig_engine::txn::errors::leader_lost()));
+        assert!(
+            !leadership_moved(&sprig_engine::txn::errors::deadlock()),
+            "a plain deadlock isn't a move"
+        );
+    }
 }

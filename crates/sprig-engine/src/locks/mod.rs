@@ -30,12 +30,24 @@
 //! - Lock memory is charged per transaction; past the cap the request fails
 //!   with 1206.
 //!
-//! One mutex guards the table. Every critical section is a few hash lookups:
-//! record locks are in a hash map, and the keys held exclusively are also
-//! kept in order (what a range read's gap lock stops at), so a gap lock
-//! looks only at those, not at every row other readers locked. A scan locks
-//! the rows of each chunk it reads under one latch ([`LockTable::acquire_run`])
-//! and a commit frees each key with one lookup (SE820).
+//! Latches (SE2176). The record locks are split by key into [`STRIPES`]
+//! stripes, each under its own mutex: a grant or release that waits for no
+//! one takes only its key's stripe, so sessions locking different rows (a
+//! SERIALIZABLE read takes a shared lock per row it reads) don't queue on
+//! one latch. The rest (gap locks, waiting inserts, the keys held
+//! exclusively in order, every transaction's wait, doomed and distributed
+//! transactions) is the *hub*, under one more mutex, taken by gap locks and
+//! exclusive grants and releases. Whatever queues a wait, ends one from
+//! outside or reads the waits-for graph (deadlock checks, `KILL`, a
+//! leadership change, the detector across nodes) holds every stripe and
+//! the hub, so it sees what the one latch of before saw. A request that
+//! finds it must wait lets its stripe go and asks again under them all.
+//! The order is fixed: stripes in index order, then the hub, then the
+//! registry of transactions (a leaf). A stripe's keys are the ones hashed
+//! there without their last byte, so the rows a scan reads in key order
+//! mostly share one: a scan locks each chunk's rows a stripe at a time
+//! ([`LockTable::acquire_run`]), and a commit frees its keys a stripe at a
+//! time (SE820).
 
 pub mod detector;
 mod gaps;
@@ -43,9 +55,9 @@ pub mod global;
 mod report;
 mod wait;
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::{Bound, RangeBounds};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -349,44 +361,154 @@ struct InsertWaiter {
     slot: Arc<Slot>,
 }
 
-struct TxnLocks {
-    keys: Vec<Bytes>,
-    bytes: usize,
-    waiting_on: Option<WaitOn>,
-    slot: Option<Arc<Slot>>,
+/// How a transaction with a part on another node stands in this table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dist {
+    /// A proxy taking locks here for a transaction coordinated elsewhere,
+    /// with that transaction's identity.
+    Proxy(GlobalTxn),
+    /// A transaction coordinated here that holds or waits for locks on
+    /// another node; its identity's start, fixed when it was marked.
+    Local { start_ms: u64 },
+}
+
+/// A step of [`LockTable::find_cycle`]'s path: the member's waiter on
+/// the edge being followed, its edges (waiter, holder), the next edge.
+type PathStep = (TxnId, Vec<(TxnId, TxnId)>, usize);
+
+/// How many stripes the record locks are split into (SE2176). A power of
+/// two, at most 32 (a transaction's stripes are bits of one word).
+const STRIPES: usize = 16;
+const _: () = assert!(STRIPES.is_power_of_two() && STRIPES <= 32);
+
+/// The top bits of a 64-bit hash that pick one of [`STRIPES`].
+const STRIPE_SHIFT: u32 = 64 - STRIPES.trailing_zeros();
+
+/// The stripe of `key`: a hash of the key without its last byte, so the
+/// rows a scan reads in key order mostly share a stripe while rows read
+/// far apart spread over them all.
+fn stripe_of(key: &[u8]) -> usize {
+    const M: u64 = 0x9E37_79B9_7F4A_7C15;
+    let k = &key[..key.len().saturating_sub(1)];
+    let mut h = M ^ u64::try_from(k.len()).unwrap_or(0);
+    let mut words = k.chunks_exact(8);
+    for w in &mut words {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(w);
+        h = (h ^ u64::from_le_bytes(b)).wrapping_mul(M).rotate_left(31);
+    }
+    for &b in words.remainder() {
+        h = (h ^ u64::from(b)).wrapping_mul(M);
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    h ^= h >> 33;
+    usize::try_from(h >> STRIPE_SHIFT).unwrap_or(0)
+}
+
+/// The registry shard of `txn`.
+fn shard_of(txn: TxnId) -> usize {
+    usize::try_from(txn.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> STRIPE_SHIFT).unwrap_or(0)
+}
+
+/// Takes `m`. A panic while holding an engine latch aborts the process
+/// (the engine's rule for engine latches), so poisoning can't be observed
+/// in a running node; tests recover the guard.
+fn latch<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A transaction's entry in the table, shared by every stripe it has
+/// locks in. Its counters change only under the latch of the stripe or
+/// hub whose locks they count; a transaction's own requests come one at a
+/// time, so the cap check reads them without a race.
+struct Core {
+    writes: Arc<AtomicUsize>,
     /// When the transaction first came to this table, in the table's
     /// clock's milliseconds: its [`GlobalTxn::start`] when it is
     /// coordinated here.
     start_ms: u64,
+    /// Lock memory charged: record locks in every stripe, and gap locks.
+    bytes: AtomicUsize,
+    /// Record locks held, in every stripe.
+    held: AtomicUsize,
+    /// The stripes holding an entry of this transaction, a bit each.
+    stripes: AtomicU32,
+    /// Whether the hub holds an entry of it (a wait, or gap locks).
+    in_hub: AtomicBool,
+}
+
+impl Core {
+    fn new(writes: &Arc<AtomicUsize>, start_ms: u64) -> Self {
+        Self {
+            writes: writes.clone(),
+            start_ms,
+            bytes: AtomicUsize::new(0),
+            held: AtomicUsize::new(0),
+            stripes: AtomicU32::new(0),
+            in_hub: AtomicBool::new(false),
+        }
+    }
+
+    /// Charges one more record lock on `key`.
+    fn charge(&self, key: &Bytes) {
+        self.bytes
+            .fetch_add(key.len() + LOCK_OVERHEAD_BYTES, Ordering::Relaxed);
+        self.held.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Frees `n` record locks of `bytes` key bytes in all.
+    fn free(&self, n: usize, bytes: usize) {
+        let _ = self
+            .bytes
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |b| {
+                Some(b.saturating_sub(bytes + n * LOCK_OVERHEAD_BYTES))
+            });
+        let _ = self
+            .held
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |h| {
+                Some(h.saturating_sub(n))
+            });
+    }
+
+    /// The deadlock weight: write-set entries plus locks held.
+    fn weight(&self) -> usize {
+        self.held.load(Ordering::Relaxed) + self.writes.load(Ordering::Relaxed)
+    }
+}
+
+/// A transaction's record locks in one stripe.
+struct StripeTxn {
+    core: Arc<Core>,
+    keys: Vec<Bytes>,
+}
+
+/// One stripe of the record locks.
+#[derive(Default)]
+struct Stripe {
+    keys: HashMap<Bytes, KeyLocks>,
+    txns: IdMap<StripeTxn>,
+}
+
+/// A transaction's entry in the hub: its wait and its gap locks.
+struct HubTxn {
+    core: Arc<Core>,
+    waiting_on: Option<WaitOn>,
+    slot: Option<Arc<Slot>>,
     /// When its current wait began (meaningful while `waiting_on` is set).
     since_ms: u64,
-    writes: Arc<AtomicUsize>,
     /// The indexes this transaction holds gap locks in.
     gap_buckets: Vec<Bytes>,
 }
 
-impl TxnLocks {
-    fn new(writes: &Arc<AtomicUsize>, start_ms: u64) -> Self {
-        Self {
-            keys: Vec::new(),
-            bytes: 0,
-            waiting_on: None,
-            slot: None,
-            start_ms,
-            since_ms: 0,
-            writes: writes.clone(),
-            gap_buckets: Vec::new(),
-        }
-    }
-}
-
+/// What every stripe shares.
 #[derive(Default)]
-struct State {
-    keys: HashMap<Bytes, KeyLocks>,
+struct Hub {
     /// The keys some transaction holds exclusively (at most one can), in
-    /// order: the only keys a range read's gap lock must stop at.
-    xkeys: BTreeSet<Bytes>,
-    txns: IdMap<TxnLocks>,
+    /// order, with that transaction: the only keys a range read's gap lock
+    /// must stop at.
+    xkeys: BTreeMap<Bytes, TxnId>,
+    txns: IdMap<HubTxn>,
     /// Gap locks: index → transaction → its merged intervals. The empty
     /// index holds intervals that span more than one index.
     gaps: HashMap<Bytes, IdMap<GapSet>>,
@@ -405,27 +527,90 @@ struct State {
     dist: HashMap<TxnId, Dist>,
 }
 
-/// How a transaction with a part on another node stands in this table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Dist {
-    /// A proxy taking locks here for a transaction coordinated elsewhere,
-    /// with that transaction's identity.
-    Proxy(GlobalTxn),
-    /// A transaction coordinated here that holds or waits for locks on
-    /// another node; its identity's start, fixed when it was marked.
-    Local { start_ms: u64 },
+impl Hub {
+    /// `txn`'s hub entry, made on first use.
+    fn txn(&mut self, txn: TxnId, core: &Arc<Core>) -> &mut HubTxn {
+        LockTable::hub_txn(&mut self.txns, txn, core)
+    }
+
+    /// Whether `t` is waiting to insert `key` itself.
+    fn inserting(&self, t: TxnId, key: &Bytes) -> bool {
+        matches!(
+            self.txns.get(&t).and_then(|ht| ht.waiting_on.as_ref()),
+            Some(WaitOn::Insert(w)) if w == key
+        )
+    }
+}
+
+/// The hub's latch, taken on first need while a stripe is held (stripes
+/// come before the hub), or held from the start.
+struct HubLatch<'a> {
+    m: &'a Mutex<Hub>,
+    g: Option<MutexGuard<'a, Hub>>,
+}
+
+impl<'a> HubLatch<'a> {
+    fn new(m: &'a Mutex<Hub>) -> Self {
+        Self { m, g: None }
+    }
+
+    fn get(&mut self) -> &mut Hub {
+        let m = self.m;
+        self.g.get_or_insert_with(|| latch(m))
+    }
+
+    /// Lets the hub go (before another stripe is taken).
+    fn release(&mut self) {
+        self.g = None;
+    }
+}
+
+/// Every stripe and the hub: what queues or ends a wait from outside, and
+/// what reads the waits-for graph, holds.
+struct All<'a> {
+    s: Vec<MutexGuard<'a, Stripe>>,
+    hub: HubLatch<'a>,
+}
+
+impl All<'_> {
+    fn hub(&mut self) -> &mut Hub {
+        self.hub.get()
+    }
+
+    fn view(&mut self) -> View<'_> {
+        let All { s, hub } = self;
+        View {
+            s: s.as_slice(),
+            hub: hub.get(),
+        }
+    }
+}
+
+/// Read-only views of every stripe and the hub (deadlock checks).
+struct View<'v> {
+    s: &'v [MutexGuard<'v, Stripe>],
+    hub: &'v Hub,
+}
+
+impl View<'_> {
+    fn entry(&self, key: &Bytes) -> Option<&KeyLocks> {
+        self.s[stripe_of(key)].keys.get(key)
+    }
 }
 
 /// The per-unit lock table.
 pub struct LockTable {
-    state: Mutex<State>,
+    stripes: Box<[Mutex<Stripe>]>,
+    hub: Mutex<Hub>,
+    /// Every transaction with an entry here, by [`shard_of`].
+    registry: Box<[Mutex<IdMap<Arc<Core>>>]>,
     config: LockConfig,
     /// How many (index, transaction) pairs hold gap locks. Zero lets an
     /// insert skip its gap check without taking the latch.
     gap_sets: AtomicUsize,
-    /// `State::doomed`'s size: zero lets every check skip the latch.
+    /// `Hub::doomed`'s size: zero lets every check skip the latch.
     doomed: AtomicUsize,
-    /// `State::dist`'s size: zero lets [`LockTable::remote_edges`] answer
+    /// `Hub::dist`'s size: zero lets [`LockTable::remote_edges`] answer
     /// without the latch, so a one-node workload pays one atomic read.
     dist: AtomicUsize,
     /// This node's id in [`GlobalTxn`]s (0 until the engine sets it).
@@ -460,7 +645,9 @@ impl LockTable {
     #[must_use]
     pub fn with_clock(config: LockConfig, clock: Arc<dyn crate::txn::hlc::Clock>) -> Self {
         Self {
-            state: Mutex::new(State::default()),
+            stripes: (0..STRIPES).map(|_| Mutex::default()).collect(),
+            hub: Mutex::default(),
+            registry: (0..STRIPES).map(|_| Mutex::default()).collect(),
             config,
             gap_sets: AtomicUsize::new(0),
             doomed: AtomicUsize::new(0),
@@ -475,32 +662,73 @@ impl LockTable {
         self.clock.now_ms()
     }
 
+    /// Every stripe in order, then the hub.
+    fn all(&self) -> All<'_> {
+        let s = self.stripes.iter().map(latch).collect();
+        let mut hub = HubLatch::new(&self.hub);
+        hub.get();
+        All { s, hub }
+    }
+
+    /// `txn`'s entry, made (starting now) when it has none.
+    fn core_of(&self, txn: TxnId, writes: &Arc<AtomicUsize>) -> Arc<Core> {
+        latch(&self.registry[shard_of(txn)])
+            .entry(txn)
+            .or_insert_with(|| Arc::new(Core::new(writes, self.now_ms())))
+            .clone()
+    }
+
+    /// `txn`'s entry, if it has one.
+    fn core_if(&self, txn: TxnId) -> Option<Arc<Core>> {
+        latch(&self.registry[shard_of(txn)]).get(&txn).cloned()
+    }
+
+    /// `txn`'s entry in stripe `si`, made on first use.
+    fn stripe_txn<'s>(
+        &self,
+        txns: &'s mut IdMap<StripeTxn>,
+        si: usize,
+        txn: TxnId,
+        writes: &Arc<AtomicUsize>,
+    ) -> &'s mut StripeTxn {
+        txns.entry(txn).or_insert_with(|| {
+            let core = self.core_of(txn, writes);
+            core.stripes.fetch_or(1 << si, Ordering::AcqRel);
+            StripeTxn {
+                core,
+                keys: Vec::new(),
+            }
+        })
+    }
+
     /// The unit whose keys fall in `range` stopped being led here: every
     /// transaction holding or waiting for a record or gap lock in it is
     /// doomed (its wait ends now; its next lock request or commit fails
     /// with 1213, and its rollback releases its locks). Returns them.
     pub fn doom_range(&self, range: &crate::keys::KeyRange) -> Vec<TxnId> {
-        let mut guard = self.lock();
-        let st = &mut *guard;
+        let mut g = self.all();
         let mut hit: HashSet<TxnId> = HashSet::new();
         let upper = match &range.end {
             Some(e) => Bound::Excluded(Bytes::copy_from_slice(e)),
             None => Bound::Unbounded,
         };
         let lower = Bound::Included(Bytes::copy_from_slice(&range.start));
-        for (k, kl) in &st.keys {
-            if !RangeBounds::<Bytes>::contains(&(lower.as_ref(), upper.as_ref()), k) {
-                continue;
+        for s in &g.s {
+            for (k, kl) in &s.keys {
+                if !RangeBounds::<Bytes>::contains(&(lower.as_ref(), upper.as_ref()), k) {
+                    continue;
+                }
+                hit.extend(kl.granted.iter().map(|(t, _)| *t));
+                hit.extend(kl.waiters.iter().map(|w| w.txn));
             }
-            hit.extend(kl.granted.iter().map(|(t, _)| *t));
-            hit.extend(kl.waiters.iter().map(|w| w.txn));
         }
-        for (index, holders) in &st.gaps {
+        let hub = g.hub();
+        for (index, holders) in &hub.gaps {
             if range.contains(index) {
                 hit.extend(holders.keys().copied());
             }
         }
-        for w in &st.inserters {
+        for w in &hub.inserters {
             if range.contains(&w.key) {
                 hit.insert(w.txn);
             }
@@ -508,10 +736,10 @@ impl LockTable {
         let mut out: Vec<TxnId> = hit.into_iter().collect();
         out.sort_unstable();
         for t in &out {
-            if st.doomed.insert(*t, Doom::LeaderChange).is_none() {
+            if g.hub().doomed.insert(*t, Doom::LeaderChange).is_none() {
                 self.doomed.fetch_add(1, Ordering::AcqRel);
             }
-            if let Some(slot) = Self::withdraw(st, *t) {
+            if let Some(slot) = Self::withdraw(&mut g, *t) {
                 slot.set(SlotState::Interrupted(Interrupt::Kill));
             }
         }
@@ -531,16 +759,7 @@ impl LockTable {
         if self.doomed.load(Ordering::Acquire) == 0 {
             return None;
         }
-        self.lock().doomed.get(&txn).copied()
-    }
-
-    fn lock(&self) -> MutexGuard<'_, State> {
-        // A panic while holding this latch aborts the process (the engine's
-        // rule for engine latches), so poisoning can't be observed in a
-        // running node; tests recover the guard.
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        latch(&self.hub).doomed.get(&txn).copied()
     }
 
     // ----- record locks -----------------------------------------------------
@@ -559,16 +778,25 @@ impl LockTable {
         enqueue: bool,
         detect_deadlocks: bool,
     ) -> Acquire {
-        let mut guard = self.lock();
-        self.acquire_in(
-            &mut guard,
-            txn,
-            writes,
-            key,
-            mode,
-            enqueue,
-            detect_deadlocks,
-        )
+        let si = stripe_of(key);
+        {
+            let mut s = latch(&self.stripes[si]);
+            let mut hub = HubLatch::new(&self.hub);
+            match self.try_grant(&mut s, si, &mut hub, txn, writes, key, mode) {
+                TryGrant::Granted { fresh, upgrade } => {
+                    return Acquire::Granted { fresh, upgrade };
+                }
+                TryGrant::Full => return Acquire::TableFull,
+                TryGrant::Blocked(_) if !enqueue => {
+                    Self::drop_if_empty(&mut s, key);
+                    return Acquire::WouldWait;
+                }
+                TryGrant::Blocked(_) => {}
+            }
+        }
+        // It must wait: asked again with every stripe and the hub held.
+        let mut g = self.all();
+        self.acquire_in(&mut g, txn, writes, key, mode, enqueue, detect_deadlocks)
     }
 
     /// The lock an insert's duplicate check takes on `key`. If no other
@@ -588,61 +816,73 @@ impl LockTable {
         enqueue: bool,
         detect_deadlocks: bool,
     ) -> (Acquire, LockMode) {
-        let mut guard = self.lock();
-        let contended = guard.keys.get(key).is_some_and(|e| {
-            e.granted.iter().any(|(t, _)| *t != txn) || e.waiters.iter().any(|w| w.txn != txn)
-        });
-        let mode = if contended {
-            dup_mode
-        } else {
-            LockMode::Exclusive
+        let probe = |s: &Stripe| {
+            let contended = s.keys.get(key).is_some_and(|e| {
+                e.granted.iter().any(|(t, _)| *t != txn) || e.waiters.iter().any(|w| w.txn != txn)
+            });
+            if contended {
+                dup_mode
+            } else {
+                LockMode::Exclusive
+            }
         };
-        let got = self.acquire_in(
-            &mut guard,
-            txn,
-            writes,
-            key,
-            mode,
-            enqueue,
-            detect_deadlocks,
-        );
+        let si = stripe_of(key);
+        {
+            let mut s = latch(&self.stripes[si]);
+            let mode = probe(&s);
+            let mut hub = HubLatch::new(&self.hub);
+            match self.try_grant(&mut s, si, &mut hub, txn, writes, key, mode) {
+                TryGrant::Granted { fresh, upgrade } => {
+                    return (Acquire::Granted { fresh, upgrade }, mode);
+                }
+                TryGrant::Full => return (Acquire::TableFull, mode),
+                TryGrant::Blocked(_) if !enqueue => {
+                    Self::drop_if_empty(&mut s, key);
+                    return (Acquire::WouldWait, mode);
+                }
+                TryGrant::Blocked(_) => {}
+            }
+        }
+        let mut g = self.all();
+        let mode = probe(&g.s[si]);
+        let got = self.acquire_in(&mut g, txn, writes, key, mode, enqueue, detect_deadlocks);
         (got, mode)
     }
 
     /// Grants `mode` on `key` to `txn` if nothing is in the way. Leaves no
     /// empty entry behind when it doesn't.
+    #[allow(clippy::too_many_arguments)]
     fn try_grant(
         &self,
-        st: &mut State,
+        stripe: &mut Stripe,
+        si: usize,
+        hub: &mut HubLatch<'_>,
         txn: TxnId,
         writes: &Arc<AtomicUsize>,
         key: &Bytes,
         mode: LockMode,
     ) -> TryGrant {
-        let State {
-            keys, xkeys, txns, ..
-        } = st;
-        let tl = txns
-            .entry(txn)
-            .or_insert_with(|| TxnLocks::new(writes, self.now_ms()));
+        let Stripe { keys, txns } = stripe;
+        let tx = self.stripe_txn(txns, si, txn, writes);
         Self::grant_in(
             self.config.max_lock_bytes_per_txn,
             keys,
-            xkeys,
-            tl,
+            hub,
+            tx,
             txn,
             key,
             mode,
         )
     }
 
-    /// [`LockTable::try_grant`] with the transaction's own entry already
-    /// found (a scan's run looks it up once, SE1543).
+    /// [`LockTable::try_grant`] with the transaction's own entry in the
+    /// stripe already found (a scan's run looks it up once per stripe,
+    /// SE1543). The hub is taken only for an exclusive grant.
     fn grant_in(
         max_bytes: usize,
         keys: &mut HashMap<Bytes, KeyLocks>,
-        xkeys: &mut BTreeSet<Bytes>,
-        tl: &mut TxnLocks,
+        hub: &mut HubLatch<'_>,
+        tx: &mut StripeTxn,
         txn: TxnId,
         key: &Bytes,
         mode: LockMode,
@@ -667,7 +907,8 @@ impl LockTable {
                 .waiters
                 .iter()
                 .any(|w| w.txn != txn && !w.mode.compatible(mode));
-        let full = held.is_none() && tl.bytes + key.len() + LOCK_OVERHEAD_BYTES > max_bytes;
+        let full = held.is_none()
+            && tx.core.bytes.load(Ordering::Relaxed) + key.len() + LOCK_OVERHEAD_BYTES > max_bytes;
         if full || blocked {
             if full && entry.granted.is_empty() && entry.waiters.is_empty() {
                 keys.remove(key);
@@ -682,11 +923,11 @@ impl LockTable {
             g.1 = mode;
         } else {
             entry.granted.push((txn, mode));
-            tl.keys.push(key.clone());
-            tl.bytes += key.len() + LOCK_OVERHEAD_BYTES;
+            tx.keys.push(key.clone());
+            tx.core.charge(key);
         }
         if mode == LockMode::Exclusive {
-            xkeys.insert(key.clone());
+            hub.get().xkeys.insert(key.clone(), txn);
         }
         TryGrant::Granted {
             fresh: true,
@@ -694,14 +935,15 @@ impl LockTable {
         }
     }
 
-    /// Grants `mode` on each of `keys`, in order, to `txn` under one latch,
-    /// while nothing is in the way: stops, queuing nothing, at the first key
-    /// another transaction's lock or waiter blocks, or that the transaction's
-    /// lock memory can't take (the caller asks for that one alone, waiting
-    /// or failing as [`LockTable::acquire`] does). Pushes, for each key
+    /// Grants `mode` on each of `keys`, in order, to `txn` while nothing is
+    /// in the way: stops, queuing nothing, at the first key another
+    /// transaction's lock or waiter blocks, or that the transaction's lock
+    /// memory can't take (the caller asks for that one alone, waiting or
+    /// failing as [`LockTable::acquire`] does). Pushes, for each key
     /// granted, whether this request created the lock (not held before, not
     /// an upgrade) onto `new`, and returns how many were granted. A scan
-    /// takes the locks of the rows it read in one go this way.
+    /// takes the locks of the rows it read in one go this way, holding one
+    /// stripe's latch for each stretch of keys in that stripe.
     pub fn acquire_run<'a>(
         &self,
         txn: TxnId,
@@ -710,24 +952,25 @@ impl LockTable {
         mode: LockMode,
         new: &mut Vec<bool>,
     ) -> usize {
-        let mut keys = keys.into_iter().peekable();
-        if keys.peek().is_none() {
-            return 0;
-        }
-        let mut guard = self.lock();
-        let State {
-            keys: map,
-            xkeys,
-            txns,
-            ..
-        } = &mut *guard;
-        let tl = txns
-            .entry(txn)
-            .or_insert_with(|| TxnLocks::new(writes, self.now_ms()));
         let max = self.config.max_lock_bytes_per_txn;
         let mut n = 0;
+        let mut cur: Option<(usize, MutexGuard<'_, Stripe>)> = None;
+        let mut hub = HubLatch::new(&self.hub);
         for key in keys {
-            match Self::grant_in(max, map, xkeys, tl, txn, key, mode) {
+            let si = stripe_of(key);
+            if cur.as_ref().is_none_or(|(c, _)| *c != si) {
+                // One stripe at a time, and the hub never held while a
+                // stripe is taken.
+                hub.release();
+                drop(cur.take());
+                cur = Some((si, latch(&self.stripes[si])));
+            }
+            let Some((_, s)) = cur.as_mut() else {
+                break;
+            };
+            let Stripe { keys: map, txns } = &mut **s;
+            let tx = self.stripe_txn(txns, si, txn, writes);
+            match Self::grant_in(max, map, &mut hub, tx, txn, key, mode) {
                 TryGrant::Granted { fresh, upgrade } => new.push(fresh && !upgrade),
                 TryGrant::Blocked(_) | TryGrant::Full => {
                     if map
@@ -744,10 +987,12 @@ impl LockTable {
         n
     }
 
+    /// A record lock request, with every stripe and the hub held: granted,
+    /// refused or queued (with a deadlock check).
     #[allow(clippy::too_many_arguments)]
     fn acquire_in(
         self: &Arc<Self>,
-        st: &mut State,
+        g: &mut All<'_>,
         txn: TxnId,
         writes: &Arc<AtomicUsize>,
         key: &Bytes,
@@ -755,33 +1000,42 @@ impl LockTable {
         enqueue: bool,
         detect_deadlocks: bool,
     ) -> Acquire {
-        let held = match self.try_grant(st, txn, writes, key, mode) {
-            TryGrant::Granted { fresh, upgrade } => return Acquire::Granted { fresh, upgrade },
-            TryGrant::Full => return Acquire::TableFull,
-            TryGrant::Blocked(held) => held,
+        let si = stripe_of(key);
+        let held = {
+            let All { s, hub } = &mut *g;
+            match self.try_grant(&mut s[si], si, hub, txn, writes, key, mode) {
+                TryGrant::Granted { fresh, upgrade } => {
+                    return Acquire::Granted { fresh, upgrade };
+                }
+                TryGrant::Full => return Acquire::TableFull,
+                TryGrant::Blocked(held) => held,
+            }
         };
         if !enqueue {
-            Self::drop_if_empty(st, key);
+            Self::drop_if_empty(&mut g.s[si], key);
             return Acquire::WouldWait;
         }
-        let entry = st.keys.entry(key.clone()).or_default();
-        let tl = st
-            .txns
-            .entry(txn)
-            .or_insert_with(|| TxnLocks::new(writes, self.now_ms()));
         let slot = Arc::new(Slot::default());
-        entry.waiters.push_back(Waiter {
-            txn,
-            mode,
-            slot: slot.clone(),
-        });
-        tl.waiting_on = Some(WaitOn::Record(key.clone()));
-        tl.slot = Some(slot.clone());
-        tl.since_ms = self.now_ms();
+        let core = {
+            let Stripe { keys, txns } = &mut *g.s[si];
+            let entry = keys.entry(key.clone()).or_default();
+            entry.waiters.push_back(Waiter {
+                txn,
+                mode,
+                slot: slot.clone(),
+            });
+            // Its entry in the key's stripe exists before a grant can come.
+            self.stripe_txn(txns, si, txn, writes).core.clone()
+        };
+        let since = self.now_ms();
+        let ht = g.hub().txn(txn, &core);
+        ht.waiting_on = Some(WaitOn::Record(key.clone()));
+        ht.slot = Some(slot.clone());
+        ht.since_ms = since;
         self.stats.waits.fetch_add(1, Ordering::Relaxed);
-        if detect_deadlocks && self.resolve_deadlocks(st, txn) {
+        if detect_deadlocks && self.resolve_deadlocks(g, txn) {
             // The requester is the victim: withdraw its request.
-            Self::withdraw(st, txn);
+            Self::withdraw(g, txn);
             self.stats.deadlocks.fetch_add(1, Ordering::Relaxed);
             return Acquire::Deadlock;
         }
@@ -799,21 +1053,20 @@ impl LockTable {
     /// Only for rebuilding a prepared transaction's locks after a restart,
     /// before anything else runs; a lock it must hold can't be refused.
     pub fn restore_exclusive(&self, txn: TxnId, writes: &Arc<AtomicUsize>, key: &Bytes) {
-        let mut guard = self.lock();
-        let st = &mut *guard;
-        let entry = st.keys.entry(key.clone()).or_default();
-        let tl = st
-            .txns
-            .entry(txn)
-            .or_insert_with(|| TxnLocks::new(writes, self.now_ms()));
+        let si = stripe_of(key);
+        let mut s = latch(&self.stripes[si]);
+        let mut hub = HubLatch::new(&self.hub);
+        let Stripe { keys, txns } = &mut *s;
+        let entry = keys.entry(key.clone()).or_default();
+        let tx = self.stripe_txn(txns, si, txn, writes);
         if let Some(g) = entry.granted.iter_mut().find(|(t, _)| *t == txn) {
             g.1 = LockMode::Exclusive;
         } else {
             entry.granted.push((txn, LockMode::Exclusive));
-            tl.keys.push(key.clone());
-            tl.bytes += key.len() + LOCK_OVERHEAD_BYTES;
+            tx.keys.push(key.clone());
+            tx.core.charge(key);
         }
-        st.xkeys.insert(key.clone());
+        hub.get().xkeys.insert(key.clone(), txn);
     }
 
     // ----- gap locks ----------------------------------------------------------
@@ -845,11 +1098,11 @@ impl LockTable {
         if lo >= hi {
             return GapAcquire::Granted;
         }
-        let mut guard = self.lock();
-        let st = &mut *guard;
+        let mut guard = latch(&self.hub);
+        let hub = &mut *guard;
         let (mut lo, mut hi) = (lo.clone(), hi.clone());
         let mut stopped = None;
-        if stop_at_foreign_x && !st.xkeys.is_empty() {
+        if stop_at_foreign_x && !hub.xkeys.is_empty() {
             let from: Bound<&[u8]> = match &lo {
                 Pos::Key(k, false) => Bound::Included(&k[..]),
                 Pos::Key(k, true) => Bound::Excluded(&k[..]),
@@ -860,26 +1113,14 @@ impl LockTable {
                 Pos::Key(k, true) => Bound::Included(&k[..]),
                 Pos::End => Bound::Unbounded,
             };
-            let (txns, keys) = (&st.txns, &st.keys);
-            let foreign = |k: &&Bytes| {
-                keys.get(*k).is_some_and(|e| {
-                    e.granted.iter().any(|(t, m)| {
-                        *t != txn
-                            && *m == LockMode::Exclusive
-                            && !matches!(
-                                txns.get(t).and_then(|tl| tl.waiting_on.as_ref()),
-                                Some(WaitOn::Insert(w)) if w == *k
-                            )
-                    })
-                })
-            };
-            let mut range = st.xkeys.range::<[u8], _>((from, to));
+            let foreign = |(k, t): &(&Bytes, &TxnId)| **t != txn && !hub.inserting(**t, k);
+            let mut range = hub.xkeys.range::<[u8], _>((from, to));
             let hit = if reverse {
                 range.rfind(foreign)
             } else {
                 range.find(foreign)
             };
-            if let Some(k) = hit {
+            if let Some((k, _)) = hit {
                 stopped = Some(k.clone());
             }
         }
@@ -891,28 +1132,31 @@ impl LockTable {
             }
         }
         if lo < hi {
-            let tl = st
-                .txns
-                .entry(txn)
-                .or_insert_with(|| TxnLocks::new(writes, self.now_ms()));
+            let core = self.core_of(txn, writes);
             let bucket = gaps::bucket_of(&lo, &hi);
-            let already = st.gaps.get(&bucket).and_then(|m| m.get(&txn));
+            let already = hub.gaps.get(&bucket).and_then(|m| m.get(&txn));
             if already.is_none_or(|gs| !gs.covers_range(&lo, &hi))
-                && tl.bytes + gaps::cost_of(&lo, &hi) > self.config.max_lock_bytes_per_txn
+                && core.bytes.load(Ordering::Relaxed) + gaps::cost_of(&lo, &hi)
+                    > self.config.max_lock_bytes_per_txn
             {
                 return GapAcquire::TableFull;
             }
-            let sets = st.gaps.entry(bucket.clone()).or_default();
+            let Hub { txns, gaps, .. } = hub;
+            let sets = gaps.entry(bucket.clone()).or_default();
             let gs = match sets.entry(txn) {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::hash_map::Entry::Vacant(e) => {
-                    tl.gap_buckets.push(bucket);
+                    Self::hub_txn(txns, txn, &core).gap_buckets.push(bucket);
                     self.gap_sets.fetch_add(1, Ordering::AcqRel);
                     e.insert(GapSet::default())
                 }
             };
             let (before, after) = gs.add(lo, hi);
-            tl.bytes = (tl.bytes + after).saturating_sub(before);
+            let _ = core
+                .bytes
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |b| {
+                    Some((b + after).saturating_sub(before))
+                });
         }
         match stopped {
             Some(k) => GapAcquire::StoppedAt(k),
@@ -920,14 +1164,28 @@ impl LockTable {
         }
     }
 
+    /// [`Hub::txn`] on the hub's map alone (while its gap map is borrowed).
+    fn hub_txn<'h>(txns: &'h mut IdMap<HubTxn>, txn: TxnId, core: &Arc<Core>) -> &'h mut HubTxn {
+        txns.entry(txn).or_insert_with(|| {
+            core.in_hub.store(true, Ordering::Release);
+            HubTxn {
+                core: core.clone(),
+                waiting_on: None,
+                slot: None,
+                since_ms: 0,
+                gap_buckets: Vec::new(),
+            }
+        })
+    }
+
     /// The other transactions whose gap locks cover `key`.
-    fn gap_holders(st: &State, txn: TxnId, key: &Bytes, out: &mut Vec<TxnId>) {
-        if st.gaps.is_empty() {
+    fn gap_holders(hub: &Hub, txn: TxnId, key: &Bytes, out: &mut Vec<TxnId>) {
+        if hub.gaps.is_empty() {
             return;
         }
         let p = Pos::at(key.clone());
-        let own = gaps::bucket_of_key(key).and_then(|b| st.gaps.get(b));
-        let wide = st.gaps.get(&b""[..]);
+        let own = gaps::bucket_of_key(key).and_then(|b| hub.gaps.get(b));
+        let wide = hub.gaps.get(&b""[..]);
         for sets in [own, wide].into_iter().flatten() {
             for (t, gs) in sets {
                 if *t != txn && gs.covers(&p) && !out.contains(t) {
@@ -957,36 +1215,47 @@ impl LockTable {
                 upgrade: false,
             };
         }
-        let mut guard = self.lock();
-        let st = &mut *guard;
         let mut holders = Vec::new();
-        Self::gap_holders(st, txn, key, &mut holders);
+        {
+            let hub = latch(&self.hub);
+            Self::gap_holders(&hub, txn, key, &mut holders);
+            if holders.is_empty() {
+                return Acquire::Granted {
+                    fresh: false,
+                    upgrade: false,
+                };
+            }
+            if !enqueue {
+                return Acquire::WouldWait;
+            }
+        }
+        // It must wait: asked again with every stripe and the hub held.
+        let mut g = self.all();
+        holders.clear();
+        Self::gap_holders(g.hub(), txn, key, &mut holders);
         if holders.is_empty() {
             return Acquire::Granted {
                 fresh: false,
                 upgrade: false,
             };
         }
-        if !enqueue {
-            return Acquire::WouldWait;
-        }
         let slot = Arc::new(Slot::default());
-        st.inserters.push(InsertWaiter {
+        let core = self.core_of(txn, writes);
+        let since = self.now_ms();
+        let hub = g.hub();
+        hub.inserters.push(InsertWaiter {
             txn,
             key: key.clone(),
             slot: slot.clone(),
         });
-        let tl = st
-            .txns
-            .entry(txn)
-            .or_insert_with(|| TxnLocks::new(writes, self.now_ms()));
-        tl.waiting_on = Some(WaitOn::Insert(key.clone()));
-        tl.slot = Some(slot.clone());
-        tl.since_ms = self.now_ms();
+        let ht = hub.txn(txn, &core);
+        ht.waiting_on = Some(WaitOn::Insert(key.clone()));
+        ht.slot = Some(slot.clone());
+        ht.since_ms = since;
         self.stats.waits.fetch_add(1, Ordering::Relaxed);
         self.stats.insert_waits.fetch_add(1, Ordering::Relaxed);
-        if detect_deadlocks && self.resolve_deadlocks(st, txn) {
-            Self::withdraw(st, txn);
+        if detect_deadlocks && self.resolve_deadlocks(&mut g, txn) {
+            Self::withdraw(&mut g, txn);
             self.stats.deadlocks.fetch_add(1, Ordering::Relaxed);
             return Acquire::Deadlock;
         }
@@ -1001,46 +1270,54 @@ impl LockTable {
     }
 
     /// Wakes every waiting insert whose key no gap lock covers any more.
-    fn recheck_inserters(st: &mut State) {
+    fn recheck_inserters(hub: &mut Hub) {
         let mut i = 0;
         let mut holders = Vec::new();
-        while i < st.inserters.len() {
+        while i < hub.inserters.len() {
             holders.clear();
-            Self::gap_holders(st, st.inserters[i].txn, &st.inserters[i].key, &mut holders);
+            Self::gap_holders(
+                hub,
+                hub.inserters[i].txn,
+                &hub.inserters[i].key,
+                &mut holders,
+            );
             if !holders.is_empty() {
                 i += 1;
                 continue;
             }
-            let w = st.inserters.swap_remove(i);
-            if let Some(tl) = st.txns.get_mut(&w.txn) {
-                tl.waiting_on = None;
-                tl.slot = None;
+            let w = hub.inserters.swap_remove(i);
+            if let Some(ht) = hub.txns.get_mut(&w.txn) {
+                ht.waiting_on = None;
+                ht.slot = None;
             }
             w.slot.set(SlotState::Granted);
         }
     }
 
     /// Drops `txn`'s gap locks. Returns whether it held any.
-    fn drop_gaps(&self, st: &mut State, txn: TxnId) -> bool {
-        let Some(tl) = st.txns.get_mut(&txn) else {
+    fn drop_gaps(&self, hub: &mut Hub, txn: TxnId) -> bool {
+        let Some(ht) = hub.txns.get_mut(&txn) else {
             return false;
         };
-        let buckets = std::mem::take(&mut tl.gap_buckets);
+        let buckets = std::mem::take(&mut ht.gap_buckets);
+        let core = ht.core.clone();
         let mut freed = 0;
         for b in &buckets {
-            if let Some(sets) = st.gaps.get_mut(b) {
+            if let Some(sets) = hub.gaps.get_mut(b) {
                 if let Some(gs) = sets.remove(&txn) {
                     freed += gs.bytes();
                     self.gap_sets.fetch_sub(1, Ordering::AcqRel);
                 }
                 if sets.is_empty() {
-                    st.gaps.remove(b);
+                    hub.gaps.remove(b);
                 }
             }
         }
-        if let Some(tl) = st.txns.get_mut(&txn) {
-            tl.bytes = tl.bytes.saturating_sub(freed);
-        }
+        let _ = core
+            .bytes
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |b| {
+                Some(b.saturating_sub(freed))
+            });
         !buckets.is_empty()
     }
 
@@ -1049,71 +1326,87 @@ impl LockTable {
     /// Breaks every cycle through `requester`. Returns true when the
     /// requester itself is the victim; other victims are woken with
     /// [`WaitOutcome::Deadlock`].
-    fn resolve_deadlocks(&self, st: &mut State, requester: TxnId) -> bool {
-        while let Some(cycle) = Self::find_cycle(st, requester) {
-            let weight = |t: TxnId| {
-                st.txns
-                    .get(&t)
-                    .map_or(0, |tl| tl.keys.len() + tl.writes.load(Ordering::Relaxed))
+    fn resolve_deadlocks(&self, g: &mut All<'_>, requester: TxnId) -> bool {
+        loop {
+            let (victim, report) = {
+                let v = g.view();
+                let Some(cycle) = Self::find_cycle(&v, requester) else {
+                    return false;
+                };
+                let weight = |t: TxnId| self.weight_of(v.hub, t);
+                // Smallest weight. On a tie the requester is the victim;
+                // among other tied members, the youngest.
+                let min = cycle.iter().map(|&t| weight(t)).min().unwrap_or(0);
+                let victim = if weight(requester) == min {
+                    requester
+                } else {
+                    cycle
+                        .iter()
+                        .copied()
+                        .filter(|&t| weight(t) == min)
+                        .max()
+                        .unwrap_or(requester)
+                };
+                (victim, self.describe(&v, &cycle, victim))
             };
-            // Smallest weight. On a tie the requester is the victim; among
-            // other tied members, the youngest.
-            let min = cycle.iter().map(|&t| weight(t)).min().unwrap_or(0);
-            let victim = if weight(requester) == min {
-                requester
-            } else {
-                cycle
-                    .iter()
-                    .copied()
-                    .filter(|&t| weight(t) == min)
-                    .max()
-                    .unwrap_or(requester)
-            };
-            let report = Self::describe(st, &cycle, victim);
+            let hub = g.hub();
             if let Some(tenant) = report.tenant() {
-                st.last_by_tenant.insert(tenant, report.clone());
+                hub.last_by_tenant.insert(tenant, report.clone());
             }
-            st.last_deadlock = Some(report);
+            hub.last_deadlock = Some(report);
             if victim == requester {
                 return true;
             }
             self.stats.deadlocks.fetch_add(1, Ordering::Relaxed);
-            if let Some(slot) = Self::withdraw(st, victim) {
+            if let Some(slot) = Self::withdraw(g, victim) {
                 slot.set(SlotState::Deadlock);
             }
         }
-        false
+    }
+
+    /// `t`'s entry: from the hub (every waiting transaction has one), else
+    /// from the registry.
+    fn core_in(&self, hub: &Hub, t: TxnId) -> Option<Arc<Core>> {
+        hub.txns
+            .get(&t)
+            .map(|ht| ht.core.clone())
+            .or_else(|| self.core_if(t))
+    }
+
+    /// `t`'s deadlock weight (0 without an entry).
+    fn weight_of(&self, hub: &Hub, t: TxnId) -> usize {
+        self.core_in(hub, t).map_or(0, |c| c.weight())
     }
 
     /// What the deadlock report says about a cycle.
-    fn describe(st: &State, cycle: &[TxnId], victim: TxnId) -> DeadlockReport {
+    fn describe(&self, v: &View<'_>, cycle: &[TxnId], victim: TxnId) -> DeadlockReport {
         let mut buf = Vec::new();
         let members = cycle
             .iter()
             .map(|&t| {
-                let tl = st.txns.get(&t);
-                let (waits_for_key, insert) = match tl.and_then(|tl| tl.waiting_on.as_ref()) {
-                    Some(WaitOn::Record(k)) => (k.clone(), false),
-                    Some(WaitOn::Insert(k)) => (k.clone(), true),
-                    None => (Bytes::new(), false),
-                };
+                let core = self.core_in(v.hub, t);
+                let (waits_for_key, insert) =
+                    match v.hub.txns.get(&t).and_then(|ht| ht.waiting_on.as_ref()) {
+                        Some(WaitOn::Record(k)) => (k.clone(), false),
+                        Some(WaitOn::Insert(k)) => (k.clone(), true),
+                        None => (Bytes::new(), false),
+                    };
                 let mode = if insert {
                     LockMode::Exclusive
                 } else {
-                    st.keys
-                        .get(&waits_for_key)
+                    v.entry(&waits_for_key)
                         .and_then(|e| e.waiters.iter().find(|w| w.txn == t).map(|w| w.mode))
                         .unwrap_or(LockMode::Exclusive)
                 };
-                Self::blockers(st, t, &mut buf);
+                Self::blockers(v, t, &mut buf);
                 DeadlockMember {
                     txn: t,
                     waits_for_key,
                     mode,
                     insert_intention: insert,
                     blocked_by: buf.clone(),
-                    locks_held: tl.map_or(0, |tl| tl.keys.len()),
-                    undo_entries: tl.map_or(0, |tl| tl.writes.load(Ordering::Relaxed)),
+                    locks_held: core.as_ref().map_or(0, |c| c.held.load(Ordering::Relaxed)),
+                    undo_entries: core.map_or(0, |c| c.writes.load(Ordering::Relaxed)),
                 }
             })
             .collect();
@@ -1128,28 +1421,28 @@ impl LockTable {
     /// DEADLOCK` section of the engine status.
     #[must_use]
     pub fn latest_deadlock(&self) -> Option<DeadlockReport> {
-        self.lock().last_deadlock.clone()
+        latch(&self.hub).last_deadlock.clone()
     }
 
     /// The most recent deadlock among `tenant`'s keys (SE1571): what that
     /// tenant's `SHOW ENGINE INNODB STATUS` shows.
     #[must_use]
     pub fn latest_deadlock_of(&self, tenant: u64) -> Option<DeadlockReport> {
-        self.lock().last_by_tenant.get(&tenant).cloned()
+        latch(&self.hub).last_by_tenant.get(&tenant).cloned()
     }
 
     /// The transactions `t`'s pending request waits for.
-    fn blockers(st: &State, t: TxnId, out: &mut Vec<TxnId>) {
+    fn blockers(v: &View<'_>, t: TxnId, out: &mut Vec<TxnId>) {
         out.clear();
-        let key = match st.txns.get(&t).and_then(|tl| tl.waiting_on.as_ref()) {
+        let key = match v.hub.txns.get(&t).and_then(|ht| ht.waiting_on.as_ref()) {
             None => return,
             Some(WaitOn::Insert(key)) => {
-                Self::gap_holders(st, t, key, out);
+                Self::gap_holders(v.hub, t, key, out);
                 return;
             }
             Some(WaitOn::Record(key)) => key,
         };
-        let Some(entry) = st.keys.get(key) else {
+        let Some(entry) = v.entry(key) else {
             return;
         };
         let Some(pos) = entry.waiters.iter().position(|w| w.txn == t) else {
@@ -1171,9 +1464,9 @@ impl LockTable {
     /// The transactions of this table that stand for `t`'s transaction:
     /// `t` itself and, for a proxy, every other proxy of the same remote
     /// transaction (one per unit it locks here, SE2032).
-    fn siblings(st: &State, t: TxnId) -> Vec<TxnId> {
-        match st.dist.get(&t) {
-            Some(Dist::Proxy(g)) => st
+    fn siblings(hub: &Hub, t: TxnId) -> Vec<TxnId> {
+        match hub.dist.get(&t) {
+            Some(Dist::Proxy(g)) => hub
                 .dist
                 .iter()
                 .filter(|(_, d)| matches!(d, Dist::Proxy(r) if r == g))
@@ -1184,10 +1477,10 @@ impl LockTable {
     }
 
     /// Every wait of `members`, as (waiter, holder) pairs.
-    fn edges_from(st: &State, members: &[TxnId], buf: &mut Vec<TxnId>) -> Vec<(TxnId, TxnId)> {
+    fn edges_from(v: &View<'_>, members: &[TxnId], buf: &mut Vec<TxnId>) -> Vec<(TxnId, TxnId)> {
         let mut out = Vec::new();
         for &m in members {
-            Self::blockers(st, m, buf);
+            Self::blockers(v, m, buf);
             out.extend(buf.iter().map(|&h| (m, h)));
         }
         out
@@ -1198,13 +1491,12 @@ impl LockTable {
     /// transaction are one member (SE2032): a transaction that locks two
     /// units led on this node has a proxy for each, and a cycle through it
     /// runs from a wait of one proxy to a lock of the other.
-    fn find_cycle(st: &State, start: TxnId) -> Option<Vec<TxnId>> {
-        // The member's waiter on the edge being followed, its edges, the next.
-        type Step = (TxnId, Vec<(TxnId, TxnId)>, usize);
-        let home = Self::siblings(st, start);
+    fn find_cycle(v: &View<'_>, start: TxnId) -> Option<Vec<TxnId>> {
+        let home = Self::siblings(v.hub, start);
         let mut visited: HashSet<TxnId> = home.iter().copied().collect();
         let mut buf = Vec::new();
-        let mut path: Vec<Step> = vec![(start, Self::edges_from(st, &[start], &mut buf), 0)];
+        // (the member's waiter on the edge being followed, its edges, next)
+        let mut path: Vec<PathStep> = vec![(start, Self::edges_from(v, &[start], &mut buf), 0)];
         while let Some((at, next, idx)) = path.last_mut() {
             if *idx >= next.len() {
                 path.pop();
@@ -1217,9 +1509,9 @@ impl LockTable {
                 return Some(path.iter().map(|(t, _, _)| *t).collect());
             }
             if visited.insert(b) {
-                let group = Self::siblings(st, b);
+                let group = Self::siblings(v.hub, b);
                 visited.extend(group.iter().copied());
-                let edges = Self::edges_from(st, &group, &mut buf);
+                let edges = Self::edges_from(v, &group, &mut buf);
                 path.push((b, edges, 0));
             }
         }
@@ -1230,46 +1522,50 @@ impl LockTable {
 
     /// Withdraws whatever request `txn` has queued (record or insert),
     /// granting whoever was behind it. Returns the request's slot.
-    fn withdraw(st: &mut State, txn: TxnId) -> Option<Arc<Slot>> {
-        let target = st.txns.get_mut(&txn).and_then(|tl| {
-            tl.slot = None;
-            tl.waiting_on.take()
+    fn withdraw(g: &mut All<'_>, txn: TxnId) -> Option<Arc<Slot>> {
+        let target = g.hub().txns.get_mut(&txn).and_then(|ht| {
+            ht.slot = None;
+            ht.waiting_on.take()
         })?;
         match target {
             WaitOn::Record(key) => {
+                let All { s, hub } = &mut *g;
+                let stripe = &mut *s[stripe_of(&key)];
                 let mut slot = None;
-                if let Some(entry) = st.keys.get_mut(&key)
+                if let Some(entry) = stripe.keys.get_mut(&key)
                     && let Some(pos) = entry.waiters.iter().position(|w| w.txn == txn)
                 {
                     slot = entry.waiters.remove(pos).map(|w| w.slot);
                 }
-                Self::regrant(st, &key);
+                Self::regrant(stripe, hub, &key);
                 slot
             }
-            WaitOn::Insert(_) => st
-                .inserters
-                .iter()
-                .position(|w| w.txn == txn)
-                .map(|pos| st.inserters.swap_remove(pos).slot),
+            WaitOn::Insert(_) => {
+                let hub = g.hub();
+                hub.inserters
+                    .iter()
+                    .position(|w| w.txn == txn)
+                    .map(|pos| hub.inserters.swap_remove(pos).slot)
+            }
         }
     }
 
-    fn drop_if_empty(st: &mut State, key: &Bytes) {
-        if st
+    fn drop_if_empty(stripe: &mut Stripe, key: &Bytes) {
+        if stripe
             .keys
             .get(key)
             .is_some_and(|e| e.granted.is_empty() && e.waiters.is_empty())
         {
-            st.keys.remove(key);
+            stripe.keys.remove(key);
         }
     }
 
     /// Takes `txn`'s grant off `key`'s entry, keeping the exclusive-key
     /// index in step; regrants the key's waiters, or drops the entry when
     /// nothing is left on it.
-    fn ungrant(st: &mut State, txn: TxnId, key: &Bytes) {
+    fn ungrant(stripe: &mut Stripe, hub: &mut HubLatch<'_>, txn: TxnId, key: &Bytes) {
         // One lookup: the entry found is the one removed (SE1543).
-        let std::collections::hash_map::Entry::Occupied(mut found) = st.keys.entry(key.clone())
+        let std::collections::hash_map::Entry::Occupied(mut found) = stripe.keys.entry(key.clone())
         else {
             return;
         };
@@ -1284,10 +1580,10 @@ impl LockTable {
             }
         });
         if had_x {
-            st.xkeys.remove(key);
+            hub.get().xkeys.remove(key);
         }
         if !entry.waiters.is_empty() {
-            Self::regrant(st, key);
+            Self::regrant(stripe, hub, key);
         } else if entry.granted.is_empty() {
             found.remove();
         }
@@ -1295,8 +1591,9 @@ impl LockTable {
 
     /// Grants queued requests on `key` in FIFO order while they are
     /// compatible with what is granted and with earlier waiters.
-    fn regrant(st: &mut State, key: &Bytes) {
-        let Some(entry) = st.keys.get_mut(key) else {
+    fn regrant(stripe: &mut Stripe, hub: &mut HubLatch<'_>, key: &Bytes) {
+        let Stripe { keys, txns } = &mut *stripe;
+        let Some(entry) = keys.get_mut(key) else {
             return;
         };
         let mut i = 0;
@@ -1322,44 +1619,44 @@ impl LockTable {
                 g.1 = w.mode;
             } else {
                 entry.granted.push((w.txn, w.mode));
-                if let Some(tl) = st.txns.get_mut(&w.txn) {
-                    tl.keys.push(key.clone());
-                    tl.bytes += key.len() + LOCK_OVERHEAD_BYTES;
+                if let Some(tx) = txns.get_mut(&w.txn) {
+                    tx.keys.push(key.clone());
+                    tx.core.charge(key);
                 }
             }
+            let h = hub.get();
             if w.mode == LockMode::Exclusive {
-                st.xkeys.insert(key.clone());
+                h.xkeys.insert(key.clone(), w.txn);
             }
-            if let Some(tl) = st.txns.get_mut(&w.txn) {
-                tl.waiting_on = None;
-                tl.slot = None;
+            if let Some(ht) = h.txns.get_mut(&w.txn) {
+                ht.waiting_on = None;
+                ht.slot = None;
             }
             w.slot.set(SlotState::Granted);
         }
-        Self::drop_if_empty(st, key);
+        Self::drop_if_empty(stripe, key);
     }
 
     /// Ends a wait that timed out or was abandoned. Returns the outcome
     /// that won the race if the wait had already ended, otherwise withdraws
     /// the request.
     pub(crate) fn cancel_wait(&self, txn: TxnId, slot: &Arc<Slot>) -> WaitOutcome {
-        let mut guard = self.lock();
+        let mut g = self.all();
         match slot.get() {
             SlotState::Granted => return WaitOutcome::Granted,
             SlotState::Deadlock => return WaitOutcome::Deadlock,
             SlotState::Interrupted(why) => return WaitOutcome::Interrupted(why),
             SlotState::Waiting => {}
         }
-        let st = &mut *guard;
         // Only this request: the transaction can't have queued another
         // while this one's handle is alive.
-        if st
+        if g.hub()
             .txns
             .get(&txn)
-            .and_then(|tl| tl.slot.as_ref())
+            .and_then(|ht| ht.slot.as_ref())
             .is_some_and(|s| Arc::ptr_eq(s, slot))
         {
-            Self::withdraw(st, txn);
+            Self::withdraw(&mut g, txn);
         }
         self.stats.timeouts.fetch_add(1, Ordering::Relaxed);
         WaitOutcome::TimedOut
@@ -1369,9 +1666,8 @@ impl LockTable {
     /// [`WaitOutcome::Interrupted`] (`KILL QUERY`, a statement time limit).
     /// Returns whether a wait was ended.
     pub fn interrupt(&self, txn: TxnId, why: Interrupt) -> bool {
-        let mut guard = self.lock();
-        let st = &mut *guard;
-        match Self::withdraw(st, txn) {
+        let mut g = self.all();
+        match Self::withdraw(&mut g, txn) {
             Some(slot) => {
                 slot.set(SlotState::Interrupted(why));
                 true
@@ -1385,59 +1681,124 @@ impl LockTable {
     /// Releases one record lock (READ COMMITTED's unlock of a row that
     /// failed the `WHERE`).
     pub fn unlock(&self, txn: TxnId, key: &Bytes) {
-        let mut guard = self.lock();
-        let st = &mut *guard;
+        let mut s = latch(&self.stripes[stripe_of(key)]);
+        let mut hub = HubLatch::new(&self.hub);
         // The row being unlocked is nearly always the last one locked.
-        if let Some(tl) = st.txns.get_mut(&txn)
-            && let Some(pos) = tl.keys.iter().rposition(|k| k == key)
+        if let Some(tx) = s.txns.get_mut(&txn)
+            && let Some(pos) = tx.keys.iter().rposition(|k| k == key)
         {
-            tl.keys.swap_remove(pos);
-            tl.bytes = tl.bytes.saturating_sub(key.len() + LOCK_OVERHEAD_BYTES);
+            tx.keys.swap_remove(pos);
+            tx.core.free(1, key.len());
         }
-        Self::ungrant(st, txn, key);
+        Self::ungrant(&mut s, &mut hub, txn, key);
     }
 
     /// Turns `txn`'s X lock on `key` into an S lock, granting waiters that
     /// are compatible with it. An insert that finds its key already present
     /// keeps only a shared lock on it.
     pub fn downgrade(&self, txn: TxnId, key: &Bytes) {
-        let mut guard = self.lock();
-        let st = &mut *guard;
-        if let Some(entry) = st.keys.get_mut(key)
+        let mut s = latch(&self.stripes[stripe_of(key)]);
+        let mut hub = HubLatch::new(&self.hub);
+        if let Some(entry) = s.keys.get_mut(key)
             && let Some(g) = entry.granted.iter_mut().find(|(t, _)| *t == txn)
         {
             if g.1 == LockMode::Exclusive {
-                st.xkeys.remove(key);
+                hub.get().xkeys.remove(key);
             }
             g.1 = LockMode::Shared;
         }
-        Self::regrant(st, key);
+        Self::regrant(&mut s, &mut hub, key);
     }
 
     /// Releases every lock `txn` holds and withdraws any request it has
-    /// queued (commit, rollback, deadlock victim).
+    /// queued (commit, rollback, deadlock victim). Without a wait queued,
+    /// its keys go a stripe at a time.
     pub fn release_all(&self, txn: TxnId) {
-        let mut guard = self.lock();
-        let st = &mut *guard;
-        if self.doomed.load(Ordering::Acquire) > 0 && st.doomed.remove(&txn).is_some() {
-            self.doomed.fetch_sub(1, Ordering::AcqRel);
-        }
-        if self.dist.load(Ordering::Acquire) > 0 && st.dist.remove(&txn).is_some() {
-            self.dist.fetch_sub(1, Ordering::AcqRel);
-        }
-        if !st.txns.contains_key(&txn) {
-            return;
-        }
-        Self::withdraw(st, txn);
-        let had_gaps = self.drop_gaps(st, txn);
-        let Some(tl) = st.txns.remove(&txn) else {
+        let Some(core) = self.core_if(txn) else {
+            self.forget(txn);
             return;
         };
-        for key in &tl.keys {
-            Self::ungrant(st, txn, key);
+        let mut had_gaps = false;
+        if core.in_hub.load(Ordering::Acquire) {
+            let mut hub = latch(&self.hub);
+            if hub.txns.get(&txn).is_some_and(|ht| ht.waiting_on.is_some()) {
+                drop(hub);
+                let mut g = self.all();
+                self.release_waiting(&mut g, txn, &core);
+                return;
+            }
+            had_gaps = self.drop_gaps(&mut hub, txn);
+            if hub.txns.remove(&txn).is_some() {
+                core.in_hub.store(false, Ordering::Release);
+            }
+        }
+        let mask = core.stripes.swap(0, Ordering::AcqRel);
+        for (si, stripe) in self.stripes.iter().enumerate() {
+            if mask & (1 << si) == 0 {
+                continue;
+            }
+            let mut s = latch(stripe);
+            let Some(tx) = s.txns.remove(&txn) else {
+                continue;
+            };
+            let mut hub = HubLatch::new(&self.hub);
+            for key in &tx.keys {
+                Self::ungrant(&mut s, &mut hub, txn, key);
+            }
         }
         if had_gaps {
-            Self::recheck_inserters(st);
+            Self::recheck_inserters(&mut latch(&self.hub));
+        }
+        latch(&self.registry[shard_of(txn)]).remove(&txn);
+        self.forget(txn);
+    }
+
+    /// [`LockTable::release_all`] of a transaction with a wait queued, with
+    /// every stripe and the hub held.
+    fn release_waiting(&self, g: &mut All<'_>, txn: TxnId, core: &Arc<Core>) {
+        Self::withdraw(g, txn);
+        let had_gaps = self.drop_gaps(g.hub(), txn);
+        if g.hub().txns.remove(&txn).is_some() {
+            core.in_hub.store(false, Ordering::Release);
+        }
+        let mask = core.stripes.swap(0, Ordering::AcqRel);
+        let All { s, hub } = &mut *g;
+        for (si, stripe) in s.iter_mut().enumerate() {
+            if mask & (1 << si) == 0 {
+                continue;
+            }
+            let Some(tx) = stripe.txns.remove(&txn) else {
+                continue;
+            };
+            for key in &tx.keys {
+                Self::ungrant(stripe, hub, txn, key);
+            }
+        }
+        if had_gaps {
+            Self::recheck_inserters(g.hub());
+        }
+        latch(&self.registry[shard_of(txn)]).remove(&txn);
+        let hub = g.hub();
+        if hub.doomed.remove(&txn).is_some() {
+            self.doomed.fetch_sub(1, Ordering::AcqRel);
+        }
+        if hub.dist.remove(&txn).is_some() {
+            self.dist.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Drops `txn` from the doomed and distributed sets, once it holds
+    /// nothing here.
+    fn forget(&self, txn: TxnId) {
+        if self.doomed.load(Ordering::Acquire) == 0 && self.dist.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut hub = latch(&self.hub);
+        if hub.doomed.remove(&txn).is_some() {
+            self.doomed.fetch_sub(1, Ordering::AcqRel);
+        }
+        if hub.dist.remove(&txn).is_some() {
+            self.dist.fetch_sub(1, Ordering::AcqRel);
         }
     }
 
@@ -1445,32 +1806,42 @@ impl LockTable {
     /// exclusive record locks: what `XA PREPARE` does, so a prepared
     /// transaction never blocks an insert or a reader's shared lock.
     pub fn release_shared_and_gaps(&self, txn: TxnId) {
-        let mut guard = self.lock();
-        let st = &mut *guard;
-        let had_gaps = self.drop_gaps(st, txn);
-        let mut shared = Vec::new();
-        if let Some(tl) = st.txns.get_mut(&txn) {
-            let keys = &st.keys;
-            let mut freed = 0;
-            tl.keys.retain(|k| {
-                let s = keys.get(k).is_some_and(|e| {
-                    e.granted
-                        .iter()
-                        .any(|(t, m)| *t == txn && *m == LockMode::Shared)
+        let Some(core) = self.core_if(txn) else {
+            return;
+        };
+        let had_gaps =
+            core.in_hub.load(Ordering::Acquire) && self.drop_gaps(&mut latch(&self.hub), txn);
+        let mask = core.stripes.load(Ordering::Acquire);
+        for (si, stripe) in self.stripes.iter().enumerate() {
+            if mask & (1 << si) == 0 {
+                continue;
+            }
+            let mut s = latch(stripe);
+            let mut shared = Vec::new();
+            let Stripe { keys, txns } = &mut *s;
+            if let Some(tx) = txns.get_mut(&txn) {
+                let mut bytes = 0;
+                tx.keys.retain(|k| {
+                    let only_shared = keys.get(k).is_some_and(|e| {
+                        e.granted
+                            .iter()
+                            .any(|(t, m)| *t == txn && *m == LockMode::Shared)
+                    });
+                    if only_shared {
+                        bytes += k.len();
+                        shared.push(k.clone());
+                    }
+                    !only_shared
                 });
-                if s {
-                    freed += k.len() + LOCK_OVERHEAD_BYTES;
-                    shared.push(k.clone());
-                }
-                !s
-            });
-            tl.bytes = tl.bytes.saturating_sub(freed);
-        }
-        for key in &shared {
-            Self::ungrant(st, txn, key);
+                tx.core.free(shared.len(), bytes);
+            }
+            let mut hub = HubLatch::new(&self.hub);
+            for key in &shared {
+                Self::ungrant(&mut s, &mut hub, txn, key);
+            }
         }
         if had_gaps {
-            Self::recheck_inserters(st);
+            Self::recheck_inserters(&mut latch(&self.hub));
         }
     }
 
@@ -1479,30 +1850,31 @@ impl LockTable {
     /// Number of record locks `txn` holds.
     #[must_use]
     pub fn held_by(&self, txn: TxnId) -> usize {
-        self.lock().txns.get(&txn).map_or(0, |tl| tl.keys.len())
+        self.core_if(txn)
+            .map_or(0, |c| c.held.load(Ordering::Relaxed))
     }
 
     /// The exclusive record locks `txn` holds, in key order.
     #[must_use]
     pub fn exclusive_keys(&self, txn: TxnId) -> Vec<Bytes> {
-        let st = self.lock();
-        let mut out: Vec<Bytes> = st
-            .txns
-            .get(&txn)
-            .map(|tl| {
-                tl.keys
-                    .iter()
-                    .filter(|k| {
-                        st.keys.get(*k).is_some_and(|e| {
-                            e.granted
-                                .iter()
-                                .any(|(t, m)| *t == txn && *m == LockMode::Exclusive)
+        let g = self.all();
+        let mut out: Vec<Bytes> = Vec::new();
+        for s in &g.s {
+            if let Some(tx) = s.txns.get(&txn) {
+                out.extend(
+                    tx.keys
+                        .iter()
+                        .filter(|k| {
+                            s.keys.get(*k).is_some_and(|e| {
+                                e.granted
+                                    .iter()
+                                    .any(|(t, m)| *t == txn && *m == LockMode::Exclusive)
+                            })
                         })
-                    })
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
+                        .cloned(),
+                );
+            }
+        }
         out.sort_unstable();
         out
     }
@@ -1510,13 +1882,14 @@ impl LockTable {
     /// Lock memory charged to `txn`, in bytes.
     #[must_use]
     pub fn bytes_held_by(&self, txn: TxnId) -> usize {
-        self.lock().txns.get(&txn).map_or(0, |tl| tl.bytes)
+        self.core_if(txn)
+            .map_or(0, |c| c.bytes.load(Ordering::Relaxed))
     }
 
     /// The mode `txn` holds on `key`, if any.
     #[must_use]
     pub fn mode_held(&self, txn: TxnId, key: &[u8]) -> Option<LockMode> {
-        self.lock()
+        latch(&self.stripes[stripe_of(key)])
             .keys
             .get(key)
             .and_then(|e| e.granted.iter().find(|(t, _)| *t == txn).map(|(_, m)| *m))
@@ -1526,10 +1899,10 @@ impl LockTable {
     /// insert of `key` would wait for `txn`.
     #[must_use]
     pub fn gap_covers(&self, txn: TxnId, key: &Bytes) -> bool {
-        let st = self.lock();
+        let hub = latch(&self.hub);
         let p = Pos::at(key.clone());
-        let own = gaps::bucket_of_key(key).and_then(|b| st.gaps.get(b));
-        let wide = st.gaps.get(&b""[..]);
+        let own = gaps::bucket_of_key(key).and_then(|b| hub.gaps.get(b));
+        let wide = hub.gaps.get(&b""[..]);
         [own, wide]
             .into_iter()
             .flatten()
@@ -1539,8 +1912,8 @@ impl LockTable {
     /// The merged gap intervals `txn` holds, over every index.
     #[must_use]
     pub fn gaps_held_by(&self, txn: TxnId) -> Vec<(Pos, Pos)> {
-        let st = self.lock();
-        let mut out: Vec<(Pos, Pos)> = st
+        let hub = latch(&self.hub);
+        let mut out: Vec<(Pos, Pos)> = hub
             .gaps
             .values()
             .filter_map(|sets| sets.get(&txn))
@@ -1553,32 +1926,33 @@ impl LockTable {
     /// Keys with any record lock or waiter (for leak checks in tests).
     #[must_use]
     pub fn key_count(&self) -> usize {
-        self.lock().keys.len()
+        self.all().s.iter().map(|s| s.keys.len()).sum()
     }
 
     /// Gap intervals held by all transactions, plus waiting inserts (for
     /// leak checks in tests).
     #[must_use]
     pub fn gap_count(&self) -> usize {
-        let st = self.lock();
-        st.gaps
+        let hub = latch(&self.hub);
+        hub.gaps
             .values()
             .flat_map(|sets| sets.values())
             .map(GapSet::len)
             .sum::<usize>()
-            + st.inserters.len()
+            + hub.inserters.len()
     }
 
     /// The current waits-for edges, `(waiter, holder)`. Distribution's
     /// cross-unit detector consumes these.
     #[must_use]
     pub fn waits_for(&self) -> Vec<(TxnId, TxnId)> {
-        let st = self.lock();
+        let mut g = self.all();
+        let v = g.view();
         let mut out = Vec::new();
         let mut buf = Vec::new();
-        for (&t, tl) in &st.txns {
-            if tl.waiting_on.is_some() {
-                Self::blockers(&st, t, &mut buf);
+        for (&t, ht) in &v.hub.txns {
+            if ht.waiting_on.is_some() {
+                Self::blockers(&v, t, &mut buf);
                 out.extend(buf.iter().map(|&h| (t, h)));
             }
         }
@@ -1606,9 +1980,8 @@ impl LockTable {
     /// elsewhere. Its waits, and the waits for it, are reported to the
     /// detector across nodes from then on, until [`LockTable::release_all`].
     pub fn mark_distributed(&self, txn: TxnId, remote: Option<GlobalTxn>) {
-        let mut guard = self.lock();
-        let st = &mut *guard;
-        if st.dist.contains_key(&txn) {
+        let mut hub = latch(&self.hub);
+        if hub.dist.contains_key(&txn) {
             return;
         }
         // A local transaction keeps the start it has (its first lock here),
@@ -1617,13 +1990,12 @@ impl LockTable {
         let d = match remote {
             Some(g) => Dist::Proxy(g),
             None => Dist::Local {
-                start_ms: st
-                    .txns
-                    .get(&txn)
-                    .map_or_else(|| self.now_ms(), |tl| tl.start_ms),
+                start_ms: self
+                    .core_if(txn)
+                    .map_or_else(|| self.now_ms(), |c| c.start_ms),
             },
         };
-        st.dist.insert(txn, d);
+        hub.dist.insert(txn, d);
         self.dist.fetch_add(1, Ordering::AcqRel);
     }
 
@@ -1636,11 +2008,11 @@ impl LockTable {
 
     /// `t`'s cluster-wide identity: a proxy's remote transaction, or the
     /// local transaction with this node and its first lock's time.
-    fn global_of(&self, st: &State, t: TxnId) -> GlobalTxn {
-        let start_ms = match st.dist.get(&t) {
+    fn global_of(&self, hub: &Hub, t: TxnId) -> GlobalTxn {
+        let start_ms = match hub.dist.get(&t) {
             Some(Dist::Proxy(g)) => return *g,
             Some(Dist::Local { start_ms }) => *start_ms,
-            None => st.txns.get(&t).map_or(0, |tl| tl.start_ms),
+            None => self.core_in(hub, t).map_or(0, |c| c.start_ms),
         };
         GlobalTxn {
             node: self.node(),
@@ -1652,16 +2024,16 @@ impl LockTable {
     /// The local transactions `g` names here: the proxies standing for it
     /// (one per unit it locks here, SE2032), or the transaction itself
     /// when it is coordinated here.
-    fn locals_of(&self, st: &State, g: &GlobalTxn) -> Vec<TxnId> {
-        let mut out: Vec<TxnId> = st
+    fn locals_of(&self, hub: &Hub, g: &GlobalTxn) -> Vec<TxnId> {
+        let mut out: Vec<TxnId> = hub
             .dist
             .iter()
             .filter(|(_, d)| matches!(d, Dist::Proxy(r) if r == g))
             .map(|(t, _)| *t)
             .collect();
         if out.is_empty() {
-            let here = st.txns.contains_key(&g.id)
-                || matches!(st.dist.get(&g.id), Some(Dist::Local { .. }));
+            let here = self.core_if(g.id).is_some()
+                || matches!(hub.dist.get(&g.id), Some(Dist::Local { .. }));
             if g.node == self.node() && here {
                 out.push(g.id);
             }
@@ -1672,8 +2044,8 @@ impl LockTable {
     /// The cluster-wide identity of `txn` here (see [`GlobalTxn`]).
     #[must_use]
     pub fn global(&self, txn: TxnId) -> GlobalTxn {
-        let st = self.lock();
-        self.global_of(&st, txn)
+        let hub = latch(&self.hub);
+        self.global_of(&hub, txn)
     }
 
     /// The wait-for edges the detector across nodes needs from this table:
@@ -1693,28 +2065,29 @@ impl LockTable {
         }
         let age = u64::try_from(min_age.as_millis()).unwrap_or(u64::MAX);
         let now = self.now_ms();
-        let st = self.lock();
+        let mut g = self.all();
+        let v = g.view();
         let mut out = Vec::new();
         let mut buf = Vec::new();
-        for (&t, tl) in &st.txns {
-            let Some(on) = &tl.waiting_on else {
+        for (&t, ht) in &v.hub.txns {
+            let Some(on) = &ht.waiting_on else {
                 continue;
             };
-            if now.saturating_sub(tl.since_ms) < age {
+            if now.saturating_sub(ht.since_ms) < age {
                 continue;
             }
-            Self::blockers(&st, t, &mut buf);
+            Self::blockers(&v, t, &mut buf);
             let (key, insert) = match on {
                 WaitOn::Record(k) => (k.clone(), false),
                 WaitOn::Insert(k) => (k.clone(), true),
             };
             for &h in &buf {
                 out.push(WaitEdge {
-                    waiter: self.global_of(&st, t),
-                    holder: self.global_of(&st, h),
+                    waiter: self.global_of(v.hub, t),
+                    holder: self.global_of(v.hub, h),
                     key: key.clone(),
                     insert,
-                    since_ms: tl.since_ms,
+                    since_ms: ht.since_ms,
                 });
             }
         }
@@ -1726,11 +2099,12 @@ impl LockTable {
     /// outside a real cycle).
     #[must_use]
     pub fn confirm_wait(&self, waiter: &GlobalTxn, holder: &GlobalTxn) -> bool {
-        let st = self.lock();
+        let mut g = self.all();
+        let v = g.view();
         let mut buf = Vec::new();
-        self.locals_of(&st, waiter).into_iter().any(|w| {
-            Self::blockers(&st, w, &mut buf);
-            buf.iter().any(|&h| self.global_of(&st, h) == *holder)
+        self.locals_of(v.hub, waiter).into_iter().any(|w| {
+            Self::blockers(&v, w, &mut buf);
+            buf.iter().any(|&h| self.global_of(v.hub, h) == *holder)
         })
     }
 
@@ -1740,22 +2114,22 @@ impl LockTable {
     /// request, wait or commit fails with 1213. A transaction past its
     /// commit point holds no wait and is never doomed by this.
     pub fn abort_cross_node(&self, victim: &GlobalTxn) -> CrossAbort {
-        let mut guard = self.lock();
-        let st = &mut *guard;
-        let locals = self.locals_of(st, victim);
+        let mut g = self.all();
+        let locals = self.locals_of(g.hub(), victim);
         let Some(&t) = locals.first() else {
             return CrossAbort::NotHere;
         };
         // The proxy that waits, of those standing for it here.
-        if let Some(slot) = locals.iter().find_map(|&x| Self::withdraw(st, x)) {
+        if let Some(slot) = locals.iter().find_map(|&x| Self::withdraw(&mut g, x)) {
             self.stats
                 .cross_node_deadlocks
                 .fetch_add(1, Ordering::Relaxed);
             slot.set(SlotState::Deadlock);
             return CrossAbort::WaitEnded;
         }
-        if victim.node == self.node() && !matches!(st.dist.get(&t), Some(Dist::Proxy(_))) {
-            if st.doomed.insert(t, Doom::Deadlock).is_none() {
+        let hub = g.hub();
+        if victim.node == self.node() && !matches!(hub.dist.get(&t), Some(Dist::Proxy(_))) {
+            if hub.doomed.insert(t, Doom::Deadlock).is_none() {
                 self.doomed.fetch_add(1, Ordering::AcqRel);
             }
             self.stats
@@ -1772,14 +2146,17 @@ impl LockTable {
     /// `innodb_lock_wait_timeout` (SE43's backstop); stops at the first
     /// lock on another unit.
     pub fn spans_units(&self, txn: TxnId, key: &[u8], unit_of: impl Fn(&[u8]) -> u64) -> bool {
-        let st = self.lock();
-        if st.dist.contains_key(&txn) {
+        let mut g = self.all();
+        let v = g.view();
+        if v.hub.dist.contains_key(&txn) {
             return true;
         }
         let unit = unit_of(key);
-        st.txns
-            .get(&txn)
-            .is_some_and(|tl| tl.keys.iter().any(|k| unit_of(k) != unit))
+        v.s.iter().any(|st| {
+            st.txns
+                .get(&txn)
+                .is_some_and(|tx| tx.keys.iter().any(|k| unit_of(k) != unit))
+        })
     }
 
     /// Records time spent waiting.

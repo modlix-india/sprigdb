@@ -773,3 +773,298 @@ async fn queues_split_by_queue_slot_and_keep_their_messages() {
     assert!(s.load(1, 0, None, 100).await.unwrap().is_empty());
     assert_eq!(s.stored(2).await.unwrap(), 5);
 }
+
+/// SE1659's fake remote: node B's reads served by node A's store
+/// (`read_here`), as the gateway's `QueuePeer.Browse` does; `copy` says
+/// whether B holds a copy of the queue's unit.
+struct ToA {
+    a: Arc<sprig_queues::enginestore::EngineMsgStore>,
+    copy: bool,
+    asked: std::sync::atomic::AtomicU64,
+    /// The next read names this shard instead of the caller's (a caller
+    /// that placed the queue before a re-split).
+    stale_once: std::sync::Mutex<Option<u32>>,
+}
+
+impl ToA {
+    fn new(a: &Arc<sprig_queues::enginestore::EngineMsgStore>, copy: bool) -> Arc<Self> {
+        Arc::new(Self {
+            a: Arc::clone(a),
+            copy,
+            asked: std::sync::atomic::AtomicU64::new(0),
+            stale_once: std::sync::Mutex::new(None),
+        })
+    }
+
+    fn asked(&self) -> u64 {
+        self.asked.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl sprig_queues::enginestore::RemoteReads for ToA {
+    fn copy_here(&self, _unit: sprig_engine::UnitId) -> bool {
+        self.copy
+    }
+
+    fn read(
+        &self,
+        _tenant: u64,
+        _db: u32,
+        queue: u64,
+        shard: u32,
+        read: sprig_queues::enginestore::QueueRead,
+    ) -> futures::future::BoxFuture<
+        'static,
+        Result<sprig_queues::enginestore::QueueReadAnswer, StoreError>,
+    > {
+        self.asked
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let shard = self.stale_once.lock().unwrap().take().unwrap_or(shard);
+        let a = Arc::clone(&self.a);
+        Box::pin(async move { a.read_here(queue, shard, read).await })
+    }
+
+    fn read_blocking(
+        &self,
+        tenant: u64,
+        db: u32,
+        queue: u64,
+        shard: u32,
+        read: sprig_queues::enginestore::QueueRead,
+    ) -> Result<sprig_queues::enginestore::QueueReadAnswer, StoreError> {
+        let f = self.read(tenant, db, queue, shard, read);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(f)
+            })
+            .join()
+            .unwrap()
+        })
+    }
+}
+
+/// SE1659: a node holding no copy of a queue's unit reads its messages on
+/// the node leading it: `browse` (the queue as a table), `load`
+/// (`mq_browse`) and `stored` (`mq_info`) give that node's rows. A node
+/// with a copy reads its own store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_without_a_copy_reads_a_queue_on_its_leader() {
+    let (da, db) = (Dir::new("remote-a"), Dir::new("remote-b"));
+    let (dc, dd) = (Dir::new("remote-c"), Dir::new("remote-d"));
+    let qa = EngineQueues::new(engine(&da.0), Durability::Local);
+    let a = qa.store(42, 1);
+    let c = a.claim(7, 0).await.unwrap();
+    let c1 = a.claim(7, 1).await.unwrap();
+    let lane0: Vec<StoredMsg> = (1..=30).map(|n| msg(0, u8::from(n > 20), n, n)).collect();
+    let lane1: Vec<StoredMsg> = (1..=5).map(|n| msg(1, 0, n, 100 + n)).collect();
+    for (lane, epoch, ms) in [(0u16, c.epoch, &lane0), (1, c1.epoch, &lane1)] {
+        a.write(&WriteBatch {
+            queue: 7,
+            lane,
+            epoch,
+            inserts: ms.clone(),
+            state: LaneState {
+                next_seq: 100,
+                ..LaneState::default()
+            },
+            ..WriteBatch::default()
+        })
+        .await
+        .unwrap();
+    }
+    let all_a = a.browse(7, None, 1000).unwrap();
+    assert_eq!(all_a.len(), 35);
+
+    // Node B: an empty store of its own.
+    let qb = EngineQueues::new(engine(&db.0), Durability::Local);
+    let b = qb.store(42, 1);
+    assert!(b.browse(7, None, 1000).unwrap().is_empty(), "B's own store");
+    let remote = ToA::new(&a, false);
+    qb.set_remote_reads(Arc::clone(&remote) as Arc<dyn sprig_queues::enginestore::RemoteReads>);
+    // Every lane, from a thread that can't await, in pages.
+    assert_eq!(b.browse(7, None, 1000).unwrap(), all_a);
+    let first = b.browse(7, None, 10).unwrap();
+    let last = first.last().map(|m| (m.lane, m.pclass, m.seq));
+    assert_eq!(b.browse(7, last, 1000).unwrap(), all_a[10..].to_vec());
+    // One lane, as mq_browse and the owner load it.
+    assert_eq!(
+        b.load(7, 0, None, 1000).await.unwrap(),
+        a.load(7, 0, None, 1000).await.unwrap()
+    );
+    assert_eq!(
+        b.load(7, 0, Some((0, 10)), 5).await.unwrap(),
+        a.load(7, 0, Some((0, 10)), 5).await.unwrap()
+    );
+    assert_eq!(b.load(7, 1, None, 1000).await.unwrap(), lane1);
+    // The count, as mq_info takes it.
+    assert_eq!(b.stored(7).await.unwrap(), 35);
+    assert_eq!(remote.asked(), 7);
+
+    // With a copy, B reads its own store (empty here): no remote read.
+    let qc = EngineQueues::new(engine(&dc.0), Durability::Local);
+    let own = ToA::new(&a, true);
+    qc.set_remote_reads(Arc::clone(&own) as Arc<dyn sprig_queues::enginestore::RemoteReads>);
+    let cs = qc.store(42, 1);
+    assert!(cs.browse(7, None, 1000).unwrap().is_empty());
+    assert_eq!(cs.stored(7).await.unwrap(), 0);
+    assert_eq!(own.asked(), 0);
+
+    // A node without a copy refuses to serve one (the caller looks the
+    // leader up again).
+    let none = ToA::new(&a, false);
+    let qd = EngineQueues::new(engine(&dd.0), Durability::Local);
+    qd.set_remote_reads(none as Arc<dyn sprig_queues::enginestore::RemoteReads>);
+    assert!(
+        qd.store(42, 1)
+            .read_here(7, 0, sprig_queues::enginestore::QueueRead::Stored)
+            .await
+            .is_err()
+    );
+}
+
+/// Shard 2 of the tenant's queues split again into shards 5 and 6, on
+/// `e` (job 92).
+fn resplit_shard_2(e: &Engine, tenant: u64, cut: bool) {
+    use sprig_engine::shards::{Placement, SplitCmd, SplitSpec, Target, rules, shard_unit};
+    let unit = shard_unit(tenant, 2).unwrap();
+    let job = 92;
+    let object = sprig_engine::keys::QUEUES_OBJECT;
+    if e.split_state(unit).is_none() {
+        let spec = SplitSpec {
+            job,
+            tenant,
+            sources: vec![2],
+            objects: vec![object],
+            targets: vec![
+                Target { lo: 0, shard: 5 },
+                Target {
+                    lo: rules::queue_slot_hash(256),
+                    shard: 6,
+                },
+            ],
+            dist: vec![(object, Placement::QueueName)],
+        };
+        e.propose_split(unit, &SplitCmd::Build(spec), Durability::Local)
+            .unwrap()
+            .wait_applied()
+            .unwrap();
+        let mut after = Vec::new();
+        while let Some((from, to)) = e.next_split_chunk(unit, &after, 4096).unwrap() {
+            let cmd = SplitCmd::Chunk {
+                job,
+                from,
+                to: to.clone(),
+            };
+            e.propose_split(unit, &cmd, Durability::Local)
+                .unwrap()
+                .wait_applied()
+                .unwrap();
+            after = to;
+        }
+    }
+    if cut {
+        e.propose_cutover(unit, job, vec![1], 0, Durability::Local)
+            .unwrap()
+            .wait_applied()
+            .unwrap();
+    }
+}
+
+/// SE1659: a read of a queue's messages for a node without a copy is
+/// answered by the queue's shard only while that shard holds the queue. A
+/// re-split being built still answers; once it cut over, a read naming
+/// the old shard is refused (`Fenced`, never answered from the retired
+/// span) and the caller places the queue again and reads its new shard:
+/// a read racing the re-split gives the queue's messages, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_racing_a_resplit_of_its_shard_is_refused_and_placed_again() {
+    use sprig_engine::shards::rules;
+    use sprig_queues::enginestore::{QueueRead, QueueReadAnswer, RemoteReads, queue_unit};
+    let d = Dir::new("reroute");
+    let e = engine(&d.0);
+    let qa = EngineQueues::new(e.clone(), Durability::Local);
+    let a = qa.store(42, 1);
+    let five =
+        |qid: u64| -> Vec<StoredMsg> { (1..=5).map(|n| msg(0, 0, n, qid * 100 + n)).collect() };
+    let queues: Vec<u64> = (1..=16).collect();
+    for &qid in &queues {
+        a.claim(qid, 0).await.unwrap();
+        a.write(&WriteBatch {
+            queue: qid,
+            lane: 0,
+            epoch: 1,
+            inserts: five(qid),
+            state: LaneState {
+                next_seq: 6,
+                ready_count: 5,
+                ..LaneState::default()
+            },
+            ..WriteBatch::default()
+        })
+        .await
+        .unwrap();
+    }
+    split_queues(&e, 42);
+    let qid = *queues
+        .iter()
+        .find(|q| rules::queue_slot(**q) < 512)
+        .expect("a queue in shard 2");
+    // Node B: the same map (it holds the tenant's unit), no copy of the
+    // queues' shards: every read goes to A's `read_here`.
+    let qb = EngineQueues::new(e.clone(), Durability::Local);
+    let remote = ToA::new(&a, false);
+    qb.set_remote_reads(Arc::clone(&remote) as Arc<dyn RemoteReads>);
+    let b = qb.store(42, 1);
+    assert_eq!(b.load(qid, 0, None, 100).await.unwrap(), five(qid));
+    assert_eq!(remote.asked(), 1);
+
+    // The re-split being built: shard 2 still answers.
+    resplit_shard_2(&e, 42, false);
+    assert_eq!(
+        a.read_here(qid, 2, QueueRead::Stored).await.unwrap(),
+        QueueReadAnswer::Count(5)
+    );
+    // Cut over: shard 2 no longer answers for the queue.
+    resplit_shard_2(&e, 42, true);
+    let now = queue_unit(&e, 42, qid);
+    assert_ne!(now, sprig_engine::shards::shard_unit(42, 2).unwrap());
+    assert!(matches!(
+        a.read_here(qid, 2, QueueRead::Stored).await,
+        Err(StoreError::Fenced)
+    ));
+    // Nor does the tenant's unit, whose queues split out of it.
+    assert!(matches!(
+        a.read_here(qid, 0, QueueRead::Stored).await,
+        Err(StoreError::Fenced)
+    ));
+    // A read placed before the cutover (it names shard 2) is refused, and
+    // placed again: the new shard answers, async and blocking.
+    *remote.stale_once.lock().unwrap() = Some(2);
+    let t0 = std::time::Instant::now();
+    loop {
+        // The new shards may still be being born.
+        match b.stored(qid).await {
+            Ok(n) => {
+                assert_eq!(n, 5);
+                break;
+            }
+            Err(err) => {
+                assert!(t0.elapsed() < Duration::from_secs(20), "{err:?}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    }
+    assert!(
+        remote.asked() >= 3,
+        "the refused read and the re-placed one"
+    );
+    *remote.stale_once.lock().unwrap() = Some(2);
+    let asked = remote.asked();
+    assert_eq!(b.browse(qid, None, 100).unwrap(), five(qid));
+    assert_eq!(remote.asked(), asked + 2);
+    assert_eq!(b.load(qid, 0, None, 100).await.unwrap(), five(qid));
+}

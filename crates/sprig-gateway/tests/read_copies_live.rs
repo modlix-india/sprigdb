@@ -51,6 +51,15 @@
 //! (SE2188) and takes produces within 10 s; with the read copy gone again,
 //! a tenant voter leads it and takes produces. Every record reads back
 //! once, in order. Works in `rcg_db`.
+//!
+//! `a_reader_session_reads_split_tables_on_its_read_copy` (4 gateways,
+//! groups placed with the tenant, `replication.global_snapshot` on as by
+//! default): reader sessions on the read copy's node read the split tables
+//! on that node's shard copies (no remote read), an exact read right after
+//! an update through gateway 1 sees it, and a bank's total holds there
+//! while transfers run (SE2230). With `SPRIGDB_TEST_LINK_DELAY_FILE` set
+//! for the stack, it also makes the copy lag (150 ms) and checks the same
+//! answers. Works in `rcr_db`.
 
 #![allow(
     clippy::unwrap_used,
@@ -1160,4 +1169,301 @@ async fn a_partition_group_led_on_a_read_copy_takes_produces() {
         first_ok <= Duration::from_secs(10),
         "partition 0's produce on the read copy's node took {first_ok:?}"
     );
+}
+
+const DB4: &str = "rcr_db";
+const ACCOUNTS: i64 = 100;
+const OPENING: i64 = 1000;
+/// The one-way delay of Raft frames to the read copy's node in the lagging
+/// part. Below `sprig_raft`'s 250 ms per read-barrier try: at 300 ms no try
+/// is answered in time and every exact read there fails with 39110.
+const LAG_MS: u64 = 150;
+
+/// Transfers of 1 between two accounts in (mostly) different shards,
+/// through gateway 1, until `stop`; how many committed.
+fn bank_writer(stop: Arc<std::sync::atomic::AtomicBool>) -> tokio::task::JoinHandle<u64> {
+    tokio::spawn(async move {
+        let mut conn = Conn::new(opts(1, DB4)).await.unwrap();
+        let mut done = 0u64;
+        let mut round = 0i64;
+        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            round += 1;
+            let from = round * 7 % ACCOUNTS;
+            let to = (round * 13 + 50) % ACCOUNTS;
+            if from == to {
+                continue;
+            }
+            let res = async {
+                conn.query_drop("BEGIN").await?;
+                conn.query_drop(format!("UPDATE bank SET bal = bal - 1 WHERE id = {from}"))
+                    .await?;
+                conn.query_drop(format!("UPDATE bank SET bal = bal + 1 WHERE id = {to}"))
+                    .await?;
+                conn.query_drop("COMMIT").await
+            }
+            .await;
+            match res {
+                Ok(()) => done += 1,
+                Err(_) => {
+                    let _ = conn.query_drop("ROLLBACK").await;
+                }
+            }
+        }
+        let _ = conn.disconnect().await;
+        done
+    })
+}
+
+/// 20 reads of the bank's total on gateway `n` (reader sessions,
+/// alternately exact and bounded) while `bank_writer` runs; the reads that
+/// didn't give every account and the whole total.
+async fn bank_reads(n: u64, what: &str) -> (u64, Vec<String>) {
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let w = bank_writer(Arc::clone(&stop));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut c = Conn::new(opts(n, &format!("{DB4}@replica"))).await.unwrap();
+    let mut wrong = Vec::new();
+    for i in 0..20 {
+        let hint = if i % 2 == 0 {
+            "/*+ READ_FROM(follower) */"
+        } else {
+            ""
+        };
+        let q = format!("SELECT {hint} CAST(SUM(bal) AS SIGNED), COUNT(*) FROM bank");
+        let got: Result<Option<(i64, i64)>, _> = c.query_first(q).await;
+        match got {
+            Ok(Some((sum, n))) if sum == ACCOUNTS * OPENING && n == ACCOUNTS => {}
+            other => wrong.push(format!(
+                "{what} read {i}: {:?}",
+                other.map_err(|e| code(&e))
+            )),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let _ = c.disconnect().await;
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    (w.await.unwrap(), wrong)
+}
+
+/// `rounds` updates of the split table through gateway 1, each followed at
+/// once by an exact read of its sum on gateway `n`; answers that missed
+/// the update. `sum` is the table's sum before and after.
+async fn exact_after_updates(n: u64, rounds: i64, sum: &mut i64, what: &str) -> Vec<String> {
+    let mut reader = Conn::new(opts(n, &format!("{DB4}@replica"))).await.unwrap();
+    let mut writer = Conn::new(opts(1, DB4)).await.unwrap();
+    let exact = "SELECT /*+ READ_FROM(follower) */ CAST(SUM(v) AS SIGNED) FROM p";
+    let mut wrong = Vec::new();
+    for r in 0..rounds {
+        let id = r * 37 % SPLIT_ROWS;
+        writer
+            .query_drop(format!("UPDATE p SET v = v + 1 WHERE id = {id}"))
+            .await
+            .unwrap();
+        *sum += 1;
+        let got: Result<Option<i64>, _> = reader.query_first(exact).await;
+        match got {
+            Ok(Some(g)) if g == *sum => {}
+            other => wrong.push(format!(
+                "{what} exact read after update {r}: {:?}, want {sum}",
+                other.map_err(|e| code(&e))
+            )),
+        }
+    }
+    let _ = reader.disconnect().await;
+    let _ = writer.disconnect().await;
+    wrong
+}
+
+/// SE2230: with `replication.global_snapshot` on (the default), a reader
+/// session's statement on a read copy's node reads the split tables'
+/// shard units on that node's copies, not on the shards' leaders, and
+/// answers exactly what the leaders would at its snapshot:
+/// - caught up: 30 bounded reads and 10 exact reads (each right after an
+///   update through gateway 1, which it must see) ask the shards' leaders
+///   fewer than once per read (old code: 1954 remote reads for these 40);
+/// - a bank (100 accounts, transfers across shards through gateway 1):
+///   20 of 20 reads on the copy's node give the whole total while the
+///   transfers run;
+/// - with `SPRIGDB_TEST_LINK_DELAY_FILE` set for the stack: Raft frames to
+///   the copy's node wait `LAG_MS` (a copy that lags), and the bank and
+///   exact reads hold again (the copy waits or the read goes to the
+///   leader; never a stale answer).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "live: tools/live/stack.sh up 4 with placement on, balancer off, and a tenant"]
+async fn a_reader_session_reads_split_tables_on_its_read_copy() {
+    if groups_own() {
+        println!("rc3: skipped: partition groups are placed on their own here");
+        return;
+    }
+    let (global, dc) = stores().await;
+    let name = var("SPRIG_LIVE_TENANT");
+    let tenant = tenant_id(global.as_ref(), &name).await;
+    no_read_copies(dc.as_ref(), tenant, &name).await;
+    let delay_file = std::env::var("SPRIGDB_TEST_LINK_DELAY_FILE").ok();
+    if let Some(f) = &delay_file {
+        std::fs::write(f, "").unwrap();
+    }
+    sql(1, "", &format!("DROP DATABASE IF EXISTS {DB4}")).await;
+    sql(1, "", &format!("CREATE DATABASE {DB4}")).await;
+    sql(
+        1,
+        DB4,
+        "CREATE TABLE p (id INT PRIMARY KEY, v INT) SHARDS = 4",
+    )
+    .await;
+    for chunk in 0..4 {
+        let values: Vec<String> = (chunk * 100..(chunk + 1) * 100)
+            .map(|i| format!("({i}, {i})"))
+            .collect();
+        sql(
+            1,
+            DB4,
+            &format!("INSERT INTO p VALUES {}", values.join(",")),
+        )
+        .await;
+    }
+    sql(
+        1,
+        DB4,
+        "CREATE TABLE bank (id INT PRIMARY KEY, bal INT) SHARDS = 4",
+    )
+    .await;
+    let values: Vec<String> = (0..ACCOUNTS).map(|i| format!("({i}, {OPENING})")).collect();
+    sql(
+        1,
+        DB4,
+        &format!("INSERT INTO bank VALUES {}", values.join(",")),
+    )
+    .await;
+    let d = units::read(dc.as_ref(), tenant).await.unwrap().unwrap();
+    let spare = (1..=4u64)
+        .find(|n| !d.voters.contains(n))
+        .expect("a node outside the tenant's voters");
+    let voter = d.voters[0];
+    sprigctl(&[
+        "unit",
+        "read-copies",
+        &name,
+        "1",
+        "--reason",
+        "test: SE2230",
+    ]);
+
+    // The spare node holds every unit of the tenant its voter holds, and a
+    // reader session there gives the whole sum.
+    let sum_q = "SELECT CAST(SUM(v) AS SIGNED) FROM p";
+    let t0 = Instant::now();
+    loop {
+        let want = units_on(voter, tenant).await.unwrap_or_default();
+        let have = units_on(spare, tenant).await.unwrap_or_default();
+        let full = if !want.is_empty() && want.is_subset(&have) {
+            match Conn::new(opts(spare, &format!("{DB4}@replica"))).await {
+                Ok(mut c) => {
+                    let r: Result<Option<i64>, _> = c.query_first(sum_q).await;
+                    let _ = c.disconnect().await;
+                    matches!(r, Ok(Some(SPLIT_SUM)))
+                }
+                Err(_) => false,
+            }
+        } else {
+            false
+        };
+        if full {
+            break;
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(60),
+            "node {spare} never served the whole table: holds {have:?} of {want:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    println!(
+        "rc3: node {spare} holds the tenant's units and serves the sum after {:?}",
+        t0.elapsed()
+    );
+
+    // Caught up.
+    let remote = "sprig_snapshot_remote_reads_total";
+    let (r0, f0) = (metric(spare, remote).await, served_on(spare).await);
+    let mut reader = Conn::new(opts(spare, &format!("{DB4}@replica")))
+        .await
+        .unwrap();
+    let mut wrong: Vec<String> = Vec::new();
+    for i in 0..30 {
+        let got: Option<i64> = reader.query_first(sum_q).await.unwrap();
+        if got != Some(SPLIT_SUM) {
+            wrong.push(format!("bounded read {i}: {got:?}"));
+        }
+    }
+    let _ = reader.disconnect().await;
+    let mut sum = SPLIT_SUM;
+    wrong.extend(exact_after_updates(spare, 10, &mut sum, "caught up").await);
+    let (r1, f1) = (metric(spare, remote).await, served_on(spare).await);
+    println!(
+        "rc3: caught up: node {spare}: 40 reads, remote reads {r0} -> {r1}, follower reads {f0} -> {f1}, wrong {wrong:?}"
+    );
+    let caught_up_remote = r1 - r0;
+
+    // A bank while transfers run.
+    let (moves, bad) = bank_reads(spare, "bank").await;
+    let r2 = metric(spare, remote).await;
+    println!(
+        "rc3: bank: {moves} transfers during 20 reads on node {spare}; remote reads {r1} -> {r2}; wrong {bad:?}"
+    );
+    wrong.extend(bad);
+
+    // A copy that lags: Raft frames to the spare node wait LAG_MS. Its
+    // barriers take more than COPY_LAG_BOUND, so reader sessions read the
+    // shards on their leaders (SE2230 (b)), about as fast as before copies
+    // were read (old routing: 11.2 s for the 10 exact reads; waiting on the
+    // lagging copy, shard after shard: 78-107 s).
+    let mut lag_exact: Option<(Duration, f64)> = None;
+    if let Some(f) = &delay_file {
+        std::fs::write(f, format!("{spare} {LAG_MS}\n")).unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let (moves, bad) = bank_reads(spare, "lagging bank").await;
+        let r3 = metric(spare, remote).await;
+        println!(
+            "rc3: lagging ({LAG_MS} ms to node {spare}): bank: {moves} transfers during 20 reads; remote reads {r2} -> {r3}; wrong {bad:?}"
+        );
+        wrong.extend(bad);
+        let t = Instant::now();
+        let bad = exact_after_updates(spare, 10, &mut sum, "lagging").await;
+        let r4 = metric(spare, remote).await;
+        let took = t.elapsed();
+        println!(
+            "rc3: lagging: 10 exact reads after updates in {took:?}; remote reads {r3} -> {r4}; wrong {bad:?}"
+        );
+        lag_exact = Some((took, r4 - r3));
+        wrong.extend(bad);
+        std::fs::write(f, "").unwrap();
+    } else {
+        println!("rc3: no SPRIGDB_TEST_LINK_DELAY_FILE: the lagging copy part is skipped");
+    }
+    sprigctl(&[
+        "unit",
+        "read-copies",
+        &name,
+        "0",
+        "--reason",
+        "test: SE2230 done",
+    ]);
+    assert!(
+        wrong.is_empty(),
+        "wrong answers on the read copy: {wrong:?}"
+    );
+    assert!(
+        caught_up_remote < 40.0,
+        "node {spare}'s reader sessions asked shard leaders {caught_up_remote} times in 40 reads"
+    );
+    if let Some((took, remote)) = lag_exact {
+        assert!(
+            remote > 0.0,
+            "the lagging copy's reads never went to the leaders"
+        );
+        assert!(
+            took < Duration::from_secs(30),
+            "10 exact reads on the lagging copy's node took {took:?}"
+        );
+    }
 }

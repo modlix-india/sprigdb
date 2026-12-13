@@ -692,16 +692,24 @@ mod tests {
                 }
                 settle(&e);
                 // The shard's log holds X's part after Y's (else this tests
-                // nothing).
-                let mut rd = log.reader(shard.0, Pos::default(), None).unwrap();
-                let mut order = Vec::new();
-                loop {
-                    let p = rd.read(1 << 20).unwrap();
-                    order.extend(p.changes.iter().map(|c| c.cts));
-                    if p.at_end {
-                        break;
+                // nothing). Read until the part's entry reached it: `settle`
+                // waits for the tenant's unit, not the shard's apply.
+                let until = std::time::Instant::now() + Duration::from_secs(10);
+                let order = loop {
+                    let mut rd = log.reader(shard.0, Pos::default(), None).unwrap();
+                    let mut order = Vec::new();
+                    loop {
+                        let p = rd.read(1 << 20).unwrap();
+                        order.extend(p.changes.iter().map(|c| c.cts));
+                        if p.at_end {
+                            break;
+                        }
                     }
-                }
+                    if order.contains(&x) || std::time::Instant::now() >= until {
+                        break order;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                };
                 let (iy, ix) = (
                     order.iter().position(|c| *c == y).unwrap(),
                     order.iter().position(|c| *c == x).unwrap(),

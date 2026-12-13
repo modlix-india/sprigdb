@@ -404,6 +404,9 @@ pub type ReadSlot = Slot<Result<Vec<u8>, RaftError>>;
 struct ReadReq {
     slot: ReadSlot,
     query: Vec<u8>,
+    /// When it was asked: its `ReadIndex` answer gives the group's read
+    /// round trip ([`Node::read_rtt`]).
+    sent: Instant,
 }
 
 #[allow(clippy::struct_excessive_bools)] // independent flags of one group's state
@@ -443,6 +446,9 @@ struct Group {
     pending: VecDeque<Pending>,
     /// `ReadIndex` requests waiting for the leader to confirm, by context.
     reads: BTreeMap<u64, ReadReq>,
+    /// The latest round trip of a `ReadIndex` here, from asking to the
+    /// leader's answer (SE2232): how long a read barrier's try waits.
+    read_rtt: Option<Duration>,
     /// Reads with a confirmed index, waiting for it to be applied.
     waiting: Vec<(u64, ReadReq)>,
     lease: Lease,
@@ -798,6 +804,9 @@ struct Inner {
     closed: AtomicBool,
     rng: Mutex<u64>,
     next_ctx: AtomicU64,
+    /// The latest `ReadIndex` round trip per leader, for a group with
+    /// none of its own yet ([`Node::read_rtt`]).
+    read_rtts: Mutex<BTreeMap<NodeId, Duration>>,
     peers: Mutex<BTreeMap<NodeId, Peer>>,
     counters: Counters,
     writer: Writer,
@@ -1084,6 +1093,7 @@ impl Node {
             closed: AtomicBool::new(false),
             rng: Mutex::new(splitmix(seed ^ 0x5eed)),
             next_ctx: AtomicU64::new(1),
+            read_rtts: Mutex::new(BTreeMap::new()),
             peers: Mutex::new(BTreeMap::new()),
             counters: Counters::default(),
             writer: Writer::default(),
@@ -1474,6 +1484,7 @@ impl Node {
                 conf_index: applied,
                 pending: VecDeque::new(),
                 reads: BTreeMap::new(),
+                read_rtt: None,
                 waiting: Vec::new(),
                 lease: Lease::default(),
                 lease_until,
@@ -2047,6 +2058,7 @@ impl Node {
             let req = ReadReq {
                 slot: slot.clone(),
                 query,
+                sent: Instant::now(),
             };
             if g.applied >= index {
                 // The machine holds at least `index`: asked without the
@@ -2067,6 +2079,7 @@ impl Node {
             ReadReq {
                 slot: slot.clone(),
                 query,
+                sent: Instant::now(),
             },
         );
         self.wake_group(&mut g);
@@ -2241,6 +2254,21 @@ impl Node {
         half(&cs.voters) && half(&cs.voters_outgoing)
     }
 
+    /// The latest round trip of a `ReadIndex` of `group` here (asked to
+    /// answered), else of any group whose leader is `group`'s leader;
+    /// `None` before any. Read barriers size each try's wait from it, so
+    /// a replica far from its leader waits long enough for an answer
+    /// (SE2232).
+    #[must_use]
+    pub fn read_rtt(&self, group: GroupId) -> Option<Duration> {
+        let cell = self.cell(group)?;
+        let (own, leader) = {
+            let g = lock(&cell.g);
+            (g.read_rtt, g.raw.raft.leader_id)
+        };
+        own.or_else(|| lock(&self.inner.read_rtts).get(&leader).copied())
+    }
+
     /// A read barrier on any replica: the slot is set once this replica
     /// has applied everything the group's leader had committed when the
     /// barrier was asked (a `ReadIndex` the leader confirms with a quorum,
@@ -2300,6 +2328,7 @@ impl Node {
                     ReadReq {
                         slot: slot.clone(),
                         query: Vec::new(),
+                        sent: Instant::now(),
                     },
                 );
                 self.wake_group(&mut g);
@@ -2324,6 +2353,7 @@ impl Node {
             ReadReq {
                 slot: slot.clone(),
                 query: Vec::new(),
+                sent: Instant::now(),
             },
         );
         self.wake_group(&mut g);
@@ -5144,6 +5174,25 @@ impl Node {
             g.raw.mut_store().set_hard_state(hs.clone());
             batch.group(gid).hard_state = Some(hs);
         }
+        // A leader transfer's `MsgTimeoutNow` can go out again while the
+        // transfer runs, after entries appended since it started (raft-rs
+        // sends one on each append response that finds the target caught
+        // up; its own auto-leave of a joint configuration appends even
+        // then). The target can act on the newest one until it has accepted
+        // an entry appended after it, so the lease's fence moves up to the
+        // log's end now. Every message raft-rs emits, from our calls or its
+        // own step and tick, leaves through this ready, so both of its lists
+        // are checked here rather than where a transfer is asked for
+        // (SE2134; `sim_raft` seed 2,100,001,160: the fence stayed at the
+        // transfer's start, the lease came back once the target accepted
+        // the auto-leave entry, and the late `MsgTimeoutNow` elected it
+        // inside that lease).
+        let last = g.raw.raft.raft_log.last_index();
+        for m in rd.messages().iter().chain(rd.persisted_messages()) {
+            if m.get_msg_type() == MessageType::MsgTimeoutNow {
+                g.lease.transfer_started(m.to, last);
+            }
+        }
         // A leader's appends and heartbeats may go before its own write is
         // durable (its entries count towards a quorum only once persisted
         // here); everything else (votes, responses) waits for the sync,
@@ -5184,6 +5233,14 @@ impl Node {
             let n = rs.request_ctx.len().min(8);
             b[..n].copy_from_slice(&rs.request_ctx[..n]);
             if let Some(req) = g.reads.remove(&u64::from_le_bytes(b)) {
+                // The answer's round trip, even for a request its asker
+                // stopped waiting for (SE2232): the next try waits for it.
+                let rtt = req.sent.elapsed();
+                g.read_rtt = Some(rtt);
+                let leader = g.raw.raft.leader_id;
+                if leader != raft::INVALID_ID {
+                    lock(&self.inner.read_rtts).insert(leader, rtt);
+                }
                 g.waiting.push((rs.index, req));
             }
         }

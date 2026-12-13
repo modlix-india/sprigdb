@@ -107,6 +107,11 @@ pub(crate) struct Rewrite {
     /// The run prepared a generation (its statement then fails with an
     /// error nobody sees, and publishes nothing).
     pub prepared: bool,
+    /// The first notes and warnings the backfill's conversions raised, in
+    /// key order (outside strict mode, SE2058; the switch reports them).
+    pub conds: Vec<assign::Condition>,
+    /// How many more it raised.
+    pub more: u64,
 }
 
 /// Row `old` of `d0` as `d1` holds it under plan `plan` (an online
@@ -125,6 +130,25 @@ pub(super) fn convert_row(
     old: &[Datum],
     n: u64,
 ) -> Result<Vec<Datum>> {
+    convert_row_noting(d0, d1, plan, sess, validate, now, old, n).map(|(row, _)| row)
+}
+
+/// [`convert_row`], with the notes and warnings the conversion raised
+/// (outside strict mode: an online rewrite's backfill counts them, SE2058).
+///
+/// # Errors
+/// The servers' errors for a value `d1` can't hold.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn convert_row_noting(
+    d0: &TableDef,
+    d1: &TableDef,
+    plan: &Plan,
+    sess: &Session,
+    validate: &[usize],
+    now: (i64, u32),
+    old: &[Datum],
+    n: u64,
+) -> Result<(Vec<Datum>, Vec<assign::Condition>)> {
     let mut cv = Convert {
         d0,
         d1,
@@ -135,7 +159,8 @@ pub(super) fn convert_row(
         now,
         unchanged: false,
     };
-    Engine::converted(&mut cv, old, n)
+    let row = Engine::converted(&mut cv, old, n)?;
+    Ok((row, cv.conds))
 }
 
 /// Whether `name` is one of the user's online-built indexes of this task.
@@ -263,10 +288,14 @@ fn stop_noting(at: CopyAt) {
     }
 }
 
-/// Tables whose garbage an online rewrite's switch left to a background
-/// pass (SE2004): (engine address, tenant, object).
-fn deferred() -> &'static Mutex<HashSet<CopyAt>> {
-    static DEFERRED: OnceLock<Mutex<HashSet<CopyAt>>> = OnceLock::new();
+/// [`deferred`]'s map.
+type Deferred = HashMap<CopyAt, Option<Vec<(u8, u16)>>>;
+
+/// Tables whose garbage an online rewrite's switch (SE2004) or a copy's
+/// (SE2055) left to a background pass: (engine address, tenant, object),
+/// with the ranges that pass deletes once it has read them (`None` before).
+fn deferred() -> &'static Mutex<Deferred> {
+    static DEFERRED: OnceLock<Mutex<Deferred>> = OnceLock::new();
     DEFERRED.get_or_init(Mutex::default)
 }
 
@@ -275,7 +304,35 @@ fn deferred_here(eng: usize, tenant: u64, object: u32) -> bool {
     deferred()
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .contains(&(eng, tenant, object))
+        .contains_key(&(eng, tenant, object))
+}
+
+/// Garbage `ranges` of table `at` are deleted by their own pass: a
+/// statement's collection leaves them.
+fn claim(at: CopyAt, ranges: &[(u8, u16)]) {
+    let mut m = deferred().lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(v) = m.entry(at).or_insert_with(|| Some(Vec::new())) {
+        v.extend_from_slice(ranges);
+    }
+}
+
+/// The pass that claimed `ranges` is done with them.
+fn unclaim(at: CopyAt, ranges: &[(u8, u16)]) {
+    let mut m = deferred().lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(Some(v)) = m.get_mut(&at) {
+        v.retain(|g| !ranges.contains(g));
+        if v.is_empty() {
+            m.remove(&at);
+        }
+    }
+}
+
+/// The garbage ranges of table `at` a background pass deletes: `None`
+/// when no pass is due; every range while the pass hasn't read them yet.
+fn deferred_ranges(at: CopyAt, garbage: &[(u8, u16)]) -> Option<Vec<(u8, u16)>> {
+    let m = deferred().lock().unwrap_or_else(PoisonError::into_inner);
+    let owned = m.get(&at)?;
+    Some(owned.clone().unwrap_or_else(|| garbage.to_vec()))
 }
 
 /// A table's online build mark: its object number, the mark's owner (node
@@ -328,6 +385,22 @@ pub(crate) struct Staged {
     pub rows: Option<u64>,
     /// The notes and warnings converting the rows raised.
     pub conds: Vec<assign::Condition>,
+    /// How many more were raised than `conds` lists (an online rewrite
+    /// keeps the first [`super::nextgen::MAX_CONDITIONS`], SE2058).
+    pub more: u64,
+}
+
+/// What a backfill did ([`Engine::backfill_noting`]).
+#[derive(Debug, Default)]
+pub(crate) struct Backfilled {
+    /// The rows read.
+    pub rows: u64,
+    /// The calls made to the shards' leaders.
+    pub calls: u64,
+    /// An online rewrite's first notes and warnings, in key order.
+    pub conds: Vec<assign::Condition>,
+    /// How many more it raised.
+    pub more: u64,
 }
 
 impl Staged {
@@ -356,6 +429,26 @@ pub(crate) const CHECK: &str = "\u{0}check";
 
 /// The most rows a unique index's check reads per batch (SE2050).
 const CHECK_BATCH: u32 = 256;
+
+/// How often a unique index's check reads one batch again after a read
+/// met a version inside the nodes' clock uncertainty window (1213, SE2320)
+/// before the change fails with it.
+const CHECK_TRIES: u32 = 10;
+
+/// Whether `e` is a 1213: a deadlock, or a read inside the clock
+/// uncertainty window (`sprig_engine::txn::errors::uncertain`): a
+/// read-only check reads again with a new view.
+fn is_1213(e: &SprigError) -> bool {
+    e.protocol().mysql_errno == 1213
+}
+
+/// Tests: per engine, how many of a unique index's batched entry reads
+/// answer 1213 as an uncertain read would.
+#[cfg(test)]
+pub(crate) fn check_uncertain() -> &'static Mutex<HashMap<usize, u32>> {
+    static F: OnceLock<Mutex<HashMap<usize, u32>>> = OnceLock::new();
+    F.get_or_init(Mutex::default)
+}
 
 /// The name of a check of `inner` (see [`CHECK`]).
 pub(crate) fn check_name(inner: &str, mysql: bool) -> String {
@@ -502,8 +595,12 @@ impl Convert<'_> {
                 if *s != Src::Computed && c1.generated.is_none() {
                     continue;
                 }
+                // A functional key part's hidden column (3306) that can't
+                // take a row's value: MySQL's 3751 (3752) naming the index,
+                // which an `ALTER TABLE` reports at row 1 (mysql:8.4.11).
+                let fx = |e| super::exec::fx_error(self.d1, j, e, 1, &a);
                 let v = match (&c1.generated, &c1.default) {
-                    (Some(g), _) => expr::eval(&g.expr, &out, &a)?,
+                    (Some(g), _) => expr::eval(&g.expr, &out, &a).map_err(fx)?,
                     (None, Some(ColDefault::Expr(d))) => expr::eval(&d.expr, &out, &a)?,
                     _ => now_for(c1, self.now, assign::zone(self.sess.env).unwrap_or(0)),
                 };
@@ -514,7 +611,7 @@ impl Convert<'_> {
                     row: usize::try_from(n).unwrap_or(usize::MAX),
                     conds: &mut self.conds,
                 };
-                out[j] = assign::store(&mut cx, c1, v)?;
+                out[j] = assign::store(&mut cx, c1, v).map_err(fx)?;
             }
             // The constraints the statement added.
             if !self.validate.is_empty()
@@ -742,17 +839,34 @@ impl Engine {
         }
     }
 
-    /// Deletes the record's garbage ranges and writes it without them.
+    /// Deletes the record's garbage ranges and writes it without them. The
+    /// ranges a background pass deletes stay in the record for it
+    /// (SE2055: a later change of the table deleted a big old generation
+    /// inline again, while the pass deleted it too).
     async fn collect(&self, tenant: u64, object: u32, rec: &mut LayoutRecord) -> Result<()> {
         if rec.garbage.is_empty() {
             return Ok(());
         }
-        for (k, id) in rec.garbage.clone() {
+        let mine: Vec<(u8, u16)> = {
+            let theirs =
+                deferred_ranges((self.id(), tenant, object), &rec.garbage).unwrap_or_default();
+            rec.garbage
+                .iter()
+                .copied()
+                .filter(|g| !theirs.contains(g))
+                .collect()
+        };
+        if mine.is_empty() {
+            return Ok(());
+        }
+        for &(k, id) in &mine {
             let mut p = keys::rows_prefix(tenant, object, id);
             p[16] = k;
-            self.clear(&p).await?;
+            // Boxed: this sits in every statement's future (the table's
+            // layout is read under its lock), which clippy bounds.
+            Box::pin(self.clear(&p)).await?;
         }
-        rec.garbage.clear();
+        rec.garbage.retain(|g| !mine.contains(g));
         self.write_layout(tenant, object, rec).await
     }
 
@@ -849,19 +963,39 @@ impl Engine {
         Ok(l)
     }
 
-    /// [`super::nextgen`]'s roll back, the table's lock held: the next
-    /// generation's keys become garbage and are deleted.
-    pub(super) async fn discard_building_locked(&self, tenant: u64, object: u32) -> Result<()> {
-        let Some(mut rec) = self.read_layout(tenant, object)? else {
-            return Ok(());
+    /// [`super::nextgen`]'s roll back: the next generation's keys become
+    /// the table's garbage, and are deleted with the table let go (no
+    /// statement reads that generation). Deleting them held the table, so
+    /// the change run again after a rolled-back rewrite waited for the
+    /// deletion (SE2056, as SE2055 for a stopped copy).
+    pub(super) async fn discard_building_unheld(&self, tenant: u64, object: u32) -> Result<()> {
+        let at = (self.id(), tenant, object);
+        let ranges = {
+            let _held = self.table_lock(tenant, object).lock_owned().await;
+            let Some(mut rec) = self.read_layout(tenant, object)? else {
+                return Ok(());
+            };
+            let Some(b) = rec.building.take() else {
+                return Ok(());
+            };
+            let ranges = b.ranges();
+            rec.garbage.extend(ranges.iter().copied());
+            self.write_layout(tenant, object, &rec).await?;
+            self.forget(tenant, object);
+            // A statement's own collection leaves them from here on.
+            claim(at, &ranges);
+            ranges
         };
-        let Some(b) = rec.building.take() else {
-            return Ok(());
-        };
-        rec.garbage.extend(b.ranges());
-        self.write_layout(tenant, object, &rec).await?;
-        self.forget(tenant, object);
-        self.collect(tenant, object, &mut rec).await
+        let r = Box::pin(self.delete_unheld(tenant, object, &ranges, Duration::ZERO)).await;
+        let _held = self.table_lock(tenant, object).lock_owned().await;
+        unclaim(at, &ranges);
+        if r.is_ok()
+            && let Some(mut now) = self.read_layout(tenant, object)?
+        {
+            now.garbage.retain(|g| !ranges.contains(g));
+            self.write_layout(tenant, object, &now).await?;
+        }
+        r
     }
 
     /// The garbage an online rewrite's switch left (SE2004): each range
@@ -884,51 +1018,26 @@ impl Engine {
                 return Ok(());
             };
             let ranges = rec.garbage.clone();
-            for (k, id) in &ranges {
-                let mut p = keys::rows_prefix(tenant, object, *id);
-                p[16] = *k;
-                let end = keys::prefix_end(&p);
-                let mut tries = 0u32;
-                loop {
-                    let r = async {
-                        let mut tx = self.begin(TxnOptions::default())?;
-                        let batch = tx.scan(&p, &end, false, WALK_BATCH)?;
-                        let n = batch.len();
-                        for (k, _) in batch {
-                            tx.delete(k).await?;
-                        }
-                        tx.finish().await?;
-                        Ok::<usize, SprigError>(n)
+            if ranges.is_empty() {
+                return Ok(());
+            }
+            // From now on these are this pass's: a statement's own
+            // collection leaves them (and deletes any added later).
+            if let Some(owned) = deferred()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_mut(&(self.id(), tenant, object))
+            {
+                match owned {
+                    Some(v) => {
+                        let more: Vec<_> =
+                            ranges.iter().copied().filter(|g| !v.contains(g)).collect();
+                        v.extend(more);
                     }
-                    .await;
-                    // A shard led elsewhere (its first write pulls it home,
-                    // SE1600), a conflict: the batch again, a while longer.
-                    let n = match r {
-                        Ok(n) => n,
-                        Err(e)
-                            if e.retryable
-                                || e.code() == Some(sprig_common::SprigCode::ShardMoved) =>
-                        {
-                            tries += 1;
-                            if tries > 600 {
-                                return Err(e);
-                            }
-                            tokio::time::sleep(Duration::from_millis(100)).await;
-                            continue;
-                        }
-                        Err(e) => return Err(e),
-                    };
-                    tries = 0;
-                    if n < WALK_BATCH {
-                        break;
-                    }
-                    if pause.is_zero() {
-                        tokio::task::yield_now().await;
-                    } else {
-                        tokio::time::sleep(pause).await;
-                    }
+                    None => *owned = Some(ranges.clone()),
                 }
             }
+            self.delete_unheld(tenant, object, &ranges, pause).await?;
             let _held = self.table_lock(tenant, object).lock_owned().await;
             if let Some(mut now) = self.read_layout(tenant, object)? {
                 now.garbage.retain(|g| !ranges.contains(g));
@@ -939,6 +1048,77 @@ impl Engine {
         .await;
         self.undefer(tenant, object);
         r
+    }
+
+    /// Deletes garbage `ranges` of table `object` a batch per transaction,
+    /// pausing `pause` between batches, without holding the table: no
+    /// statement reads those keys any more.
+    ///
+    /// # Errors
+    /// The store's (the ranges stay in the table's layout record).
+    async fn delete_unheld(
+        &self,
+        tenant: u64,
+        object: u32,
+        ranges: &[(u8, u16)],
+        pause: Duration,
+    ) -> Result<()> {
+        for (k, id) in ranges {
+            let mut p = keys::rows_prefix(tenant, object, *id);
+            p[16] = *k;
+            let end = keys::prefix_end(&p);
+            let mut tries = 0u32;
+            loop {
+                let r = async {
+                    let mut tx = self.begin(TxnOptions::default())?;
+                    let batch = tx.scan(&p, &end, false, WALK_BATCH)?;
+                    let n = batch.len();
+                    for (k, _) in batch {
+                        tx.delete(k).await?;
+                    }
+                    tx.finish().await?;
+                    Ok::<usize, SprigError>(n)
+                }
+                .await;
+                // A shard led elsewhere (its first write pulls it home,
+                // SE1600), a conflict: the batch again, a while longer.
+                let n = match r {
+                    Ok(n) => n,
+                    Err(e)
+                        if e.retryable || e.code() == Some(sprig_common::SprigCode::ShardMoved) =>
+                    {
+                        tries += 1;
+                        if tries > 600 {
+                            return Err(e);
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
+                tries = 0;
+                if n < WALK_BATCH {
+                    break;
+                }
+                if pause.is_zero() {
+                    tokio::task::yield_now().await;
+                } else {
+                    tokio::time::sleep(pause).await;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Table `object`'s garbage is left to a background pass
+    /// ([`Self::collect_deferred`]) until [`Self::undefer`]: a copy's
+    /// switch, whose old generation is deleted after the statement
+    /// answers (SE2055).
+    pub(crate) fn defer(&self, tenant: u64, object: u32) {
+        deferred()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert((self.id(), tenant, object), None);
     }
 
     /// Table `object`'s garbage is collected inline again (a rewrite's
@@ -1338,9 +1518,10 @@ impl Engine {
                     .rewrite_switch(guard, tenant, object, d0, d1, &plan, rec, &rw)
                     .await;
             }
+            // Outside strict mode too: the backfill counts the conditions
+            // its conversions raise, and the switch reports them (SE2058).
             let eligible = copy
                 && copy_online
-                && sess.env.strict
                 && !d0.hidden
                 && !d1.hidden
                 && d0.pk_name == "PRIMARY"
@@ -1537,6 +1718,7 @@ impl Engine {
                 object,
                 rows: reports_rows.then_some(n),
                 conds,
+                more: 0,
             });
         }
         // Nothing to write but the record.
@@ -1561,6 +1743,7 @@ impl Engine {
             object,
             rows,
             conds: Vec::new(),
+            more: 0,
         })
     }
 
@@ -1670,7 +1853,10 @@ impl Engine {
         if !same {
             return Err(definition_changed());
         }
-        let rows = rw.lock().unwrap_or_else(PoisonError::into_inner).rows;
+        let (rows, conds, more) = {
+            let mut r = rw.lock().unwrap_or_else(PoisonError::into_inner);
+            (r.rows, std::mem::take(&mut r.conds), r.more)
+        };
         let jk = Bytes::from(keys::online_mark(tenant, object));
         let mut tx = self.begin(TxnOptions::default())?;
         let job = tx
@@ -1697,7 +1883,7 @@ impl Engine {
         deferred()
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert((self.id(), tenant, object));
+            .insert((self.id(), tenant, object), None);
         rec.next_col = plan.next_col;
         rec.pending = Some(Pending {
             base: d0.version,
@@ -1720,8 +1906,21 @@ impl Engine {
             tenant,
             object,
             rows: plan.reports_rows.then_some(rows),
-            conds: Vec::new(),
+            conds,
+            more,
         })
+    }
+
+    /// Tests: the next `n` batched entry reads of this engine's unique
+    /// index checks answer 1213 as an uncertain read would (SE2320); gives
+    /// how many of the ones set before were left.
+    #[cfg(test)]
+    pub(crate) fn fail_checks_uncertain(&self, n: u32) -> u32 {
+        check_uncertain()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(self.id(), n)
+            .unwrap_or(0)
     }
 
     /// This engine's address, as its transactions report it to
@@ -1822,20 +2021,35 @@ impl Engine {
                 None => Err(SprigError::internal("engine: an online copy lost its lock")),
             },
             Err(e) => {
-                let _g = match held {
+                let g = match held {
                     Some(g) => g,
                     None => self.table_lock(at.1, at.2).lock_owned().await,
                 };
                 if !ranges.is_empty() {
+                    // What the copy wrote becomes the table's garbage, and
+                    // is deleted with the table let go: no statement reads
+                    // that generation, and deleting it held the table, so
+                    // the same change run again waited minutes (SE2055).
                     let mut rec = self
                         .read_layout(at.1, at.2)?
                         .unwrap_or_else(|| expect.clone());
                     rec.garbage.extend(ranges.iter().copied());
-                    self.collect(at.1, at.2, &mut rec).await?;
+                    self.write_layout(at.1, at.2, &rec).await?;
                     let mut tx = self.begin(TxnOptions::default())?;
                     tx.delete(Bytes::from(keys::copying_key(at.1, at.2)))
                         .await?;
                     tx.finish().await?;
+                    claim(at, ranges);
+                    drop(g);
+                    let r = Box::pin(self.delete_unheld(at.1, at.2, ranges, Duration::ZERO)).await;
+                    let _g = self.table_lock(at.1, at.2).lock_owned().await;
+                    unclaim(at, ranges);
+                    if r.is_ok()
+                        && let Some(mut now) = self.read_layout(at.1, at.2)?
+                    {
+                        now.garbage.retain(|g| !ranges.contains(g));
+                        self.write_layout(at.1, at.2, &now).await?;
+                    }
                 }
                 Err(e)
             }
@@ -2081,7 +2295,7 @@ impl Engine {
     /// # Errors
     /// 1062 for a duplicate; 1412 when the definition changed; 39110 when
     /// a shard's or a unit's leader can't be reached; the store's.
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn backfill_at(
         &self,
         tenant: u64,
@@ -2093,6 +2307,30 @@ impl Engine {
         mysql: bool,
         at: Option<u64>,
     ) -> Result<(u64, u64)> {
+        Box::pin(self.backfill_noting(tenant, def, name, batch, pause, current, mysql, at))
+            .await
+            .map(|b| (b.rows, b.calls))
+    }
+
+    /// [`Self::backfill_at`], with the notes and warnings an online
+    /// rewrite's conversions raised (outside strict mode, SE2058): each
+    /// shard lists its first [`super::nextgen::MAX_CONDITIONS`] in key order
+    /// and counts the rest; they are merged here in key order.
+    ///
+    /// # Errors
+    /// As [`Self::backfill_at`]'s.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub(crate) async fn backfill_noting(
+        &self,
+        tenant: u64,
+        def: &TableDef,
+        name: &str,
+        batch: usize,
+        pause: Duration,
+        current: &(dyn Fn() -> Option<u64> + Send + Sync),
+        mysql: bool,
+        at: Option<u64>,
+    ) -> Result<Backfilled> {
         use super::ddljob::ShardProgress;
         use crate::backfill_peer as bp;
         // An online rewrite's rows (SE1665: `name` is
@@ -2177,6 +2415,8 @@ impl Engine {
                     .unwrap_or_default();
                 let (mut rate, mut base) = (0u64, 0u64);
                 let mut restarts = 0u32;
+                // This shard's conditions (SE2058): counted, the first listed.
+                let (mut noted, mut first) = (0u64, Vec::new());
                 while !p.done {
                     if current() != Some(def.version) {
                         return Err(definition_changed());
@@ -2201,6 +2441,10 @@ impl Engine {
                         base_latency_us: base,
                         budget_ms: u64::try_from(bp::CHUNK.as_millis()).unwrap_or(5000),
                         batch_rows: batch,
+                        max_conditions: u32::try_from(
+                            super::nextgen::MAX_CONDITIONS.saturating_sub(first.len()),
+                        )
+                        .unwrap_or(0),
                     };
                     let r = bp::chunk_routed(self, def, ix, &req).await?;
                     calls.fetch_add(1, Ordering::Relaxed);
@@ -2216,8 +2460,12 @@ impl Engine {
                             ));
                         }
                         p = ShardProgress::default();
+                        (noted, first) = (0, Vec::new());
                         continue;
                     }
+                    noted += r.conditions;
+                    first.extend(r.first);
+                    first.truncate(super::nextgen::MAX_CONDITIONS);
                     p.at = r.at_ts;
                     p.rows += r.rows;
                     p.resume = r.resume_after;
@@ -2248,14 +2496,18 @@ impl Engine {
                         tokio::time::sleep(pause).await;
                     }
                 }
-                Ok::<u64, SprigError>(p.rows)
+                Ok::<_, SprigError>((p.rows, noted, first))
             }
         };
         let t_fill = Instant::now();
-        let rows: u64 = futures::future::try_join_all(shards.iter().map(|s| run(*s)))
-            .await?
-            .into_iter()
-            .sum();
+        let per_shard = futures::future::try_join_all(shards.iter().map(|s| run(*s))).await?;
+        let rows: u64 = per_shard.iter().map(|(n, _, _)| n).sum();
+        let (conds, more) = super::nextgen::merge_conditions(
+            per_shard
+                .into_iter()
+                .map(|(_, noted, first)| (noted, first)),
+            super::nextgen::MAX_CONDITIONS,
+        );
         tracing::info!(
             tenant,
             object,
@@ -2300,7 +2552,12 @@ impl Engine {
                 return Err(e);
             }
         }
-        Ok((rows, calls.load(Ordering::Relaxed) as u64))
+        Ok(Backfilled {
+            rows,
+            calls: calls.load(Ordering::Relaxed) as u64,
+            conds,
+            more,
+        })
     }
 
     /// One call's work on one source shard of index `ix`'s backfill (N2 M16
@@ -2369,6 +2626,11 @@ impl Engine {
         let started = Instant::now();
         let mut gate_wait = Duration::ZERO;
         let (mut rows, mut bytes) = (0u64, 0u64);
+        // An online rewrite's conditions (SE2058): counted, the first
+        // `max_conditions` listed with their rows' keys.
+        let mut noted = 0u64;
+        let mut first = Vec::new();
+        let keep = usize::try_from(r.max_conditions).unwrap_or(usize::MAX);
         let mut last = r.resume_after.clone();
         let done = loop {
             let got = view.scan(&lo, &end, false, batch)?;
@@ -2399,7 +2661,11 @@ impl Engine {
                 let row = row::decode(def, &sp, k, v)?;
                 if let Some(g) = &next {
                     let n = rows_base.unwrap_or_default() + rows + i as u64 + 1;
-                    let new = g.convert(def, &row, n)?;
+                    let (new, conds) = g.convert_noting(def, &row, n)?;
+                    if !conds.is_empty() {
+                        noted += conds.len() as u64;
+                        super::nextgen::note_conditions(&mut first, keep, k, conds);
+                    }
                     for (ik, iv) in g.keys_of(&new)? {
                         bytes += (ik.len() + iv.len()) as u64;
                         entries.push((ik, iv));
@@ -2464,6 +2730,8 @@ impl Engine {
             restart: false,
             bytes_per_second: pace.rate,
             base_latency_us: pace.base_us,
+            conditions: noted,
+            first,
         })
     }
 
@@ -2532,6 +2800,7 @@ impl Engine {
                     .map_err(|_| SprigError::internal("engine: a check slot closed"))?;
                 let (mut rows, mut resume, mut done) = (0u64, Vec::new(), false);
                 let (mut rate, mut base) = (0u64, 0u64);
+                let mut tries = 0u32;
                 while !done {
                     if current() != Some(def.version) {
                         return Err(definition_changed());
@@ -2552,8 +2821,22 @@ impl Engine {
                         base_latency_us: base,
                         budget_ms: u64::try_from(bp::CHUNK.as_millis()).unwrap_or(5000),
                         batch_rows: batch,
+                        max_conditions: 0,
                     };
-                    let r = bp::chunk_routed(self, def, ix, &req).await?;
+                    // A 1213 the call answered (a read inside the clock
+                    // uncertainty window, SE2320): the call again, from
+                    // the same row; nothing was written.
+                    let r = match bp::chunk_routed(self, def, ix, &req).await {
+                        Ok(r) => r,
+                        Err(e) if is_1213(&e) && tries < CHECK_TRIES => {
+                            tries += 1;
+                            tracing::info!(tenant, shard, tries, error = %e, "unique check: a call answered 1213; it runs again");
+                            tokio::time::sleep(Duration::from_millis(20 * u64::from(tries))).await;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    tries = 0;
                     rows += r.rows;
                     resume = r.resume_after;
                     done = r.done;
@@ -2640,31 +2923,79 @@ impl Engine {
         let started = Instant::now();
         let (mut rows, mut bytes) = (0u64, 0u64);
         let mut last = r.resume_after.clone();
+        let mut tries = 0u32;
         let done = loop {
-            let got = view.scan(&lo, &end, false, batch)?;
-            let mut decoded = Vec::with_capacity(got.len());
-            // (entry key, entry value, row, index).
-            let mut want: Vec<(Vec<u8>, Bytes, usize, usize)> = Vec::new();
-            for (k, v) in &got {
-                let row = row::decode(d, rs, k, v)?;
-                for &u in &uniques {
-                    if d.indexes[u].cols.iter().any(|&c| row[c].is_null()) {
-                        continue;
+            // One batch: its rows, then their entries, read by one view. A
+            // read inside the clock uncertainty window (1213: an entry
+            // another node led wrote just after the view's timestamp)
+            // reads the batch again with a new view (SE2320); the old
+            // view's reads are made durable first (SE2003).
+            let read = async {
+                let got = view.scan(&lo, &end, false, batch)?;
+                let mut decoded = Vec::with_capacity(got.len());
+                // (entry key, entry value, row, index).
+                let mut want: Vec<(Vec<u8>, Bytes, usize, usize)> = Vec::new();
+                for (k, v) in &got {
+                    let row = row::decode(d, rs, k, v)?;
+                    for &u in &uniques {
+                        if d.indexes[u].cols.iter().any(|&c| row[c].is_null()) {
+                            continue;
+                        }
+                        if let Some((ik, iv)) = keys::index_entry(rs, d, u, &row) {
+                            want.push((ik, iv, decoded.len(), u));
+                        }
                     }
-                    if let Some((ik, iv)) = keys::index_entry(rs, d, u, &row) {
-                        bytes += (ik.len() + iv.len()) as u64;
-                        want.push((ik, iv, decoded.len(), u));
-                    }
+                    decoded.push(row);
                 }
-                decoded.push(row);
-            }
-            if !want.is_empty() {
                 let t0 = Instant::now();
-                let found = {
+                let found = if want.is_empty() {
+                    Vec::new()
+                } else {
                     let ks: Vec<&[u8]> = want.iter().map(|w| w.0.as_slice()).collect();
+                    #[cfg(test)]
+                    {
+                        let mut f = check_uncertain()
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        if let Some(n) = f.get_mut(&self.id())
+                            && *n > 0
+                        {
+                            *n -= 1;
+                            return Err(sprig_engine::txn::errors::uncertain());
+                        }
+                    }
                     view.get_many(&ks)?
                 };
-                pace.observe(t0.elapsed());
+                Ok::<_, SprigError>((got, decoded, want, found, t0.elapsed()))
+            }
+            .await;
+            let (got, decoded, want, found, took) = match read {
+                Ok(x) => x,
+                Err(e) if is_1213(&e) && tries < CHECK_TRIES => {
+                    tries += 1;
+                    match tokio::time::timeout(bp::GATE_WAIT, view.gate()).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => return Err(bp::not_durable(&e.to_string())),
+                        Err(_) => return Err(bp::not_durable("still pending")),
+                    }
+                    view.rollback();
+                    tokio::time::sleep(Duration::from_millis(2 * u64::from(tries))).await;
+                    view = self.begin(TxnOptions {
+                        read_only: true,
+                        ..TxnOptions::default()
+                    })?;
+                    view.fill_cache(false);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            tries = 0;
+            if !want.is_empty() {
+                bytes += want
+                    .iter()
+                    .map(|w| (w.0.len() + w.1.len()) as u64)
+                    .sum::<u64>();
+                pace.observe(took);
                 for ((_, iv, at, u), f) in want.iter().zip(found) {
                     if f.as_ref() != Some(iv) {
                         let x = &d.indexes[*u];
@@ -2714,6 +3045,8 @@ impl Engine {
             restart: false,
             bytes_per_second: pace.rate,
             base_latency_us: pace.base_us,
+            conditions: 0,
+            first: Vec::new(),
         })
     }
 

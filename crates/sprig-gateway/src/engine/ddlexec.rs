@@ -42,6 +42,26 @@ use super::define::{self, Created, Ctx};
 use super::table::{self, TableDef};
 use super::{Engine, alter, catalog, not_on_engine, object_of};
 
+/// The pause between the delete batches of a changed table's old
+/// generation (SE2055; SE2004's for an online rewrite).
+const COLLECT_PAUSE: std::time::Duration = std::time::Duration::from_millis(5);
+
+/// Deletes the generation table `object`'s applied copy replaced, in a
+/// paced pass of its own, without holding the table (SE2055).
+fn collect_after(eng: &'static Engine, tenant: TenantId, object: u32) {
+    tokio::spawn(async move {
+        let t0 = std::time::Instant::now();
+        match eng.collect_deferred(tenant.0, object, COLLECT_PAUSE).await {
+            Ok(()) => {
+                tracing::debug!(%tenant, object, took_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX), "a changed table's old generation is deleted");
+            }
+            Err(e) => {
+                tracing::warn!(%tenant, object, error = %e, "a changed table's old generation wasn't deleted; the table's next keyspace build deletes it");
+            }
+        }
+    });
+}
+
 /// What the engine reports for a finished statement.
 #[derive(Debug, Default)]
 pub(crate) struct Report {
@@ -50,6 +70,9 @@ pub(crate) struct Report {
     pub rows: Option<u64>,
     /// The notes and warnings converting rows raised.
     pub conds: Vec<Condition>,
+    /// How many more were raised than `conds` lists (an online rewrite's,
+    /// SE2058).
+    pub more: u64,
 }
 
 /// A routine a statement produced: (schema, function, name, its catalog
@@ -722,6 +745,7 @@ impl Hook {
                 report.rows = Some(n);
             }
             report.conds.append(&mut s.conds);
+            report.more += s.more;
             match outcome {
                 Outcome::Failed => {
                     if let Err(e) = self.eng.alter_abandon(s).await {
@@ -735,10 +759,18 @@ impl Hook {
                     let def = catalog::of(cat)
                         .and_then(|c| c.tables.get(&ObjectId(u64::from(s.object()))))
                         .and_then(|p| p.as_ref().as_ref().ok().cloned());
-                    if let Some(def) = def
-                        && let Err(e) = self.eng.alter_apply(s, &def).await
-                    {
-                        tracing::warn!(tenant = %self.tenant, error = %e, "a published table change wasn't applied yet; the table's next statement applies it");
+                    if let Some(def) = def {
+                        // The generation the change replaced goes in a
+                        // paced pass of its own, as an online rewrite's
+                        // does (SE2004): deleting a big table's old rows
+                        // here held the client for minutes, and the table
+                        // with it (SE2055).
+                        let object = s.object();
+                        self.eng.defer(self.tenant.0, object);
+                        if let Err(e) = self.eng.alter_apply(s, &def).await {
+                            tracing::warn!(tenant = %self.tenant, error = %e, "a published table change wasn't applied yet; the table's next statement applies it");
+                        }
+                        collect_after(self.eng, self.tenant, object);
                     }
                 }
             }

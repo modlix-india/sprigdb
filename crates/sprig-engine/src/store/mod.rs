@@ -479,6 +479,18 @@ pub trait SortedStore: Send + Sync {
     /// The store failed.
     fn compact_all(&self) -> Result<()>;
 
+    /// Compacts `range` of `cf` down to the last level and waits (writes
+    /// still in memory included), so no file keeps an entry a deletion
+    /// there covers: a dropped tenant's rows leave the disk (SE2226). The
+    /// default does nothing (a store with no files).
+    ///
+    /// # Errors
+    /// The store failed.
+    fn compact_range(&self, cf: Cf, range: &KeyRange) -> Result<()> {
+        let _ = (cf, range);
+        Ok(())
+    }
+
     /// Approximate bytes stored in `range`.
     fn approx_size(&self, cf: Cf, range: &KeyRange) -> u64;
 

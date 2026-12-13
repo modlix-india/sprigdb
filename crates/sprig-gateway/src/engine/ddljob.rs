@@ -47,6 +47,130 @@ pub(crate) const STALE: Duration = Duration::from_secs(30);
 /// How often a running job writes its heartbeat.
 pub(crate) const BEAT: Duration = Duration::from_secs(5);
 
+/// How long a job its statement left ([`Heartbeat`]) waits before this
+/// process takes it over: the calls its backfill had out on the shards'
+/// leaders (each about `backfill_peer::CHUNK`) end first.
+const RELEASE_AFTER: Duration = Duration::from_secs(10);
+
+/// Released jobs by `(tenant, object, job)`, with when ([`released_jobs`]).
+type Released = std::collections::HashMap<(u64, u32, u64), std::time::Instant>;
+
+/// The jobs of this process whose statement went away mid-change (its
+/// future dropped: the client hung up, or `KILL QUERY`).
+fn released_jobs() -> &'static std::sync::Mutex<Released> {
+    static R: std::sync::OnceLock<std::sync::Mutex<Released>> = std::sync::OnceLock::new();
+    R.get_or_init(Default::default)
+}
+
+/// Whether `job` of `tenant` is this process's and its statement went
+/// away at least [`RELEASE_AFTER`] ago: it is taken over as a dead
+/// owner's would be (SE2056).
+pub(crate) fn released(tenant: u64, job: &DdlJob) -> bool {
+    job.owner == super::temp::owner()
+        && released_jobs()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(tenant, job.object, job.job))
+            .is_some_and(|t| t.elapsed() >= RELEASE_AFTER)
+}
+
+/// Forgets the released jobs of table `object` (taken over, or ended).
+fn unrelease(tenant: u64, object: u32) {
+    released_jobs()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|(t, o, _), _| (*t, *o) != (tenant, object));
+}
+
+/// A running job's heartbeat (SE1660), for as long as its statement runs:
+/// it beats every [`BEAT`] until the job is no longer this process's, and
+/// stops when dropped. A drop before [`Heartbeat::keep`] or
+/// [`Heartbeat::finish`] (the statement's future dropped mid-change)
+/// releases the job too ([`released`]), so this process takes it over as
+/// another node would once the heartbeat went quiet (SE2056).
+pub(crate) struct Heartbeat {
+    task: tokio::task::JoinHandle<()>,
+    release: Option<(u64, u32, u64)>,
+}
+
+impl Heartbeat {
+    /// The heartbeat of job `job` of table `object` (`what` names it in
+    /// logs).
+    pub(crate) fn start(
+        eng: &'static Engine,
+        tenant: u64,
+        object: u32,
+        job: u64,
+        what: &'static str,
+    ) -> Self {
+        Self::every(
+            BEAT,
+            (tenant, object, job),
+            move || eng.beat_ddl_job(tenant, object),
+            what,
+        )
+    }
+
+    /// A heartbeat that calls `beat` every `period` until it gives
+    /// `Ok(false)`.
+    fn every<F, Fut>(
+        period: Duration,
+        key: (u64, u32, u64),
+        mut beat: F,
+        what: &'static str,
+    ) -> Self
+    where
+        F: FnMut() -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<bool>> + Send,
+    {
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(period).await;
+                match beat().await {
+                    Ok(true) => {}
+                    Ok(false) => return,
+                    Err(e) => {
+                        tracing::debug!(tenant = key.0, object = key.1, error = %e, "{what} heartbeat not written");
+                    }
+                }
+            }
+        });
+        Self {
+            task,
+            release: Some(key),
+        }
+    }
+
+    /// The statement carries the job to its end from here: a drop stops
+    /// the heartbeat without releasing the job.
+    pub(crate) fn keep(&mut self) {
+        self.release = None;
+    }
+
+    /// The job ended as its statement meant: the heartbeat stops.
+    pub(crate) fn finish(mut self) {
+        self.keep();
+    }
+}
+
+impl Drop for Heartbeat {
+    fn drop(&mut self) {
+        self.task.abort();
+        if let Some(k) = self.release.take() {
+            released_jobs()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(k, std::time::Instant::now());
+            tracing::info!(
+                tenant = k.0,
+                object = k.1,
+                job = k.2,
+                "an online schema change's statement went away; its job is taken over as a dead owner's"
+            );
+        }
+    }
+}
+
 /// What a job changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -319,6 +443,7 @@ impl Engine {
         job.beat_ms = now_ms();
         tx.put(k, Bytes::from(job.encode())).await?;
         tx.finish().await?;
+        unrelease(tenant, seen.object);
         Ok(Some(job))
     }
 
@@ -428,6 +553,7 @@ impl Engine {
         if let Ok(Some(job)) = self.ddl_job(tenant, object) {
             record_end(&job, outcome, now_ms());
         }
+        unrelease(tenant, object);
         self.unmark_online(tenant, object).await
     }
 
@@ -703,6 +829,83 @@ mod tests {
         // finishes it, as before).
         j.beat_ms = 0;
         assert!(!j.abandoned(now_ms()));
+    }
+
+    /// SE2056: a heartbeat stops when its statement ends or is dropped; a
+    /// drop (the client went away) releases the job, so this process takes
+    /// it over as a dead owner's.
+    #[tokio::test]
+    async fn a_dropped_heartbeat_stops_and_releases_its_job() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let n = Arc::new(AtomicU64::new(0));
+        let beats = || {
+            let n = Arc::clone(&n);
+            move || {
+                let n = Arc::clone(&n);
+                async move {
+                    n.fetch_add(1, Ordering::SeqCst);
+                    Ok(true)
+                }
+            }
+        };
+        let pause = || tokio::time::sleep(Duration::from_millis(60));
+        let j = DdlJob::rewrite(9);
+        let key = (77, 9, j.job);
+        let held = || {
+            released_jobs()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(&key)
+        };
+        // Finished: it stops, and the job stays ours.
+        let hb = Heartbeat::every(Duration::from_millis(5), key, beats(), "test");
+        pause().await;
+        assert!(n.load(Ordering::SeqCst) > 0, "it beats");
+        hb.finish();
+        let at = n.load(Ordering::SeqCst);
+        pause().await;
+        assert_eq!(
+            n.load(Ordering::SeqCst),
+            at,
+            "a finished heartbeat beats no more"
+        );
+        assert!(!held());
+        // Kept (the switch runs), then dropped: it stops, the job stays ours.
+        let mut hb = Heartbeat::every(Duration::from_millis(5), key, beats(), "test");
+        hb.keep();
+        drop(hb);
+        assert!(!held());
+        // Dropped mid-change: it stops and the job is released.
+        let hb = Heartbeat::every(Duration::from_millis(5), key, beats(), "test");
+        pause().await;
+        drop(hb);
+        let at = n.load(Ordering::SeqCst);
+        pause().await;
+        assert_eq!(
+            n.load(Ordering::SeqCst),
+            at,
+            "a dropped heartbeat beats no more"
+        );
+        assert!(held());
+        assert!(!released(77, &j), "not before the shards' calls end");
+        released_jobs()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                key,
+                std::time::Instant::now()
+                    .checked_sub(RELEASE_AFTER)
+                    .unwrap(),
+            );
+        assert!(released(77, &j));
+        assert!(!released(78, &j), "another tenant's");
+        let mut other = j.clone();
+        other.owner = vec![0xEE; 16];
+        assert!(!released(77, &other), "another process's job");
+        // Taken over (or ended): ours again.
+        unrelease(77, 9);
+        assert!(!released(77, &j));
     }
 
     #[test]

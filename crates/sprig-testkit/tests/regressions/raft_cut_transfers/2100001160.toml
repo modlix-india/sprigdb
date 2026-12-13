@@ -1,0 +1,41 @@
+suite = "raft_cut_transfers"
+seed = 2100001160
+failure = "SE2134: group 2: leases overlap: n4 term 8 believed until 20.314s, n3 term 9 from 20.022s (a transfer re-sent MsgTimeoutNow after the auto-leave entry of a joint change; the lease came back when the target accepted that entry, and the late MsgTimeoutNow elected it)"
+
+[[plan.faults]]
+at_ms = 4392
+kind = "one_way"
+from = ["n3"]
+to = ["n1", "n2", "n4", "n5"]
+for_ms = 5478
+
+[[plan.faults]]
+at_ms = 5854
+kind = "one_way"
+from = ["n1"]
+to = ["n2", "n3", "n4", "n5"]
+for_ms = 1586
+
+[[plan.faults]]
+at_ms = 8250
+kind = "partition"
+a = ["n1"]
+b = ["n2", "n3", "n4", "n5"]
+for_ms = 4596
+
+[[plan.faults]]
+at_ms = 14353
+kind = "kill"
+node = "n3"
+
+[[plan.faults]]
+at_ms = 15726
+kind = "kill"
+node = "n2"
+
+[[plan.faults]]
+at_ms = 18389
+kind = "partition"
+a = ["n1"]
+b = ["n4", "n3", "n5", "n2"]
+for_ms = 4136

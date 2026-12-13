@@ -98,7 +98,18 @@ async fn must(c: &mut Conn, q: &str) {
 /// `shards:split` with `body` on the tenant's home, then waits until the
 /// job retired; the split's answer.
 async fn split_and_wait(http: &str, tenant: u64, body: &Value) -> Value {
-    let (st, v) = http_post(http, "/admin/v1/engine/shards:split", body).await;
+    // A retryable 39110 (the shard still gathering on the home with shard
+    // leaders spread, SE2033) is asked again for up to a minute.
+    let t0 = Instant::now();
+    let (st, v) = loop {
+        let (st, v) = http_post(http, "/admin/v1/engine/shards:split", body).await;
+        let retry = st == 409 && v["code"].as_u64() == Some(39110) && v["retryable"] == true;
+        if !retry || t0.elapsed() > Duration::from_secs(60) {
+            break (st, v);
+        }
+        println!("split {body} answered {st} {v}; again");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
     assert_eq!(st, 200, "split {body}: {v}");
     let job = v["job"].as_u64().unwrap();
     let t0 = Instant::now();
@@ -211,6 +222,15 @@ fn after(out: &str, label: &str) -> Option<f64> {
         .ok()
 }
 
+/// Sets its flag when dropped: the loads stop when a step panics.
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 /// One sysbench command (`prepare` or `run`) through gateway `addr`.
 fn sysbench(addr: &str, cmd: &str, rows: u64, threads: u64, secs: u64) -> Bench {
     sysbench_report(addr, cmd, rows, threads, secs).0
@@ -234,7 +254,10 @@ fn sysbench_report(addr: &str, cmd: &str, rows: u64, threads: u64, secs: u64) ->
             // (error 2026); the gate measures the changes, not TLS.
             "--mysql-ssl=off".to_owned(),
             "--db-ps-mode=disable".to_owned(),
-            "--mysql-ignore-errors=1213,1205,1020,1412".to_owned(),
+            // 39110 (40001): with spread leaders a transaction whose units
+            // are led on several nodes is refused while their leadership
+            // gathers on one node; the client retries it as it does a 1213.
+            "--mysql-ignore-errors=1213,1205,1020,1412,39110".to_owned(),
             "--tables=1".to_owned(),
             format!("--table-size={rows}"),
             format!("--threads={threads}"),
@@ -277,11 +300,20 @@ async fn digest(c: &mut Conn, ix: Option<&str>, cond: &str) -> (u64, u64) {
         "SELECT COUNT(*), COALESCE(BIT_XOR(CRC32(CONCAT_WS('|', id, k, c, pad))), 0) \
          FROM sbtest1 {hint} WHERE {cond}"
     );
-    let r: Row = c
-        .query_first(&q)
-        .await
-        .unwrap_or_else(|e| panic!("{q}: {e}"))
-        .unwrap();
+    // A read meeting a leader change (with spread leaders) answers a
+    // retryable 1213 or 39110: it reads again.
+    let t0 = Instant::now();
+    let r: Row = loop {
+        match c.query_first(&q).await {
+            Ok(r) => break r.unwrap(),
+            Err(mysql_async::Error::Server(e))
+                if matches!(e.code, 1213 | 39110) && t0.elapsed() < Duration::from_secs(60) =>
+            {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            Err(e) => panic!("{q}: {e}"),
+        }
+    };
     (r.get(0).unwrap(), r.get(1).unwrap())
 }
 
@@ -429,6 +461,10 @@ async fn four_changes_of_a_split_table_under_sysbench() {
     // sysbench runs back to back through the load gateways while the
     // changes go on.
     let stop = Arc::new(AtomicBool::new(false));
+    // A failed step (a panic) stops the loads too: they run on blocking
+    // threads the test's runtime waits for, so the test would otherwise
+    // hang until its timeout (SE2320).
+    let _stop_on_panic = StopOnDrop(Arc::clone(&stop));
     let t_load = Instant::now();
     let mut loaders = Vec::new();
     for g in &load {

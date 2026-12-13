@@ -50,8 +50,10 @@ impl Lease {
         self.term
     }
 
-    /// A leader transfer to `to` started, with the leader's log ending at
-    /// `last` (no entry is appended while it runs).
+    /// A leader transfer to `to` started, or sent its `MsgTimeoutNow` again,
+    /// with the leader's log ending at `last`. Proposals are refused while
+    /// it runs, but raft-rs still appends its auto-leave of a joint
+    /// configuration, so the fence only ever moves up (SE2134).
     pub(crate) fn transfer_started(&mut self, to: NodeId, last: u64) {
         match self.transfers.iter_mut().find(|(n, _)| *n == to) {
             Some((_, l)) => *l = (*l).max(last),

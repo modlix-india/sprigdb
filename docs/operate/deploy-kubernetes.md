@@ -180,10 +180,11 @@ With `SMOKE_NODES=3` it uses three kind workers (zones `kind-a`, `kind-b`, `kind
 - the CA key mounted on the controllers only, and never appearing in a pod log or event;
 - Raft over TLS with each node's own certificate, and one unit with three voters and one leader;
 - the leader's pod deleted under a writer: every acknowledged write read back, the pod rejoining with the same key, and a write pause well under a minute (about 0.1 s in our runs).
+- the unit leader's engine process killed with `kill -9` under a writer (the `hardkill` phase): the pod restarting Ready (in about 2.4 s in our runs), rejoining its unit, and every acknowledged write read back.
 
-Run it with `deploy/kind/smoke.sh`; `SMOKE_PHASES` picks a subset of its phases (`lint`, `install`, `admin`, `clients`, `raft3`, `mtls`, `metrics`; `raft3` runs only with `SMOKE_NODES=3`), and `SMOKE_KEEP=1` keeps the cluster afterwards. `deploy/kind/image/build.sh` packs Linux `sprigdb` and `sprigctl` binaries into the image it uses.
+Run it with `deploy/kind/smoke.sh`; `SMOKE_PHASES` picks a subset of its phases (`lint`, `install`, `admin`, `clients`, `raft3`, `hardkill`, `mtls`, `metrics`; `raft3` and `hardkill` run only with `SMOKE_NODES=3`), and `SMOKE_KEEP=1` keeps the cluster afterwards. `deploy/kind/image/build.sh` packs Linux `sprigdb` and `sprigctl` binaries into the image it uses.
 
-Not covered by that test: cert-manager itself (the test uses stand-ins), a hard kill of an engine node (the test deletes its pod gracefully, so leadership moves first), and MongoDB clients.
+Not covered by that test: cert-manager itself (the test uses stand-ins) and MongoDB clients.
 
 ## Install
 

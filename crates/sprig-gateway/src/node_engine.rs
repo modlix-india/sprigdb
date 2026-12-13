@@ -688,6 +688,8 @@ async fn sweep_deleted_unplaced(
             let _ = tokio::task::spawn_blocking(move || drop_tenant_units(t)).await;
         }
     }
+    // Dropped tenants whose shred a crash cut short (SE2229).
+    crate::keys::shred_orphans(global).await;
 }
 
 /// The Raft peers this node was started with (`SPRIGDB_ENGINE_RAFT_PEERS`),
@@ -727,7 +729,10 @@ pub(crate) fn drop_tenant_units(tenant: u64) -> usize {
         return 0;
     }
     let Some(raft) = RAFT.get() else {
-        return drop_tenant_data_here(&engine, tenant);
+        let (n, left) = drop_tenant_data_here(&engine, tenant);
+        // Then its data here is shredded (SE2226), once no unit is left.
+        crate::keys::shred_here(&engine, tenant, &left);
+        return n;
     };
     let node = raft.node.node();
     let idx = engine.data_dir().join("idx").join(format!("u{tenant}"));
@@ -735,7 +740,7 @@ pub(crate) fn drop_tenant_units(tenant: u64) -> usize {
         .data_dir()
         .join(crate::engine::vector::ROOT)
         .join(format!("u{tenant}"));
-    let snaps = sprig_raft::EngineSnapshots::new(engine);
+    let snaps = sprig_raft::EngineSnapshots::new(engine.clone());
     let mut n = 0;
     for g in node.groups() {
         if g >= sprig_engine::NODE_UNIT.0 || tenant_of_unit(g) != tenant {
@@ -788,6 +793,14 @@ pub(crate) fn drop_tenant_units(tenant: u64) -> usize {
             "engine: dropped this node's replicas of a deleted tenant's units"
         );
     }
+    // Then its data here is shredded (SE2226): refused while a replica
+    // of it is still here (a drop that failed; the next pass retries).
+    let left: Vec<u64> = node
+        .groups()
+        .into_iter()
+        .filter(|g| *g < sprig_engine::NODE_UNIT.0 && tenant_of_unit(*g) == tenant)
+        .collect();
+    crate::keys::shred_here(&engine, tenant, &left);
     n
 }
 
@@ -796,17 +809,23 @@ pub(crate) fn drop_tenant_units(tenant: u64) -> usize {
 /// entry in its own log deleting its key range (the tenant's shards 0 and
 /// 1 in its own unit, a shard's range in a shard unit). Through the log, so
 /// a restart replays the deletion rather than the rows. Its full-text index
-/// files go too. Returns the units cleared.
-fn drop_tenant_data_here(engine: &Engine, tenant: u64) -> usize {
+/// files go too. Returns the units cleared, and the units still holding
+/// its data (a clear that failed, or a replicated unit before replication
+/// started).
+pub(crate) fn drop_tenant_data_here(engine: &Engine, tenant: u64) -> (usize, Vec<u64>) {
     use sprig_engine::keys;
     use sprig_engine::log::Payload;
     use sprig_engine::store::Cf;
     let mut n = 0;
+    // Units still holding its data: the shred waits for them (SE2226).
+    let mut left = Vec::new();
     for (u, _) in engine.units() {
-        if u == sprig_engine::NODE_UNIT
-            || engine.is_replicated_unit(u)
-            || tenant_of_unit(u.0) != tenant
-        {
+        if u == sprig_engine::NODE_UNIT || tenant_of_unit(u.0) != tenant {
+            continue;
+        }
+        if engine.is_replicated_unit(u) {
+            // Replication hasn't started yet: its drop comes later.
+            left.push(u.0);
             continue;
         }
         let ranges = match sprig_engine::shards::shard_of_unit(u) {
@@ -828,6 +847,7 @@ fn drop_tenant_data_here(engine: &Engine, tenant: u64) -> usize {
         match done {
             Ok(()) => n += 1,
             Err(e) => {
+                left.push(u.0);
                 tracing::warn!(unit = u.0, error = %e, "engine: a deleted tenant's keys weren't cleared");
             }
         }
@@ -845,7 +865,7 @@ fn drop_tenant_data_here(engine: &Engine, tenant: u64) -> usize {
             "engine: cleared a deleted tenant's keys on this one-node engine"
         );
     }
-    n
+    (n, left)
 }
 
 /// Once the descriptors are listed: drops the units this node holds whose
@@ -907,6 +927,8 @@ async fn sweep_deleted(
             let _ = tokio::task::spawn_blocking(move || drop_tenant_units(t)).await;
         }
     }
+    // Dropped tenants whose shred a crash cut short (SE2229).
+    crate::keys::shred_orphans(global).await;
 }
 
 /// The peer service's client identity (`[tls]`), for catalog
@@ -1510,6 +1532,17 @@ fn config_from(
     Ok(cfg)
 }
 
+/// A failure of the node engine's open keeps its kind (SE2079: SE2029's
+/// refusal is 39998, not 39999), with its message; `SprigError` itself isn't
+/// Clone.
+type Failed = (sprig_common::ErrorKind, String);
+static ENGINE: OnceLock<std::result::Result<Engine, Failed>> = OnceLock::new();
+
+/// The node's engine if [`engine`] opened it already (nothing is opened).
+pub(crate) fn engine_if_open() -> Option<Engine> {
+    ENGINE.get().and_then(|r| r.as_ref().ok()).cloned()
+}
+
 /// The node's engine, opened on the first call; every call returns the
 /// same handle, or the same failure.
 ///
@@ -1517,10 +1550,6 @@ fn config_from(
 /// The settings are malformed, or the engine failed to open in its
 /// directory.
 pub fn engine() -> Result<Engine> {
-    // A failure keeps its kind (SE2079: SE2029's refusal is 39998, not
-    // 39999), with its message; SprigError itself isn't Clone.
-    type Failed = (sprig_common::ErrorKind, String);
-    static ENGINE: OnceLock<std::result::Result<Engine, Failed>> = OnceLock::new();
     let kept = |e: &SprigError| (e.kind, e.message.clone());
     ENGINE
         .get_or_init(|| {
@@ -2462,7 +2491,7 @@ mod tests {
             .unwrap_or_else(|e| panic!("{e}"))
             .wait()
             .unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(drop_tenant_data_here(&e, 9_000_001), 1);
+        assert_eq!(drop_tenant_data_here(&e, 9_000_001).0, 1);
         let get = |k: Vec<u8>| {
             let mut t = e
                 .begin(TxnOptions::default())

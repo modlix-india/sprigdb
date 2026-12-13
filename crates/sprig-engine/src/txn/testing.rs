@@ -16,6 +16,9 @@ use crate::keys;
 use crate::log::{Durability, payload};
 use crate::store::{BatchOp, MemStore, SortedStore, StoreBatch, WalMode};
 
+mod uncertain;
+pub use uncertain::UncertainReads;
+
 #[derive(Default)]
 struct LogState {
     entries: Vec<(u64, Vec<u8>)>,

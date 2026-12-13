@@ -364,6 +364,12 @@ fn close_deleted_tenants(svc: &Arc<TenantServices>) {
         return;
     };
     tokio::spawn(async move {
+        // A one-node engine: tenants dropped whose shred a crash cut short
+        // (SE2229; a replicated node runs this after its start sweeps).
+        if crate::node_engine::raft_peers().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            crate::keys::shred_orphans(std::sync::Arc::clone(&store)).await;
+        }
         loop {
             match store.watch(&prefix, 0).await {
                 Ok(mut w) => {

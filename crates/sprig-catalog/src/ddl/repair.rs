@@ -185,17 +185,13 @@ where
     /// The janitor's work on `job`, which this engine abandoned
     /// ([`with_janitor`](Self::with_janitor)): looks at it at each of
     /// [`JANITOR_LOOKS`](super::JANITOR_LOOKS) until it is resolved or gone,
-    /// then leaves it to the reconciler.
+    /// then leaves it to the reconciler. The catalog is read before an
+    /// executor is asked for, so a job a waiting DDL resolved meanwhile ends
+    /// the work even where the janitor reaches no cluster.
     pub(super) async fn tidy(&self, tenant: TenantId, job: JobId, executors: &dyn JobExecutors) {
+        let mut left = true;
         for wait in super::JANITOR_LOOKS {
             tokio::time::sleep(wait).await;
-            let exec = match executors.executor(tenant).await {
-                Ok(e) => e,
-                Err(e) => {
-                    tracing::debug!(%tenant, %job, error = %e, "janitor: no executor yet");
-                    continue;
-                }
-            };
             let snap = match self.versioner().backend().full_snapshot(tenant).await {
                 Ok(s) => s,
                 Err(e) => {
@@ -208,18 +204,29 @@ where
                 .find(|i| i.job == job)
             else {
                 // Finished, or resolved by a waiting DDL.
-                return;
+                left = false;
+                break;
+            };
+            let exec = match executors.executor(tenant).await {
+                Ok(e) => e,
+                Err(e) => {
+                    tracing::debug!(%tenant, %job, error = %e, "janitor: no executor yet");
+                    continue;
+                }
             };
             if self
                 .resolve_idle(tenant, &intent, &snap, &*exec, "janitor")
                 .await
                 .is_some()
             {
-                return;
+                left = false;
+                break;
             }
         }
-        tracing::warn!(%tenant, %job,
-            "an abandoned DDL job is still unresolved; the reconciler will resolve it");
+        if left {
+            tracing::warn!(%tenant, %job,
+                "an abandoned DDL job is still unresolved; the reconciler will resolve it");
+        }
     }
 
     /// Resolves `intent` unless `exec` doesn't reach one of its shards or

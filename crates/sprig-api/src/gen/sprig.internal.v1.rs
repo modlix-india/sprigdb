@@ -1445,6 +1445,71 @@ pub struct QueueReplyAck {
     #[prost(bool, tag = "1")]
     pub delivered: bool,
 }
+#[allow(clippy::all)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct QueueBrowseRequest {
+    #[prost(uint64, tag = "1")]
+    pub tenant_id: u64,
+    #[prost(uint32, tag = "2")]
+    pub db_id: u32,
+    #[prost(uint64, tag = "3")]
+    pub queue_id: u64,
+    /// 0 every lane's messages (from `after`), 1 one lane's (`lane`, from
+    /// `after`'s priority class and sequence), 2 the stored count.
+    #[prost(uint32, tag = "4")]
+    pub kind: u32,
+    #[prost(uint32, tag = "5")]
+    pub lane: u32,
+    /// Start after this message (absent: from the first).
+    #[prost(message, optional, tag = "6")]
+    pub after: ::core::option::Option<QueueDeliveryId>,
+    #[prost(uint32, tag = "7")]
+    pub limit: u32,
+    /// The shard the queue's messages are in, as the caller's map places it
+    /// (0: the tenant's unit); the serving node may not hold the tenant's
+    /// unit, where the map is.
+    #[prost(uint32, tag = "8")]
+    pub shard: u32,
+}
+/// A stored message, as the store keeps it.
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct QueueStoredMessage {
+    #[prost(message, optional, tag = "1")]
+    pub id: ::core::option::Option<QueueDeliveryId>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub msg_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(message, optional, tag = "3")]
+    pub message: ::core::option::Option<QueueMessage>,
+    #[prost(bool, tag = "4")]
+    pub has_expiry: bool,
+    #[prost(int64, tag = "5")]
+    pub expires_at_ms: i64,
+    #[prost(uint32, tag = "6")]
+    pub delivery_count: u32,
+    /// x-death, encoded (absent: none).
+    #[prost(bool, tag = "7")]
+    pub has_deaths: bool,
+    #[prost(bytes = "vec", tag = "8")]
+    pub deaths: ::prost::alloc::vec::Vec<u8>,
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct QueueBrowseReply {
+    /// Set on failure (no copy here: look the leader up again).
+    #[prost(message, optional, tag = "1")]
+    pub error: ::core::option::Option<QueueError>,
+    #[prost(message, repeated, tag = "2")]
+    pub messages: ::prost::alloc::vec::Vec<QueueStoredMessage>,
+    /// Kind 2's count.
+    #[prost(uint64, tag = "3")]
+    pub count: u64,
+    /// The shard isn't this node's to answer for now (not led here, or the
+    /// queue's span left it at a re-split or merge): place the queue again
+    /// and retry. Never answered from a shard the node no longer holds.
+    #[prost(bool, tag = "4")]
+    pub moved: bool,
+}
 /// Generated client implementations.
 pub mod queue_peer_client {
     #![allow(
@@ -1576,6 +1641,34 @@ pub mod queue_peer_client {
                 .insert(GrpcMethod::new("sprig.internal.v1.QueuePeer", "Reply"));
             self.inner.unary(req, path, codec).await
         }
+        /// A read of one queue's stored messages, on the gateway where the
+        /// queue's unit is led, for a gateway whose node holds no copy of it
+        /// (SQL's mq_browse, mq_info and the queue read as a table). Answered
+        /// from that node's own store after a read barrier; never forwarded on.
+        pub async fn browse(
+            &mut self,
+            request: impl tonic::IntoRequest<super::QueueBrowseRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::QueueBrowseReply>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/sprig.internal.v1.QueuePeer/Browse",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("sprig.internal.v1.QueuePeer", "Browse"));
+            self.inner.unary(req, path, codec).await
+        }
     }
 }
 /// Generated server implementations.
@@ -1611,6 +1704,17 @@ pub mod queue_peer_server {
             &self,
             request: tonic::Request<super::QueueReplyRequest>,
         ) -> std::result::Result<tonic::Response<super::QueueReplyAck>, tonic::Status>;
+        /// A read of one queue's stored messages, on the gateway where the
+        /// queue's unit is led, for a gateway whose node holds no copy of it
+        /// (SQL's mq_browse, mq_info and the queue read as a table). Answered
+        /// from that node's own store after a read barrier; never forwarded on.
+        async fn browse(
+            &self,
+            request: tonic::Request<super::QueueBrowseRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::QueueBrowseReply>,
+            tonic::Status,
+        >;
     }
     #[derive(Debug)]
     pub struct QueuePeerServer<T> {
@@ -1762,6 +1866,51 @@ pub mod queue_peer_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = ReplySvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/sprig.internal.v1.QueuePeer/Browse" => {
+                    #[allow(non_camel_case_types)]
+                    struct BrowseSvc<T: QueuePeer>(pub Arc<T>);
+                    impl<
+                        T: QueuePeer,
+                    > tonic::server::UnaryService<super::QueueBrowseRequest>
+                    for BrowseSvc<T> {
+                        type Response = super::QueueBrowseReply;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::QueueBrowseRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as QueuePeer>::browse(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = BrowseSvc(inner);
                         let codec = tonic_prost::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(
@@ -4709,9 +4858,13 @@ pub struct UnitBackfillRequest {
     pub budget_ms: u64,
     #[prost(uint32, tag = "15")]
     pub batch_rows: u32,
+    /// An online rewrite's rows outside strict mode (SE2058): the most
+    /// conditions the reply lists (it counts every one).
+    #[prost(uint32, tag = "16")]
+    pub max_conditions: u32,
 }
 #[allow(clippy::all)]
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct UnitBackfillReply {
     /// The shard's snapshot.
     #[prost(uint64, tag = "1")]
@@ -4734,6 +4887,28 @@ pub struct UnitBackfillReply {
     pub bytes_per_second: u64,
     #[prost(uint64, tag = "8")]
     pub base_latency_us: u64,
+    /// An online rewrite's rows (SE2058): the notes and warnings converting
+    /// them raised, and the first `max_conditions` of them in key order.
+    #[prost(uint64, tag = "9")]
+    pub conditions: u64,
+    #[prost(message, repeated, tag = "10")]
+    pub first: ::prost::alloc::vec::Vec<UnitCondition>,
+}
+/// A note or warning a row's conversion raised (an online rewrite outside
+/// strict mode, SE2058).
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct UnitCondition {
+    #[prost(uint32, tag = "1")]
+    pub code: u32,
+    /// A note (else a warning).
+    #[prost(bool, tag = "2")]
+    pub note: bool,
+    #[prost(string, tag = "3")]
+    pub message: ::prost::alloc::string::String,
+    /// The row's logical key: the owner merges the shards' lists in key order.
+    #[prost(bytes = "vec", tag = "4")]
+    pub key: ::prost::alloc::vec::Vec<u8>,
 }
 /// A transaction's part on one unit, as its proxy must follow it.
 #[allow(clippy::all)]

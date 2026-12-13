@@ -899,16 +899,19 @@ impl GatewayGraphs {
                     .await
             } else {
                 let mut tx = eg.begin(false);
-                let r = {
+                let params = sprig_graph::eval::Params::new();
+                let mut r = {
                     let mut store = eg.store(&mut tx);
-                    sprig_graph::exec::run(
-                        &mut store,
-                        &q,
-                        &sprig_graph::eval::Params::new(),
-                        &budgets,
-                    )
-                    .await
+                    sprig_graph::exec::run(&mut store, &q, &params, &budgets).await
                 };
+                // A read: run again after an uncertainty conflict it may
+                // restart from (SE2262).
+                while !r.as_ref().is_ok_and(|o| o.late_error.is_none())
+                    && tx.restart_statement().unwrap_or(false)
+                {
+                    let mut store = eg.store_again(&mut tx);
+                    r = sprig_graph::exec::run(&mut store, &q, &params, &budgets).await;
+                }
                 tx.rollback();
                 r
             };

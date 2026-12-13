@@ -839,8 +839,9 @@ pub fn needs_types(sql: &[u8], opts: &LexOptions) -> Option<String> {
         return Some(s.text(on + 1, list - 1));
     }
     if s.word(0, b"ALTER") && s.word(1, b"TABLE") {
-        let add = (2..s.t.len()).find(|&k| s.word(k, b"ADD"))?;
-        return Some(s.text(2, add - 1));
+        (2..s.t.len()).find(|&k| s.word(k, b"ADD"))?;
+        let (name, last, _) = alter_table_name(&s);
+        return Some(s.text(name, last));
     }
     None
 }
@@ -873,14 +874,14 @@ pub fn unnamed_alter_table(sql: &[u8], opts: &LexOptions) -> Option<String> {
     if !(s.word(0, b"ALTER") && s.word(1, b"TABLE")) {
         return None;
     }
-    let add = (2..s.t.len()).find(|&k| s.word(k, b"ADD"))?;
+    let (name, last, first) = alter_table_name(&s);
     let unnamed = s.split(2, s.t.len()).into_iter().any(|(a, _)| {
-        let start = if a == 2 { add } else { a };
+        let start = if a == 2 { first } else { a };
         s.word(start, b"ADD")
             && key_name_slot(&s, start + 1)
                 .is_some_and(|(name, list, _)| name.is_none() && has_functional_part(&s, list))
     });
-    unnamed.then(|| s.text(2, add - 1))
+    unnamed.then(|| s.text(name, last))
 }
 
 /// MySQL's name for the next unnamed functional index: `functional_index`,
@@ -900,6 +901,18 @@ pub(crate) fn next_functional_name(taken: &mut Vec<String>) -> String {
         }
         n += 1;
     }
+}
+
+/// An `ALTER TABLE`'s table name (its first and last tokens, `d.t` or
+/// `t`, after `IF EXISTS`) and the token its first clause starts at,
+/// which needn't be an `ADD` (`DROP INDEX a, ADD INDEX b ((e))`).
+fn alter_table_name(s: &Sig<'_>) -> (usize, usize, usize) {
+    let mut j = 2;
+    if s.word(j, b"IF") && s.word(j + 1, b"EXISTS") {
+        j += 2;
+    }
+    let last = if s.punct(j + 1, b'.') { j + 2 } else { j };
+    (j, last, last + 1)
 }
 
 /// Whether the part list at `open` has a functional part `(expr)`.
@@ -1037,7 +1050,9 @@ pub fn rewrite_named(
         let mut defs: Vec<(String, String, Option<String>)> = Vec::new();
         let specs = s.split(2, s.t.len());
         let first_add = (2..s.t.len()).find(|&k| s.word(k, b"ADD"))?;
-        let start_of = |a: usize| if a == 2 { first_add } else { a };
+        // The first specification follows the table name.
+        let first = alter_table_name(&s).2;
+        let start_of = |a: usize| if a == 2 { first } else { a };
         let mut taken: Vec<String> = existing.to_vec();
         taken.extend(specs.iter().filter_map(|&(a, _)| {
             let start = start_of(a);
@@ -1048,7 +1063,6 @@ pub fn rewrite_named(
             }
         }));
         for (a, _) in specs {
-            // The first specification follows the table name.
             let start = start_of(a);
             if !s.word(start, b"ADD") {
                 continue;
@@ -1164,14 +1178,12 @@ pub fn index_of_fx_column(sql: &[u8], opts: &LexOptions, column: &str) -> Option
         let list = (on + 1..s.t.len()).find(|&k| s.punct(k, b'('))?;
         keys.push((s.ident(j + 1), list));
     } else if s.word(0, b"ALTER") && s.word(1, b"TABLE") {
+        let first = alter_table_name(&s).2;
         for (a, _) in s.split(2, s.t.len()) {
-            let Some(add) = (a..s.t.len()).find(|&k| s.word(k, b"ADD")) else {
-                continue;
-            };
-            if add != a && a != 2 {
-                continue;
+            let start = if a == 2 { first } else { a };
+            if s.word(start, b"ADD") {
+                keys.extend(named_key_element(&s, start + 1));
             }
-            keys.extend(named_key_element(&s, add + 1));
         }
     } else {
         return None;
@@ -1820,5 +1832,54 @@ mod index_name_tests {
             .as_deref(),
             Some("s.t")
         );
+    }
+
+    /// SE2316: an `ALTER TABLE` whose first clause isn't an `ADD` (it
+    /// replaced an index over an expression on MySQL 8.4.11; it panicked
+    /// here and closed the connection).
+    #[test]
+    fn a_drop_before_the_add() {
+        let o = LexOptions::mysql84();
+        let types: BTreeMap<String, String> = [("s".to_owned(), "varchar(20)".to_owned())].into();
+        let c = fx_column("CAST(s AS CHAR(9))");
+        for (sql, table) in [
+            (
+                "ALTER TABLE t DROP INDEX b, ADD INDEX d ((CAST(s AS CHAR(9))))",
+                "t",
+            ),
+            (
+                "ALTER TABLE s.t DROP INDEX b, ADD INDEX d ((CAST(s AS CHAR(9))))",
+                "s.t",
+            ),
+        ] {
+            let out =
+                String::from_utf8(rewrite_named(sql.as_bytes(), &o, &types, &[]).unwrap()).unwrap();
+            assert_eq!(
+                out,
+                format!(
+                    "ALTER TABLE {table} DROP INDEX b, ADD COLUMN IF NOT EXISTS `{c}` VARCHAR(9) GENERATED ALWAYS AS (CAST(s AS CHAR(9))) VIRTUAL INVISIBLE, ADD CONSTRAINT IF NOT EXISTS `{}` CHECK ((CHAR_LENGTH(s) <= 9) OR `{c}` IS NULL), ADD INDEX d (`{c}`)",
+                    fx_check_name(&c)
+                )
+            );
+            assert_eq!(
+                index_of_fx_column(sql.as_bytes(), &o, &c).as_deref(),
+                Some("d")
+            );
+        }
+        let unnamed = "ALTER TABLE t DROP INDEX b, ADD INDEX ((CAST(s AS SIGNED)))";
+        assert_eq!(
+            unnamed_alter_table(unnamed.as_bytes(), &o).as_deref(),
+            Some("t")
+        );
+        assert_eq!(needs_types(unnamed.as_bytes(), &o).as_deref(), Some("t"));
+        let out = String::from_utf8(
+            rewrite_named(unnamed.as_bytes(), &o, &types, &["b".to_owned()]).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            out.starts_with("ALTER TABLE t DROP INDEX b, ADD COLUMN IF NOT EXISTS"),
+            "{out}"
+        );
+        assert!(out.contains("ADD INDEX `functional_index` (`"), "{out}");
     }
 }

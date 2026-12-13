@@ -513,13 +513,22 @@ async fn rc_1_cluster_mode_presents_shard_leaders() {
             let mut g = connect(&redis_addr(n), &format!("rc-on-{n}")).await;
             maps.push(slot_map(&run(&mut g, &["CLUSTER", "SLOTS"]).await));
         }
-        if maps.iter().all(|m| *m == maps[0] && m.len() == 4) {
+        // Shard leaders spread only once the nodes' leadership movers
+        // ask (each waits out its first 10 s after a start, then looks
+        // every 500 ms): the map is read until it shows them, as asserted
+        // below, or 30 s pass.
+        let spread = maps[0].iter().map(|x| &x.2).collect::<BTreeSet<_>>().len() > 1;
+        if maps.iter().all(|m| *m == maps[0] && m.len() == 4) && spread {
+            println!("rs: spread leaders after {:?}", t0.elapsed());
             break maps.swap_remove(0);
         }
-        assert!(
-            t0.elapsed() < Duration::from_secs(30),
-            "the gateways' CLUSTER SLOTS differ: {maps:?}"
-        );
+        if t0.elapsed() > Duration::from_secs(30) {
+            assert!(
+                maps.iter().all(|m| *m == maps[0] && m.len() == 4),
+                "the gateways' CLUSTER SLOTS differ: {maps:?}"
+            );
+            break maps.swap_remove(0);
+        }
         tokio::time::sleep(Duration::from_millis(500)).await;
     };
     println!("rs: CLUSTER SLOTS {map:?}");

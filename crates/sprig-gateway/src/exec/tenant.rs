@@ -2174,6 +2174,14 @@ impl PassSession {
                         );
                     }
                 }
+                // An online rewrite lists its first conditions and counts
+                // the rest (SE2058): the area counts them too.
+                let more = usize::try_from(engine_report.more).unwrap_or(usize::MAX);
+                if more > 0
+                    && let Some(area) = self.tenant.as_deref_mut().and_then(|ts| ts.warnings.take())
+                {
+                    self.diag_set(area, more);
+                }
                 // Dropping the current database leaves the session without
                 // one, as on MySQL.
                 if let DdlStatement::DropDatabase { name, .. } = &stmt
@@ -2190,7 +2198,10 @@ impl PassSession {
                 let mut ok = OkPacket::new(status);
                 ok.affected_rows = outcome.affected_rows;
                 ok.warnings = u16::try_from(
-                    engine_notes.len() + outcome.notes.len() + usize::from(definer_note.is_some()),
+                    engine_notes.len()
+                        + more
+                        + outcome.notes.len()
+                        + usize::from(definer_note.is_some()),
                 )
                 .unwrap_or(u16::MAX);
                 // The rows of an engine table that the servers report as
@@ -2199,7 +2210,7 @@ impl PassSession {
                     ok.affected_rows = rows;
                     ok.info = Bytes::from(format!(
                         "Records: {rows}  Duplicates: 0  Warnings: {}",
-                        engine_notes.len()
+                        engine_notes.len().saturating_add(more)
                     ));
                 }
                 if matches!(stmt, DdlStatement::DropDatabase { .. })

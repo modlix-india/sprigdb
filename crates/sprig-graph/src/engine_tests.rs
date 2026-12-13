@@ -831,3 +831,81 @@ async fn a_graph_split_by_graph_slot_answers_the_same() {
     drop(e);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A statistics pass whose read after a page's scan (a source node's label
+/// set, a sampled node's properties) meets an uncertainty conflict reads
+/// the page again at the moved view and counts as a clean pass does
+/// (SE2262). Before, every conflict but a page's first read ended the pass
+/// with 1213. Each read of the pass is made to fail in turn.
+#[tokio::test]
+async fn a_statistics_pass_restarts_its_reads_after_an_uncertainty_conflict() {
+    let (e, dir) = split_engine("unc-stats");
+    let path = sprig_engine::txn::testing::UncertainReads::new(e.clone());
+    let g = EngineGraph::open(path.clone(), 7, 8, 1).unwrap();
+    run(
+        &g,
+        "CREATE (:A {x: 1})-[:R]->(:B {y: 2}), (:A {x: 3})-[:R]->(:B {y: 4})",
+    )
+    .await
+    .unwrap();
+    run(&g, "CREATE (:A {x: 5})-[:S]->(:C)").await.unwrap();
+    let before = path.reads();
+    let clean = counts_of(&g.collect_stats().unwrap());
+    let reads = path.reads() - before;
+    assert!(reads >= 3, "{reads} reads");
+    for n in 1..=reads {
+        path.fail_read(n);
+        let restarts = path.restarts();
+        let st = g
+            .collect_stats()
+            .unwrap_or_else(|e| panic!("read {n} of {reads}: {e}"));
+        assert_eq!(counts_of(&st), clean, "read {n} of {reads}");
+        assert_eq!(path.restarts(), restarts + 1, "read {n} of {reads}");
+    }
+    drop(g);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A read statement whose read meets an uncertainty conflict, before any
+/// of its rows went out, runs again over the same transaction at the moved
+/// view ([`GraphTxn::restart_statement`], [`EngineGraph::store_again`]) and
+/// returns what it returns without one (SE2262). Each read of the
+/// statement is made to fail in turn.
+#[tokio::test]
+async fn a_read_statement_restarts_after_an_uncertainty_conflict() {
+    let (e, dir) = split_engine("unc-read");
+    let path = sprig_engine::txn::testing::UncertainReads::new(e.clone());
+    let g = EngineGraph::open(path.clone(), 7, 8, 3).unwrap();
+    run(
+        &g,
+        "CREATE (:A {x: 1})-[:R]->(:B {y: 2}), (:A {x: 3})-[:R]->(:B {y: 4}), (:A {x: 5})",
+    )
+    .await
+    .unwrap();
+    let text = "MATCH (a:A) OPTIONAL MATCH (a)-[:R]->(b:B) RETURN a.x AS x, b.y AS y ORDER BY x";
+    let read = async || {
+        let mut tx = g.begin(false);
+        let mut r = {
+            let mut s = g.store(&mut tx);
+            crate::execute(&mut s, text, &Params::new(), &Budgets::default()).await
+        };
+        while !r.as_ref().is_ok_and(|o| o.late_error.is_none()) && tx.restart_statement().unwrap() {
+            let mut s = g.store_again(&mut tx);
+            r = crate::execute(&mut s, text, &Params::new(), &Budgets::default()).await;
+        }
+        tx.rollback();
+        format!("{:?}", r.unwrap().rows)
+    };
+    let before = path.reads();
+    let clean = read().await;
+    let reads = path.reads() - before;
+    assert!(reads >= 2, "{reads} reads");
+    for n in 1..=reads {
+        path.fail_read(n);
+        let restarts = path.restarts();
+        assert_eq!(read().await, clean, "read {n} of {reads}");
+        assert_eq!(path.restarts(), restarts + 1, "read {n} of {reads}");
+    }
+    drop(g);
+    let _ = std::fs::remove_dir_all(dir);
+}

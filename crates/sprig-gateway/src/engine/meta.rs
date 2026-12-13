@@ -78,6 +78,12 @@ fn mbmax_of(cs: &str) -> u32 {
     }
 }
 
+/// The maximum bytes per character of the character set of collation id
+/// `id`, if a client can name it.
+pub(crate) fn mbmax_of_id(id: u16) -> Option<u32> {
+    charset::by_id(id).map(|(name, _)| mbmax_of(charset::charset_of(name)))
+}
+
 /// The handshake id of collation `name`, if a client can name it.
 pub(crate) fn id_of(name: &str) -> Option<u16> {
     // Asked once per statement for the session's results collation, so

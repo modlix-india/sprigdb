@@ -125,7 +125,20 @@ impl DocStore {
             Some(t) => Reader::Txn(t),
             None => Reader::Own(self.begin(false)),
         };
-        let res = Box::pin(self.aggregate_in(&mut r, tenant, db, coll, pipeline)).await;
+        // Every stage's reads: one read that runs again whole after an
+        // uncertainty conflict it may restart from (SE2262).
+        let mark = r.txn().read_mark();
+        let res = loop {
+            let res = Box::pin(self.aggregate_in(&mut r, tenant, db, coll, pipeline)).await;
+            match res {
+                Err(e) => match r.txn().restart_read(mark) {
+                    Ok(true) => {}
+                    Ok(false) => break Err(e),
+                    Err(again) => break Err(again),
+                },
+                done => break done,
+            }
+        };
         if let Reader::Own(t) = r {
             t.finish_read().await?;
         }
@@ -780,11 +793,12 @@ impl DocStore {
         txn: Option<&mut DocTxn>,
     ) -> Result<u64, MongoError> {
         if let Some((text, rest)) = crate::text::split_text(f)? {
+            // One read that restarts whole (SE2262).
             let found = match txn {
-                Some(t) => self.text_docs(t, c.space.tenant, c, &text, &rest)?,
+                Some(t) => t.restarting(|t| self.text_docs(t, c.space.tenant, c, &text, &rest))?,
                 None => {
                     let mut t = self.begin(false);
-                    let r = self.text_docs(&mut t, c.space.tenant, c, &text, &rest);
+                    let r = t.restarting(|t| self.text_docs(t, c.space.tenant, c, &text, &rest));
                     t.finish_read().await?;
                     r?
                 }
@@ -807,16 +821,21 @@ impl DocStore {
         } else {
             skip.saturating_add(limit)
         };
-        let mut scan = Scan::new(&plan);
-        let mut take = |_: Vec<u8>, _: Document| {
-            n += 1;
-            n < cap
+        // The plan's entries and documents: one read that restarts whole,
+        // counting from 0 again (SE2262).
+        let mut read = |t: &mut DocTxn| {
+            n = 0;
+            let mut scan = Scan::new(&plan);
+            scan.run(t, c, &pred, &cx, |_: Vec<u8>, _: Document| {
+                n += 1;
+                n < cap
+            })
         };
         match txn {
-            Some(t) => scan.run(t, c, &pred, &cx, &mut take)?,
+            Some(t) => t.restarting(&mut read)?,
             None => {
                 let mut t = self.begin(false);
-                let r = scan.run(&mut t, c, &pred, &cx, &mut take);
+                let r = t.restarting(&mut read);
                 t.finish_read().await?;
                 r?;
             }

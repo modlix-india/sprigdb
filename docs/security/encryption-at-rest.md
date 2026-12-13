@@ -58,9 +58,25 @@ The Helm chart does this from two Secrets: set `node.encryption.kekSecret` and `
 
 ## Rotation
 
-- **The KEK:** wrapping the data keys again with a new KEK rewrites only the keyring, never the data. The command for it is still to come; until then, keep the KEK.
+- **The KEK:** wrapping the data keys again with a new KEK rewrites only the keyring, never the data (`sprigctl node keys rewrap`, below).
 - **Data keys:** a new data key seals new files. Older files keep their key until compaction, log trimming or a segment roll rewrites them, and the older key stays in the keyring until no file names it.
 - **Backup keys:** a new backup key per tenant seals new backups. Older backups keep opening with the older keys.
+
+### Rotating and rewrapping a node's keys
+
+`sprigctl node keys` works on one node's keys, through the Admin API of the node named by `--endpoint`. Run it on each node.
+
+```sh
+sprigctl node keys list --endpoint "$NODE_ADMIN"                  # the node's data keys and its KEK's id
+sprigctl node keys rotate --tenant acme --endpoint "$NODE_ADMIN"  # a new key for acme's files; without --tenant, for the node's shared files
+sprigctl node keys sweep --endpoint "$NODE_ADMIN"                 # files and bytes per key, and the older keys no file names
+sprigctl node keys sweep --forget-unused --endpoint "$NODE_ADMIN" # also destroys those unused older keys
+sprigctl node keys rewrap --kek-file /etc/sprigdb/kek-2.key --endpoint "$NODE_ADMIN"
+```
+
+After `rewrap`, set `SPRIGDB_KEK_FILE` to the new file before the node next starts: the keyring then opens only with the new KEK, and a start with the old one is refused. The file is read on the node, so give a path there.
+
+A sweep also runs once a day on an encrypted node. Each sweep sets `sprig_encryption_files{key_version}` (files sealed with each key) and `sprig_encryption_plain_files` (files without encryption). A rotated key's count falls as compaction, log trimming and snapshots rewrite its files; at 0 it can be forgotten. A node whose engine isn't encrypted answers these commands with 39998.
 
 ## Shredding a dropped tenant
 

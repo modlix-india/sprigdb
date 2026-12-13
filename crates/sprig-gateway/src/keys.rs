@@ -245,6 +245,242 @@ pub(crate) fn start(engine: &Engine) {
     }
 }
 
+/// What a tenant's shred did on this node (SE2226).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct Shredded {
+    /// Change-log units forgotten.
+    pub(crate) change_units: usize,
+    /// Stream partitions forgotten.
+    pub(crate) partitions: usize,
+    /// Data keys destroyed.
+    pub(crate) keys: usize,
+    /// Files under the engine directory that still name a destroyed key
+    /// (unreadable now; 0 is the expected count).
+    pub(crate) sealed_left: u64,
+}
+
+/// A step of [`shred_tenant`], where the kill tests stop the process.
+#[cfg(test)]
+fn stop_at(step: &str) {
+    if std::env::var("SPRIG_TEST_SHRED_ABORT").is_ok_and(|s| s == step) {
+        std::process::abort();
+    }
+}
+#[cfg(not(test))]
+fn stop_at(_step: &str) {}
+
+/// Shreds a dropped tenant's data on this node (SE2026, SE2226), once
+/// none of its units is held here (`left` lists those still held: the
+/// shred is refused then, and the next drop pass tries again):
+/// 1. the change log and the stream log forget the tenant's units
+///    (manifest first, then the files: SE2227), and its index folders go;
+/// 2. the store compacts the tenant's key range down to the last level,
+///    so no SST keeps a row the drop deleted (one shred compacts at a
+///    time);
+/// 3. the logs forget again (a batch that was being applied at the drop),
+///    then the keyring destroys the tenant's keys. The keys go last: they
+///    are what says the shred is done, so a crash at any step before
+///    leaves them, and the start pass ([`shred_orphans`]) runs the shred
+///    again (SE2229).
+///
+/// # Errors
+/// Units are left, or a step failed (the keys are then kept).
+pub(crate) fn shred_tenant(
+    engine: &Engine,
+    tenant: u64,
+    left: &[u64],
+    changes: Option<&sprig_streams::changes::ChangeLog>,
+    streams: Option<&sprig_streams::seg::SegLog>,
+) -> Result<Shredded> {
+    if tenant == 0 || sprig_engine::crypt::purpose_of_tenant(tenant) != Purpose::Tenant(tenant) {
+        return Ok(Shredded::default());
+    }
+    if !left.is_empty() {
+        return Err(SprigError::new(
+            SprigCode::Internal,
+            format!(
+                "shred of tenant {tenant}: this node still holds its units {left:?}; \
+                 the shred runs once they are dropped"
+            ),
+        ));
+    }
+    let mut done = Shredded::default();
+    let forget_logs = |done: &mut Shredded| -> Result<()> {
+        if let Some(c) = changes {
+            done.change_units += c.forget_tenant(tenant)?;
+        }
+        if let Some(s) = streams {
+            done.partitions += s.forget_tenant(tenant);
+        }
+        Ok(())
+    };
+    forget_logs(&mut done)?;
+    forget_indexes(engine, tenant);
+    stop_at("forgot");
+    {
+        static ONE: Mutex<()> = Mutex::new(());
+        let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+        let started = std::time::Instant::now();
+        engine.store().compact_range(
+            sprig_engine::store::Cf::Data,
+            &sprig_engine::keys::tenant_range(tenant),
+        )?;
+        tracing::info!(
+            tenant,
+            ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "shred: compacted a dropped tenant's key range"
+        );
+    }
+    stop_at("compacted");
+    forget_logs(&mut done)?;
+    // A one-node engine keeps the tenant's units: the floors the two logs
+    // kept on them go up to the units' applied index, so the next
+    // checkpoint trims their whole log (a replicated node's units are gone
+    // with their floors). The backup archive's floor stays: the archive
+    // takes the entries before the drop, or lets them go when it expires.
+    for (u, applied) in engine.units() {
+        if engine.is_replicated_unit(u)
+            || sprig_engine::crypt::purpose_of_unit(u) != Purpose::Tenant(tenant)
+        {
+            continue;
+        }
+        for name in [sprig_streams::changes::FLOOR, sprig_streams::seg::FLOOR] {
+            if engine.log_floor_of(u, name).is_some_and(|f| f < applied) {
+                engine.set_log_floors(name, &[(u, applied)])?;
+            }
+        }
+    }
+    if let Some(k) = engine.keyring() {
+        let ids: Vec<u64> = k
+            .keys()
+            .into_iter()
+            .filter(|(_, p)| *p == Purpose::Tenant(tenant))
+            .map(|(id, _)| id)
+            .collect();
+        done.keys = k.forget_tenant(tenant)?;
+        stop_at("keys");
+        if !ids.is_empty() {
+            let report = sprig_engine::crypt::sweep::sweep_dir(engine.data_dir())?;
+            done.sealed_left = ids
+                .iter()
+                .filter_map(|id| report.keys.get(id))
+                .map(|s| s.files)
+                .sum();
+        }
+    }
+    if done.sealed_left > 0 {
+        tracing::warn!(
+            tenant,
+            files = done.sealed_left,
+            "shred: files still name a destroyed key of the tenant (they can't be read)"
+        );
+    }
+    tracing::info!(
+        tenant,
+        change_units = done.change_units,
+        partitions = done.partitions,
+        keys = done.keys,
+        "shred: a dropped tenant's data on this node is unreadable and its space reclaimed"
+    );
+    Ok(done)
+}
+
+/// The tenant's full-text and vector index files (`idx/u<t>`,
+/// `vidx/u<t>`): through their managers when they run, else the folders.
+fn forget_indexes(engine: &Engine, tenant: u64) {
+    match crate::engine::vector::manager() {
+        Some(m) => m.forget_tenant(tenant),
+        None => remove_dir(
+            &engine
+                .data_dir()
+                .join(crate::engine::vector::ROOT)
+                .join(format!("u{tenant}")),
+        ),
+    }
+    match crate::engine::fulltext::manager() {
+        Some(m) => m.forget_tenant(tenant),
+        None => remove_dir(&engine.data_dir().join("idx").join(format!("u{tenant}"))),
+    }
+}
+
+fn remove_dir(p: &std::path::Path) {
+    if let Err(e) = std::fs::remove_dir_all(p)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(dir = %p.display(), error = %e, "shred: a dropped tenant's folder wasn't removed");
+    }
+}
+
+/// [`shred_tenant`] with the node's change log and stream log.
+pub(crate) fn shred_here(engine: &Engine, tenant: u64, left: &[u64]) {
+    let changes = crate::changelog::changes();
+    let streams = crate::kafka::engine::streams();
+    // A log that isn't open here but has files would read segments sealed
+    // with the keys at its next open: the keys stay until it forgot them.
+    let unopened = [
+        ("changes", changes.is_none()),
+        ("streams", streams.is_none()),
+    ]
+    .into_iter()
+    .find(|(d, closed)| *closed && engine.data_dir().join(d).exists());
+    if let Some((d, _)) = unopened {
+        tracing::warn!(
+            tenant,
+            log = d,
+            "shred: the log isn't open on this node; a dropped tenant's keys stay until it is"
+        );
+        return;
+    }
+    if let Err(e) = shred_tenant(
+        engine,
+        tenant,
+        left,
+        changes.as_ref(),
+        streams.as_ref().map(|s| s.log()),
+    ) {
+        tracing::warn!(tenant, error = %e, "shred: a dropped tenant's data here wasn't shredded yet");
+    }
+}
+
+/// The start pass (SE2229): every tenant this node still holds a data key
+/// of whose directory entry (`tenants/<id>`, read linearizably) is gone
+/// was dropped and its shred didn't finish (a crash between its steps):
+/// its drop runs again, and with it the shred.
+pub(crate) async fn shred_orphans(global: std::sync::Arc<dyn sprig_meta::MetaStore>) {
+    let Some(engine) = crate::node_engine::engine_if_open() else {
+        return;
+    };
+    let Some(k) = engine.keyring() else {
+        return;
+    };
+    let tenants: BTreeSet<u64> = k
+        .keys()
+        .into_iter()
+        .filter_map(|(_, p)| match p {
+            Purpose::Tenant(t) => Some(t),
+            _ => None,
+        })
+        .collect();
+    for t in tenants {
+        let Ok(key) = global.tier().key(&format!("tenants/{t}")) else {
+            continue;
+        };
+        if matches!(
+            global
+                .get(&key, sprig_meta::Consistency::Linearizable)
+                .await,
+            Ok(None)
+        ) {
+            tracing::info!(
+                tenant = t,
+                "shred: a dropped tenant's keys are still here; its drop runs again"
+            );
+            let _ =
+                tokio::task::spawn_blocking(move || crate::node_engine::drop_tenant_units(t)).await;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -352,5 +588,309 @@ mod tests {
             .is_ok()
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod shred_tests {
+    //! SE2226–SE2229: a dropped tenant's data on a one-node engine (the
+    //! replicated path is the live test's).
+    #![allow(clippy::unwrap_used)]
+
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    use bytes::Bytes;
+    use sprig_engine::crypt::{Choice, Keyring, LocalKek, Secret};
+    use sprig_engine::txn::{ReadMode, TxnOptions};
+    use sprig_engine::{Engine, EngineConfig, StoreKind};
+    use sprig_streams::changes::{ChangeConfig, ChangeLog};
+    use sprig_streams::seg::{Key, SegConfig, SegLog};
+
+    use super::*;
+
+    /// The dropped tenant and the one that stays (its accounts' sum is
+    /// checked after every step).
+    const GONE: u64 = 9_100_001;
+    const KEPT: u64 = 9_100_002;
+    const ACCOUNTS: u32 = 20;
+
+    fn row(tenant: u64, id: u32) -> Vec<u8> {
+        sprig_engine::keys::encode(
+            tenant,
+            0,
+            5,
+            sprig_engine::keys::kind::PRIMARY,
+            0,
+            &id.to_be_bytes(),
+            None,
+        )
+    }
+
+    struct Node {
+        engine: Engine,
+        changes: ChangeLog,
+        streams: SegLog,
+    }
+
+    fn kek(root: &Path) -> PathBuf {
+        let p = root.join("kek");
+        if !p.exists() {
+            sprig_engine::crypt::provider::write_new_key(&p, &Secret::new([3; 32])).unwrap();
+        }
+        p
+    }
+
+    /// The node's engine, change log and stream log, keyring from its file.
+    fn open(root: &Path) -> Node {
+        let dir = root.join("engine");
+        std::fs::create_dir_all(&dir).unwrap();
+        let ring = Keyring::open(&dir, Arc::new(LocalKek::from_file(&kek(root)).unwrap())).unwrap();
+        let mut c = EngineConfig::new(&dir);
+        c.store = StoreKind::Rocks;
+        c.checkpoint_interval = Duration::ZERO;
+        c.log.sync = sprig_engine::log::SyncMode::Off;
+        c.budget.engine_mb = 64;
+        c.encryption = Choice::With(ring);
+        let engine = Engine::open(c).unwrap_or_else(|e| panic!("engine: {e}"));
+        let changes = ChangeLog::open(&engine, dir.join("changes"), ChangeConfig::default())
+            .unwrap_or_else(|e| panic!("change log: {e}"));
+        let streams = SegLog::open(&engine, dir.join("streams"), SegConfig::default())
+            .unwrap_or_else(|e| panic!("stream log: {e}"));
+        Node {
+            engine,
+            changes,
+            streams,
+        }
+    }
+
+    fn put(e: &Engine, k: Vec<u8>, v: &[u8]) {
+        let mut t = e.begin(TxnOptions::default()).unwrap();
+        t.put(k, Bytes::copy_from_slice(v)).unwrap();
+        t.commit().unwrap().wait().unwrap();
+    }
+
+    fn get(e: &Engine, k: &[u8]) -> Option<Bytes> {
+        let mut t = e.begin(TxnOptions::default()).unwrap();
+        t.get(k, ReadMode::Snapshot)
+            .unwrap()
+            .expect_ready()
+            .unwrap()
+    }
+
+    fn kept_sum(e: &Engine) -> u64 {
+        (0..ACCOUNTS)
+            .map(|i| {
+                let v = get(e, &row(KEPT, i)).expect("an account of the kept tenant is gone");
+                u64::from_be_bytes(v.as_ref().try_into().unwrap())
+            })
+            .sum()
+    }
+
+    /// Both tenants' rows (the dropped one's change-log records too), a
+    /// stream partition of the dropped tenant, all on disk.
+    fn fill(n: &Node) {
+        for i in 0..ACCOUNTS {
+            put(&n.engine, row(KEPT, i), &100u64.to_be_bytes());
+        }
+        for i in 0..200u32 {
+            put(&n.engine, row(GONE, i), b"shred-me-7f3a9c1-payload");
+        }
+        let k = Key {
+            tenant: GONE,
+            stream: 1,
+            partition: 0,
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for _ in 0..5 {
+            rt.block_on(n.streams.append(
+                k,
+                &sprig_streams::seg::testing::batch_bytes(3, 1_000, 64),
+                Duration::from_secs(10),
+            ))
+            .unwrap();
+        }
+        n.streams.flush().unwrap();
+        let u = Engine::unit_of_tenant(GONE);
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while n.engine.last_applied_of(u) < n.engine.consensus().durable_index(u)
+            && std::time::Instant::now() < until
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        n.changes.flush().unwrap();
+        n.engine.store().flush_all().unwrap();
+    }
+
+    fn change_dir(root: &Path) -> PathBuf {
+        root.join("engine")
+            .join("changes")
+            .join(format!("u{:020}", Engine::unit_of_tenant(GONE).0))
+    }
+
+    fn stream_dir(root: &Path) -> PathBuf {
+        root.join("engine").join("streams").join(format!("t{GONE}"))
+    }
+
+    fn tenant_keys(e: &Engine) -> Vec<u64> {
+        e.keyring()
+            .unwrap()
+            .keys()
+            .into_iter()
+            .filter(|(_, p)| *p == Purpose::Tenant(GONE))
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    /// The drop and the shred, as `drop_tenant_units` runs them here.
+    fn drop_and_shred(n: &Node) -> Result<Shredded> {
+        let (cleared, left) = crate::node_engine::drop_tenant_data_here(&n.engine, GONE);
+        assert_eq!((cleared, left.clone()), (1, Vec::new()));
+        shred_tenant(&n.engine, GONE, &left, Some(&n.changes), Some(&n.streams))
+    }
+
+    /// Everything the shred promises, on a node opened again from disk.
+    fn assert_shredded(root: &Path, former: &[u64]) {
+        let n = open(root);
+        assert_eq!(
+            tenant_keys(&n.engine),
+            Vec::<u64>::new(),
+            "the keyring still holds the tenant's keys"
+        );
+        let report = sprig_engine::crypt::sweep::sweep_dir(n.engine.data_dir()).unwrap();
+        for id in former {
+            assert!(
+                !report.names(*id),
+                "a file still names destroyed key {id:016x}: {report:?}"
+            );
+        }
+        assert!(
+            !change_dir(root).exists(),
+            "the change log's unit folder is still there"
+        );
+        assert!(
+            !stream_dir(root).exists(),
+            "the tenant's stream folder is still there"
+        );
+        assert!(
+            get(&n.engine, &row(GONE, 7)).is_none(),
+            "a dropped row reads back"
+        );
+        assert_eq!(kept_sum(&n.engine), 100 * u64::from(ACCOUNTS));
+        put(&n.engine, row(KEPT, 0), &100u64.to_be_bytes());
+    }
+
+    fn root(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("sprig-shred-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn a_shred_is_refused_while_a_unit_of_the_tenant_is_left() {
+        let d = root("refused");
+        let n = open(&d);
+        fill(&n);
+        let before = tenant_keys(&n.engine);
+        assert!(!before.is_empty(), "the tenant has no key to start with");
+        let e =
+            shred_tenant(&n.engine, GONE, &[GONE], Some(&n.changes), Some(&n.streams)).unwrap_err();
+        assert!(e.message.contains("still holds its units"), "{e}");
+        assert_eq!(tenant_keys(&n.engine), before);
+        assert!(change_dir(&d).exists() && stream_dir(&d).exists());
+        drop(n);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_dropped_tenants_data_is_shredded_and_the_node_opens_again() {
+        let d = root("all");
+        let former;
+        {
+            let n = open(&d);
+            fill(&n);
+            former = tenant_keys(&n.engine);
+            assert!(!former.is_empty());
+            assert!(change_dir(&d).exists() && stream_dir(&d).exists());
+            let done = drop_and_shred(&n).unwrap();
+            assert_eq!(done.keys, former.len(), "{done:?}");
+            assert_eq!(done.sealed_left, 0, "{done:?}");
+            assert!(done.change_units >= 1 && done.partitions >= 1, "{done:?}");
+        }
+        assert_shredded(&d, &former);
+        // And once more: nothing came back.
+        assert_shredded(&d, &former);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The child of [`a_kill_at_each_shred_step_leaves_a_node_that_opens`]:
+    /// fills a node, drops the tenant and dies at the step it is told.
+    #[test]
+    fn shred_child() {
+        let Ok(dir) = std::env::var("SPRIG_TEST_SHRED_DIR") else {
+            return;
+        };
+        let d = PathBuf::from(dir);
+        let n = open(&d);
+        fill(&n);
+        std::fs::write(
+            d.join("former"),
+            tenant_keys(&n.engine)
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+        let _ = drop_and_shred(&n);
+        // Past every step: the parent then sees a clean exit.
+    }
+
+    #[test]
+    fn a_kill_at_each_shred_step_leaves_a_node_that_opens() {
+        let exe = std::env::current_exe().unwrap();
+        for step in ["forgot", "compacted", "keys"] {
+            let d = root(&format!("kill-{step}"));
+            let st = std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "keys::shred_tests::shred_child",
+                    "--test-threads",
+                    "1",
+                ])
+                .env("SPRIG_TEST_SHRED_DIR", &d)
+                .env("SPRIG_TEST_SHRED_ABORT", step)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(!st.success(), "step {step}: the child wasn't killed ({st})");
+            let former: Vec<u64> = std::fs::read_to_string(d.join("former"))
+                .unwrap()
+                .lines()
+                .map(|l| l.parse().unwrap())
+                .collect();
+            assert!(!former.is_empty(), "step {step}");
+            {
+                // The node opens with the other tenant intact; the start
+                // pass then runs the drop and the shred again.
+                let n = open(&d);
+                assert_eq!(
+                    kept_sum(&n.engine),
+                    100 * u64::from(ACCOUNTS),
+                    "step {step}"
+                );
+                let (_, left) = crate::node_engine::drop_tenant_data_here(&n.engine, GONE);
+                let done = shred_tenant(&n.engine, GONE, &left, Some(&n.changes), Some(&n.streams))
+                    .unwrap_or_else(|e| panic!("step {step}: {e}"));
+                assert_eq!(done.sealed_left, 0, "step {step}: {done:?}");
+            }
+            assert_shredded(&d, &former);
+            let _ = std::fs::remove_dir_all(&d);
+        }
     }
 }

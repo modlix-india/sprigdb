@@ -800,6 +800,43 @@ fn show_auto_indexes(
     v.auto_indexes || v.internal
 }
 
+/// The engine's answers describe their text columns in `utf8mb4` as
+/// MariaDB 11.8 reports it to its own clients (224, the handshake's 45
+/// mapped to `utf8mb4_uca1400_ai_ci`). MariaDB reports every text column
+/// of every statement in the session's results collation, at its
+/// character set's bytes per character: 255 for a MySQL 8 client's
+/// handshake, 8 and a quarter of the length under `latin1` (observed on
+/// mariadb:11.8.9). With `character_set_results` NULL (`results` `None`)
+/// each column keeps its own.
+fn mariadb_show_meta(
+    answer: &mut Answer,
+    results: Option<crate::engine::meta::ResultsCs>,
+    persona: sprig_proto_mysql::Persona,
+    client: sprig_proto_mysql::Caps,
+) {
+    let Some(r) = results else {
+        return;
+    };
+    let caps = answer_caps(persona, client);
+    for d in &mut answer.defs {
+        let Ok(mut c) = sprig_proto_mysql::ColumnDef::decode(d, caps) else {
+            return;
+        };
+        if c.charset == 63 || c.charset == r.id {
+            continue;
+        }
+        if let Some(from) = crate::engine::meta::mbmax_of_id(c.charset)
+            && from != r.mbmax
+            && c.length % from == 0
+        {
+            c.length =
+                u32::try_from(u64::from(c.length / from) * u64::from(r.mbmax)).unwrap_or(u32::MAX);
+        }
+        c.charset = r.id;
+        *d = c.encode(caps);
+    }
+}
+
 /// `SHOW [FULL] TABLES` and `SHOW CREATE TABLE` as MySQL 8.4 describes
 /// them (MariaDB's shape otherwise): every column in the results
 /// character set (`cs`, when `character_set_results` isn't NULL); the
@@ -1119,9 +1156,11 @@ impl PassSession {
             }
         };
         let conds = std::mem::take(&mut answer.conds);
+        let results = self.engine_vars(cx).results;
         if self.persona == sprig_proto_mysql::Persona::MySql84 {
-            let results = self.engine_vars(cx).results;
             mysql_show_meta(&mut answer, results.cs, self.persona, cx.proto.caps);
+        } else {
+            mariadb_show_meta(&mut answer, results.cs, self.persona, cx.proto.caps);
         }
         let accounts =
             crate::tenant::names::Accounts(self.tenant.as_deref().and_then(|t| t.auth()));
@@ -1709,6 +1748,44 @@ mod tests {
         .union(Caps::SECURE_CONNECTION)
         .union(Caps::TRANSACTIONS)
         .union(Caps::DEPRECATE_EOF);
+
+    /// SE2318: on 3307 the answers' text columns are in the session's
+    /// results collation, as MariaDB 11.8 reports them.
+    #[test]
+    fn mariadb_answers_follow_the_results_collation() {
+        use crate::engine::meta::ResultsCs;
+        let caps = answer_caps(Persona::MariaDb, BASE);
+        let described = |a: &show::Answer| -> Vec<(u16, u32)> {
+            a.defs
+                .iter()
+                .map(|d| {
+                    let c = ColumnDef::decode(d, caps).unwrap();
+                    (c.charset, c.length)
+                })
+                .collect()
+        };
+        let mut a0 = show::create_table("a", "CREATE TABLE `a` (\n  `id` int(11) NOT NULL\n)");
+        let before = described(&a0);
+        assert_eq!(before[0].0, 224);
+        for (r, want) in [
+            // A MySQL 8 client's handshake (255).
+            (ResultsCs { id: 255, mbmax: 4 }, (255, before[0].1)),
+            // `SET NAMES latin1`: a quarter of the bytes.
+            (ResultsCs { id: 8, mbmax: 1 }, (8, before[0].1 / 4)),
+            (ResultsCs { id: 192, mbmax: 3 }, (192, before[0].1 / 4 * 3)),
+            // MariaDB's own client: as it was.
+            (ResultsCs { id: 224, mbmax: 4 }, before[0]),
+        ] {
+            let mut a = show::create_table("a", "CREATE TABLE `a` (\n  `id` int(11) NOT NULL\n)");
+            super::mariadb_show_meta(&mut a, Some(r), Persona::MariaDb, BASE);
+            let got = described(&a);
+            assert_eq!(got[0], want, "{r:?}");
+            assert!(got.iter().all(|g| g.0 == want.0), "{got:?}");
+        }
+        // `character_set_results = NULL`: unchanged.
+        super::mariadb_show_meta(&mut a0, None, Persona::MariaDb, BASE);
+        assert_eq!(described(&a0), before);
+    }
 
     /// The engine's column definitions read back with the capabilities the
     /// seam uses, on both ports and whether or not the client asked for

@@ -756,3 +756,120 @@ fn deep_groups_are_refused() {
         assert!(e.0.contains("more than 64 levels"), "{e}");
     }
 }
+
+/// SE1655: an index split into parts (one per shard) scores every row as
+/// the whole index does when each part ranks with the statistics summed
+/// over the parts (`stats`, `Stats::add`, `rank_with`): the same rows and
+/// the same single-precision scores, bit for bit, in natural-language and
+/// boolean mode, with phrases, prefixes, operators and removed rows.
+/// Ranked alone, the parts score differently.
+#[test]
+fn parts_ranked_with_summed_statistics_score_as_the_whole() {
+    const PARTS: usize = 3;
+    const WORDS: [&str; 24] = [
+        "mysql",
+        "database",
+        "tutorial",
+        "guide",
+        "security",
+        "redis",
+        "cache",
+        "postgres",
+        "tuning",
+        "performance",
+        "quick",
+        "brown",
+        "fox",
+        "index",
+        "shard",
+        "replica",
+        "query",
+        "planner",
+        "storage",
+        "engine",
+        "data",
+        "datum",
+        "dataset",
+        "the",
+    ];
+    let a = an();
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut next = |m: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        usize::try_from(seed % u64::try_from(m).unwrap()).unwrap()
+    };
+    let mut whole = MemIndex::default();
+    let mut parts: Vec<MemIndex> = (0..PARTS).map(|_| MemIndex::default()).collect();
+    // Each row: its id in the whole index, its part and its id there.
+    let mut rows: Vec<(DocId, usize, DocId)> = Vec::new();
+    for i in 0..600 {
+        let len = 3 + next(9);
+        let text: Vec<&str> = (0..len).map(|_| WORDS[next(WORDS.len())]).collect();
+        let text = text.join(" ");
+        let part = next(PARTS);
+        let w = whole.add(&a, &[&text, if i % 7 == 0 { "storage engine" } else { "" }]);
+        let p = parts[part].add(&a, &[&text, if i % 7 == 0 { "storage engine" } else { "" }]);
+        rows.push((w, part, p));
+    }
+    // Some rows go (their words stay counted as InnoDB's raw counts).
+    for k in (0..rows.len()).step_by(11) {
+        let (w, part, p) = rows[k];
+        whole.remove(w);
+        parts[part].remove(p);
+    }
+    let queries: [(&str, bool); 14] = [
+        ("mysql", false),
+        ("mysql database tutorial", false),
+        ("the shard replica", false),
+        ("\"storage engine\"", false),
+        ("quick brown \"fox index\" planner", false),
+        ("+mysql -security", true),
+        ("data*", true),
+        ("+data* +query", true),
+        ("\"database guide\"", true),
+        ("mysql >tutorial <guide", true),
+        ("~cache redis", true),
+        ("(mysql database) +tutorial", true),
+        ("\"quick fox\" @3", true),
+        ("+(shard replica) -(redis cache) performance", true),
+    ];
+    let mut alone_differs = false;
+    for (q, boolean) in queries {
+        let node = if boolean {
+            parse_boolean(q, &a).unwrap()
+        } else {
+            parse_natural(q, &a)
+        };
+        let want: HashMap<DocId, u32> = rank(&node, &whole)
+            .into_iter()
+            .map(|(d, s)| (d, s.to_bits()))
+            .collect();
+        let mut global = Stats::default();
+        for p in &parts {
+            global.add(&stats(&node, p));
+        }
+        assert_eq!(global, stats(&node, &whole), "{q}: summed statistics");
+        let mut got: HashMap<DocId, u32> = HashMap::new();
+        let mut alone: HashMap<DocId, u32> = HashMap::new();
+        for (part, p) in parts.iter().enumerate() {
+            let back = |d: DocId| {
+                rows.iter()
+                    .find(|r| r.1 == part && r.2 == d)
+                    .map(|r| r.0)
+                    .unwrap()
+            };
+            for (d, s) in rank_with(&node, p, &global) {
+                got.insert(back(d), s.to_bits());
+            }
+            for (d, s) in rank(&node, p) {
+                alone.insert(back(d), s.to_bits());
+            }
+        }
+        assert!(!want.is_empty(), "{q}: finds nothing");
+        assert_eq!(got, want, "{q}: parts with summed statistics");
+        alone_differs |= alone != want;
+    }
+    assert!(alone_differs, "parts ranked alone scored as the whole");
+}

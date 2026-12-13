@@ -392,6 +392,261 @@ fn routing_needs_the_switch_a_reader_and_a_shard_led_elsewhere() {
     assert!(one.remote_reader_for(shard).is_none());
 }
 
+/// SE2230: a reader session's statement reads a shard unit on this node's
+/// copy when the installed reader says the copy is ready; anything else
+/// (no reader session, a copy not ready, the tenant's own unit, a unit led
+/// here) is routed as before.
+#[test]
+fn a_reader_session_reads_a_shard_on_a_ready_copy_here() {
+    struct Copies {
+        ready: AtomicBool,
+        asked: AtomicUsize,
+    }
+    impl UnitReader for Copies {
+        fn get(&self, _: &ReadAt, keys: &[&[u8]]) -> Result<RemoteRead<Vec<Option<Bytes>>>> {
+            self.asked.fetch_add(1, Ordering::Relaxed);
+            Ok(RemoteRead {
+                outcome: ReadOutcome::Rows(vec![None; keys.len()]),
+                observed: Ts(0),
+                waited: Duration::ZERO,
+            })
+        }
+        fn scan(&self, _: &ReadAt, _: &ScanReq<'_>) -> Result<RemoteRead<ScanPage>> {
+            unreachable!()
+        }
+        fn copy_ready(&self, _: u64) -> bool {
+            self.ready.load(Ordering::Relaxed)
+        }
+    }
+    let dir = TempDir::new("readat-copy");
+    let e = open_with(&dir, true);
+    let shard = shard_unit();
+    let leader = Arc::new(Copies {
+        ready: AtomicBool::new(true),
+        asked: AtomicUsize::new(0),
+    });
+    let installed: Arc<dyn UnitReader> = leader.clone();
+    e.set_global_snapshot(true);
+    e.set_unit_reader(Some(Arc::clone(&installed)));
+    let policy = || crate::reads::ReadPolicy::new(crate::reads::ReadMode::Exact, Duration::ZERO, 0);
+    let routed = |e: &Engine| e.remote_reader_for(shard).unwrap();
+    // Not a reader session: the leader's reader.
+    assert!(Arc::ptr_eq(&routed(&e), &installed));
+    // A reader session with the copy ready: the copy reader.
+    let copy = crate::reads::sync_scope(policy(), || routed(&e));
+    assert!(
+        !Arc::ptr_eq(&copy, &installed),
+        "a ready copy here is read here"
+    );
+    assert!(
+        crate::reads::sync_scope(policy(), || e.remote_reader_for(TENANT)).is_none(),
+        "a tenant's own unit reads here as before"
+    );
+    // The copy can't serve (this engine's replication never started): the
+    // read goes to the leader's reader instead of failing.
+    let ka = key("a");
+    let r = crate::reads::sync_scope(policy(), || copy.get(&at(Ts(0)), &[&ka])).unwrap();
+    assert_eq!(rows(r), vec![None]);
+    assert_eq!(leader.asked.load(Ordering::Relaxed), 1);
+    // A copy that isn't ready: the leader's reader.
+    leader.ready.store(false, Ordering::Relaxed);
+    let r = crate::reads::sync_scope(policy(), || routed(&e));
+    assert!(Arc::ptr_eq(&r, &installed));
+    // Led here: no routing at all.
+    leader.ready.store(true, Ordering::Relaxed);
+    let _ = e.lead(UnitId(shard));
+    assert!(crate::reads::sync_scope(policy(), || e.remote_reader_for(shard)).is_none());
+}
+
+/// SE2230: a copy that lags (it hasn't applied the unit up to the read's
+/// timestamp: here it holds nothing at all) never answers from what it
+/// holds. It waits up to `COPY_CLOSE_WAIT` for the unit's timestamp to
+/// close at or above the read's, then the read goes to the leader, whose
+/// newer value comes back instead of the copy's empty one.
+#[test]
+fn a_lagging_copy_waits_then_asks_the_leader_never_answers_stale() {
+    struct Leader(AtomicUsize);
+    impl UnitReader for Leader {
+        fn get(&self, _: &ReadAt, keys: &[&[u8]]) -> Result<RemoteRead<Vec<Option<Bytes>>>> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(RemoteRead {
+                outcome: ReadOutcome::Rows(vec![Some(b("new")); keys.len()]),
+                observed: Ts(0),
+                waited: Duration::ZERO,
+            })
+        }
+        fn scan(&self, _: &ReadAt, _: &ScanReq<'_>) -> Result<RemoteRead<ScanPage>> {
+            unreachable!()
+        }
+        fn copy_ready(&self, _: u64) -> bool {
+            true
+        }
+    }
+    let dir = TempDir::new("readat-copy-lag");
+    let e = open_with(&dir, true);
+    let shard = shard_unit();
+    let leader = Arc::new(Leader(AtomicUsize::new(0)));
+    let installed: Arc<dyn UnitReader> = leader.clone();
+    e.set_global_snapshot(true);
+    e.set_unit_reader(Some(Arc::clone(&installed)));
+    let policy = || crate::reads::ReadPolicy::new(crate::reads::ReadMode::Exact, Duration::ZERO, 0);
+    let copy = crate::reads::sync_scope(policy(), || e.remote_reader_for(shard).unwrap());
+    // A recent snapshot: above everything this copy applied of the unit.
+    let rts = e.txn_shared().now();
+    assert!(e.unit_readable_ts(UnitId(shard)) < rts.0);
+    let ka = key("a");
+    let t0 = std::time::Instant::now();
+    let r = crate::reads::sync_scope(policy(), || copy.get(&at(rts), &[&ka])).unwrap();
+    let took = t0.elapsed();
+    assert_eq!(
+        rows(r),
+        vec![Some(b("new"))],
+        "the leader's value, not the copy's"
+    );
+    assert_eq!(leader.0.load(Ordering::Relaxed), 1);
+    assert!(
+        took >= COPY_CLOSE_WAIT,
+        "it waited for the copy first ({took:?})"
+    );
+    // The wait that ran out is the copy's measure: beyond the bound. After
+    // COPY_SLOW_MEASURES such reads the next statement reads on the leader
+    // at once, without waiting again.
+    assert!(e.copy_lag(shard).is_some_and(|l| l > COPY_LAG_BOUND));
+    for _ in 1..COPY_SLOW_MEASURES {
+        let copy = crate::reads::sync_scope(policy(), || e.remote_reader_for(shard).unwrap());
+        assert!(!Arc::ptr_eq(&copy, &installed), "not slow yet: the copy");
+        let r = crate::reads::sync_scope(policy(), || copy.get(&at(e.txn_shared().now()), &[&ka]))
+            .unwrap();
+        assert_eq!(rows(r), vec![Some(b("new"))]);
+    }
+    let next = crate::reads::sync_scope(policy(), || e.remote_reader_for(shard).unwrap());
+    assert!(Arc::ptr_eq(&next, &installed), "a slow copy isn't read");
+    let t0 = std::time::Instant::now();
+    let r =
+        crate::reads::sync_scope(policy(), || next.get(&at(e.txn_shared().now()), &[&ka])).unwrap();
+    assert_eq!(rows(r), vec![Some(b("new"))]);
+    assert!(t0.elapsed() < COPY_CLOSE_WAIT, "{:?}", t0.elapsed());
+}
+
+/// SE2230 (b): a copy whose catch-up took longer than `COPY_LAG_BOUND`
+/// `COPY_SLOW_MEASURES` times in a row serves no reader session; its reads
+/// go to the leader at once (one slow measure among fast ones doesn't). A
+/// fast measure brings it back. Once its measure is older than
+/// `COPY_RECHECK`, routing starts one recheck in the background (here
+/// replication never started, so the copy stays slow) and still sends the
+/// read to the leader.
+#[test]
+fn a_copy_slower_than_the_bound_is_read_on_the_leader_until_it_keeps_up() {
+    struct Ready;
+    impl UnitReader for Ready {
+        fn get(&self, _: &ReadAt, _: &[&[u8]]) -> Result<RemoteRead<Vec<Option<Bytes>>>> {
+            unreachable!()
+        }
+        fn scan(&self, _: &ReadAt, _: &ScanReq<'_>) -> Result<RemoteRead<ScanPage>> {
+            unreachable!()
+        }
+        fn copy_ready(&self, _: u64) -> bool {
+            true
+        }
+    }
+    let dir = TempDir::new("readat-copy-bound");
+    let e = open_with(&dir, true);
+    let shard = shard_unit();
+    let installed: Arc<dyn UnitReader> = Arc::new(Ready);
+    e.set_global_snapshot(true);
+    e.set_unit_reader(Some(Arc::clone(&installed)));
+    let policy = || crate::reads::ReadPolicy::new(crate::reads::ReadMode::Exact, Duration::ZERO, 0);
+    let on_copy = |e: &Engine| {
+        let r = crate::reads::sync_scope(policy(), || e.remote_reader_for(shard).unwrap());
+        !Arc::ptr_eq(&r, &installed)
+    };
+    let slow = |e: &Engine| {
+        for _ in 0..COPY_SLOW_MEASURES {
+            e.note_copy_lag(shard, COPY_LAG_BOUND * 15);
+        }
+    };
+    assert!(on_copy(&e), "never measured: the copy");
+    e.note_copy_lag(shard, COPY_LAG_BOUND);
+    assert!(on_copy(&e), "at the bound: the copy");
+    for _ in 1..COPY_SLOW_MEASURES {
+        e.note_copy_lag(shard, COPY_LAG_BOUND * 15);
+        assert!(
+            on_copy(&e),
+            "one slow measure among fast ones: still the copy"
+        );
+    }
+    e.note_copy_lag(shard, COPY_LAG_BOUND);
+    slow(&e);
+    assert!(
+        !on_copy(&e),
+        "slower than the bound, again and again: the leader"
+    );
+    assert_eq!(
+        e.age_copy_lag(shard, Duration::ZERO),
+        Some(false),
+        "no recheck yet"
+    );
+    e.note_copy_lag(shard, Duration::from_millis(1));
+    assert!(on_copy(&e), "fast again: the copy");
+    slow(&e);
+    assert_eq!(e.age_copy_lag(shard, COPY_RECHECK), Some(false));
+    assert!(!on_copy(&e), "a recheck runs; meanwhile the leader");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let checking = e.age_copy_lag(shard, Duration::ZERO).unwrap();
+        if !checking && e.copy_lag(shard) == Some(COPY_LAG_BOUND * 2) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the recheck never noted"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!on_copy(&e), "no replication: still slow");
+}
+
+/// SE2230: a unit that isn't replicated here (a copy outside the
+/// replicated log) is never read on this node's copy, ready or not: its
+/// reads go to the leader, whose answer comes back.
+#[test]
+fn a_copy_outside_the_replicated_log_is_never_read() {
+    struct Leader(AtomicUsize);
+    impl UnitReader for Leader {
+        fn get(&self, _: &ReadAt, keys: &[&[u8]]) -> Result<RemoteRead<Vec<Option<Bytes>>>> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(RemoteRead {
+                outcome: ReadOutcome::Rows(vec![Some(b("leader")); keys.len()]),
+                observed: Ts(0),
+                waited: Duration::ZERO,
+            })
+        }
+        fn scan(&self, _: &ReadAt, _: &ScanReq<'_>) -> Result<RemoteRead<ScanPage>> {
+            unreachable!()
+        }
+        fn copy_ready(&self, _: u64) -> bool {
+            true
+        }
+    }
+    let dir = TempDir::new("readat-copy-local");
+    let e = open(&dir);
+    let ka = key("a");
+    put(&e, &[(&ka, Some("stale"))]);
+    let leader = Arc::new(Leader(AtomicUsize::new(0)));
+    let policy = || crate::reads::ReadPolicy::new(crate::reads::ReadMode::Exact, Duration::ZERO, 0);
+    let r = crate::reads::sync_scope(policy(), || {
+        let copy = e.with_copy_reads(shard_unit(), leader.clone());
+        copy.get(&at(e.txn_shared().now()), &[&ka])
+    })
+    .unwrap();
+    assert_eq!(
+        rows(r),
+        vec![Some(b("leader"))],
+        "never the local copy's row"
+    );
+    assert_eq!(leader.0.load(Ordering::Relaxed), 1);
+}
+
 #[test]
 fn the_tenant_wall_holds() {
     let a = at(Ts(1));
@@ -906,4 +1161,230 @@ fn a_shard_read_here_goes_to_the_leader_once_this_node_steps_down() {
     // of this node's leaderships.
     a.txn_shared().count_leader_change();
     assert_eq!(t.get_snapshot(&ka).unwrap(), Some(b("leader")));
+}
+
+// ----- a statement over several shards readies their copies side by side --
+
+/// A reader of every shard unit on engine `leader`, whose `prepare` takes
+/// 100 ms per unit and read timestamp (a copy's catch-up), counting how
+/// many ran at once and whether each ran under the statement's policy.
+struct SlowCopies {
+    leader: Engine,
+    prepared: Mutex<Vec<(u64, Ts)>>,
+    running: AtomicUsize,
+    most: AtomicUsize,
+    in_policy: AtomicUsize,
+}
+
+impl UnitReader for SlowCopies {
+    fn get(&self, at: &ReadAt, keys: &[&[u8]]) -> Result<RemoteRead<Vec<Option<Bytes>>>> {
+        self.leader.read_at_keys(at, keys)
+    }
+    fn scan(&self, at: &ReadAt, req: &ScanReq<'_>) -> Result<RemoteRead<ScanPage>> {
+        self.leader.read_at_scan(at, req)
+    }
+    fn wants_prepare(&self, at: &ReadAt) -> bool {
+        !self.prepared.lock().unwrap().contains(&(at.unit, at.rts))
+    }
+    fn prepare(&self, at: &ReadAt) {
+        let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+        self.most.fetch_max(now, Ordering::SeqCst);
+        if crate::reads::current().is_some() {
+            self.in_policy.fetch_add(1, Ordering::SeqCst);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        self.prepared.lock().unwrap().push((at.unit, at.rts));
+        self.running.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Engine `local` as a coordinator whose shard units are all read through
+/// `reader`.
+struct ThroughCopies {
+    local: Engine,
+    reader: Arc<SlowCopies>,
+}
+
+impl CommitPath for ThroughCopies {
+    fn store(&self) -> &dyn crate::store::SortedStore {
+        CommitPath::store(&self.local)
+    }
+    fn shared(&self) -> &crate::txn::TxnShared {
+        self.local.txn_shared()
+    }
+    fn propose(
+        &self,
+        payload: Vec<u8>,
+        durability: Option<crate::log::Durability>,
+    ) -> Result<crate::txn::DurableTicket> {
+        CommitPath::propose(&self.local, payload, durability)
+    }
+    fn applied_index(&self) -> u64 {
+        CommitPath::applied_index(&self.local)
+    }
+    fn unit_id(&self) -> u64 {
+        CommitPath::unit_id(&self.local)
+    }
+    fn unit_of(&self, key: &[u8]) -> u64 {
+        CommitPath::unit_of(&self.local, key)
+    }
+    fn notes_unit(&self) -> u64 {
+        CommitPath::notes_unit(&self.local)
+    }
+    fn propose_many(
+        &self,
+        parts: Vec<(u64, Vec<u8>)>,
+        durability: Option<crate::log::Durability>,
+    ) -> Result<Vec<crate::txn::DurableTicket>> {
+        CommitPath::propose_many(&self.local, parts, durability)
+    }
+    fn propose_led(
+        &self,
+        unit: u64,
+        epoch: u64,
+        payload: Vec<u8>,
+        durability: Option<crate::log::Durability>,
+    ) -> Result<crate::txn::DurableTicket> {
+        CommitPath::propose_led(&self.local, unit, epoch, payload, durability)
+    }
+    fn applied_index_of(&self, unit: u64) -> u64 {
+        CommitPath::applied_index_of(&self.local, unit)
+    }
+    fn durable_in_order(&self) -> bool {
+        CommitPath::durable_in_order(&self.local)
+    }
+    fn settle(&self, ticket: &crate::txn::DurableTicket) -> Result<()> {
+        CommitPath::settle(&self.local, ticket)
+    }
+    fn follows(&self) -> bool {
+        true
+    }
+    fn follower_read(&self, unit: u64) -> Result<Option<Ts>> {
+        CommitPath::follower_read(&self.local, unit)
+    }
+    fn place_key(&self, key: &[u8]) -> Option<Vec<u8>> {
+        CommitPath::place_key(&self.local, key)
+    }
+    fn place_range(&self, range: &KeyRange) -> Option<Vec<KeyRange>> {
+        CommitPath::place_range(&self.local, range)
+    }
+    fn remote_reads(&self) -> bool {
+        true
+    }
+    fn remote_reader(&self, unit: u64) -> Option<Arc<dyn UnitReader>> {
+        crate::shards::shard_of_unit(UnitId(unit))
+            .map(|_| Arc::clone(&self.reader) as Arc<dyn UnitReader>)
+    }
+}
+
+/// `TENANT`'s table 1 under its logical shard 0.
+fn logical(id: u32) -> Vec<u8> {
+    key_in(TENANT, 0, &format!("{id:04}"))
+}
+
+/// Splits `TENANT`'s table 1 out of the tenant's unit into shards 2 to 5
+/// (build, copy, cutover), each a quarter of the routing hash.
+fn split_in_four(e: &Engine) {
+    use crate::shards::{SplitCmd, SplitSpec, Target};
+    let settle = |t: crate::log::Ticket| {
+        t.wait().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while e.consensus().applied_index(t.unit()) < t.index() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "apply didn't catch up"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let tu = UnitId(TENANT);
+    let spec = SplitSpec {
+        job: 1,
+        tenant: TENANT,
+        sources: vec![0],
+        objects: vec![1],
+        targets: (0..4u32)
+            .map(|i| Target {
+                lo: u64::from(i) << 62,
+                shard: i + 2,
+            })
+            .collect(),
+        dist: Vec::new(),
+    };
+    settle(
+        e.propose_split(tu, &SplitCmd::Build(spec), crate::log::Durability::Local)
+            .unwrap(),
+    );
+    let mut after = Vec::new();
+    while let Some((from, to)) = e.next_split_chunk(tu, &after, 4_096).unwrap() {
+        settle(
+            e.propose_split(
+                tu,
+                &SplitCmd::Chunk {
+                    job: 1,
+                    from,
+                    to: to.clone(),
+                },
+                crate::log::Durability::Local,
+            )
+            .unwrap(),
+        );
+        after = to;
+    }
+    settle(
+        e.propose_cutover(tu, 1, vec![1], 0, crate::log::Durability::Local)
+            .unwrap(),
+    );
+}
+
+/// SE2230: a reader session's scan of a table split in four shards, each
+/// read through a reader whose copy takes 100 ms to catch up, readies the
+/// four side by side before it reads them: about 100 ms, not 400, every
+/// copy readied once and under the statement's read policy.
+#[test]
+fn a_scan_readies_its_shards_copies_side_by_side() {
+    let dir = TempDir::new("readat-copies-parallel");
+    let e = open(&dir);
+    let ks: Vec<Vec<u8>> = (0..64).map(logical).collect();
+    let rows_in: Vec<(&[u8], Option<&str>)> =
+        ks.iter().map(|k| (k.as_slice(), Some("v"))).collect();
+    put(&e, &rows_in);
+    split_in_four(&e);
+    let reader = Arc::new(SlowCopies {
+        leader: e.clone(),
+        prepared: Mutex::new(Vec::new()),
+        running: AtomicUsize::new(0),
+        most: AtomicUsize::new(0),
+        in_policy: AtomicUsize::new(0),
+    });
+    let p: Arc<dyn CommitPath> = Arc::new(ThroughCopies {
+        local: e.clone(),
+        reader: Arc::clone(&reader),
+    });
+    let table = KeyRange::prefix(&logical(0)[..logical(0).len() - 4]);
+    let policy = crate::reads::ReadPolicy::new(crate::reads::ReadMode::Exact, Duration::ZERO, 0);
+    let t0 = std::time::Instant::now();
+    let got = crate::reads::sync_scope(policy, || {
+        let mut t = Txn::begin_on(Arc::clone(&p), TxnOptions::mariadb());
+        t.scan(&table, Dir::Forward, usize::MAX, ReadMode::Snapshot)
+    })
+    .unwrap();
+    let took = t0.elapsed();
+    assert_eq!(got.len(), ks.len(), "every row, from the four shards");
+    let prepared = reader.prepared.lock().unwrap().clone();
+    let mut units: Vec<u64> = prepared.iter().map(|(u, _)| *u).collect();
+    units.sort_unstable();
+    units.dedup();
+    assert_eq!(units.len(), 4, "each shard's copy readied: {prepared:?}");
+    assert_eq!(prepared.len(), 4, "once each: {prepared:?}");
+    assert_eq!(reader.most.load(Ordering::SeqCst), 4, "side by side");
+    assert_eq!(
+        reader.in_policy.load(Ordering::SeqCst),
+        4,
+        "under the policy"
+    );
+    assert!(
+        took < Duration::from_millis(250),
+        "{took:?} (one after another: 400 ms)"
+    );
 }

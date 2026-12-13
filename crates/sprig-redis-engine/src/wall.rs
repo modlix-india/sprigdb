@@ -187,6 +187,10 @@ impl<B: Batch> Batch for WalledBatch<B> {
         self.inner.read_latest();
     }
 
+    fn restart_reads(&mut self) -> StoreResult<bool> {
+        self.inner.restart_reads()
+    }
+
     fn note(&mut self, tenant: u64, note: Vec<u8>) -> StoreResult<()> {
         if tenant != self.wall.tenant {
             return Err(self.wall.breach("a note"));

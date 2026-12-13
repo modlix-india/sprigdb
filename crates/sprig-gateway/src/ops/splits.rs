@@ -1134,7 +1134,11 @@ fn split(e: &Engine, tenant: u64, body: &Value, cat: &SplitCatalog) -> Result<Va
         .and_then(Value::as_u64)
         .and_then(|s| u32::try_from(s).ok())
     {
-        Some(shard) => leads_shard(e, tenant, shard)?,
+        // With shard leaders spread the shard may be led on another voter:
+        // the tenant's home takes the split anyway and gathers its
+        // leadership first (`start_job`), as a merge's (SE2033, SE2281).
+        Some(shard) if !gathers_here(e, tenant) => leads_shard(e, tenant, shard)?,
+        Some(_) => {}
         None => leads_tenant(e, tenant)?,
     }
     let ways = body.get("ways").and_then(Value::as_u64).unwrap_or(2);
@@ -1484,13 +1488,33 @@ fn ddl_busy(tenant: u64, tables: &[u32]) -> Result<()> {
     Ok(())
 }
 
+/// The answer when the leaderships a job's start asked for didn't come in
+/// [`GATHER_WAIT`] (retryable).
+fn gathering(away: &[UnitId]) -> SprigError {
+    SprigError::new(
+        SprigCode::ShardMoved,
+        format!(
+            "source shards {:?} are led on other nodes (shard leaders spread); their \
+             leadership is moving here; retry in a few seconds",
+            away.iter().map(|u| u.0).collect::<Vec<_>>()
+        ),
+    )
+}
+
+/// How long a job's start on the tenant's home waits for the leaderships
+/// of sources led elsewhere that it asked for (SE2281).
+const GATHER_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The pause between looks at those leaderships.
+const GATHER_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
+
 fn start_job(e: &Engine, spec: &SplitSpec, tables: &[u32]) -> Result<Value> {
     spec.validate()?;
     ddl_busy(spec.tenant, tables)?;
     // SE1600: with shard leaders spread a source shard may be led by
     // another of the tenant's voters. On the tenant's home its leadership
     // is asked here (a source of a building job prefers the home, so it
-    // stays), and the request is retried.
+    // stays), and the start waits for it.
     let away: Vec<UnitId> = spec
         .source_units()
         .into_iter()
@@ -1500,14 +1524,16 @@ fn start_job(e: &Engine, spec: &SplitSpec, tables: &[u32]) -> Result<Value> {
         for u in &away {
             node_engine::shard_leaders::ask_leadership(u.0);
         }
-        return Err(SprigError::new(
-            SprigCode::ShardMoved,
-            format!(
-                "source shards {:?} are led on other nodes (shard leaders spread); their \
-                 leadership is moving here; retry in a few seconds",
-                away.iter().map(|u| u.0).collect::<Vec<_>>()
-            ),
-        ));
+        // A transfer takes about a second: the request waits for it
+        // (bounded) rather than sending every client back to retry
+        // (SE2281). `handle` runs off the runtime's workers.
+        let deadline = std::time::Instant::now() + GATHER_WAIT;
+        while !away.iter().all(|u| e.leader_epoch(*u) > 0) {
+            if std::time::Instant::now() >= deadline {
+                return Err(gathering(&away));
+            }
+            std::thread::sleep(GATHER_PAUSE);
+        }
     }
     for u in spec.source_units() {
         if e.leader_epoch(u) == 0 {

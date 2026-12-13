@@ -48,6 +48,7 @@ use bytes::Bytes;
 use sprig_common::{SprigCode, SprigError};
 use sprig_engine::keys::KeyRange;
 use sprig_engine::locks::Wait;
+use sprig_engine::txn::remote::ReadMark;
 use sprig_engine::txn::{CommitPath, Dir, Isolation, LockRequest, Txn, TxnOptions};
 use sprig_proto_mongo::errors::{MongoError, code};
 
@@ -332,6 +333,55 @@ impl DocTxn {
         self.txn
             .scan(&r, dir, limit, sprig_engine::txn::ReadMode::Snapshot)
             .map_err(|e| self.err(&e))
+    }
+
+    /// Where a read made of several reads starts ([`Txn::read_mark`]).
+    #[must_use]
+    pub fn read_mark(&self) -> ReadMark {
+        self.txn.read_mark()
+    }
+
+    /// After a read from `mark` failed: `true` when it met an uncertainty
+    /// conflict it may restart from and the view moved up, so the caller
+    /// runs the whole read again ([`Txn::restart_read`], SE2262). Never in
+    /// an SQL statement's transaction: the statement restarts instead.
+    ///
+    /// # Errors
+    /// The restart failed (the commits below the new view didn't finish
+    /// in time).
+    pub fn restart_read(&mut self, mark: ReadMark) -> Result<bool, MongoError> {
+        if self.sql {
+            return Ok(false);
+        }
+        match self.txn.restart_read(mark) {
+            Ok(again) => Ok(again),
+            Err(e) => Err(self.err(&e)),
+        }
+    }
+
+    /// Runs `read`, snapshot reads whose results go nowhere until it
+    /// returns, again after each uncertainty conflict it may restart from
+    /// ([`DocTxn::restart_read`], SE2262): before, a conflict on any read
+    /// but a command's first was a write conflict (112) for the client.
+    /// `read` writes nothing and starts its results afresh each time.
+    ///
+    /// # Errors
+    /// `read`'s.
+    pub fn restarting<T>(
+        &mut self,
+        mut read: impl FnMut(&mut Self) -> Result<T, MongoError>,
+    ) -> Result<T, MongoError> {
+        let mark = self.read_mark();
+        loop {
+            match read(self) {
+                Err(e) => {
+                    if !self.restart_read(mark)? {
+                        return Err(e);
+                    }
+                }
+                r => return r,
+            }
+        }
     }
 
     /// Buffers a put (the key locked first).
@@ -764,8 +814,11 @@ impl DocStore {
             return Ok(Some(Arc::clone(c)));
         }
         let mut t = self.begin(false);
-        let got = Self::load(&mut t, tenant, name)?;
+        // The record, then each index's multikey mark: one read that
+        // restarts whole (SE2262).
+        let got = t.restarting(|t| Self::load(t, tenant, name));
         t.rollback();
+        let got = got?;
         // Kept only if the leadership it was read under still stands.
         if let (Some(c), Some(e)) = (&got, epoch)
             && self.cache_epoch(tenant) == Some(e)
@@ -823,21 +876,27 @@ impl DocStore {
         let p = layout::coll_records(tenant, db);
         let end = layout::after_prefix(&p);
         let mut t = self.begin(false);
-        let rows = t.scan(&p, &end, Dir::Forward, usize::MAX)?;
-        let mut out = Vec::with_capacity(rows.len());
-        for (_, v) in rows {
-            let rec = Document::from_reader(&mut &v[..])
-                .map_err(|_| MongoError::new(code::INTERNAL_ERROR, "damaged collection record"))?;
-            let (Ok(d), Ok(c)) = (rec.get_str("db"), rec.get_str("name")) else {
-                continue;
-            };
-            let name = Name::new(d, c);
-            if let Some(c) = Self::load(&mut t, tenant, &name)? {
-                out.push(c);
+        // The records, then each collection's: one read that restarts
+        // whole (SE2262).
+        let out = t.restarting(|t| {
+            let rows = t.scan(&p, &end, Dir::Forward, usize::MAX)?;
+            let mut out = Vec::with_capacity(rows.len());
+            for (_, v) in rows {
+                let rec = Document::from_reader(&mut &v[..]).map_err(|_| {
+                    MongoError::new(code::INTERNAL_ERROR, "damaged collection record")
+                })?;
+                let (Ok(d), Ok(c)) = (rec.get_str("db"), rec.get_str("name")) else {
+                    continue;
+                };
+                let name = Name::new(d, c);
+                if let Some(c) = Self::load(t, tenant, &name)? {
+                    out.push(c);
+                }
             }
-        }
+            Ok(out)
+        });
         t.rollback();
-        Ok(out)
+        out
     }
 
     /// Writes `meta` as collection `name`'s record in `t`, and caches it

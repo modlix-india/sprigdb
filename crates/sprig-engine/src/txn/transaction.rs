@@ -1912,17 +1912,46 @@ impl Txn {
     /// # Errors
     /// `read`'s; 39110 from [`Txn::restart_statement`].
     pub fn restarting<T>(&mut self, mut read: impl FnMut(&mut Self) -> Result<T>) -> Result<T> {
-        let escaped = self.own & SERVED != 0;
+        let mark = self.read_mark();
         loop {
             match read(self) {
-                Err(e) if self.restart_pending() && !escaped && self.unwritten() => {
-                    if self.restart_statement()?.is_none() {
+                Err(e) => {
+                    if !self.restart_read(mark)? {
                         return Err(e);
                     }
                 }
                 r => return r,
             }
         }
+    }
+
+    /// Where a read made of several reads starts, for a caller that can't
+    /// use [`Txn::restarting`] (its read awaits): after the read failed, it
+    /// calls [`Txn::restart_read`] with the mark and runs the whole read
+    /// again on `true` (SE2262).
+    #[must_use]
+    pub fn read_mark(&self) -> super::remote::ReadMark {
+        super::remote::ReadMark {
+            escaped: self.own & SERVED != 0,
+        }
+    }
+
+    /// After a read that started at `mark` ([`Txn::read_mark`]) failed:
+    /// restarts it ([`Txn::restart_statement`]) when it met an uncertainty
+    /// conflict it may restart from, nothing is written yet and no snapshot
+    /// read's result had gone back to the caller before the mark. `true`:
+    /// the view moved up, so the caller runs the whole read again from the
+    /// mark, keeping none of its results. `false`: the caller answers its
+    /// error (SE2262).
+    ///
+    /// # Errors
+    /// 39110 from [`Txn::restart_statement`]; a view a step-down doomed
+    /// (1213).
+    pub fn restart_read(&mut self, mark: super::remote::ReadMark) -> Result<bool> {
+        if !self.restart_pending() || mark.escaped || !self.unwritten() {
+            return Ok(false);
+        }
+        Ok(self.restart_statement()?.is_some())
     }
 
     /// Nothing written yet: no write and no note (a restart would undo
@@ -2274,6 +2303,7 @@ impl Txn {
         at: Ts,
     ) -> Result<Vec<(Bytes, Bytes)>> {
         if let Some(parts) = self.path.place_range(range) {
+            self.prepare_copies(&parts, at);
             let mut all = Vec::new();
             for r in &parts {
                 let (rows, _) = self.scan_rows(r, dir, limit, at, false)?;
@@ -2286,6 +2316,28 @@ impl Txn {
             .into_iter()
             .filter_map(|r| r.value.map(|v| (r.key, v)))
             .collect())
+    }
+
+    /// With remote reads on, before a snapshot scan of `parts` (a placed
+    /// range's pieces) at `at`: the readers of the pieces' units read
+    /// elsewhere run the waits their reads need side by side
+    /// (`super::remote::prepare_all`, SE2230: copies of several shards
+    /// catch up at once, not one after another). Their errors are left to
+    /// the reads.
+    fn prepare_copies(&mut self, parts: &[KeyRange], at: Ts) {
+        if !self.remote_on || at == Ts::MAX || parts.len() < 2 {
+            return;
+        }
+        let mut items = Vec::new();
+        for p in parts {
+            if p.end.is_none() {
+                continue;
+            }
+            if let Some(i) = self.remote_of(&p.start) {
+                items.push((Arc::clone(&self.remote[i].reader), self.read_at_of(i, at)));
+            }
+        }
+        super::remote::prepare_all(&items);
     }
 
     /// The keys of `range` as of `at`, merged with this transaction's

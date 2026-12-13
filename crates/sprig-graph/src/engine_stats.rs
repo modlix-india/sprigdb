@@ -444,27 +444,61 @@ mod hex_bytes {
 fn each_key(
     g: &EngineGraph,
     prefix: &[u8],
-    mut f: impl FnMut(&mut Txn, &[u8], &Bytes) -> Result<()>,
+    mut f: impl FnMut(&[u8], &Bytes) -> Result<()>,
+) -> Result<()> {
+    each_key_with(g, prefix, |_| Ok(None), |key, v, _| f(key, v))
+}
+
+/// [`each_key`], `f` also given the value of the key `lookup` names for
+/// each row (`None`: no key, or no record there), read in the page's
+/// transaction at its view (a run of rows naming the same key reads it
+/// once). The page and its lookups are one read that restarts whole after
+/// an uncertainty conflict (`Txn::restarting`, SE2262): before, a lookup's
+/// conflict ended the pass with 1213.
+fn each_key_with(
+    g: &EngineGraph,
+    prefix: &[u8],
+    lookup: impl Fn(&[u8]) -> Result<Option<Vec<u8>>>,
+    mut f: impl FnMut(&[u8], &Bytes, Option<&Bytes>) -> Result<()>,
 ) -> Result<()> {
     let end = k::end_of(prefix);
     let mut from = prefix.to_vec();
     loop {
         let mut t = Txn::begin_on(Arc::clone(&g.path), g.opts);
-        let rows = match t.scan(
-            &KeyRange::new(from.as_slice(), end.as_slice()),
-            ScanDir::Forward,
-            PAGE,
-            ReadMode::Snapshot,
-        ) {
-            Ok(r) => r,
-            Err(e) => {
-                t.rollback();
-                return Err(e);
+        let page = t.restarting(|t| {
+            let rows = t.scan(
+                &KeyRange::new(from.as_slice(), end.as_slice()),
+                ScanDir::Forward,
+                PAGE,
+                ReadMode::Snapshot,
+            )?;
+            // Per row: the index of its looked-up key in `keys`.
+            let mut keys: Vec<Vec<u8>> = Vec::new();
+            let mut at: Vec<Option<usize>> = Vec::with_capacity(rows.len());
+            for (key, _) in &rows {
+                at.push(match lookup(key)? {
+                    Some(lk) if keys.last() == Some(&lk) => Some(keys.len() - 1),
+                    Some(lk) => {
+                        keys.push(lk);
+                        Some(keys.len() - 1)
+                    }
+                    None => None,
+                });
             }
-        };
-        let r: Result<()> = rows.iter().try_for_each(|(key, v)| f(&mut t, key, v));
+            let vals = if keys.is_empty() {
+                Vec::new()
+            } else {
+                let refs: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
+                t.get_snapshot_many(&refs)?
+            };
+            Ok((rows, at, vals))
+        });
         t.rollback();
-        r?;
+        let (rows, at, vals) = page?;
+        for ((key, v), i) in rows.iter().zip(&at) {
+            let looked = i.and_then(|i| vals.get(i)).and_then(Option::as_ref);
+            f(key, v, looked)?;
+        }
         let Some((last, _)) = rows.last() else {
             return Ok(());
         };
@@ -665,7 +699,7 @@ impl EngineGraph {
         for sh in self.all_shards() {
             // Label sets.
             let p = self.space.prefix(sh, kind::LABELS, k::LABEL_SCAN);
-            each_key(self, &p, |_, key, _| {
+            each_key(self, &p, |key, _| {
                 let ls = be32(key, label_scan_len)?;
                 *st.sets.entry(ls).or_default() += 1.0;
                 Ok(())
@@ -673,19 +707,15 @@ impl EngineGraph {
             // Relationships, from the out-adjacency: the source's label
             // set comes from its node, once per source.
             let p = self.space.prefix(sh, kind::ADJACENCY, OUT);
-            let mut last: Option<(u64, u32)> = None;
-            each_key(self, &p, |t, key, v| {
-                let (src, etype, _, _) = adj_parts(key)?;
-                let src_ls = match last {
-                    Some((s, ls)) if s == src => ls,
-                    _ => {
-                        let ls = match t.get_snapshot(&self.space.node(sh, src))? {
-                            Some(nv) => be32(&nv, 0)?,
-                            None => 0,
-                        };
-                        last = Some((src, ls));
-                        ls
-                    }
+            let node_of = |key: &[u8]| -> Result<Option<Vec<u8>>> {
+                let (src, _, _, _) = adj_parts(key)?;
+                Ok(Some(self.space.node(sh, src)))
+            };
+            each_key_with(self, &p, node_of, |key, v, node| {
+                let (_, etype, _, _) = adj_parts(key)?;
+                let src_ls = match node {
+                    Some(nv) => be32(nv, 0)?,
+                    None => 0,
                 };
                 let dst_ls = be32(v, 0)?;
                 *st.triples.entry((src_ls, etype, dst_ls)).or_default() += 1.0;
@@ -711,7 +741,7 @@ impl EngineGraph {
             let mut b = Builder::default();
             if prefixes.len() == 1 {
                 let (p, with_id) = &prefixes[0];
-                each_key(self, p, |_, key, _| {
+                each_key(self, p, |key, _| {
                     let end = if *with_id { key.len() - 8 } else { key.len() };
                     b.push(&key[p.len()..end], 1.0);
                     Ok(())
@@ -719,7 +749,7 @@ impl EngineGraph {
             } else {
                 let mut m: BTreeMap<Vec<u8>, f64> = BTreeMap::new();
                 for (p, with_id) in &prefixes {
-                    each_key(self, p, |_, key, _| {
+                    each_key(self, p, |key, _| {
                         let end = if *with_id { key.len() - 8 } else { key.len() };
                         *m.entry(key[p.len()..end].to_vec()).or_default() += 1.0;
                         Ok(())
@@ -746,7 +776,7 @@ impl EngineGraph {
             let mut picked: Vec<(u32, u64)> = Vec::new();
             for sh in self.all_shards() {
                 let p = self.space.label_prefix(sh, ls);
-                each_key(self, &p, |_, key, _| {
+                each_key(self, &p, |key, _| {
                     if seen.is_multiple_of(step) {
                         picked.push((sh, be64(key, key.len() - 8)?));
                     }
@@ -763,12 +793,22 @@ impl EngineGraph {
             // Each sampled node stands for this many of its label set.
             #[allow(clippy::cast_precision_loss)]
             let weight = count / picked.len() as f64;
+            // One read of every sampled node: before, one read each in one
+            // transaction, so a conflict on any but the first ended the
+            // pass with 1213 (SE2262).
+            let keys: Vec<Vec<u8>> = picked
+                .iter()
+                .map(|(sh, id)| self.space.node(*sh, *id))
+                .collect();
+            let refs: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
             let mut t = Txn::begin_on(Arc::clone(&self.path), self.opts);
-            let r: Result<()> = picked.iter().try_for_each(|(sh, id)| {
-                let Some(v) = t.get_snapshot(&self.space.node(*sh, *id))? else {
+            let vals = t.restarting(|t| t.get_snapshot_many(&refs));
+            t.rollback();
+            let r: Result<()> = vals?.iter().try_for_each(|v| {
+                let Some(v) = v else {
                     return Ok(());
                 };
-                let (_, rec) = k::split_node(&v)?;
+                let (_, rec) = k::split_node(v)?;
                 let (props, types) = self.decode(rec, None)?;
                 let Some(obj) = props.as_object() else {
                     return Ok(());
@@ -788,7 +828,6 @@ impl EngineGraph {
                 }
                 Ok(())
             });
-            t.rollback();
             r?;
         }
         for ((l, key), (present, mut vals)) in samples {

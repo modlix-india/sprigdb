@@ -247,47 +247,52 @@ pub async fn publish_in(
     };
     let mut n = 0u64;
     let mut outboxed = false;
+    let key_of = |p: &i32| Key {
+        tenant,
+        stream: stream_id,
+        partition: u32::try_from(*p).unwrap_or(0),
+    };
+    // A note only into a group this node's engine leads now: one named
+    // for this node whose replica hasn't started (or hasn't finished
+    // taking the leadership) would refuse the commit (39110, "this node
+    // doesn't lead the data's unit"); its batch goes through the outbox
+    // instead, which waits out the election (SE1770).
+    let led: Vec<bool> = batches
+        .iter()
+        .map(|(p, _)| {
+            let unit = eng.log().unit_of_part(key_of(p));
+            match node_engine::unit_leader(unit) {
+                UnitLeader::Any => true,
+                UnitLeader::Here => {
+                    !replicated()
+                        || eng
+                            .log()
+                            .engine()
+                            .leader_epoch(sprig_engine::log::UnitId(unit))
+                            != 0
+                }
+                _ => false,
+            }
+        })
+        .collect();
     // The origin's partitions with a row waiting (read once, when a batch
     // would otherwise be a note): a note lands at the commit, before them.
-    let mut waiting: Option<BTreeSet<Part>> = None;
-    for (p, recs) in &batches {
+    // Read before the statement writes anything, so an uncertainty
+    // conflict restarts the read (`Txn::restarting`) where the
+    // transaction has written nothing yet; before, a note written first
+    // left the conflict a 1213 (SE2262).
+    let waiting: BTreeSet<Part> = if replicated() && led.contains(&true) {
+        txn.restarting(|t| waiting_parts(t, origin))?
+    } else {
+        BTreeSet::new()
+    };
+    for ((p, recs), led_now) in batches.iter().zip(led) {
         n += recs.len() as u64;
-        let key = Key {
-            tenant,
-            stream: stream_id,
-            partition: u32::try_from(*p).unwrap_or(0),
-        };
+        let key = key_of(p);
         let batch = encode_records(recs, None)?;
-        // A note only into a group this node's engine leads now: one named
-        // for this node whose replica hasn't started (or hasn't finished
-        // taking the leadership) would refuse the commit (39110, "this
-        // node doesn't lead the data's unit"); its batch goes through the
-        // outbox instead, which waits out the election (SE1770).
-        let unit = eng.log().unit_of_part(key);
-        let led_now = match node_engine::unit_leader(unit) {
-            UnitLeader::Any => true,
-            UnitLeader::Here => {
-                !replicated()
-                    || eng
-                        .log()
-                        .engine()
-                        .leader_epoch(sprig_engine::log::UnitId(unit))
-                        != 0
-            }
-            _ => false,
-        };
-        if led_now {
-            if waiting.is_none() {
-                waiting = Some(if replicated() {
-                    waiting_parts(txn, origin)?
-                } else {
-                    BTreeSet::new()
-                });
-            }
-            if !waiting.as_ref().is_some_and(|w| w.contains(&part_of(key))) {
-                eng.log().append_in(txn, key, &batch)?;
-                continue;
-            }
+        if led_now && !waiting.contains(&part_of(key)) {
+            eng.log().append_in(txn, key, &batch)?;
+            continue;
         }
         let row = Row {
             key,

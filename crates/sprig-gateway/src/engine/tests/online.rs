@@ -246,6 +246,35 @@ async fn stage_unique(e: &Engine, f: &mut Fake) {
     f.tables.insert("sbtest1".into(), Arc::new(Ok(d1)));
 }
 
+/// SE2320: a unique index's check whose batched entry reads meet the
+/// clock uncertainty window (1213, as reads of entries another node leads
+/// can with spread shard leaders) reads the batch again with a new view,
+/// and the build completes; reads that keep failing fail the change with
+/// the 1213, within seconds, instead of hanging.
+#[tokio::test]
+async fn a_unique_check_reads_again_after_an_uncertain_read() {
+    let (e, mut f, _d) = sysbench(300).await;
+    stage_unique(&e, &mut f).await;
+    let d1 = def_of(&f);
+    let version = d1.version;
+    let current = move || Some(version);
+    e.fail_checks_uncertain(u32::MAX);
+    let r = tokio::time::timeout(
+        Duration::from_secs(60),
+        e.backfill(TENANT.0, &d1, "uk", 64, Duration::ZERO, &current, false),
+    )
+    .await
+    .expect("the check ends");
+    assert_eq!(r.unwrap_err().protocol().mysql_errno, 1213);
+    e.fail_checks_uncertain(3);
+    let (rows, _) = e
+        .backfill(TENANT.0, &d1, "uk", 64, Duration::ZERO, &current, false)
+        .await
+        .unwrap();
+    assert_eq!(rows, 300);
+    assert_eq!(e.fail_checks_uncertain(0), 0, "all three were met");
+}
+
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // one build, its writes and its checks
 async fn a_unique_index_is_built_online_and_finds_duplicates() {

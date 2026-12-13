@@ -703,7 +703,13 @@ fn store_cx<'a>(plan: &'a Plan, env: Env, conds: &'a mut Vec<Condition>) -> Stor
 /// A value the hidden column of a functional key part (3306) can't take:
 /// MySQL's 3751 (3752 out of range) naming the index, at the row (SE1568).
 /// Any other column's error is as it was.
-fn fx_error(def: &TableDef, ci: usize, e: SprigError, row: usize, a: &Args<'_>) -> SprigError {
+pub(crate) fn fx_error(
+    def: &TableDef,
+    ci: usize,
+    e: SprigError,
+    row: usize,
+    a: &Args<'_>,
+) -> SprigError {
     if !a.env.mysql || !sprig_sql::compat::fxindex::is_fx_column(&def.columns[ci].name) {
         return e;
     }

@@ -821,8 +821,11 @@ async fn fan_out(
             .saturating_mul(3_600_000);
         let old = sprig_inherit::msg::store::now_ms().saturating_sub(retention_ms);
         let mut t = begin(eng)?;
+        // The read first: a snapshot read after a write can't restart after
+        // an uncertainty conflict, and the pass would end with 1213 (SE2262).
+        let kept = entries(&mut t, a, key.object, 1, PASS_ENTRIES)?;
         t.put(floor_key.clone(), new_floor.to_be_bytes().to_vec())?;
-        for (seq, e) in entries(&mut t, a, key.object, 1, PASS_ENTRIES)? {
+        for (seq, e) in kept {
             if seq >= new_floor || e.committed_ms >= old {
                 break;
             }

@@ -556,8 +556,8 @@ meaning = "The unit's leader lost contact with a majority of its replicas (or st
 what_to_do = "Reconnect, read back whether the transaction's changes are present, and repeat only what is missing; never assume it rolled back. A commit across several units is finished one way or the other by the units' next leaders. If it repeats, check `sprigctl node list` and the network between the nodes."
 
 [ER_SPRIG_PARTIAL_COMMIT]
-meaning = "Under `txn.non_xa_policy = best_effort`, the commit succeeded on some clusters and failed on another; the message lists which committed and the error."
-what_to_do = "Repair the part that didn't commit from the message's details. To avoid it, keep such writes in one table group, or use `reject` or `sprig_2pc`."
+meaning = "Under `txn.non_xa_policy = best_effort`, the commit succeeded on some clusters and failed on another; the message lists which committed and the error. Also a stream `INSERT` outside a transaction whose partitions are led by several nodes: the records of the partitions the message names first were appended, the others weren't (or not surely), after a refusal that won't change or a minute without their leaders."
+what_to_do = "Repair the part that didn't commit from the message's details. To avoid it, keep such writes in one table group, or use `reject` or `sprig_2pc`. For a stream publish, don't send the statement again (the appended records would be appended twice): publish only the records of the partitions not appended, or publish inside a transaction (`BEGIN ... COMMIT`), which lands all or nothing."
 
 [ER_SPRIG_DTX_ROLLED_BACK]
 meaning = "A distributed transaction was rolled back, for example because a branch failed to prepare within `txn.prepare_timeout_ms` or a lock wait broke it; the reason is in the message."

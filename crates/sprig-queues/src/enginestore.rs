@@ -45,6 +45,15 @@
 //! letters of queues still home), part `s` shard `s`'s; the vhost's
 //! forwarder moves each part where its unit is led. A re-split or merge of
 //! a shard gives its outbox rows to its first target (the engine's copy).
+//!
+//! **Reads where the node holds no copy (SE1659).** SQL reads a queue's
+//! stored messages (`mq_browse`, `mq_info`'s count, the queue read as a
+//! table) from this node's store. With more nodes than a unit has copies,
+//! the node may hold none of the queue's unit: then the read goes to the
+//! node leading it ([`RemoteReads`], the gateway's `QueuePeer.Browse`),
+//! which answers from its own store after a read barrier
+//! ([`EngineMsgStore::read_here`]). A node with a copy reads its own, as
+//! before.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -84,6 +93,87 @@ pub struct EngineQueues {
     engine: Engine,
     durability: Durability,
     stores: Mutex<HashMap<(u64, u32), Arc<EngineMsgStore>>>,
+    remote: Remote,
+}
+
+/// How long a read keeps placing its queue again while the node asked
+/// says the queue's shard moved (SE1659).
+const REROUTE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// The pause between two such tries.
+const REROUTE_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// The node's [`RemoteReads`], once the gateway set it.
+type Remote = Arc<std::sync::OnceLock<Arc<dyn RemoteReads>>>;
+
+/// A read of one queue's stored messages (SE1659).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueRead {
+    /// Every lane's messages after `after` (lane, priority class,
+    /// sequence), up to `limit`: [`EngineMsgStore::browse`].
+    Browse {
+        /// Start after this message (`None`: from the first).
+        after: Option<(u16, u8, u64)>,
+        /// At most this many.
+        limit: usize,
+    },
+    /// One lane's messages after `after` (priority class, sequence), up to
+    /// `limit`: [`MsgStore::load`].
+    Load {
+        /// The lane.
+        lane: u16,
+        /// Start after this message (`None`: from the first).
+        after: Option<(u8, u64)>,
+        /// At most this many.
+        limit: usize,
+    },
+    /// How many messages are stored: [`MsgStore::stored`].
+    Stored,
+}
+
+/// What a [`QueueRead`] gives.
+#[derive(Debug, Clone, PartialEq)]
+pub enum QueueReadAnswer {
+    /// Messages, in the queue's order.
+    Msgs(Vec<StoredMsg>),
+    /// A count.
+    Count(u64),
+}
+
+/// Reads of a queue's messages on the node leading its unit, for a node
+/// that holds no copy of it (SE1659). The gateway's is `QueuePeer.Browse`
+/// to the gateway where the unit is led.
+pub trait RemoteReads: Send + Sync + 'static {
+    /// Whether this node holds a copy of `unit` that may answer reads.
+    fn copy_here(&self, unit: UnitId) -> bool;
+
+    /// `read` of queue `queue` of vhost (`tenant`, `db`), whose messages
+    /// are in shard `shard` (0: the tenant's unit), on the node leading
+    /// that shard's unit. The shard is the caller's: the serving node may
+    /// not hold the tenant's unit, where the queues' map is.
+    /// [`StoreError::Fenced`]: the shard isn't that node's to answer for
+    /// now (it moved): the caller places the queue again and retries.
+    fn read(
+        &self,
+        tenant: u64,
+        db: u32,
+        queue: u64,
+        shard: u32,
+        read: QueueRead,
+    ) -> futures::future::BoxFuture<'static, Result<QueueReadAnswer, StoreError>>;
+
+    /// [`RemoteReads::read`] from a thread that can't await (the SQL
+    /// planner's storage): blocks it until the answer comes.
+    ///
+    /// # Errors
+    /// As [`RemoteReads::read`].
+    fn read_blocking(
+        &self,
+        tenant: u64,
+        db: u32,
+        queue: u64,
+        shard: u32,
+        read: QueueRead,
+    ) -> Result<QueueReadAnswer, StoreError>;
 }
 
 impl std::fmt::Debug for EngineQueues {
@@ -100,7 +190,14 @@ impl EngineQueues {
             engine,
             durability,
             stores: Mutex::new(HashMap::new()),
+            remote: Arc::default(),
         }
+    }
+
+    /// Reads of queues whose unit this node holds no copy of go through
+    /// `r` (SE1659); set once, before or after the stores open.
+    pub fn set_remote_reads(&self, r: Arc<dyn RemoteReads>) {
+        let _ = self.remote.set(r);
     }
 
     /// The store of one vhost (tenant, database).
@@ -112,6 +209,7 @@ impl EngineQueues {
                 durability: self.durability,
                 scope: (tenant, db),
                 lanes: Mutex::new(HashMap::new()),
+                remote: Arc::clone(&self.remote),
             })
         }))
     }
@@ -133,6 +231,8 @@ pub struct EngineMsgStore {
     ///
     /// One cache per unit the vhost's queues are in (SE1653).
     lanes: Mutex<HashMap<UnitId, LaneCache>>,
+    /// Reads where this node holds no copy of a queue's unit (SE1659).
+    remote: Remote,
 }
 
 /// One unit's lane cache, with the leader epoch it was built under.
@@ -690,15 +790,180 @@ impl EngineMsgStore {
     /// stored when it runs, delivered but unacknowledged messages included
     /// (SQL reads a queue as a table this way).
     ///
+    /// Where this node holds no copy of the queue's unit, the node leading
+    /// it answers (SE1659): this thread waits for it.
+    ///
     /// # Errors
-    /// The store's; a message that doesn't decode.
+    /// The store's; a message that doesn't decode; the remote read's.
     pub fn browse(
         &self,
         queue: u64,
         after: Option<(u16, u8, u64)>,
         limit: usize,
     ) -> Result<Vec<StoredMsg>, StoreError> {
-        let queue = self.q(queue);
+        let read = QueueRead::Browse { after, limit };
+        let t0 = std::time::Instant::now();
+        loop {
+            let q = self.q(queue);
+            let Some(r) = self.remote_for(q) else {
+                return self.browse_here(q, after, limit);
+            };
+            match r.read_blocking(self.scope.0, self.scope.1, queue, q.shard, read) {
+                // The shard moved under the read: placed again.
+                Err(StoreError::Fenced) if t0.elapsed() < REROUTE_WAIT => {
+                    std::thread::sleep(REROUTE_PAUSE);
+                }
+                other => return msgs(other?),
+            }
+        }
+    }
+
+    /// [`RemoteReads::read`] of `queue`, placed again while the node asked
+    /// says its shard moved (SE1659); `None` when this node holds a copy.
+    async fn remote_read(
+        &self,
+        queue: u64,
+        read: QueueRead,
+    ) -> Option<Result<QueueReadAnswer, StoreError>> {
+        let t0 = std::time::Instant::now();
+        loop {
+            let q = self.q(queue);
+            let r = self.remote_for(q)?;
+            match r
+                .read(self.scope.0, self.scope.1, queue, q.shard, read)
+                .await
+            {
+                Err(StoreError::Fenced) if t0.elapsed() < REROUTE_WAIT => {
+                    tokio::time::sleep(REROUTE_PAUSE).await;
+                }
+                other => return Some(other),
+            }
+        }
+    }
+
+    /// Whether this node may answer reads of queue `q` from `unit` (its
+    /// shard's) now (SE1659): it leads the unit (a replicated one), the
+    /// queues haven't left the unit (no job of the unit over the queues
+    /// object has cut over: a re-split, a merge, or the tenant unit's split
+    /// of its queues), and this node's own map, where it has one, places
+    /// the queue there.
+    fn answers_for(&self, q: Q, unit: UnitId) -> bool {
+        if self.engine.is_replicated_unit(unit) && self.engine.leader_epoch(unit) == 0 {
+            return false;
+        }
+        let moved = self.engine.split_states(unit).iter().any(|st| {
+            st.phase == sprig_engine::shards::Phase::Retired && st.spec.objects.contains(&OBJECT)
+        });
+        let mine = self.q(q.id).shard;
+        !moved && (mine == 0 || mine == q.shard)
+    }
+
+    /// The reads of `q` go elsewhere: this node holds no copy of its unit
+    /// (SE1659).
+    fn remote_for(&self, q: Q) -> Option<Arc<dyn RemoteReads>> {
+        let r = self.remote.get()?;
+        (!r.copy_here(self.unit_of(q))).then(|| Arc::clone(r))
+    }
+
+    /// `read` of `queue`, in shard `shard` as the caller placed it, from
+    /// this node's own store, after a read barrier: the serving side of a
+    /// node without a copy's read (SE1659). Refused where this node holds
+    /// no copy either, and with [`StoreError::Fenced`] (the caller places
+    /// the queue again) where the shard isn't this node's to answer for
+    /// now ([`Self::answers_for`]), checked before and after the read.
+    ///
+    /// # Errors
+    /// No copy here (the caller looks the leader up again); `Fenced`; the
+    /// store's.
+    pub async fn read_here(
+        &self,
+        queue: u64,
+        shard: u32,
+        read: QueueRead,
+    ) -> Result<QueueReadAnswer, StoreError> {
+        let q = Q { id: queue, shard };
+        let unit = self.unit_of(q);
+        if let Some(r) = self.remote.get()
+            && !r.copy_here(unit)
+        {
+            return Err(failed(format!(
+                "this node holds no copy of unit {} of queue {queue}",
+                unit.0
+            )));
+        }
+        // Checked before and after the read: a cutover between them (the
+        // queue's span went to other shards) discards what was read.
+        if !self.answers_for(q, unit) {
+            return Err(StoreError::Fenced);
+        }
+        self.caught_up(unit).await;
+        let out = match read {
+            QueueRead::Browse { after, limit } => {
+                QueueReadAnswer::Msgs(self.browse_here(q, after, limit)?)
+            }
+            QueueRead::Load { lane, after, limit } => {
+                QueueReadAnswer::Msgs(self.load_here(q, lane, after, limit)?)
+            }
+            QueueRead::Stored => QueueReadAnswer::Count(self.stored_here(q)?),
+        };
+        if !self.answers_for(q, unit) {
+            return Err(StoreError::Fenced);
+        }
+        Ok(out)
+    }
+
+    fn load_here(
+        &self,
+        queue: Q,
+        lane: u16,
+        after: Option<(u8, u64)>,
+        limit: usize,
+    ) -> Result<Vec<StoredMsg>, StoreError> {
+        let lp = self.lane_p(queue, lane);
+        let end = prefix_end(&lp).unwrap_or_default();
+        let from = match after {
+            None => lp.clone(),
+            Some((pc, seq)) => match seq.checked_add(1) {
+                Some(n) => self.msg_key(queue, lane, pc, n),
+                None => self.msg_key(queue, lane, pc.saturating_add(1), 0),
+            },
+        };
+        self.scan(&from, &end, limit)?
+            .into_iter()
+            .map(|(k, v)| {
+                let tail = &k[lp.len()..];
+                let pclass = tail[0];
+                let seq = u64::from_be_bytes(tail[1..9].try_into().map_err(failed)?);
+                dec_msg(lane, pclass, seq, &v)
+            })
+            .collect()
+    }
+
+    fn stored_here(&self, queue: Q) -> Result<u64, StoreError> {
+        let qp = self.queue_p(MSGS, queue);
+        let end = prefix_end(&qp).unwrap_or_default();
+        let mut n = 0u64;
+        let mut from = qp.clone();
+        loop {
+            let page = self.scan(&from, &end, 4096)?;
+            n += page.len() as u64;
+            match page.last() {
+                Some((k, _)) if page.len() == 4096 => {
+                    from.clone_from(k);
+                    from.push(0);
+                }
+                _ => break,
+            }
+        }
+        Ok(n)
+    }
+
+    fn browse_here(
+        &self,
+        queue: Q,
+        after: Option<(u16, u8, u64)>,
+        limit: usize,
+    ) -> Result<Vec<StoredMsg>, StoreError> {
         let p = self.queue_p(MSGS, queue);
         let lo = match after {
             None => p.clone(),
@@ -804,6 +1069,14 @@ impl EngineMsgStore {
     }
 }
 
+/// The messages of a [`QueueReadAnswer`].
+fn msgs(a: QueueReadAnswer) -> Result<Vec<StoredMsg>, StoreError> {
+    match a {
+        QueueReadAnswer::Msgs(m) => Ok(m),
+        QueueReadAnswer::Count(_) => Err(failed("messages answered with a count")),
+    }
+}
+
 /// Adds deletes of the messages `refs` of one lane: runs of consecutive
 /// sequence numbers in one priority class become one range delete.
 fn delete_runs(p: &mut Payload, s: &EngineMsgStore, queue: Q, lane: u16, refs: &[MsgRef]) {
@@ -899,25 +1172,13 @@ impl MsgStore for EngineMsgStore {
         after: Option<(u8, u64)>,
         limit: usize,
     ) -> Result<Vec<StoredMsg>, StoreError> {
-        let queue = self.q(queue);
-        let lp = self.lane_p(queue, lane);
-        let end = prefix_end(&lp).unwrap_or_default();
-        let from = match after {
-            None => lp.clone(),
-            Some((pc, seq)) => match seq.checked_add(1) {
-                Some(n) => self.msg_key(queue, lane, pc, n),
-                None => self.msg_key(queue, lane, pc.saturating_add(1), 0),
-            },
-        };
-        self.scan(&from, &end, limit)?
-            .into_iter()
-            .map(|(k, v)| {
-                let tail = &k[lp.len()..];
-                let pclass = tail[0];
-                let seq = u64::from_be_bytes(tail[1..9].try_into().map_err(failed)?);
-                dec_msg(lane, pclass, seq, &v)
-            })
-            .collect()
+        match self
+            .remote_read(queue, QueueRead::Load { lane, after, limit })
+            .await
+        {
+            Some(a) => msgs(a?),
+            None => self.load_here(self.q(queue), lane, after, limit),
+        }
     }
 
     async fn existing(&self, queue: u64, ids: &[MsgId]) -> Result<Vec<MsgId>, StoreError> {
@@ -1183,22 +1444,13 @@ impl MsgStore for EngineMsgStore {
     }
 
     async fn stored(&self, queue: u64) -> Result<u64, StoreError> {
-        let qp = self.queue_p(MSGS, self.q(queue));
-        let end = prefix_end(&qp).unwrap_or_default();
-        let mut n = 0u64;
-        let mut from = qp.clone();
-        loop {
-            let page = self.scan(&from, &end, 4096)?;
-            n += page.len() as u64;
-            match page.last() {
-                Some((k, _)) if page.len() == 4096 => {
-                    from.clone_from(k);
-                    from.push(0);
-                }
-                _ => break,
-            }
+        match self.remote_read(queue, QueueRead::Stored).await {
+            Some(a) => match a? {
+                QueueReadAnswer::Count(n) => Ok(n),
+                QueueReadAnswer::Msgs(_) => Err(failed("a count answered with messages")),
+            },
+            None => self.stored_here(self.q(queue)),
         }
-        Ok(n)
     }
 
     async fn purge_ledger(

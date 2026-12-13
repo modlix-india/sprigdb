@@ -33,13 +33,13 @@
 use std::fmt::Write as _;
 
 use sprig_engine::keys::collation::Collation;
-use sprig_engine::row::Value;
+use sprig_engine::row::{ColumnType, LobSize, Value};
 
 use super::string::text;
 use crate::error::{Result, SqlError};
-use crate::expr::{Env, Node, string_node};
+use crate::expr::{Env, Expr, Node, string_node};
 use crate::session::Ctx;
-use crate::types::{Derivation, ExprType, Kind};
+use crate::types::{Derivation, ExprType, Kind, mb_max_len};
 
 /// The functions this module builds.
 pub(crate) const NAMES: &[&str] = &[
@@ -444,9 +444,35 @@ pub fn to_text(v: &[f32]) -> String {
     format!("[{}]", parts.join(","))
 }
 
+/// MariaDB's name of a bare column's type in 4079 (SE2312, observed on
+/// mariadb:11.8): its declared type, whatever its length or character set
+/// (a `TEXT` is `blob`, a `TINYTEXT` `tinyblob`, a `VARCHAR(20000)`
+/// `varchar`). `None` for the types [`illegal_type`] names from the
+/// value's type (binary strings among them, which may stand there).
+fn column_type_name(ty: &ColumnType) -> Option<&'static str> {
+    Some(match ty {
+        ColumnType::Char { .. } => "char",
+        ColumnType::VarChar { .. } | ColumnType::Enum { .. } | ColumnType::Set { .. } => "varchar",
+        ColumnType::Text { size, .. } => match size {
+            LobSize::Tiny => "tinyblob",
+            LobSize::Normal => "blob",
+            LobSize::Medium => "mediumblob",
+            LobSize::Long => "longblob",
+        },
+        ColumnType::Json => "longblob/json",
+        _ => return None,
+    })
+}
+
 /// MariaDB's name of an argument's type in 4079; `None` when the argument
-/// may stand there (a binary string, `NULL`, a parameter).
-fn illegal_type(a: &Node) -> Option<String> {
+/// may stand there (a binary string, `NULL`, a parameter). `src` is the
+/// argument as written: a bare column is named by its declared type.
+fn illegal_type(a: &Node, src: Option<&Expr>) -> Option<String> {
+    if let Some(Expr::Column(c)) = src
+        && let Some(name) = column_type_name(&c.ty)
+    {
+        return Some(name.to_owned());
+    }
     let t = &a.ty;
     if let Some(f) = t.fbt {
         return Some(f.name().into());
@@ -464,10 +490,18 @@ fn illegal_type(a: &Node) -> Option<String> {
         // A parameter is typed when it is bound.
         Kind::Str if &*a.text == "?" => return None,
         Kind::Str if a.text.starts_with('@') => "longblob".into(),
-        Kind::Str if t.len < MAX_DIM => "varchar".into(),
-        Kind::Str if t.len <= 65_535 => "blob".into(),
-        Kind::Str if t.len <= 16_777_215 => "mediumblob".into(),
-        Kind::Str => "longblob".into(),
+        // Any other string by its longest value in bytes (SE2312): a
+        // `CONCAT` of a latin1 `VARCHAR(20000)` is a `varchar`, of a
+        // latin1 `TEXT` a `blob`, of a utf8mb4 one a `mediumblob`.
+        Kind::Str => {
+            let mb = if t.mb3 { 3 } else { mb_max_len(t.coll) };
+            match u64::from(t.len) * u64::from(mb) {
+                n if n < 65_532 => "varchar".into(),
+                n if n <= 65_535 => "blob".into(),
+                n if n <= 16_777_215 => "mediumblob".into(),
+                _ => "longblob".into(),
+            }
+        }
         Kind::Int => match t.width {
             1 => int("tinyint"),
             2 => int("smallint"),
@@ -489,8 +523,8 @@ fn illegal_type(a: &Node) -> Option<String> {
 }
 
 /// 4079 for an argument of operation `op` that takes binary vectors.
-fn check_arg(a: &Node, op: &str) -> Result<()> {
-    match illegal_type(a) {
+fn check_arg(a: &Node, src: Option<&Expr>, op: &str) -> Result<()> {
+    match illegal_type(a, src) {
         None => Ok(()),
         Some(ty) => Err(SqlError::new(
             4079,
@@ -520,8 +554,13 @@ fn vector_of(v: Value) -> Option<Vec<f32>> {
 ///
 /// # Errors
 /// 1582 for a wrong number of arguments; 4079 for an argument of a type
-/// the function doesn't take; 4206 for `VEC_DISTANCE`.
-pub(crate) fn build(name: &str, args: Vec<Node>, env: Env<'_>) -> Result<Node> {
+/// the function doesn't take; 4206 for `VEC_DISTANCE`. `src` holds the
+/// arguments as written, `args` their compiled nodes.
+pub(crate) fn build(name: &str, src: &[Expr], args: Vec<Node>, env: Env<'_>) -> Result<Node> {
+    let src: Vec<&Expr> = src
+        .iter()
+        .filter(|a| !matches!(a, Expr::Keyword(_)))
+        .collect();
     let want = if name.starts_with("VEC_DISTANCE") {
         2
     } else {
@@ -533,8 +572,8 @@ pub(crate) fn build(name: &str, args: Vec<Node>, env: Env<'_>) -> Result<Node> {
     match name {
         "VEC_DISTANCE" => Err(no_index()),
         "VEC_DISTANCE_COSINE" | "VEC_DISTANCE_EUCLIDEAN" => {
-            for a in &args {
-                check_arg(a, name)?;
+            for (i, a) in args.iter().enumerate() {
+                check_arg(a, src.get(i).copied(), name)?;
             }
             let mut args: Vec<Node> = args.into_iter().map(|a| string_node(a, env)).collect();
             let b = args.pop().ok_or_else(|| SqlError::param_count(name))?;
@@ -591,13 +630,17 @@ pub(crate) fn build(name: &str, args: Vec<Node>, env: Env<'_>) -> Result<Node> {
                 .into_iter()
                 .next()
                 .ok_or_else(|| SqlError::param_count(name))?;
-            check_arg(&a, "VEC_ToText")?;
+            check_arg(&a, src.first().copied(), "VEC_ToText")?;
             let a = string_node(a, env);
             let len = (a.ty.len / 4)
                 .min(MAX_DIM)
                 .saturating_mul(TEXT_PER_VALUE)
                 .saturating_add(2);
-            let ty = ExprType::string(len, env.conn(), Derivation::Coercible).nullable();
+            // No decimals in its result metadata (MariaDB: 0, SE2313).
+            let ty = ExprType {
+                dec: 0,
+                ..ExprType::string(len, env.conn(), Derivation::Coercible).nullable()
+            };
             Ok(Node::new(ty, "vec_totext", move |ctx, row| {
                 let Some(b) = text(a.eval(ctx, row)?) else {
                     return Ok(Value::Null);
@@ -658,6 +701,88 @@ mod tests {
         assert_eq!(euclidean(&[f32::INFINITY], &[5.0]), Some(0.0));
         assert_eq!(euclidean(&[1.0], &[1.0, 2.0]), None);
         assert_eq!(cosine(&[1.0], &[1.0, 2.0]), None);
+    }
+
+    #[test]
+    fn a_text_argument_is_named_as_mariadb_names_it() {
+        // SE2312: 4079's type names observed on mariadb:11.8. A bare column
+        // is named by its declared type (a utf8mb4 `TEXT` is `blob`, which
+        // was `mediumblob` here); any other string by its longest value
+        // in bytes.
+        use sprig_engine::keys::collation::Collation as C;
+        let u = C::Utf8mb4GeneralCi;
+        let l = C::Latin1SwedishCi;
+        let text = |size, collation| ColumnType::Text { size, collation };
+        let col = |ty| Expr::column(0, "t", ty, true);
+        let concat = |ty| Expr::Func("CONCAT".into(), vec![col(ty)]);
+        let session = crate::Session::new(crate::Persona::MariaDb);
+        let name = |arg: Expr| {
+            let call = Expr::Func(
+                "VEC_DISTANCE_EUCLIDEAN".into(),
+                vec![arg, Expr::Hex(vec![0; 4])],
+            );
+            match crate::compile(&call, &session) {
+                Ok(_) => "(taken)".to_owned(),
+                Err(e) => {
+                    assert_eq!(e.code, 4079, "{}", e.message);
+                    e.message
+                        .trim_start_matches("Illegal parameter data type ")
+                        .trim_end_matches(" for operation 'VEC_DISTANCE_EUCLIDEAN'")
+                        .to_owned()
+                }
+            }
+        };
+        // VEC_ToText's result shows no decimals, as MariaDB's does.
+        let to_text = Expr::Func("VEC_TOTEXT".into(), vec![Expr::Hex(vec![0; 4])]);
+        let c = crate::compile(&to_text, &session).unwrap();
+        assert_eq!(c.meta().dec, 0);
+        for (arg, want) in [
+            (col(text(LobSize::Normal, u)), "blob"),
+            (col(text(LobSize::Normal, l)), "blob"),
+            (col(text(LobSize::Tiny, u)), "tinyblob"),
+            (col(text(LobSize::Medium, u)), "mediumblob"),
+            (col(text(LobSize::Long, l)), "longblob"),
+            (
+                col(ColumnType::Char {
+                    chars: 5,
+                    collation: l,
+                }),
+                "char",
+            ),
+            (
+                col(ColumnType::VarChar {
+                    chars: 20_000,
+                    collation: l,
+                }),
+                "varchar",
+            ),
+            (col(ColumnType::Json), "longblob/json"),
+            (col(ColumnType::Enum { members: 2 }), "varchar"),
+            (col(ColumnType::Set { members: 2 }), "varchar"),
+            (col(ColumnType::VarBinary { bytes: 12 }), "(taken)"),
+            (concat(text(LobSize::Normal, u)), "mediumblob"),
+            (concat(text(LobSize::Normal, l)), "blob"),
+            (concat(text(LobSize::Tiny, u)), "varchar"),
+            (concat(text(LobSize::Medium, u)), "longblob"),
+            (
+                concat(ColumnType::VarChar {
+                    chars: 20_000,
+                    collation: l,
+                }),
+                "varchar",
+            ),
+            (
+                concat(ColumnType::VarChar {
+                    chars: 16_000,
+                    collation: u,
+                }),
+                "varchar",
+            ),
+            (Expr::str("[1,2]"), "varchar"),
+        ] {
+            let shown = format!("{arg:?}");
+            assert_eq!(name(arg), want, "{shown}");
+        }
     }
 
     #[test]

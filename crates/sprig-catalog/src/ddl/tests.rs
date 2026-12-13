@@ -972,6 +972,56 @@ async fn the_janitor_resolves_an_abandoned_job_without_another_ddl() {
     assert_eq!(intents(), 0);
 }
 
+/// The janitor's executors where it reaches no cluster (a gateway's own
+/// engine).
+struct NoCluster;
+
+#[async_trait::async_trait]
+impl JobExecutors for NoCluster {
+    async fn executor(&self, _tenant: TenantId) -> Result<Arc<dyn DdlExecutor>> {
+        Err(SprigError::internal("no cluster here"))
+    }
+}
+
+/// SE2057: a job a waiting DDL resolved ends the janitor's work at its next
+/// look even when the janitor reaches no cluster (before, it went through
+/// every look, two minutes, and then warned the job was still unresolved).
+#[tokio::test]
+async fn the_janitor_stops_at_once_when_a_waiter_resolved_the_job() {
+    let Env { v, exec } = billing_with_orders().await;
+    let exec = Arc::new(exec);
+    let engine = DdlEngine::new(v.clone(), Arc::new(SystemClock));
+    let intents = || {
+        DdlIntent::all(
+            &v.backend()
+                .tables(T)
+                .unwrap()
+                .settings
+                .into_values()
+                .collect::<Vec<_>>(),
+        )
+    };
+    let hang = Hang::new(&exec);
+    let dropped = tokio::time::timeout(
+        Duration::from_millis(100),
+        engine.execute(&req(alter("orders"), "ALTER TABLE orders ADD c INT"), &hang),
+    )
+    .await;
+    assert!(dropped.is_err());
+    let job = intents().first().expect("the dropped statement's job").job;
+    // A waiting DDL resolves it.
+    let n = engine
+        .resolve_abandoned(T, JobId(uuid::Uuid::now_v7()), &*exec)
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+    assert!(intents().is_empty());
+    let t = std::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(5), engine.tidy(T, job, &NoCluster))
+        .await
+        .unwrap_or_else(|_| panic!("the janitor still looked after {:?}", t.elapsed()));
+}
+
 #[test]
 fn owner_ids_name_the_label_and_the_process() {
     let env_owner = format!("gateway:dc-a:gw-1@{}.7", process_token());

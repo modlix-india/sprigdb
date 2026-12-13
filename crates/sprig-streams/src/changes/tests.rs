@@ -472,3 +472,162 @@ fn a_snapshot_export_does_not_hold_the_units_apply() {
         "the unit's apply waited for the snapshot export (commit done: {committed}, head: {head:?})"
     );
 }
+
+/// An engine sealing with `ring` (the same keyring across reopens, as a
+/// node's keyring file would be).
+fn sealed_engine(dir: &Path, ring: &Arc<sprig_engine::crypt::Keyring>) -> Engine {
+    let mut c = EngineConfig::new(dir.join("engine"));
+    c.store = StoreKind::Rocks;
+    c.checkpoint_interval = Duration::ZERO;
+    c.log.sync = SyncMode::Off;
+    c.budget.engine_mb = 64;
+    c.encryption = sprig_engine::crypt::Choice::With(Arc::clone(ring));
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match Engine::open(c.clone()) {
+            Ok(e) => return e,
+            Err(e)
+                if e.message.contains("lock hold by current process")
+                    && std::time::Instant::now() < until =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
+fn ring() -> Arc<sprig_engine::crypt::Keyring> {
+    use sprig_engine::crypt::{Keyring, LocalKek, Secret};
+    let kek = LocalKek::from_secret(&Secret::new([9; 32]), "test").unwrap();
+    Keyring::in_memory(Arc::new(kek)).unwrap()
+}
+
+const OTHER: u64 = 8;
+
+fn put_to(e: &Engine, tenant: u64, id: u32, v: &[u8]) {
+    let mut t = e.begin(TxnOptions::default()).unwrap();
+    t.put(
+        keys::encode(tenant, 0, 5, kind::PRIMARY, 0, &id.to_be_bytes(), None),
+        v.to_vec(),
+    )
+    .unwrap();
+    t.commit().unwrap().wait().unwrap();
+}
+
+fn settle_unit(e: &Engine, u: u64) {
+    let u = UnitId(u);
+    let want = e.consensus().durable_index(u);
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while e.last_applied_of(u) < want && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Rows of `T` and of `OTHER`, every record flushed into sealed segments.
+fn two_tenants(e: &Engine, log: &ChangeLog) {
+    for i in 0..30u32 {
+        put_to(e, T, i, &[5u8; 120]);
+        put_to(e, OTHER, i, &[6u8; 120]);
+    }
+    settle_unit(e, Engine::unit_of_tenant(T).0);
+    settle_unit(e, Engine::unit_of_tenant(OTHER).0);
+    log.flush().unwrap();
+}
+
+fn other_records(log: &ChangeLog) -> usize {
+    let u = Engine::unit_of_tenant(OTHER).0;
+    let mut r = log.reader(u, Pos::default(), None).unwrap();
+    let mut n = 0;
+    loop {
+        let p = r.read(1 << 20).unwrap();
+        n += p.changes.len();
+        if p.at_end {
+            return n;
+        }
+    }
+}
+
+/// SE2227: a dropped tenant's units leave the change log (manifest first,
+/// then the folder), so the log opens again once the tenant's key is
+/// destroyed. Before `forget_tenant` the next open read the unit's sealed
+/// segments and failed for want of the key.
+#[test]
+fn a_forgotten_tenant_reopens_without_its_key() {
+    let d = TempDir::new("chg-forget");
+    let k = ring();
+    let dir = d.path().join("changes");
+    let mine = Engine::unit_of_tenant(T).0;
+    let udir = unit_dir(&dir, mine);
+    {
+        let e = sealed_engine(d.path(), &k);
+        let log = ChangeLog::open(&e, &dir, cfg()).unwrap();
+        two_tenants(&e, &log);
+        assert!(
+            fs::read_dir(&udir).unwrap().count() > 0,
+            "the unit has segments"
+        );
+        assert_eq!(log.forget_tenant(T).unwrap(), 1);
+        assert!(!udir.exists(), "the unit's folder is still there");
+        let m = read_manifest(&dir).unwrap().unwrap();
+        assert!(!m.units.contains_key(&mine), "the manifest still lists it");
+        assert!(log.units().iter().all(|u| *u != mine));
+        assert_eq!(other_records(&log), 30);
+    }
+    k.forget_tenant(T).unwrap();
+    for round in 0..2 {
+        let e = sealed_engine(d.path(), &k);
+        let log = ChangeLog::open(&e, &dir, cfg())
+            .unwrap_or_else(|e| panic!("round {round}: the change log didn't open: {e}"));
+        // Each round wrote one more record of the other tenant.
+        assert_eq!(
+            other_records(&log),
+            30 + usize::try_from(round).unwrap(),
+            "round {round}"
+        );
+        assert!(!udir.exists() || fs::read_dir(&udir).unwrap().count() == 0);
+        put_to(&e, OTHER, 100 + round, b"after");
+        settle_unit(&e, Engine::unit_of_tenant(OTHER).0);
+        log.flush().unwrap();
+    }
+    assert!(
+        k.keys()
+            .iter()
+            .all(|(_, p)| *p != sprig_engine::crypt::Purpose::Tenant(T)),
+        "a key of the forgotten tenant came back"
+    );
+}
+
+/// SE2227, a kill between the two steps: the manifest no longer lists the
+/// unit but its folder is still there (the removal never ran). The next
+/// open removes the folder without reading it, so the key may be gone.
+#[test]
+fn a_kill_between_the_manifest_and_the_folder_leaves_a_clean_open() {
+    let d = TempDir::new("chg-forget-kill");
+    let k = ring();
+    let dir = d.path().join("changes");
+    let mine = Engine::unit_of_tenant(T).0;
+    let udir = unit_dir(&dir, mine);
+    let aside = d.path().join("aside");
+    {
+        let e = sealed_engine(d.path(), &k);
+        let log = ChangeLog::open(&e, &dir, cfg()).unwrap();
+        two_tenants(&e, &log);
+        fs::create_dir_all(&aside).unwrap();
+        for f in fs::read_dir(&udir).unwrap() {
+            let f = f.unwrap();
+            fs::copy(f.path(), aside.join(f.file_name())).unwrap();
+        }
+        log.forget_unit(mine).unwrap();
+    }
+    // As if the process died after the manifest write.
+    fs::rename(&aside, &udir).unwrap();
+    k.forget_tenant(T).unwrap();
+    let e = sealed_engine(d.path(), &k);
+    let log = ChangeLog::open(&e, &dir, cfg()).unwrap();
+    assert_eq!(other_records(&log), 30);
+    assert!(
+        !udir.exists() || fs::read_dir(&udir).unwrap().count() == 0,
+        "the unlisted folder was kept"
+    );
+}

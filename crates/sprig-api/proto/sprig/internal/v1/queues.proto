@@ -14,6 +14,11 @@ service QueuePeer {
   rpc Relay(stream QueueUp) returns (stream QueueDown);
   // A direct reply-to reply for a requester on this gateway.
   rpc Reply(QueueReplyRequest) returns (QueueReplyAck);
+  // A read of one queue's stored messages, on the gateway where the
+  // queue's unit is led, for a gateway whose node holds no copy of it
+  // (SQL's mq_browse, mq_info and the queue read as a table). Answered
+  // from that node's own store after a read barrier; never forwarded on.
+  rpc Browse(QueueBrowseRequest) returns (QueueBrowseReply);
 }
 
 message QueueOpen {
@@ -202,4 +207,46 @@ message QueueReplyRequest {
 message QueueReplyAck {
   // A live requester got it.
   bool delivered = 1;
+}
+
+message QueueBrowseRequest {
+  uint64 tenant_id = 1;
+  uint32 db_id = 2;
+  uint64 queue_id = 3;
+  // 0 every lane's messages (from `after`), 1 one lane's (`lane`, from
+  // `after`'s priority class and sequence), 2 the stored count.
+  uint32 kind = 4;
+  uint32 lane = 5;
+  // Start after this message (absent: from the first).
+  QueueDeliveryId after = 6;
+  uint32 limit = 7;
+  // The shard the queue's messages are in, as the caller's map places it
+  // (0: the tenant's unit); the serving node may not hold the tenant's
+  // unit, where the map is.
+  uint32 shard = 8;
+}
+
+// A stored message, as the store keeps it.
+message QueueStoredMessage {
+  QueueDeliveryId id = 1;
+  bytes msg_id = 2;
+  QueueMessage message = 3;
+  bool has_expiry = 4;
+  int64 expires_at_ms = 5;
+  uint32 delivery_count = 6;
+  // x-death, encoded (absent: none).
+  bool has_deaths = 7;
+  bytes deaths = 8;
+}
+
+message QueueBrowseReply {
+  // Set on failure (no copy here: look the leader up again).
+  QueueError error = 1;
+  repeated QueueStoredMessage messages = 2;
+  // Kind 2's count.
+  uint64 count = 3;
+  // The shard isn't this node's to answer for now (not led here, or the
+  // queue's span left it at a re-split or merge): place the queue again
+  // and retry. Never answered from a shard the node no longer holds.
+  bool moved = 4;
 }

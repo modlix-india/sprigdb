@@ -85,6 +85,17 @@
 //! committed that row in between, so the view must show the row it locked,
 //! cutover or not (SE2190). The invariants don't change.
 //!
+//! **Copy reads (`copy_reads`, SE2230).** With spread owners and the
+//! global snapshot, readers run their reads under a read policy (a reader
+//! session's statement: exact or bounded, drawn per read), and the home's
+//! copies of the shards owned elsewhere are offered as ready copies
+//! (`UnitReader::copy_ready`), so the engine's copy path
+//! (`Engine::with_copy_reads`, the copies' waits run side by side for a
+//! scan) decides every such read. Those copies are the setup's and never
+//! written again, and units here aren't Raft-replicated, so a copy read
+//! that answered from them would be stale: every read must still go to the
+//! owner, and the invariants don't change.
+//!
 //! (When the clock stop exists, M12 step 8: a node beyond the clock bound
 //! stops serving and none of its reads are counted. `SnapshotRunStats`
 //! already counts reads served by a node a clock probe would find beyond
@@ -195,6 +206,9 @@ pub struct SnapshotSimConfig {
     /// with S2 the coordinator may hold that lock in its own table while
     /// every unit it writes is led elsewhere.
     pub parent_locks: bool,
+    /// Reads under a read policy, the home's stale copies of shards owned
+    /// elsewhere offered as ready copies (SE2230); needs `spread`.
+    pub copy_reads: bool,
 }
 
 impl Default for SnapshotSimConfig {
@@ -221,6 +235,7 @@ impl Default for SnapshotSimConfig {
             reshard: false,
             write_pause_ms: 0,
             parent_locks: false,
+            copy_reads: false,
         }
     }
 }
@@ -283,6 +298,8 @@ pub struct SnapshotRunStats {
     pub lock_audits: u64,
     /// `parent_locks`: third accounts share-locked by transfers.
     pub parent_locks: u64,
+    /// `copy_reads`: shard copies offered to reads as ready.
+    pub copy_offers: u64,
 }
 
 impl SnapshotRunStats {
@@ -312,6 +329,7 @@ impl SnapshotRunStats {
         self.err_map_changed += o.err_map_changed;
         self.lock_audits += o.lock_audits;
         self.parent_locks += o.parent_locks;
+        self.copy_offers += o.copy_offers;
     }
 }
 
@@ -636,6 +654,9 @@ impl SnapshotCluster {
         }
         if cfg.remote_participant && !cfg.spread {
             return Err("sim::snapshot: the remote participant needs spread shard owners".into());
+        }
+        if cfg.copy_reads && !cfg.spread {
+            return Err("sim::snapshot: copy reads need shards owned elsewhere (spread)".into());
         }
         if cfg.spread && !cfg.global_snapshot {
             return Err(
@@ -1549,23 +1570,46 @@ impl SnapshotCluster {
         // With the global snapshot: shards owned elsewhere are read on
         // their owners at the view's timestamp; an uncertainty conflict
         // restarts the read (one statement, nothing returned yet).
-        let path: Arc<dyn CommitPath> = Arc::new(SimPath {
+        let sim = Arc::new(SimPath {
             local: e.clone(),
             coord,
             world: self.world.clone(),
             members: self.members.clone(),
             owners: self.owners.clone(),
             max_offset_ms: self.cfg.max_offset_ms.unsigned_abs(),
+            copies: self.cfg.copy_reads.then(|| Arc::new(AtomicU64::new(0))),
         });
+        // `copy_reads`: the read runs as a reader session's statement.
+        let policy = self.cfg.copy_reads.then(|| {
+            let mode = if rng.chance(0.5) {
+                sprig_engine::reads::ReadMode::Exact
+            } else {
+                sprig_engine::reads::ReadMode::Bounded {
+                    max_lag: Duration::from_millis(250),
+                }
+            };
+            sprig_engine::reads::ReadPolicy::new(mode, Duration::ZERO, 0)
+        });
+        let path: Arc<dyn CommitPath> = Arc::clone(&sim) as Arc<dyn CommitPath>;
         let mut t = Txn::begin_on(path, TxnOptions::default());
         // One statement the loop below restarts itself (its reads would
         // otherwise restart on their own, SE2260, waiting real time).
         t.begin_statement();
-        loop {
-            match self.read_in(coord, e, inc, style, rng, &mut t).await {
+        let seen = loop {
+            let got = match &policy {
+                Some(p) => {
+                    sprig_engine::reads::scope(
+                        p.clone(),
+                        self.read_in(coord, e, inc, style, rng, &mut t),
+                    )
+                    .await
+                }
+                None => self.read_in(coord, e, inc, style, rng, &mut t).await,
+            };
+            match got {
                 Ok(seen) => {
                     t.rollback();
-                    return Ok(seen);
+                    break Ok(seen);
                 }
                 Err(StepError::Engine(x)) if t.restart_pending() => {
                     // The restart waits (real time) for commits at or below
@@ -1575,7 +1619,7 @@ impl SnapshotCluster {
                         let sh = e.txn_shared();
                         sh.observe(u.ts);
                         if sh.visible_ts() < u.ts {
-                            return Err(StepError::Gone(
+                            break Err(StepError::Gone(
                                 "a commit at or below the restarted view is still open here",
                             ));
                         }
@@ -1583,9 +1627,13 @@ impl SnapshotCluster {
                     t.restart_statement()?;
                     lock(&self.stats).uncertainty_restarts += 1;
                 }
-                Err(x) => return Err(x),
+                Err(x) => break Err(x),
             }
+        };
+        if let Some(n) = sim.copies.as_ref() {
+            lock(&self.stats).copy_offers += n.load(Ordering::Relaxed);
         }
+        seen
     }
 
     /// One attempt of [`SnapshotCluster::read_on`]'s reads in `t`.
@@ -1914,6 +1962,9 @@ struct SimPath {
     members: Vec<Arc<Member>>,
     owners: Vec<usize>,
     max_offset_ms: u64,
+    /// `copy_reads`: the home's copies of shards owned elsewhere are offered
+    /// as ready (counted here).
+    copies: Option<Arc<AtomicU64>>,
 }
 
 impl SimPath {
@@ -2014,11 +2065,14 @@ impl CommitPath for SimPath {
     fn remote_reader(&self, unit: u64) -> Option<Arc<dyn UnitReader>> {
         let owner = self.owner_of(unit)?;
         (owner != self.coord).then(|| {
-            Arc::new(SimReader {
+            let leader = Arc::new(SimReader {
                 world: self.world.clone(),
                 from: Arc::clone(&self.members[self.coord]),
                 to: Arc::clone(&self.members[owner]),
-            }) as Arc<dyn UnitReader>
+                copies: self.copies.clone(),
+            }) as Arc<dyn UnitReader>;
+            // A reader session's statement: the engine's copy path decides.
+            self.local.with_copy_reads(unit, leader)
         })
     }
     fn max_offset_ms(&self) -> u64 {
@@ -2038,6 +2092,9 @@ struct SimReader {
     world: World,
     from: Arc<Member>,
     to: Arc<Member>,
+    /// `copy_reads`: the coordinator's own (stale) copy is offered as
+    /// ready, and each offer counted.
+    copies: Option<Arc<AtomicU64>>,
 }
 
 impl SimReader {
@@ -2267,6 +2324,12 @@ impl UnitReader for SimReader {
     }
     fn scan(&self, at: &ReadAt, req: &ScanReq<'_>) -> sprig_common::Result<RemoteRead<ScanPage>> {
         self.owner(at)?.read_at_scan(at, req)
+    }
+    fn copy_ready(&self, _unit: u64) -> bool {
+        self.copies.as_ref().is_some_and(|n| {
+            n.fetch_add(1, Ordering::Relaxed);
+            true
+        })
     }
 }
 

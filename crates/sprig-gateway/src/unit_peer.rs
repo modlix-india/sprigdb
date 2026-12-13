@@ -211,6 +211,10 @@ impl UnitReader for PeerReader {
         });
         blocking(|| route(at, &call, |e| e.read_at_scan(at, req), scan_reply))
     }
+
+    fn copy_ready(&self, unit: u64) -> bool {
+        crate::reader::copy_ready(unit)
+    }
 }
 
 /// Runs `f`, which blocks, off the runtime's worker when on one (through

@@ -9,7 +9,7 @@ source: the metric macros in the source tree, and docs/metrics-help.toml
 
 Every metric SprigDB records, as exported on each process's telemetry port (`/metrics`, Prometheus text) and through OTLP. Counters end in `_total`; durations are histograms in seconds.
 
-462 metrics in 55 groups.
+463 metrics in 55 groups.
 
 ## `sprig_advisor_*`
 
@@ -287,7 +287,7 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_gateway_runtime_stalls_total` | counter | - | sprig-gateway | Times the watchdog found the gateway's async runtime stuck for twice `failover.watchdog_ms`. Unit: count. |
 | `sprig_gateway_session_panics_total` | counter | `protocol` | sprig-gateway | Client session tasks that panicked; the gateway logs the panic and closes that connection. `protocol` is `mysql`, `mariadb`, `mongo`, `redis`, `http`, `bolt`, `kafka` or `amqp`. Should stay at 0. Unit: count. |
 | `sprig_gateway_shed_requests_total` | counter | - | sprig-gateway | Requests moved to a blocking thread after using 100 ms of an async worker. Unit: count. |
-| `sprig_gateway_stale_acks_total` | counter | - | sprig-gateway | - |
+| `sprig_gateway_stale_acks_total` | counter | - | sprig-gateway | Catalog versions this gateway acknowledged without loading them, because its lookup lease lapsed since it last reloaded that tenant's catalog: the tenant's next statement here reloads the catalog from the writer first, and fails if that reload fails (SE2172). Unit: count. |
 | `sprig_gateway_stall_kills_total` | counter | - | sprig-gateway | Statements stopped because they held an async worker while the runtime was stuck. Unit: count. |
 | `sprig_gateway_statements_total` | counter | `protocol`, `result`, `tenant` | sprig-gateway | Statements the gateway finished; `protocol` is the front end, `result` is `ok`, `client` (the application's error), `sprig` (SprigDB's error) or `backend` (a backend unreachable or failed), `tenant` the tenant id for busy tenants. Unit: count. |
 | `sprig_gateway_tls_handshakes_total` | counter | `listener`, `outcome`, `version` | sprig-gateway | TLS handshakes on client listeners; `listener` is the listener, `version` the negotiated TLS version (`none` on failure), `outcome` the result. Unit: count. |
@@ -532,6 +532,7 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_queue_published_total` | counter | `path` | sprig-queues | Messages published into queues; `path` is `direct`, `outbox`, `outbox_feed`, `dead_letter`, `delayed` or `change`. Unit: count. |
 | `sprig_queue_redelivered_total` | counter | - | sprig-queues | Queue messages delivered again after an earlier delivery wasn't acknowledged. Unit: count. |
 | `sprig_queue_relay_streams_total` | counter | - | sprig-gateway | Relay streams opened from this gateway to a queue's owner on another gateway. Unit: count. |
+| `sprig_queue_remote_reads_total` | counter | - | sprig-gateway | SQL reads of a queue's stored messages (`mq_browse`, `mq_info`, the queue read as a table) that went to the gateway leading the queue's unit, because this node holds no copy of it. Unit: count. |
 | `sprig_queue_vhost_closes_total` | counter | - | sprig-queues | Vhosts a gateway closed after `queue.vhost_idle_close_seconds` without connections, consumers or work. Unit: count. |
 | `sprig_queue_vhost_wakeups_total` | counter | - | sprig-queues | Closed vhosts a gateway opened again by itself, because a delayed message fell due or a message at a queue's head expired. Unit: count. |
 | `sprig_queue_vhosts_open` | gauge | - | sprig-queues | Vhosts open on this gateway (each runs a forwarder and its queues' owners). Unit: count. |
@@ -650,7 +651,7 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 
 | Metric | Type | Labels | Recorded by | Description |
 |---|---|---|---|---|
-| `sprig_stream_appends_forwarded_total` | counter | `result` | sprig-gateway | SQL stream publishes sent to the node leading their partition's group (`StreamPeer.Append`); `result` is `ok`, `refused` (the leader's answer, such as 39110 after a move) or `transport` (no answer: the batch may still be appended). Unit: calls. |
+| `sprig_stream_appends_forwarded_total` | counter | `result` | sprig-gateway | SQL stream publishes sent to the node leading their partition's group (`StreamPeer.Append`); `result` is `ok`, `refused` (the leader's answer, such as 39110 after a move), `transport` (no answer: the batch may still be appended; it is sent again, and a batch already in is answered as a duplicate) or `partial` (a publish that answered 39442: some of its partitions' batches were appended and the rest met a refusal that won't change, or no leader for a minute; counted once per statement). Unit: calls. |
 | `sprig_stream_appends_rerouted_total` | counter | - | sprig-gateway | Times a SQL stream publish looked its partition groups' leaders up again, after a 39110 or while no leader was known. Unit: count. |
 | `sprig_stream_outbox_forwarded_total` | counter | - | sprig-gateway | Rows of the in-transaction stream outbox appended to their partitions (or found already appended) and removed. Unit: rows. |
 | `sprig_stream_outbox_producer_epochs_total` | counter | - | sprig-gateway | Times the stream outbox's producer on a partition started a new epoch because the partition kept no state of the old one. Unit: count. |

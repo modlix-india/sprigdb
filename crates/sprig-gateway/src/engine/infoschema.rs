@@ -1180,14 +1180,13 @@ fn lengths(c: &define::Col) -> (V, V) {
     match c.ty.base.as_str() {
         "char" | "varchar" => (V::U(n), V::U(n * mb)),
         "binary" | "varbinary" | "vector" => (V::U(n), V::U(n)),
-        "tinytext" => (V::U(255 / mb), V::U(255)),
-        "text" => (V::U(65_535 / mb), V::U(65_535)),
-        "mediumtext" => (V::U(16_777_215 / mb), V::U(16_777_215)),
-        "longtext" => (V::U(4_294_967_295 / mb), V::U(4_294_967_295)),
-        "tinyblob" => (V::U(255), V::U(255)),
-        "blob" => (V::U(65_535), V::U(65_535)),
-        "mediumblob" => (V::U(16_777_215), V::U(16_777_215)),
-        "longblob" => (V::U(4_294_967_295), V::U(4_294_967_295)),
+        // A TEXT's character length is its byte length, whatever its
+        // character set, on both servers (SE2313, mysql:8.4 and
+        // mariadb:11.8: a utf8mb4 TEXT 65535, not 16383), as a BLOB's.
+        "tinytext" | "tinyblob" => (V::U(255), V::U(255)),
+        "text" | "blob" => (V::U(65_535), V::U(65_535)),
+        "mediumtext" | "mediumblob" => (V::U(16_777_215), V::U(16_777_215)),
+        "longtext" | "longblob" => (V::U(4_294_967_295), V::U(4_294_967_295)),
         "enum" | "set" => {
             let longest =
                 c.ty.members
@@ -2840,6 +2839,14 @@ fn simplify(sql: &str) -> String {
         "(`TABLE_NAME`, `CONSTRAINT_NAME`) IN (SELECT `TABLE_NAME`, `CONSTRAINT_NAME` FROM",
         "CONCAT(`TABLE_NAME`, '`.`', `CONSTRAINT_NAME`) IN (SELECT CONCAT(`TABLE_NAME`, '`.`', `CONSTRAINT_NAME`) FROM",
     );
+    // `TABLE_CONSTRAINTS`' conjunct that hides checks naming a hidden
+    // column stays (SE2314): the engine's tables have them (a functional
+    // key part's `_sprig_fxck_` check), unlike hidden-column keys. As one
+    // value each, so the pass below doesn't drop it.
+    owned = owned.replace(
+        " AND (`TABLE_NAME`, `CONSTRAINT_NAME`) NOT IN (SELECT `TABLE_NAME`, `CONSTRAINT_NAME` FROM information_schema.CHECK_CONSTRAINTS ",
+        " AND CONCAT(`TABLE_NAME`, '`.`', `CONSTRAINT_NAME`) NOT IN (SELECT CONCAT(`TABLE_NAME`, '`.`', `CONSTRAINT_NAME`) FROM information_schema.CHECK_CONSTRAINTS ",
+    );
     // The MySQL port's `COLUMN_TYPE`, `COLUMN_DEFAULT` and `EXTRA` forms
     // are computed with the rows (the `_sprig_my_` columns): no regular
     // expression runs for `SHOW COLUMNS` or the MySQL-shaped `COLUMNS`.
@@ -3737,6 +3744,31 @@ mod tests {
         super::try_answer(sql, src, mysql).ok()
     }
 
+    /// SE2313: a TEXT's `CHARACTER_MAXIMUM_LENGTH` is its byte length in
+    /// every character set, as mysql:8.4 and mariadb:11.8 show it (in
+    /// `COLUMNS` and `PARAMETERS`); a VARCHAR's stays its characters.
+    #[test]
+    fn text_character_lengths_are_bytes() {
+        let db_cs = ("utf8mb4".to_owned(), "utf8mb4_uca1400_ai_ci".to_owned());
+        for (ty, chars, octets) in [
+            ("TEXT", 65_535u64, 65_535u64),
+            ("TEXT CHARACTER SET latin1", 65_535, 65_535),
+            ("TEXT CHARACTER SET utf8mb3", 65_535, 65_535),
+            ("TINYTEXT", 255, 255),
+            ("MEDIUMTEXT", 16_777_215, 16_777_215),
+            ("LONGTEXT", 4_294_967_295, 4_294_967_295),
+            ("VARCHAR(20)", 20, 80),
+            ("CHAR(5)", 5, 20),
+        ] {
+            let f = super::type_facts(ty, &db_cs).expect(ty);
+            let n = |v: &super::V| match v {
+                super::V::U(n) => Some(*n),
+                _ => None,
+            };
+            assert_eq!((n(&f[1]), n(&f[2])), (Some(chars), Some(octets)), "{ty}");
+        }
+    }
+
     /// SE768: sizes in whole InnoDB pages from the store's estimate.
     #[test]
     fn lengths_are_whole_pages_from_the_estimate() {
@@ -3950,6 +3982,54 @@ mod tests {
             let v = sprig_proto_mysql::resultset::decode_text_row(&a.rows[0], 1).expect("row");
             assert_eq!(v[0].unwrap_or_default(), key.as_bytes(), "shown = {shown}");
         }
+    }
+
+    /// SE2314: a check naming a hidden column (a functional key part's
+    /// `_sprig_fxck_` check) shows in neither `CHECK_CONSTRAINTS` nor
+    /// `TABLE_CONSTRAINTS` of an engine table; a visible check shows in
+    /// both.
+    #[test]
+    fn hidden_checks_leave_table_constraints() {
+        let text = "CREATE TABLE `ts` (\n  `id` int(11) NOT NULL,\n  `s` varchar(30) DEFAULT NULL,\n  `_sprig_fx_0a1b2c3d` bigint(20) DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  CONSTRAINT `_sprig_fxck_0a1b2c3d` CHECK (`_sprig_fx_0a1b2c3d` IS NULL OR `_sprig_fx_0a1b2c3d` > 0),\n  CONSTRAINT `c_ok` CHECK (`id` > 0)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci";
+        let mut eng = EngineCatalog::default();
+        eng.dbs.insert(DbId(37));
+        eng.by_name.insert((DbId(37), "ts".into()), ObjectId(20));
+        eng.texts.insert(ObjectId(20), Arc::from(text));
+        let counters = HashMap::new();
+        let src = Source {
+            session: None,
+            temps: &HashMap::new(),
+            eng: &eng,
+            tenant: 7,
+            counters: &counters,
+            rows: &counters,
+            bytes: &HashMap::new(),
+            part_rows: &HashMap::new(),
+            logic: &[],
+            show_auto_indexes: false,
+        };
+        let p = "'t7_d37_g37_s37'";
+        let tc = format!(
+            "SELECT CONSTRAINT_NAME, CONSTRAINT_TYPE FROM (SELECT `CONSTRAINT_CATALOG`, 'cc' AS `CONSTRAINT_SCHEMA`, `CONSTRAINT_NAME`, 'cc' AS `TABLE_SCHEMA`, `TABLE_NAME`, `CONSTRAINT_TYPE` FROM information_schema.TABLE_CONSTRAINTS WHERE `TABLE_SCHEMA` = {p} AND LEFT(`TABLE_NAME`, 8) <> '__sprig_' AND (`TABLE_NAME`, `CONSTRAINT_NAME`) NOT IN (SELECT `TABLE_NAME`, `CONSTRAINT_NAME` FROM information_schema.CHECK_CONSTRAINTS WHERE `CONSTRAINT_SCHEMA` = {p} AND INSTR(`CHECK_CLAUSE`, '`_sprig_') > 0)) AS `TABLE_CONSTRAINTS` WHERE table_schema = 'cc' ORDER BY CONSTRAINT_NAME"
+        );
+        let cc = format!(
+            "SELECT CONSTRAINT_NAME, CHECK_CLAUSE FROM (SELECT `CONSTRAINT_CATALOG`, 'cc' AS `CONSTRAINT_SCHEMA`, `CONSTRAINT_NAME`, `TABLE_NAME`, `CHECK_CLAUSE` FROM information_schema.CHECK_CONSTRAINTS WHERE `CONSTRAINT_SCHEMA` = {p} AND INSTR(`CHECK_CLAUSE`, '`_sprig_') = 0) AS `CHECK_CONSTRAINTS` WHERE constraint_schema = 'cc' ORDER BY CONSTRAINT_NAME"
+        );
+        let names = |sql: &str, n: usize| -> Vec<String> {
+            let a = super::try_answer(sql, &src, false).unwrap_or_else(|e| panic!("{e}"));
+            let mut got: Vec<String> = a
+                .rows
+                .iter()
+                .map(|r| {
+                    let v = sprig_proto_mysql::resultset::decode_text_row(r, n).expect("row");
+                    String::from_utf8_lossy(v[0].unwrap_or_default()).into_owned()
+                })
+                .collect();
+            got.sort();
+            got
+        };
+        assert_eq!(names(&tc, 2), ["PRIMARY", "c_ok"]);
+        assert_eq!(names(&cc, 2), ["c_ok"]);
     }
 
     #[test]

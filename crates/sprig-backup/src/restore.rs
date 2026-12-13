@@ -681,44 +681,81 @@ fn when(ts: u64) -> String {
     )
 }
 
-/// Finishes the commits across units the replay left half-done (SE1940):
-/// a participant's finishing entry can come after later entries in its
-/// log, past where its replay stopped. Each prepare record left in a
-/// rebuilt unit is applied at its commit timestamp when its anchor's
-/// rebuilt record says committed (at or below `bound`, since the anchor's
-/// replay stopped there too), and dropped otherwise, as the next entries
-/// of its unit: a commit across units comes back whole or not at all.
+/// Finishes the commits across units the replay left half-done (SE1940,
+/// SE2199). The replay leaves every participant's share to this step
+/// unless its finishing entry carried versioned writes at or below
+/// `bound`: it applies every prepare record, never a finishing entry
+/// without a timestamp of its own, and never a transaction record's
+/// deletion. So each prepare record left in a rebuilt unit is decided by
+/// its anchor's rebuilt record, as at a restart: applied at its commit
+/// timestamp when that says committed at or below `bound`; dropped when it
+/// says committed above `bound` (the commit point was in the backup, or a
+/// late part of the anchor's log, but the moment is before it), aborted,
+/// pending, or isn't there (the commit point isn't at or before the
+/// moment). Every share of a commit across units is decided by the same
+/// record, so the commit comes back on every unit or on none. The records
+/// left go too: the restored tenant starts with no commit across units
+/// under way.
 ///
 /// # Errors
 /// The store failed, a record doesn't decode, or applying failed.
 fn finish_cross(engine: &Engine, units: &[(UnitId, Vec<u8>)], bound: u64) -> Result<()> {
+    // Every unit's prepare records are decided before any record goes.
+    let mut all = Vec::with_capacity(units.len());
     for (u, _) in units {
         let fixes = sprig_engine::txn::finish_prepared(engine.store().as_ref(), u.0)?;
-        if fixes.is_empty() {
+        all.push((*u, fixes));
+    }
+    for (u, fixes) in all {
+        let records = sprig_engine::txn::transaction_records(engine.store().as_ref(), u.0)?;
+        if fixes.is_empty() && records.is_empty() {
             continue;
         }
-        let mut index = engine.last_applied_of(*u);
-        let mut entries = Vec::with_capacity(fixes.len());
-        let (mut applied, mut dropped) = (0u64, 0u64);
+        let mut index = engine.last_applied_of(u);
+        let mut entries = Vec::with_capacity(fixes.len() + 1);
+        let (mut applied, mut dropped, mut later) = (0u64, 0u64, 0u64);
         for (payload, at) in fixes {
-            match at {
-                Some(cts) if cts <= bound => applied += 1,
-                Some(cts) => {
-                    return Err(err(format!(
-                        "unit {}'s commit across units at {cts} is past the moment {bound}",
-                        u.0
-                    )));
+            let payload = match at {
+                Some(cts) if cts <= bound => {
+                    applied += 1;
+                    payload
                 }
-                None => dropped += 1,
-            }
+                Some(_) => {
+                    // Committed after the moment: its delete alone.
+                    later += 1;
+                    let mut b = StoreBatch::new();
+                    sprig_engine::log::payload::decode_into(&payload, &mut b)?;
+                    let mut p = Payload::with_capacity(64);
+                    for o in b.ops() {
+                        if let sprig_engine::store::BatchOp::Delete { cf, key } = o {
+                            p.delete(*cf, key);
+                        }
+                    }
+                    p.into_bytes()
+                }
+                None => {
+                    dropped += 1;
+                    payload
+                }
+            };
             index += 1;
             entries.push(LogEntry::new(1, index, payload));
         }
-        engine.state_machine().apply(*u, &entries)?;
+        if !records.is_empty() {
+            let mut p = Payload::with_capacity(records.iter().map(Vec::len).sum::<usize>() + 16);
+            for k in &records {
+                p.delete(Cf::Data, k);
+            }
+            index += 1;
+            entries.push(LogEntry::new(1, index, p.into_bytes()));
+        }
+        engine.state_machine().apply(u, &entries)?;
         tracing::info!(
             unit = u.0,
             applied,
             dropped,
+            later,
+            records = records.len(),
             "restore: commits across units finished at the moment"
         );
     }
@@ -853,7 +890,9 @@ fn replay_unit(
     let mut gap: Option<u64> = None;
     let mut replayed = 0u64;
     let mut batch: Vec<LogEntry> = Vec::new();
-    let mut held: Vec<LogEntry> = Vec::new();
+    // Entries without a timestamp waiting for one, and whether each writes
+    // a prepare record (those are applied even when the rest is dropped).
+    let mut held: Vec<(LogEntry, bool)> = Vec::new();
     let mut batch_bytes = 0usize;
     let flush = |batch: &mut Vec<LogEntry>, bytes: &mut usize| -> Result<()> {
         if !batch.is_empty() {
@@ -897,15 +936,48 @@ fn replay_unit(
             // Inside a segment's range, a skipped index is a replicated
             // log's entry without a payload (SE762): nothing to apply.
             need = a.index;
-            if a.ts > bound {
+            // An entry without versioned writes may still be a step of a
+            // commit across units (SE2199): a commit point whose anchor
+            // share wrote no versioned key has its commit timestamp only in
+            // its record; a prepare record is applied whatever comes after
+            // it (the finish below decides it); a finishing entry without
+            // versioned writes and a record's deletion are left to the
+            // finish, which reads the record, unless the entry only deletes
+            // prepare records (its outcome is the same either way, and a
+            // cutover after it needs its source without them, SE2297).
+            // A split's or merge's cutover is placed at its cut timestamp
+            // (SE2296): its source writes nothing after it, so held for a
+            // later versioned entry it was dropped, and the restore kept
+            // the source's span as of the cutover while the other units
+            // went on to the moment.
+            let (x, cut) = if a.ts == 0 {
+                (
+                    sprig_engine::txn::cross_entry(u, &a.data),
+                    sprig_engine::shards::cutover_ts(UnitId(u), &a.data),
+                )
+            } else {
+                (sprig_engine::txn::CrossEntry::default(), None)
+            };
+            let ts = x.committed.or(cut).unwrap_or(a.ts);
+            if x.forgets || (x.finishes && ts == 0 && !x.bare) {
+                need += 1;
+                continue;
+            }
+            if ts > bound {
                 // Entries without a timestamp held so far may come after
                 // the moment: dropped, as at a stop (only late parts of
-                // commits across units go on).
+                // commits across units go on, and prepare records).
                 if !reached {
-                    held.clear();
+                    keep_prepares(
+                        &mut held,
+                        &mut batch,
+                        &mut batch_bytes,
+                        &mut applied_to,
+                        &mut replayed,
+                    );
                 }
                 reached = true;
-                if a.ts > late_until {
+                if ts > late_until {
                     break 'segs;
                 }
                 need += 1;
@@ -913,8 +985,13 @@ fn replay_unit(
             }
             // Past the moment: a commit across units whose part (its
             // outcome record, or a participant's finishing entry) came
-            // after a later commit in this log is still at or before it.
-            if reached && (a.ts == 0 || !sprig_engine::txn::is_cross_part(u, &a.data)) {
+            // after a later commit in this log is still at or before it,
+            // and so is a cutover at or before it.
+            if reached
+                && !x.prepares
+                && cut.is_none()
+                && (ts == 0 || !sprig_engine::txn::is_cross_part(u, &a.data))
+            {
                 need += 1;
                 continue;
             }
@@ -925,14 +1002,14 @@ fn replay_unit(
             };
             need += 1;
             let e = LogEntry::new(1, a.index, data);
-            if a.ts == 0 && to_ms.is_some() {
-                held.push(e);
+            if ts == 0 && to_ms.is_some() && !(x.prepares && held.is_empty()) {
+                held.push((e, x.prepares));
                 continue;
             }
-            if a.ts > 0 {
-                last_ts = last_ts.max(a.ts);
+            if ts > 0 {
+                last_ts = last_ts.max(ts);
             }
-            for h in held.drain(..).chain(std::iter::once(e)) {
+            for h in held.drain(..).map(|(h, _)| h).chain(std::iter::once(e)) {
                 batch_bytes += h.data.len();
                 applied_to = h.index;
                 batch.push(h);
@@ -952,6 +1029,14 @@ fn replay_unit(
             "the archive of tenant {tenant}'s unit {u} has a gap at log entry {at} (retention, or archiving was off or failed), so that moment can't be rebuilt from this backup; choose a moment before the gap or at a later backup"
         )));
     }
+    // The archive ends: held prepare records are applied, the rest dropped.
+    keep_prepares(
+        &mut held,
+        &mut batch,
+        &mut batch_bytes,
+        &mut applied_to,
+        &mut replayed,
+    );
     flush(&mut batch, &mut batch_bytes)?;
     if live_parts {
         parts = engine.unit_parts(into_unit)?;
@@ -964,6 +1049,26 @@ fn replay_unit(
         replayed,
         parts,
     })
+}
+
+/// Drops the entries `held` without a timestamp, except those that write a
+/// prepare record: those go into `batch` (in log order, after everything
+/// in it), for [`finish_cross`] to decide (SE2199).
+fn keep_prepares(
+    held: &mut Vec<(LogEntry, bool)>,
+    batch: &mut Vec<LogEntry>,
+    batch_bytes: &mut usize,
+    applied_to: &mut u64,
+    replayed: &mut u64,
+) {
+    for (h, prepares) in held.drain(..) {
+        if prepares {
+            *batch_bytes += h.data.len();
+            *applied_to = h.index;
+            batch.push(h);
+            *replayed += 1;
+        }
+    }
 }
 
 /// A restore check: rebuilds `tenant` as of `to_ms` in a scratch engine

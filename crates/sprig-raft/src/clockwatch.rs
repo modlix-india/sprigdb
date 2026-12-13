@@ -224,6 +224,14 @@ struct Anchor {
     /// Counter ticks per nanosecond; 0: not calibrated (yet), or the
     /// counter was found unreliable.
     per_ns: f64,
+    /// The rate a stop is looked for with: `per_ns` once calibrated;
+    /// before that a first guess, the median of the turn-to-turn rates so
+    /// far once there are [`PROBE_RATES`] of them (0: none yet). A stop
+    /// while the counter calibrates still shows (SE2133): a node frozen
+    /// then, its counter calibrated at the first turn after the thaw,
+    /// otherwise took the stop for a calibrated span and answered from
+    /// the lease it held before (`sim_raft` seed 347,337,319).
+    probe_ns: f64,
 }
 
 /// The driver's own state for the counter's calibration.
@@ -260,6 +268,7 @@ pub(crate) struct StopWatch {
     /// `u64::MAX`: none (a real counter takes centuries to get there).
     counter: AtomicU64,
     per_ns: AtomicU64,
+    probe_ns: AtomicU64,
     cal: Mutex<Calibration>,
 }
 
@@ -271,6 +280,13 @@ const CALIBRATE_NS: u64 = 250_000_000;
 /// million, or the drift allowed if larger) over a span of at least ten
 /// seconds is not steady.
 const RATE_STEADY_PPM: f64 = 5_000.0;
+/// Turn-to-turn rates needed before a first guess at the counter's rate
+/// looks for stops (their median: one stop among them can't skew it).
+const PROBE_RATES: usize = 3;
+/// Before calibration a stop must exceed this share of the span on top of
+/// the usual tolerance (the first guess may be a few percent off; a stop
+/// that ends a lease is seconds).
+const PROBE_SLACK_DIV: u64 = 4;
 /// A counter that shows more stops than this within [`SHOWN_WINDOW_NS`]
 /// is taken as unsteady rather than trusted (a VM stopped that often is
 /// still caught by its peers' frames).
@@ -292,12 +308,14 @@ impl StopWatch {
             let boot = self.boot_ns.load(Ordering::Acquire);
             let counter = self.counter.load(Ordering::Acquire);
             let per_ns = f64::from_bits(self.per_ns.load(Ordering::Acquire));
+            let probe_ns = f64::from_bits(self.probe_ns.load(Ordering::Acquire));
             if self.seq.load(Ordering::Acquire) == s0 {
                 return Some(Anchor {
                     mono_ns,
                     boot_ns: (boot != u64::MAX).then_some(boot),
                     counter: (counter != u64::MAX).then_some(counter),
                     per_ns,
+                    probe_ns,
                 });
             }
         }
@@ -312,6 +330,7 @@ impl StopWatch {
         self.counter
             .store(a.counter.unwrap_or(u64::MAX), Ordering::Release);
         self.per_ns.store(a.per_ns.to_bits(), Ordering::Release);
+        self.probe_ns.store(a.probe_ns.to_bits(), Ordering::Release);
         self.seq.fetch_add(1, Ordering::AcqRel);
     }
 
@@ -342,8 +361,14 @@ impl StopWatch {
                 return Some((Cause::Boottime, db - dm));
             }
         }
+        // Calibrated: the rate; before: the first guess, with slack.
+        let (rate, slack) = if a.per_ns > 0.0 {
+            (a.per_ns, 0)
+        } else {
+            (a.probe_ns, dm / PROBE_SLACK_DIV)
+        };
         if let (Some(c0), Some(c)) = (a.counter, src.counter)
-            && a.per_ns > 0.0
+            && rate > 0.0
             && c >= c0
         {
             #[allow(
@@ -351,8 +376,8 @@ impl StopWatch {
                 clippy::cast_possible_truncation,
                 clippy::cast_sign_loss
             )]
-            let dc = ((c - c0) as f64 / a.per_ns) as u64;
-            if dc > dm.saturating_add(tol) {
+            let dc = ((c - c0) as f64 / rate) as u64;
+            if dc > dm.saturating_add(tol).saturating_add(slack) {
                 return Some((Cause::Tsc, dc - dm));
             }
         }
@@ -510,6 +535,15 @@ impl StopWatch {
             }
         }
         let counter = if cal.broken { None } else { counter };
+        let probe_ns = if cal.per_ns > 0.0 {
+            cal.per_ns
+        } else if cal.rates.len() >= PROBE_RATES {
+            let mut r = cal.rates.clone();
+            r.sort_by(f64::total_cmp);
+            r[r.len() / 2]
+        } else {
+            0.0
+        };
         self.store(&Anchor {
             mono_ns,
             boot_ns: after
@@ -517,6 +551,7 @@ impl StopWatch {
                 .map(|b| u64::try_from(b.as_nanos()).unwrap_or(u64::MAX)),
             counter,
             per_ns: if counter.is_some() { cal.per_ns } else { 0.0 },
+            probe_ns: if counter.is_some() { probe_ns } else { 0.0 },
         });
         found
     }
@@ -693,6 +728,47 @@ mod tests {
         assert!(
             matches!(r, Some((Cause::Tsc, l)) if l > 900_000_000),
             "{r:?}"
+        );
+    }
+
+    /// SE2133: a stop while the counter still calibrates shows, to the
+    /// driver's turn and to a reader, before the counter counts (`sim_raft`
+    /// seed 347,337,319: a leader restarted, frozen 3.4 s before its counter
+    /// was calibrated, calibrated it at the first turn after the thaw and
+    /// answered from the lease it held before the freeze). Ordinary turns
+    /// meanwhile, a little uneven, show nothing.
+    #[test]
+    fn a_stop_while_the_counter_calibrates_shows() {
+        let w = StopWatch::default();
+        let bound = 25_000_000;
+        let src = |c: u64| StopSources {
+            boot: None,
+            counter: Some(c),
+        };
+        let (mut mono, mut c) = (0u64, 0u64);
+        for i in 0..5u64 {
+            mono += 50_000_000 + i * 3_000_000;
+            c += 50_000_000 + i * 3_000_000 + (i % 2) * 200_000;
+            assert_eq!(w.turn(mono, &src(c), &src(c), 0, bound, D), None, "{i}");
+        }
+        assert!(!w.counting(), "still calibrating");
+        // Frozen 3.4 s: the monotonic clock moved 1 ms, the counter 3.4 s.
+        let r = w.check(mono + 1_000_000, &src(c + 3_401_000_000), bound, D);
+        assert!(
+            matches!(r, Some((Cause::Tsc, l)) if l > 3_000_000_000),
+            "reader: {r:?}"
+        );
+        let r = w.turn(
+            mono + 1_000_000,
+            &src(c + 3_401_000_000),
+            &src(c + 3_401_000_000),
+            0,
+            bound,
+            D,
+        );
+        assert!(
+            matches!(r, Some((Cause::Tsc, l)) if l > 3_000_000_000),
+            "driver: {r:?}"
         );
     }
 

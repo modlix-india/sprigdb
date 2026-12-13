@@ -160,6 +160,13 @@ async fn sql_as(h: &Http, n: u64, user: &str, db: &str, sql: &str) -> (u16, Valu
         if !retry || Instant::now() > deadline {
             return r;
         }
+        // The server's message for each retried error (a retry of a
+        // statement that was partly done would hide behind it).
+        println!(
+            "retrying on gw{n} after {}: {}",
+            r.0,
+            body.chars().take(400).collect::<String>()
+        );
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
 }
@@ -499,6 +506,20 @@ async fn a_tenant_with_shard_units_and_partition_groups_is_backed_up_whole_or_re
             .map(|(p, r)| (*p, r.len()))
             .collect::<Vec<_>>()
     );
+    // A record appended twice has its own offset and the same value
+    // (SE2280's duplicated append).
+    for (p, r) in &want.stream {
+        let offs: std::collections::BTreeSet<u64> = r.iter().map(|x| x.0).collect();
+        let vals: std::collections::BTreeSet<&String> = r.iter().map(|x| &x.1).collect();
+        println!(
+            "partition {p}: {} records, {} distinct offsets {:?}..{:?}, {} distinct values",
+            r.len(),
+            offs.len(),
+            offs.first(),
+            offs.last(),
+            vals.len()
+        );
+    }
     assert_eq!(want.rows, 4000);
     assert_eq!(want.stream.values().map(Vec::len).sum::<usize>(), 300);
 
@@ -1638,12 +1659,36 @@ async fn the_m17_gate_a_bank_stays_whole_in_its_feed_and_restores() {
             .wrapping_add(1_442_695_040_888_963_407);
         picked.insert(moments[(x >> 33) as usize % moments.len()]);
     }
+    // Each restored account must be as the table's change stream (on the
+    // tenant's leader, checked above: whole, in commit order, up to the
+    // final state) had it at the moment, not only total 64,000: a restore
+    // that kept a split's or merge's source as of its cutover came back
+    // whole but stale (SE2298).
+    let events = streams[0].lock().unwrap().events.clone();
     for (i, m) in picked.iter().enumerate() {
-        let (sum, n) = restore_bank(&h, tenant, &format!("{name}m8{pid}x{i}"), *m, None).await;
-        println!("moment {i} ({m}): sum {sum}, accounts {n}");
+        let as_name = format!("{name}m8{pid}x{i}");
+        let (sum, n) = restore_bank(&h, tenant, &as_name, *m, None).await;
+        let want = accounts_at(&events, (*m << 16) | 0xFFFF);
+        let got = restored_accounts(&as_name).await;
+        let off: Vec<String> = want
+            .iter()
+            .filter(|(id, bal)| got.get(id) != Some(bal))
+            .map(|(id, bal)| format!("{id}: {:?} want {bal}", got.get(id)))
+            .collect();
+        println!(
+            "moment {i} ({m}): sum {sum}, accounts {n}, off {}",
+            off.len()
+        );
         if (sum, n) != (ACCOUNTS * 1000, ACCOUNTS) {
             failures.push(format!(
                 "moment {i} ({m}): a commit across shards came back half: {sum}, {n}"
+            ));
+        }
+        if !off.is_empty() {
+            failures.push(format!(
+                "moment {i} ({m}): {} accounts differ from the stream at the moment: {:?}",
+                off.len(),
+                off.iter().take(6).collect::<Vec<_>>()
             ));
         }
     }

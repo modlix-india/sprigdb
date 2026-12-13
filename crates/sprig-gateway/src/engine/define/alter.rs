@@ -7,6 +7,12 @@
 //! changed columns in the order written, so an `AFTER` may name a column
 //! the same statement adds; then index renames and new keys and
 //! constraints in the order written.
+//!
+//! Functional key parts (the MySQL port's hidden `_sprig_fx_` columns,
+//! `sprig_sql::compat::fxindex`): a hidden column, and its `_sprig_fxck_`
+//! check, go once no key uses it, right after the drops, as MySQL's
+//! hidden column goes with its index; on the MySQL port a column such a
+//! hidden column reads can't be renamed (3837), as on MySQL 8.4.
 
 use super::expr::{self, E};
 use super::lex::{T, Tok};
@@ -35,6 +41,8 @@ enum Clause {
     AddColumns(Vec<RawCol>, bool),
     RenameKey(String, String),
     Add(Raw),
+    /// MariaDB's `ADD CONSTRAINT IF NOT EXISTS name CHECK (..)`.
+    AddCheckIfNew(String, E),
     KeyIgnored(String, bool),
     Options(super::Opts),
     Convert(String, Option<String>),
@@ -219,6 +227,15 @@ fn read_alter(p: &mut P<'_>, cs: &str) -> Result<Vec<Clause>, Fail> {
                     c.place = place(p)?;
                     out.push(Clause::AddColumns(vec![c], ine));
                 }
+            } else if p.is("CONSTRAINT") && p.is_at(1, "IF") {
+                // MariaDB takes `IF NOT EXISTS` after `CONSTRAINT` for a
+                // named check only (1064 at any other kind); the MySQL
+                // port's functional key parts write it too.
+                p.i += 1;
+                if_not_exists(p)?;
+                let name = p.ident()?;
+                p.want("CHECK")?;
+                out.push(Clause::AddCheckIfNew(name, p.paren_expr(cs)?));
             } else if p.is("INDEX")
                 || p.is("KEY")
                 || p.is("UNIQUE")
@@ -525,6 +542,7 @@ fn run(d: &mut Def, clauses: Vec<Clause>, cx: &Ctx) -> Result<(), Fail> {
             _ => {}
         }
     }
+    drop_unkeyed_fx(d);
     if d.cols.is_empty() {
         return Err(err(
             1090,
@@ -619,6 +637,9 @@ fn run(d: &mut Def, clauses: Vec<Clause>, cx: &Ctx) -> Result<(), Fail> {
                 };
                 let mut rc = col.clone();
                 let newname = rc.col.name.clone();
+                if !newname.eq_ignore_ascii_case(&d.cols[i].name) {
+                    fx_rename(d, i, cx)?;
+                }
                 if !newname.eq_ignore_ascii_case(&d.cols[i].name) && d.col(&newname).is_some() {
                     return Err(err(
                         1060,
@@ -659,6 +680,8 @@ fn run(d: &mut Def, clauses: Vec<Clause>, cx: &Ctx) -> Result<(), Fail> {
                         format!("Unknown column '{a}' in '{}'", d.name),
                     ));
                 };
+                // MySQL refuses even a rename to the same name here.
+                fx_rename(d, i, cx)?;
                 if !a.eq_ignore_ascii_case(b) && d.col(b).is_some() {
                     return Err(err(1060, "42S21", format!("Duplicate column name '{b}'")));
                 }
@@ -830,6 +853,14 @@ fn run(d: &mut Def, clauses: Vec<Clause>, cx: &Ctx) -> Result<(), Fail> {
                     add_check(d, n, e)?;
                 }
             }
+            // A check of that name already there stays as it is (MariaDB
+            // notes 1826; a functional key part over an expression another
+            // index has keeps its column's check).
+            Clause::AddCheckIfNew(n, e) => {
+                if !d.checks.iter().any(|c| c.name.eq_ignore_ascii_case(&n)) {
+                    add_check(d, Some(n), e)?;
+                }
+            }
             Clause::Options(o) => {
                 if o.shards.is_some() {
                     return Err(refuse(
@@ -894,6 +925,53 @@ fn run(d: &mut Def, clauses: Vec<Clause>, cx: &Ctx) -> Result<(), Fail> {
         super::partition::check(s, d, cx.mysql)?;
     }
     super::no_vector_partitions(d)?;
+    Ok(())
+}
+
+/// Drops each functional key part's hidden column that no key uses any
+/// more, with its hidden check (see the module docs).
+fn drop_unkeyed_fx(d: &mut Def) {
+    let unkeyed: Vec<String> = d
+        .cols
+        .iter()
+        .filter(|c| {
+            c.generated.is_some()
+                && sprig_sql::compat::fxindex::is_fx_column(&c.name)
+                && !d
+                    .keys
+                    .iter()
+                    .any(|k| k.parts.iter().any(|p| p.col.eq_ignore_ascii_case(&c.name)))
+        })
+        .map(|c| c.name.clone())
+        .collect();
+    if unkeyed.is_empty() {
+        return;
+    }
+    let gone = |n: &str| unkeyed.iter().any(|u| u.eq_ignore_ascii_case(n));
+    d.cols.retain(|c| !gone(&c.name));
+    d.checks.retain(|ch| {
+        sprig_sql::compat::fxindex::fx_column_of_check(&ch.name).is_none_or(|c| !gone(&c))
+    });
+}
+
+/// MySQL 8.4's 3837 on the MySQL port for renaming column `i`, which a
+/// functional key part's hidden column reads (named as defined).
+fn fx_rename(d: &Def, i: usize, cx: &Ctx) -> Result<(), Fail> {
+    let name = &d.cols[i].name;
+    let used = cx.mysql
+        && d.cols.iter().any(|c| {
+            sprig_sql::compat::fxindex::is_fx_column(&c.name)
+                && c.generated.as_ref().is_some_and(|(g, _)| reads(g, name))
+        });
+    if used {
+        return Err(err(
+            3837,
+            "HY000",
+            format!(
+                "Column '{name}' has a functional index dependency and cannot be dropped or renamed."
+            ),
+        ));
+    }
     Ok(())
 }
 

@@ -399,6 +399,18 @@ impl EngineGraph {
         }
     }
 
+    /// The store of a statement run again over `tx` after
+    /// [`GraphTxn::restart_statement`]: no new statement begins, so the
+    /// view it moved up stays (SE2262).
+    #[must_use]
+    pub fn store_again<'t>(self: &Arc<Self>, tx: &'t mut GraphTxn) -> EngineStore<'t> {
+        EngineStore {
+            g: Arc::clone(self),
+            tx: TxSlot::Borrowed(tx),
+            stats: StoreStats::default(),
+        }
+    }
+
     /// A statement's store over `tx`.
     #[must_use]
     pub fn store<'t>(self: &Arc<Self>, tx: &'t mut GraphTxn) -> EngineStore<'t> {
@@ -1110,6 +1122,25 @@ fn gone() -> SprigError {
 impl GraphTxn {
     fn t(&mut self) -> Result<&mut Txn> {
         self.txn.as_mut().ok_or_else(gone)
+    }
+
+    /// After a read-only statement over this transaction failed, or its
+    /// last rows did, before any of its rows went to the client: restarts
+    /// it when it met an uncertainty conflict it may restart from
+    /// ([`Txn::restart_statement`]) and no batch of the transaction was
+    /// committed yet. `true`: run the statement again over
+    /// [`EngineGraph::store_again`]. Before, the client got the 1213
+    /// (SE2262).
+    ///
+    /// # Errors
+    /// The restart's (39110, retryable).
+    pub fn restart_statement(&mut self) -> Result<bool> {
+        match self.txn.as_mut() {
+            Some(t) if self.tickets.is_empty() && t.restart_pending() => {
+                Ok(t.restart_statement()?.is_some())
+            }
+            _ => Ok(false),
+        }
     }
 
     /// The engine transaction.

@@ -59,9 +59,11 @@ A tenant can have read-only copies beyond its voters: non-voting learners that r
 sprigctl unit read-copies acme 2
 ```
 
-This sets the tenant's `placement.read_copies` (0 to 16). The unit's leader adds or removes learners to match.
+This sets the tenant's `placement.read_copies` (0 to 16). The unit's leader adds or removes learners to match. On an engine cluster across data centres (experimental, `SPRIGDB_ENGINE_MULTI_DC`), `placement.read_copy_dcs` names the data centres the copies go in, comma-separated and filled in turn; empty means the home DC, and a data centre the tenant's residency doesn't allow gets none.
 
 A read copy holds all of the tenant's data: its split tables' shards and its streams' partition groups too, so reader sessions there read split tables and streams. A new read copy takes reader logins only once it holds all of them and has caught up. Kafka clients may connect to a read copy's node; it serves them once the copy has caught up. Read copies count as units held on their node when units are placed and balanced.
+
+A reader session on a read copy's node reads a split table's shards on that node's own copies, with no hop to the shards' leaders, while the copies keep up with their leaders (each read barrier within about 20 ms). A copy further behind, in another region or still catching up, sends those reads to the leaders at once and is checked again every second. Either way the answer is the one the leaders would give at the session's snapshot. This needs `replication.global_snapshot`, which is on by default.
 
 ## Settings
 

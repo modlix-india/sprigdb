@@ -1149,6 +1149,22 @@ impl SortedStore for RocksStore {
         Ok(())
     }
 
+    fn compact_range(&self, cf: Cf, range: &KeyRange) -> Result<()> {
+        let mut co = CompactOptions::default();
+        co.set_bottommost_level_compaction(BottommostLevelCompaction::Force);
+        co.set_exclusive_manual_compaction(false);
+        // RocksDB flushes the memtables that overlap the range first.
+        self.db.compact_range_cf_opt(
+            self.cf(cf),
+            Some(range.start.as_slice()),
+            range.end.as_deref(),
+            &co,
+        );
+        // Kept cursors pin the files just compacted away.
+        self.point_iters.clear();
+        Ok(())
+    }
+
     fn approx_size(&self, cf: Cf, range: &KeyRange) -> u64 {
         let end = range.end.clone().unwrap_or_else(|| vec![0xFF; 32]);
         self.db

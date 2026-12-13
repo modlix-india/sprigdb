@@ -47,6 +47,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
+use sprig_api::proto::internal::UnitCondition;
 use sprig_common::{ErrorKind, Result, SprigError};
 use sprig_engine::txn::LockMode;
 
@@ -70,6 +71,63 @@ pub(crate) const ROWS: &str = "\u{0}rows";
 /// by.
 pub(crate) fn rows_name(before: u64) -> String {
     format!("{ROWS}{before}")
+}
+
+/// The most conditions an online rewrite outside strict mode lists for
+/// its statement (`max_error_count`'s default; it counts them all, SE2058).
+pub(crate) const MAX_CONDITIONS: usize = 64;
+
+/// Lists `conds`, raised converting the row at `key`, after `first` while
+/// it holds fewer than `keep`: each with the row's key under shard 0, so
+/// the lists of a table's shards merge in the table's key order.
+pub(crate) fn note_conditions(
+    first: &mut Vec<UnitCondition>,
+    keep: usize,
+    key: &[u8],
+    conds: Vec<super::assign::Condition>,
+) {
+    for c in conds {
+        if first.len() >= keep {
+            return;
+        }
+        first.push(UnitCondition {
+            code: u32::from(c.code),
+            note: c.level == super::assign::Level::Note,
+            message: c.message,
+            key: sprig_engine::shards::with_shard(key, 0),
+        });
+    }
+}
+
+/// The shards' conditions (each its count, and its first ones in key
+/// order) merged: the first `max` in key order, and how many more there
+/// were.
+pub(crate) fn merge_conditions(
+    shards: impl IntoIterator<Item = (u64, Vec<UnitCondition>)>,
+    max: usize,
+) -> (Vec<super::assign::Condition>, u64) {
+    let (mut total, mut all) = (0u64, Vec::new());
+    for (noted, first) in shards {
+        total += noted;
+        all.extend(first);
+    }
+    // Stable: a row's own conditions keep their order.
+    all.sort_by(|a, b| a.key.cmp(&b.key));
+    all.truncate(max);
+    let kept: Vec<_> = all
+        .into_iter()
+        .map(|c| super::assign::Condition {
+            level: if c.note {
+                super::assign::Level::Note
+            } else {
+                super::assign::Level::Warning
+            },
+            code: u16::try_from(c.code).unwrap_or(u16::MAX),
+            message: c.message,
+        })
+        .collect();
+    let more = total.saturating_sub(kept.len() as u64);
+    (kept, more)
 }
 
 /// The rows read before a call, when `index` names a rows backfill.
@@ -218,6 +276,29 @@ impl NextGen {
     /// The servers' errors for a value the new definition can't hold.
     pub(crate) fn convert(&self, d0: &TableDef, old: &[Datum], n: u64) -> Result<Vec<Datum>> {
         ddl::convert_row(
+            d0,
+            &self.d1,
+            &self.plan,
+            &self.sess,
+            &self.validate,
+            self.now,
+            old,
+            n,
+        )
+    }
+
+    /// [`Self::convert`], with the notes and warnings the conversion raised
+    /// (outside strict mode, SE2058).
+    ///
+    /// # Errors
+    /// The servers' errors for a value the new definition can't hold.
+    pub(crate) fn convert_noting(
+        &self,
+        d0: &TableDef,
+        old: &[Datum],
+        n: u64,
+    ) -> Result<(Vec<Datum>, Vec<super::assign::Condition>)> {
+        ddl::convert_row_noting(
             d0,
             &self.d1,
             &self.plan,
@@ -448,14 +529,74 @@ impl Engine {
     /// # Errors
     /// The store's.
     pub(crate) async fn discard_building(&self, tenant: u64, object: u32) -> Result<()> {
-        let _held = self.table_lock(tenant, object).lock_owned().await;
-        self.discard_building_locked(tenant, object).await
+        self.discard_building_unheld(tenant, object).await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn warned(key: &[u8], n: u64) -> super::super::assign::Condition {
+        super::super::assign::Condition {
+            level: super::super::assign::Level::Warning,
+            code: 1265,
+            message: format!("Data truncated for column 'pad' at row {n} ({key:?})"),
+        }
+    }
+
+    /// SE2058: each shard lists its first conditions with their rows' keys
+    /// (under shard 0) and counts every one; merged, the first `max` come
+    /// in the table's key order, and the rest are counted.
+    #[test]
+    fn the_shards_conditions_merge_in_key_order() {
+        // Keys of rows on shards 3 and 5 of one table (shard in bytes 8..12).
+        let key = |shard: u32, k: u8| {
+            let mut v = vec![0u8; 16];
+            v[8..12].copy_from_slice(&shard.to_be_bytes());
+            v.push(k);
+            v
+        };
+        let mut a = Vec::new();
+        for k in [1u8, 4, 6] {
+            note_conditions(&mut a, 2, &key(3, k), vec![warned(&[k], u64::from(k))]);
+        }
+        assert_eq!(a.len(), 2, "kept up to its limit");
+        assert_eq!(a[0].key, key(0, 1));
+        let mut b = Vec::new();
+        for k in [2u8, 3] {
+            note_conditions(
+                &mut b,
+                2,
+                &key(5, k),
+                vec![
+                    warned(&[k], u64::from(k)),
+                    super::super::assign::Condition {
+                        level: super::super::assign::Level::Note,
+                        code: 1246,
+                        message: format!("note {k}"),
+                    },
+                ],
+            );
+        }
+        assert_eq!(b.len(), 2, "a row's two, then nothing more");
+        let (kept, more) = merge_conditions([(3, a), (4, b)], 3);
+        let order: Vec<(u16, &str)> = kept
+            .iter()
+            .map(|c| (c.code, c.message.split(' ').next_back().unwrap_or("")))
+            .collect();
+        // Row 1 (shard 3), then row 2's warning and note (shard 5).
+        assert_eq!(
+            order,
+            vec![(1265, "([1])"), (1265, "([2])"), (1246, "2")],
+            "{kept:?}"
+        );
+        assert_eq!(kept[2].level, super::super::assign::Level::Note);
+        assert_eq!(more, 4, "seven raised, three listed");
+        let (none, more) = merge_conditions([(0, Vec::new())], 64);
+        assert!(none.is_empty());
+        assert_eq!(more, 0);
+    }
 
     #[test]
     fn a_rows_backfill_is_named_apart_from_any_index() {

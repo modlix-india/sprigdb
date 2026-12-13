@@ -231,6 +231,9 @@ message UnitBackfillRequest {
   // How long this call may work, and rows per read.
   uint64 budget_ms = 14;
   uint32 batch_rows = 15;
+  // An online rewrite's rows outside strict mode (SE2058): the most
+  // conditions the reply lists (it counts every one).
+  uint32 max_conditions = 16;
 }
 
 message UnitBackfillReply {
@@ -247,6 +250,21 @@ message UnitBackfillReply {
   // The pace after this call.
   uint64 bytes_per_second = 7;
   uint64 base_latency_us = 8;
+  // An online rewrite's rows (SE2058): the notes and warnings converting
+  // them raised, and the first `max_conditions` of them in key order.
+  uint64 conditions = 9;
+  repeated UnitCondition first = 10;
+}
+
+// A note or warning a row's conversion raised (an online rewrite outside
+// strict mode, SE2058).
+message UnitCondition {
+  uint32 code = 1;
+  // A note (else a warning).
+  bool note = 2;
+  string message = 3;
+  // The row's logical key: the owner merges the shards' lists in key order.
+  bytes key = 4;
 }
 
 // ----- the remote participant (S2) -------------------------------------------

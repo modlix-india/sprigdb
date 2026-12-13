@@ -170,6 +170,18 @@ pub trait Batch: Send {
     /// batch, which holds every key its commands name before they run).
     fn read_latest(&mut self) {}
 
+    /// After a command of the batch failed: `true` when the failure is an
+    /// uncertainty conflict the batch's reads may restart from (nothing
+    /// written yet), its read view now moved up, so the caller runs the
+    /// batch's commands again from the start; `false` otherwise (the
+    /// default) (SE2262).
+    ///
+    /// # Errors
+    /// The restart failed (retryable).
+    fn restart_reads(&mut self) -> StoreResult<bool> {
+        Ok(false)
+    }
+
     /// Adds an opaque note for `tenant`'s unit to the commit (keyspace
     /// notifications' event notes): it goes with the batch's writes or not
     /// at all.
