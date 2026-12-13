@@ -47,6 +47,13 @@ impl Internal {
         self.lease.permit()
     }
 
+    /// `Permits.Renew` as served: confirmed by a keep-alive sent after the
+    /// request arrived when the lease asks for it (see
+    /// [`DcLease::grant`]); `None` when the lease couldn't be confirmed.
+    pub async fn grant(&self, _req: &PermitRequest) -> Option<Permit> {
+        self.lease.grant().await
+    }
+
     /// `Peer.Ping`.
     #[must_use]
     pub fn ping(&self) -> PeerPing {
@@ -90,9 +97,19 @@ async fn renew(State(s): State<Arc<Internal>>, body: Bytes) -> Response {
             .body(Body::from("this controller hasn't read the DC lease yet"))
             .unwrap_or_default();
     }
-    match serde_json::from_slice::<PermitRequest>(&body) {
-        Ok(r) => json(&s.renew(&r)),
-        Err(e) => bad(&e.to_string()),
+    let req = match serde_json::from_slice::<PermitRequest>(&body) {
+        Ok(r) => r,
+        Err(e) => return bad(&e.to_string()),
+    };
+    // Across DCs a grant waits for a keep-alive sent after the request
+    // arrived (SE2104); one that can't confirm the lease answers 503, so
+    // the holder asks another controller or its permit runs out.
+    match s.grant(&req).await {
+        Some(p) => json(&p),
+        None => Response::builder()
+            .status(StatusCode::SERVICE_UNAVAILABLE)
+            .body(Body::from("this controller can't confirm the DC lease now"))
+            .unwrap_or_default(),
     }
 }
 

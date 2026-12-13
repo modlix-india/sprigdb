@@ -35,13 +35,27 @@
 //!   consistent cuts (on voters and learners), every acknowledged commit
 //!   on every replica after healing, replicas converging;
 //! - **a controller grants a valid permit only while its DC lease exists
-//!   in the global tier** (checked against the global store itself), except
-//!   while its clock stands still in a freeze and right after the thaw: a
-//!   frozen controller's clock stood still, so its lease looks alive until
-//!   its next keep-alive comes back refused. Those moments are counted, not
-//!   failed
-//!   ([`DcRunStats::frozen_overruns`], [`DcRunStats::max_frozen_overrun`]):
-//!   they measure the window N3P-8's wall-clock check on permits closes;
+//!   in the global tier** (checked against the global store itself, on
+//!   what [`DcLease::grant`] answers a holder), a thaw included: with
+//!   confirmed grants ([`DcLeaseOpts::confirm`], SE2104, on by default
+//!   here) a thawed controller grants nothing on its pre-freeze view.
+//!   With [`DcSimConfig::thaw_strict`] off (and grants not confirmed) the
+//!   overruns right after a thaw are counted instead of failed
+//!   ([`DcRunStats::frozen_overruns`], [`DcRunStats::max_frozen_overrun`]),
+//!   as before SE2104;
+//! - **the DC fence at the unit** ([`DcSimConfig::fence`], SE2104): every
+//!   engine node holds a permit of its DC's controller over the simulated
+//!   network, linked to its Raft node's write fence, and no commit is
+//!   acknowledged by a node of a DC whose lease the global tier no longer
+//!   holds. The one window excused, and measured
+//!   ([`DcRunStats::fence_residual_acks`], [`DcRunStats::fence_residual_max`]),
+//!   is a node frozen with its whole DC, its clocks stopped: until up to
+//!   `ttl/2` after the thaw its permit looks valid to it, unless a peer's
+//!   frame, a counting clock ([`ReplSimConfig::counting_clock`]) or its wall
+//!   clock shows the stop. No other DC can take a unit over before step 7
+//!   (SE2105), so a write acknowledged there conflicts with none
+//!   ([`DcRunStats::fence_conflicting_acks`] is 0 by construction until
+//!   then: the hook steps 6–7 fill in);
 //! - **a DC that returns takes its lease back**: after healing, every
 //!   controller grants valid permits again and its tier holds its record.
 //!
@@ -77,11 +91,12 @@ use sprig_common::ids::DcId;
 use sprig_common::time::Clock;
 use sprig_meta::bootstrap::DcRecord;
 use sprig_meta::dclease::{DcLease, DcLeaseOpts, DcLeaseRecord, dc_key, lease_key};
+use sprig_meta::permit::{Permit, PermitRequest, PermitSource};
 use sprig_meta::{Consistency, MetaStore, Op, Record, Tier, Txn};
 use sprig_raft::NodeId;
 
 use super::raft::name;
-use super::repl::{ReplCluster, ReplRunStats, ReplSimConfig};
+use super::repl::{PermitHook, ReplCluster, ReplRunStats, ReplSimConfig};
 use super::{
     ETCD_NODE, FaultKind, FaultPlan, NodeState, PlannedFault, SimEtcd, SimNet, SimResult, SimRng,
     World,
@@ -147,6 +162,11 @@ pub struct DcSimConfig {
     pub freezes: bool,
     /// Each DC's lease, kept by its controller on the global tier.
     pub lease: DcLeaseOpts,
+    /// A valid permit granted past the DC lease after a thaw fails the run
+    /// too (the lead's N3P-8 item, SE2104), instead of being counted.
+    pub thaw_strict: bool,
+    /// DC permits at every engine node, and the fence at the unit (SE2104).
+    pub fence: bool,
 }
 
 impl Default for DcSimConfig {
@@ -175,7 +195,12 @@ impl Default for DcSimConfig {
             },
             faults: 6,
             freezes: true,
-            lease: DcLeaseOpts::new(Duration::from_secs(3), Duration::from_secs(1)),
+            lease: DcLeaseOpts {
+                confirm: true,
+                ..DcLeaseOpts::new(Duration::from_secs(3), Duration::from_secs(1))
+            },
+            thaw_strict: true,
+            fence: false,
         }
     }
 }
@@ -477,6 +502,17 @@ pub struct DcRunStats {
     pub frozen_overruns: u64,
     /// The longest such stretch.
     pub max_frozen_overrun: Duration,
+    /// Commits acknowledged with permits on, each checked against the
+    /// global tier (SE2104).
+    pub fence_acks: u64,
+    /// Of those, acknowledged by a node of a DC whose lease the global tier
+    /// no longer held, in the excused window of a node frozen with its DC.
+    pub fence_residual_acks: u64,
+    /// The longest time after its thaw such a node acknowledged a commit.
+    pub fence_residual_max: Duration,
+    /// Acknowledged commits that another DC's owner of the unit lacks: 0 by
+    /// construction until a DC can take a unit over (SE2105).
+    pub fence_conflicting_acks: u64,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -504,6 +540,8 @@ pub struct DcSim {
     /// When each site's controller was frozen and thawed (true time since
     /// the run's plan started).
     freezes: Mutex<Vec<(usize, Duration, Duration)>>,
+    /// The fence at the unit's acknowledgement check (with `fence`).
+    acks: Arc<AckCheck>,
     /// Per site: when the current stretch of overrun samples began.
     overrun_since: Mutex<BTreeMap<usize, Duration>>,
     origin: Mutex<tokio::time::Instant>,
@@ -567,13 +605,28 @@ impl DcSim {
                 world.fail(format!("dc sim: dcs/{} not written: {e}", s.dc()));
             }
         }
-        let repl = ReplCluster::start(world, topo.repl_config(&cfg.repl));
+        let leases: Arc<Mutex<BTreeMap<usize, Arc<DcLease>>>> = Arc::default();
+        let acks = Arc::new(AckCheck {
+            world: world.clone(),
+            topo: topo.clone(),
+            half_ttl: cfg.lease.ttl / 2,
+            excuse: !cfg.repl.counting_clock,
+            freezes: Mutex::new(Vec::new()),
+            origin: Mutex::new(tokio::time::Instant::now()),
+            stats: Mutex::new(DcRunStats::default()),
+        });
+        let mut repl_cfg = topo.repl_config(&cfg.repl);
+        if cfg.fence {
+            repl_cfg.permits = Some(permit_hook(world, &topo, &leases, &acks));
+        }
+        let repl = ReplCluster::start(world, repl_cfg);
         let me = Arc::new(Self {
             world: world.clone(),
             cfg,
             topo,
             tiers,
-            leases: Arc::default(),
+            leases,
+            acks,
             repl,
             stats: Mutex::new(DcRunStats::default()),
             freezes: Mutex::new(Vec::new()),
@@ -672,6 +725,16 @@ impl DcSim {
     /// permit meanwhile.
     pub async fn run(self: &Arc<Self>, plan: &FaultPlan) {
         *lock(&self.origin) = tokio::time::Instant::now();
+        *lock(&self.acks.origin) = tokio::time::Instant::now();
+        for pf in &plan.faults {
+            if let FaultKind::Freeze { node, for_ms } = &pf.fault {
+                lock(&self.acks.freezes).push((
+                    node.clone(),
+                    Duration::from_millis(pf.at_ms),
+                    Duration::from_millis(pf.at_ms + for_ms),
+                ));
+            }
+        }
         // When the controllers' clocks stand still: an overrun then, or
         // right after the thaw, is the frozen-clock window, not a fault of
         // the lease. A pause healed inside a freeze lets the controller run
@@ -736,7 +799,12 @@ impl DcSim {
         let Some(lease) = self.lease(site) else {
             return;
         };
-        let p = lease.permit();
+        // What the controller would grant a holder now: confirmed by a
+        // keep-alive sent after the request (SE2104), or its own view.
+        let Some(p) = lease.grant().await else {
+            quiet(self);
+            return;
+        };
         lock(&self.stats).lease_checks += 1;
         if p.fenced || p.valid_ms == 0 {
             quiet(self);
@@ -762,7 +830,7 @@ impl DcSim {
             return;
         }
         let now = lock(&self.origin).elapsed();
-        if self.thawed_recently(site, now) {
+        if self.thawed_recently(site, now) && !self.cfg.thaw_strict {
             let since = *lock(&self.overrun_since).entry(site).or_insert(now);
             let mut st = lock(&self.stats);
             st.frozen_overruns += 1;
@@ -834,7 +902,156 @@ impl DcSim {
         }
         let mut st = *lock(&self.stats);
         st.repl = repl;
+        let a = *lock(&self.acks.stats);
+        st.fence_acks = a.fence_acks;
+        st.fence_residual_acks = a.fence_residual_acks;
+        st.fence_residual_max = a.fence_residual_max;
+        st.fence_conflicting_acks = conflicting_acks();
         Ok(st)
+    }
+}
+
+/// Acknowledged commits under the fence at the unit, checked against the
+/// global tier as each is acknowledged (see the module docs).
+struct AckCheck {
+    world: World,
+    topo: DcTopology,
+    /// The longest permit a holder gets: `ttl/2`.
+    half_ttl: Duration,
+    /// Whether the residual window is excused: not with counting clocks,
+    /// which show every node its own stop.
+    excuse: bool,
+    /// Every Freeze of the plan: the node, from, to (true time since the
+    /// plan started).
+    freezes: Mutex<Vec<(Node, Duration, Duration)>>,
+    origin: Mutex<tokio::time::Instant>,
+    stats: Mutex<DcRunStats>,
+}
+
+impl AckCheck {
+    async fn ack(&self, id: NodeId) {
+        let node = name(id);
+        let Some(site) = self.topo.site_of(&node) else {
+            return;
+        };
+        let dc = self.topo.sites[site].dc_id();
+        lock(&self.stats).fence_acks += 1;
+        let held = match lease_key(&dc) {
+            Ok(k) => self
+                .world
+                .etcd()
+                .store()
+                .get(&k, Consistency::Serializable)
+                .await
+                .ok()
+                .flatten()
+                .is_some(),
+            Err(_) => false,
+        };
+        if held {
+            return;
+        }
+        let now = lock(&self.origin).elapsed();
+        // The residual window: this node frozen with its DC, its clocks
+        // stopped, up to `ttl/2` after the thaw (its permit's longest life
+        // from a renewal sent before the freeze).
+        let thawed = lock(&self.freezes)
+            .iter()
+            .filter(|(n, from, to)| *n == node && *from <= now && now <= *to + self.half_ttl)
+            .map(|(_, _, to)| now.saturating_sub(*to))
+            .min()
+            .filter(|_| self.excuse);
+        if let Some(after) = thawed {
+            let mut st = lock(&self.stats);
+            st.fence_residual_acks += 1;
+            st.fence_residual_max = st.fence_residual_max.max(after);
+            drop(st);
+            self.world.record(format!(
+                "dc {dc}: n{id} acknowledged a commit {after:?} after its thaw, its DC lease gone (the residual window)"
+            ));
+        } else {
+            self.world.fail(format!(
+                "dc {dc}: n{id} acknowledged a commit at {now:?} while the global tier held no DC lease of its DC"
+            ));
+        }
+    }
+}
+
+/// Acknowledged commits that a DC which took a unit over lacks. No DC can
+/// take a unit over until step 7 (SE2105: promotion of a standby into a
+/// new incarnation, with a generation in Raft frames): 0 by construction.
+/// Steps 6–7 count here every write acknowledged by the old home after the
+/// new incarnation's commit point.
+fn conflicting_acks() -> u64 {
+    0
+}
+
+/// `Permits.Renew` from an engine node to its DC's controller over the
+/// simulated network: the request's way there, the controller's grant
+/// ([`DcLease::grant`]), the answer's way back.
+struct SimPermitSource {
+    world: World,
+    from: Node,
+    ctl: Node,
+    site: usize,
+    leases: Arc<Mutex<BTreeMap<usize, Arc<DcLease>>>>,
+}
+
+#[async_trait::async_trait]
+impl PermitSource for SimPermitSource {
+    async fn renew(&self, _req: &PermitRequest) -> sprig_common::Result<Permit> {
+        let down = |what: &str| {
+            sprig_common::SprigError::new(sprig_common::SprigCode::MetaUnavailable, what.to_owned())
+        };
+        let net = self.world.net();
+        net.transit(&self.from, &self.ctl)
+            .await
+            .map_err(|_| down("no route to the controller"))?;
+        net.wait_running(&self.ctl).await;
+        let lease = lock(&self.leases)
+            .get(&self.site)
+            .cloned()
+            .ok_or_else(|| down("no controller yet"))?;
+        if !lease.settled() {
+            return Err(down("the controller hasn't read the DC lease yet"));
+        }
+        let p = lease
+            .grant()
+            .await
+            .ok_or_else(|| down("the controller can't confirm the DC lease"))?;
+        net.transit(&self.ctl, &self.from)
+            .await
+            .map_err(|_| down("the answer was lost"))?;
+        Ok(p)
+    }
+}
+
+/// The repl harness's permit hook: each engine node renews from its site's
+/// controller; each acknowledged commit goes to `acks`.
+fn permit_hook(
+    world: &World,
+    topo: &DcTopology,
+    leases: &Arc<Mutex<BTreeMap<usize, Arc<DcLease>>>>,
+    acks: &Arc<AckCheck>,
+) -> PermitHook {
+    let (w, t, l) = (world.clone(), topo.clone(), Arc::clone(leases));
+    let a = Arc::clone(acks);
+    PermitHook {
+        sources: Arc::new(move |id| {
+            let site = t.site_of(&name(id)).unwrap_or(0);
+            let src: Arc<dyn PermitSource> = Arc::new(SimPermitSource {
+                world: w.clone(),
+                from: name(id),
+                ctl: t.controller(site),
+                site,
+                leases: Arc::clone(&l),
+            });
+            (t.sites()[site].dc(), vec![src])
+        }),
+        on_ack: Arc::new(move |id| {
+            let a = Arc::clone(&a);
+            Box::pin(async move { a.ack(id).await })
+        }),
     }
 }
 

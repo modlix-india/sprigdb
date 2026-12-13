@@ -211,3 +211,170 @@ async fn without_self_fencing_permits_stay_valid() {
     let _ = l.tick(true).await;
     assert!(!l.permit().fenced);
 }
+
+/// A controller's clock that can stand still while true time (tokio's,
+/// which etcd here counts its leases in) goes on: a VM frozen and thawed,
+/// both its clocks stopped (the case no clock evidence shows).
+struct Frozen {
+    inner: TokioClock,
+    /// Time the monotonic and the wall clock didn't count.
+    lost: std::sync::Mutex<(Duration, Duration)>,
+}
+
+impl Frozen {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: TokioClock::new(),
+            lost: std::sync::Mutex::new((Duration::ZERO, Duration::ZERO)),
+        })
+    }
+
+    /// Both clocks stood still for `d`.
+    fn freeze_for(&self, d: Duration) {
+        let mut l = self.lost.lock().expect("lock");
+        l.0 += d;
+        l.1 += d;
+    }
+
+    /// Only the monotonic clock stood still (the wall clock was set right
+    /// after the resume).
+    fn lose_monotonic(&self, d: Duration) {
+        self.lost.lock().expect("lock").0 += d;
+    }
+}
+
+impl Clock for Frozen {
+    fn now(&self) -> std::time::Instant {
+        let lost = self.lost.lock().expect("lock").0;
+        let now = self.inner.now();
+        now.checked_sub(lost).unwrap_or(now)
+    }
+    fn wall(&self) -> SystemTime {
+        self.inner.wall() - self.lost.lock().expect("lock").1
+    }
+}
+
+fn confirming(store: &Arc<dyn MetaStore>, clock: Arc<dyn Clock>) -> DcLease {
+    let o = DcLeaseOpts {
+        confirm: true,
+        ..DcLeaseOpts::default()
+    };
+    DcLease::new(dc(), "c1", Arc::clone(store), clock, o)
+}
+
+/// The lead's N3P-8 item (SE2104): a controller thawed after its DC lease
+/// expired at etcd grants nothing on its pre-freeze view, cut off or not;
+/// before, its stopped clock kept granting valid permits until its local
+/// deadline.
+#[tokio::test(start_paused = true)]
+async fn a_thawed_controller_grants_nothing_on_its_pre_freeze_view() {
+    let (mem, store, _etcd_clock) = store_with("active").await;
+    let frozen = Frozen::new();
+    let l = confirming(&store, frozen.clone());
+    l.tick(true).await.expect("tick");
+    let p = l.grant().await.expect("confirmed");
+    assert!(!p.fenced);
+    assert_eq!(p.valid_ms, 5000, "min(ttl/2, ttl - lead)");
+    // Frozen 11 s (true time) with its clocks stopped: etcd expires the
+    // 10 s lease meanwhile. Thawed, cut off from the global tier.
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    frozen.freeze_for(Duration::from_secs(11));
+    mem.set_unavailable(true);
+    assert!(
+        !l.permit().fenced,
+        "its own view still says valid: what used to be granted"
+    );
+    assert!(l.grant().await.is_none(), "cut off: no grant at all");
+    // Reachable again: the keep-alive finds the lease gone.
+    mem.set_unavailable(false);
+    let p = l.grant().await.expect("answered");
+    assert!(p.fenced, "the lease ended: a refusal");
+}
+
+/// Each grant waits for a keep-alive sent after the request arrived;
+/// requests arriving together share it.
+#[tokio::test(start_paused = true)]
+async fn grants_share_one_keep_alive_sent_after_they_arrived() {
+    let (_mem, store, clock) = store_with("active").await;
+    let l = Arc::new(confirming(&store, Arc::clone(&clock)));
+    l.tick(true).await.expect("tick");
+    let before = l.sent.load(Ordering::SeqCst);
+    // A keep-alive in flight (MemStore answers at once, so the test holds
+    // the one-in-flight lock): the three requests arrive meanwhile.
+    let in_flight = l.confirming.lock().await;
+    let answered = async move {
+        tokio::task::yield_now().await;
+        drop(in_flight);
+    };
+    let (a, b, c, ()) = tokio::join!(l.grant(), l.grant(), l.grant(), answered);
+    for p in [a, b, c] {
+        assert!(!p.expect("granted").fenced);
+    }
+    let used = l.sent.load(Ordering::SeqCst) - before;
+    assert_eq!(used, 1, "{used} keep-alives for 3 grants");
+}
+
+/// Confirm off (one DC, or the switch off): a grant is exactly
+/// `permit()`, with no keep-alive.
+#[tokio::test(start_paused = true)]
+async fn without_confirm_a_grant_is_the_permit() {
+    let (_mem, store, clock) = store_with("active").await;
+    let l = lease(&store, &clock, "c1");
+    l.tick(true).await.expect("tick");
+    let before = l.sent.load(Ordering::SeqCst);
+    assert_eq!(l.grant().await, Some(l.permit()));
+    assert_eq!(l.sent.load(Ordering::SeqCst), before);
+}
+
+/// N3P-8 at the controller: with confirm, its deadline also needs the wall
+/// clock inside it; without, only the monotonic clock counts (as before).
+#[tokio::test(start_paused = true)]
+async fn a_wall_clock_set_forward_ends_the_controllers_permits() {
+    let (_mem, store, _c) = store_with("active").await;
+    let frozen = Frozen::new();
+    let l = confirming(&store, frozen.clone());
+    let plain = DcLease::new(
+        dc(),
+        "c2",
+        Arc::clone(&store),
+        frozen.clone(),
+        DcLeaseOpts::default(),
+    );
+    l.tick(true).await.expect("tick");
+    plain.tick(false).await.expect("tick");
+    assert!(!l.permit().fenced && !plain.permit().fenced);
+    // 8 s pass; the monotonic clock counted none of it, the wall clock was
+    // set right: 8 s > ttl - lead = 7 s on the wall clock.
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    frozen.lose_monotonic(Duration::from_secs(8));
+    assert!(l.permit().fenced, "past its end on the wall clock");
+    assert!(
+        !plain.permit().fenced,
+        "confirm off: monotonic only, as before"
+    );
+}
+
+/// `sim_dc` seed 18000039 (SE2104): a grant's keep-alive runs beside the
+/// round's, so its answer can come back after the round dropped the lease
+/// (its deadline passed). That late answer must not set a deadline again:
+/// with no lease held, the controller's own view stays a refusal.
+#[tokio::test(start_paused = true)]
+async fn a_late_keep_alive_answer_never_revives_a_dropped_lease() {
+    let (_mem, store, clock) = store_with("active").await;
+    let l = confirming(&store, clock);
+    l.tick(true).await.expect("tick");
+    let lease = l.lock().lease.expect("taken").0;
+    // The round found the deadline passed and dropped the lease...
+    {
+        let mut s = l.lock();
+        s.lease = None;
+        s.deadline = None;
+        s.deadline_wall = None;
+    }
+    // ...then the grant's keep-alive, sent before that, is answered.
+    l.renew(lease).await.expect("answered");
+    let p = l.permit();
+    assert!(p.fenced, "no lease held: no valid permit (got {p:?})");
+    let p = l.grant().await.expect("answered");
+    assert!(p.fenced, "no lease held: a refusal (got {p:?})");
+}

@@ -156,3 +156,87 @@ fn a_ticking_loop_keeps_the_watchdog_quiet() {
     assert!(!h.is_forced());
     drop(dog);
 }
+
+/// A tokio clock whose wall clock can be stepped forward on its own (a
+/// resumed VM's wall clock set right by NTP or a guest agent).
+struct SteppedWall {
+    inner: TokioClock,
+    step_ms: std::sync::atomic::AtomicU64,
+}
+
+impl Clock for SteppedWall {
+    fn now(&self) -> std::time::Instant {
+        self.inner.now()
+    }
+    fn wall(&self) -> std::time::SystemTime {
+        self.inner.wall() + Duration::from_millis(self.step_ms.load(Ordering::SeqCst))
+    }
+}
+
+fn linked() -> (PermitHolder, Arc<WriteFence>, Arc<SteppedWall>) {
+    let clock = Arc::new(SteppedWall {
+        inner: TokioClock::new(),
+        step_ms: std::sync::atomic::AtomicU64::new(0),
+    });
+    let c: Arc<dyn Clock> = clock.clone();
+    let fence = Arc::new(WriteFence::new("dc-a", Arc::clone(&c)));
+    fence.set_enforcing(true);
+    let h = PermitHolder::new("gw-1", "gateway", c);
+    h.link_fence(Arc::clone(&fence));
+    (h, fence, clock)
+}
+
+/// SE2104 with SE1821's rule: a stopped clock ends the permit at once, in
+/// the holder and at the unit, and an answer to a renewal sent before the
+/// stop doesn't bring it back; the next renewal does.
+#[tokio::test(start_paused = true)]
+async fn a_stopped_clock_drops_the_permit_until_a_renewal_sent_after_it() {
+    let (h, fence, _clock) = linked();
+    assert!(!fence.allows(1), "no permit yet");
+    // A slow answer: the renewal is sent, then the stop is found while it
+    // is in flight.
+    let slow: Arc<dyn PermitSource> = Fixed::new(Duration::from_millis(300), 5000);
+    let renew = h.renew_once(std::slice::from_ref(&slow), Duration::from_secs(1));
+    let stop = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        fence.clock_stopped();
+    };
+    let (ok, ()) = tokio::join!(renew, stop);
+    assert!(!ok, "sent before the stop: no permit");
+    assert!(!h.writable() && !fence.allows(1));
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert!(h.renew_once(&[slow], Duration::from_secs(1)).await);
+    assert!(h.writable() && fence.allows(1), "renewed after the stop");
+    fence.clock_stopped();
+    assert!(!h.writable(), "the holder drops it at once");
+    assert!(!fence.allows(1), "and so does the unit");
+    assert_eq!(h.remaining(), Duration::ZERO);
+}
+
+/// N3P-8: a permit holds while both clocks are inside it; a wall clock set
+/// forward (a VM resumed after a freeze) ends it.
+#[tokio::test(start_paused = true)]
+async fn a_wall_clock_set_forward_ends_the_permit() {
+    let (h, fence, clock) = linked();
+    let src: Arc<dyn PermitSource> = Fixed::new(Duration::ZERO, 5000);
+    assert!(h.renew_once(&[src], Duration::from_secs(1)).await);
+    assert!(h.writable() && fence.allows(1));
+    clock.step_ms.store(6000, Ordering::SeqCst);
+    assert!(!h.writable(), "past its end on the wall clock");
+    assert!(!fence.allows(1));
+}
+
+/// Unlinked (one DC, or the switch off), a holder is exactly as before: a
+/// wall clock step doesn't touch the permit.
+#[tokio::test(start_paused = true)]
+async fn an_unlinked_holder_ignores_the_wall_clock() {
+    let clock = Arc::new(SteppedWall {
+        inner: TokioClock::new(),
+        step_ms: std::sync::atomic::AtomicU64::new(0),
+    });
+    let h = PermitHolder::new("gw-1", "gateway", clock.clone() as Arc<dyn Clock>);
+    let src: Arc<dyn PermitSource> = Fixed::new(Duration::ZERO, 5000);
+    assert!(h.renew_once(&[src], Duration::from_secs(1)).await);
+    clock.step_ms.store(6000, Ordering::SeqCst);
+    assert!(h.writable());
+}

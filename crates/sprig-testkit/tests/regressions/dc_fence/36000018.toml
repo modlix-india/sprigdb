@@ -1,0 +1,21 @@
+suite = "dc_fence"
+seed = 36000018
+failure = "dc dc-w: its controller grants a valid permit (epoch 0, 1500 ms) while the global tier holds no DC lease of that epoch"
+
+[[plan.faults]]
+at_ms = 3376
+kind = "kill"
+node = "n2"
+
+[[plan.faults]]
+at_ms = 17471
+kind = "one_way"
+from = ["n1", "n2", "n3", "ctl-a", "etcd-a", "n4", "n5", "ctl-b", "etcd-b", "etcd"]
+to = ["ctl-w", "etcd-w"]
+for_ms = 1794
+
+[[plan.faults]]
+at_ms = 18235
+kind = "pause"
+node = "ctl-w"
+for_ms = 2108

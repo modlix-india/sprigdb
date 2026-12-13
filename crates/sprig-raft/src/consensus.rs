@@ -761,6 +761,11 @@ impl RaftConsensus {
         };
         let p =
             progress.ok_or_else(|| sprig_common::SprigError::internal("no proposal progress"))?;
+        // A commit that meets its class only after the DC's write permit
+        // lapsed answers "outcome unknown" (SE2104).
+        if let Some(f) = self.node.write_fence() {
+            p.attach_fence(f);
+        }
         Ok(p.ticket(unit, index, durability))
     }
 }

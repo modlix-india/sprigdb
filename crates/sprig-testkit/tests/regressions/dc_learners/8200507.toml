@@ -1,0 +1,9 @@
+suite = "dc_learners"
+seed = 8200507
+failure = "dc dc-w: its controller grants a valid permit (epoch 1, 1500 ms) while the global tier holds no DC lease of that epoch"
+
+[[plan.faults]]
+at_ms = 4553
+kind = "freeze"
+node = "ctl-w"
+for_ms = 5837

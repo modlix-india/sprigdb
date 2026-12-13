@@ -41,6 +41,13 @@ pub enum RaftError {
     /// raft-rs refused the call.
     #[error("raft: {0}")]
     Raft(String),
+    /// The node's data center lost its write permit (SE2104): nothing was
+    /// written. Writes go on once the permit is renewed, or in the DC the
+    /// unit fails over to.
+    #[error(
+        "data center {0} is fenced: its write permit lapsed, so writes are refused (nothing was written)"
+    )]
+    DcFenced(String),
 }
 
 impl RaftError {
@@ -71,6 +78,7 @@ impl From<RaftError> for SprigError {
                 SprigError::new(SprigCode::ShardMoved, format!("{msg}; retry"))
             }
             RaftError::Unknown => SprigError::new(SprigCode::CommitOutcomeUnknown, msg),
+            RaftError::DcFenced(_) => SprigError::new(SprigCode::DcFenced, msg),
             RaftError::NoGroup(_)
             | RaftError::Invalid(_)
             | RaftError::Closed

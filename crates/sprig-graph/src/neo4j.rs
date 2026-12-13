@@ -30,6 +30,10 @@ pub fn status_code(e: &SprigError) -> String {
             | SprigCode::TenantNotReady
             | SprigCode::ShardMapChanged
             | SprigCode::ShardMoved => "Neo.TransientError.General.DatabaseUnavailable".into(),
+            // The DC lost its write permit (39501, SE2104): to a driver, a
+            // server that can't take writes; it refreshes its routing
+            // table and writes where the leader is.
+            SprigCode::DcFenced => "Neo.ClientError.Cluster.NotALeader".into(),
             other => {
                 let camel = other.mongo_code_name();
                 format!("Neo.ClientError.Statement.{camel}")
@@ -86,5 +90,13 @@ mod tests {
             "Neo.ClientError.Statement.ParameterMissing"
         );
         assert_eq!(message(&e), "Expected parameter(s): x");
+    }
+
+    /// SE2104: a write in a DC whose permit lapsed is a write to a server
+    /// that isn't the leader, to a Bolt driver.
+    #[test]
+    fn a_fenced_dc_is_not_a_leader() {
+        let e = SprigError::new(SprigCode::DcFenced, "data center dc-a is fenced");
+        assert_eq!(status_code(&e), "Neo.ClientError.Cluster.NotALeader");
     }
 }

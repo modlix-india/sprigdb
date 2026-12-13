@@ -697,3 +697,37 @@ fn an_atomic_write_across_units_survives_a_crash_whole_or_not_at_all() {
         );
     }
 }
+
+/// SE2104: an entry that meets its class only after the node's DC write
+/// fence stopped allowing its unit answers 39501 "outcome unknown"; before
+/// the lapse, and without a fence, the ticket is as before.
+#[test]
+fn a_commit_durable_after_the_dc_permit_lapsed_has_an_unknown_outcome() {
+    use sprig_common::dcfence::WriteFence;
+    use sprig_common::time::{Clock, SystemClock};
+    let fence = Arc::new(WriteFence::new(
+        "dc-a",
+        Arc::new(SystemClock) as Arc<dyn Clock>,
+    ));
+    fence.set_enforcing(true);
+    let now = SystemClock.now();
+    let wall = SystemClock.wall();
+    let five = std::time::Duration::from_secs(5);
+    fence.publish(Some((now, now + five, wall + five)));
+    let p = ProposalProgress::new();
+    p.attach_fence(&fence);
+    let early = p.ticket(UnitId(7), 1, Durability::Strict);
+    let late = p.ticket(UnitId(7), 2, Durability::Strict);
+    let unfenced = ProposalProgress::new();
+    let plain = unfenced.ticket(UnitId(7), 2, Durability::Strict);
+    p.set_done(1);
+    assert!(early.wait().is_ok(), "durable while the permit held");
+    fence.publish(None);
+    p.set_done(2);
+    unfenced.set_done(2);
+    let e = late.wait().expect_err("durable after the lapse");
+    assert_eq!(e.code(), Some(SprigCode::DcFenced));
+    assert!(e.message.contains("outcome is unknown"), "{e}");
+    assert!(plain.wait().is_ok(), "no fence: as before");
+    assert_eq!(fence.counts().unknown_outcomes, 1);
+}

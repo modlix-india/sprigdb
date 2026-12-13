@@ -1,0 +1,25 @@
+suite = "dc_spread_voters"
+seed = 36000070
+failure = "dc dc-c: its controller grants a valid permit (epoch 0, 1500 ms) while the global tier holds no DC lease of that epoch"
+
+[[plan.faults]]
+at_ms = 11637
+kind = "skew"
+node = "n1"
+offset_ms = 595
+rate_ppm = -409
+for_ms = 4927
+
+[[plan.faults]]
+at_ms = 20296
+kind = "one_way"
+from = ["n2", "ctl-b", "etcd-b", "n3", "n4", "ctl-c", "etcd-c", "etcd"]
+to = ["n1", "ctl-a", "etcd-a"]
+for_ms = 3276
+
+[[plan.faults]]
+at_ms = 20819
+kind = "one_way"
+from = ["n1", "ctl-a", "etcd-a", "n2", "ctl-b", "etcd-b", "etcd"]
+to = ["n3", "n4", "ctl-c", "etcd-c"]
+for_ms = 3430

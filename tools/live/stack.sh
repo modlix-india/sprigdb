@@ -61,6 +61,7 @@
 #                     listener=port pairs separated by commas (mongo=28017,redis=26379):
 #                     CI keeps its client harnesses' ports this way
 #   SPRIG_LIVE_WORKER  1: up also starts a worker (sinks and scheduled jobs run on it)
+#   SPRIG_LIVE_SELF_FENCE  1: up sets failover.self_fence true (default false; SE2104)
 #   SPRIG_LIVE_NAME   name of the etcd container (default $LIVE_PREFIX-etcd)
 #   LIVE_PREFIX       prefix of this stack's container names (default sprig-live-$USER),
 #                     so two agents' stacks on one machine don't share or remove one etcd
@@ -283,11 +284,15 @@ start() {
             [[ -f $S/ca.key ]] || (umask 077 && od -An -N32 -tx1 /dev/urandom | tr -d ' \n' >"$S/ca.key")
             extra+=("SPRIGDB_CA_KEY_FILE=$S/ca.key")
         fi
+        # A DC stack's controllers confirm DC-lease grants when self-fencing
+        # is on (SE2104), as its gateways fence at the unit.
+        dc_stack && extra+=(SPRIGDB_ENGINE_MULTI_DC=true)
         ;;
     # Another DC's controller (a DC stack).
     controller-*)
         role=controller cfg=$S/$name.toml
-        extra=("SPRIGDB_CONTROLLER_ADMIN_ADDR=127.0.0.1:$(dc_admin_port "$(dc_index "${name#controller-}")")")
+        extra=("SPRIGDB_CONTROLLER_ADMIN_ADDR=127.0.0.1:$(dc_admin_port "$(dc_index "${name#controller-}")")"
+            SPRIGDB_ENGINE_MULTI_DC=true)
         ;;
     # The worker reads the controller's file under its own node id.
     worker) role=worker cfg=$S/controller.toml extra=(SPRIGDB_NODE_ID=live-wkr-1
@@ -483,7 +488,8 @@ stack_settings() {
     for l in http kafka amqp; do set_dc "listener.$l.tls" '"off"'; done
     set_dc listener.https.enabled false
     set_dc listener.amqps.enabled false
-    set_dc failover.self_fence false
+    # SPRIG_LIVE_SELF_FENCE=1: self-fencing on (run.sh dc-fence, SE2104).
+    if [[ ${SPRIG_LIVE_SELF_FENCE:-0} == 1 ]]; then set_dc failover.self_fence true; else set_dc failover.self_fence false; fi
 }
 
 # --- link delays (delay files) ---------------------------------------------------

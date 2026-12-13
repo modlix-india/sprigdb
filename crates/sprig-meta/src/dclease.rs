@@ -22,6 +22,20 @@
 //! them is as safe as gating the lease, and the global leader sees a
 //! returning DC without a separate signal.
 //!
+//! **Confirmed grants (SE2104).** With [`DcLeaseOpts::confirm`] (a DC of
+//! an installation that spans data centres, with self-fencing on), a
+//! controller grants a valid permit only once a keep-alive of the DC lease
+//! sent **after the request arrived** has come back alive
+//! ([`DcLease::grant`]): requests that arrive together share one keep-alive,
+//! and at most one is in flight per controller. The grant is valid for
+//! `min(ttl/2, granted - fence_lead)`, which the holder counts from its own
+//! send time; the keep-alive reset the lease after that, so the lease lives
+//! at least `granted` past it whatever this controller's clock did. A
+//! controller thawed after a freeze (its clock stood still) therefore
+//! grants nothing on its pre-freeze view: cut off, it grants nothing at
+//! all. Its own deadline also needs both the monotonic and the wall clock
+//! inside it (N3P-8).
+//!
 //! Time is the injected [`Clock`]; waits use tokio's timer, so the
 //! simulation drives it with paused time. [`DcLease::run`] is a plain
 //! future: run it inside the process's own task so a paused process stops
@@ -29,7 +43,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use sprig_common::ids::DcId;
@@ -45,6 +59,10 @@ pub const RETRY_AFTER: Duration = Duration::from_millis(250);
 
 /// The shortest time a keep-alive is given, even right at the deadline.
 pub const MIN_RENEW_BUDGET: Duration = Duration::from_millis(200);
+
+/// How long [`DcLease::grant`] waits for the keep-alive that confirms the
+/// lease (holders time a renewal out after at most 800 ms).
+pub const GRANT_WAIT: Duration = Duration::from_millis(700);
 
 /// DC states in which a DC may hold valid permits: `draining` still
 /// serves the tenants that migration hasn't moved yet.
@@ -95,6 +113,11 @@ pub struct DcLeaseOpts {
     /// `failover.self_fence`: false keeps permits valid whatever the lease
     /// says (and disables automatic DC failover for the DC).
     pub self_fence: bool,
+    /// Confirm each grant with a keep-alive sent after the request arrived,
+    /// and judge the deadline on the wall clock too (SE2104, N3P-8): on in
+    /// an installation that spans data centres (`SPRIGDB_ENGINE_MULTI_DC`)
+    /// with self-fencing on. Off: permits as before.
+    pub confirm: bool,
 }
 
 impl DcLeaseOpts {
@@ -106,6 +129,7 @@ impl DcLeaseOpts {
             fence_lead,
             period: ttl / 4,
             self_fence: true,
+            confirm: false,
         }
     }
 }
@@ -125,6 +149,12 @@ struct Inner {
     deadline: Option<Instant>,
     /// `dcs/<dc>.state` as last read.
     record_state: String,
+    /// The deadline on the wall clock (judged with `confirm`).
+    deadline_wall: Option<SystemTime>,
+    /// The latest keep-alive answered: its number ([`DcLease::sent`]'s
+    /// count when it was sent) and, alive, its send time and the TTL etcd
+    /// granted; `None` when the lease had ended.
+    answered: Option<(u64, Option<(Instant, Duration)>)>,
 }
 
 /// One controller's view of its DC's lease (see the module docs).
@@ -140,6 +170,10 @@ pub struct DcLease {
     /// until then the controller's permit answer would
     /// be a refusal it hasn't checked.
     settled: std::sync::atomic::AtomicBool,
+    /// Keep-alives sent so far (numbers them for confirmed grants).
+    sent: AtomicU64,
+    /// One confirming keep-alive in flight at a time.
+    confirming: tokio::sync::Mutex<()>,
 }
 
 impl std::fmt::Debug for DcLease {
@@ -171,6 +205,8 @@ impl DcLease {
             state: Mutex::new(Inner::default()),
             ticks: AtomicU64::new(0),
             settled: std::sync::atomic::AtomicBool::new(false),
+            sent: AtomicU64::new(0),
+            confirming: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -253,7 +289,75 @@ impl DcLease {
         if now >= until {
             return Permit::fenced(epoch);
         }
+        if self.opts.confirm && !self.wall_inside(&s) {
+            return Permit::fenced(epoch);
+        }
         Permit::valid(epoch, (until - now).min(half))
+    }
+
+    /// With `confirm`: the wall clock is still before the deadline minus
+    /// the fence lead (N3P-8: a resumed VM's wall clock is set forward).
+    fn wall_inside(&self, s: &Inner) -> bool {
+        s.deadline_wall
+            .and_then(|d| d.checked_sub(self.opts.fence_lead))
+            .is_some_and(|u| self.clock.wall() < u)
+    }
+
+    /// The permit to grant to a holder whose request arrived now (see the
+    /// module docs). Without `confirm` (or self-fencing off): [`Self::permit`].
+    /// With it: once a keep-alive sent after now has come back, a permit
+    /// valid for `min(ttl/2, granted - fence_lead)`, less what this clock
+    /// counted since that keep-alive was sent (a margin); a refusal if it
+    /// found the lease gone or the DC's state doesn't allow permits. `None`
+    /// when no keep-alive could confirm the lease within [`GRANT_WAIT`]: the
+    /// holder asks another controller, or its permit runs out.
+    pub async fn grant(&self) -> Option<Permit> {
+        if !self.opts.confirm || !self.opts.self_fence {
+            return Some(self.permit());
+        }
+        let want = self.sent.load(Ordering::SeqCst) + 1;
+        tokio::time::timeout(GRANT_WAIT, async {
+            let _one = self.confirming.lock().await;
+            if self.confirmed(want).is_none() {
+                let lease = self.lock().lease.map(|(l, _)| l);
+                let Some(lease) = lease else {
+                    // No lease held: the refusal (or "unavailable", from the
+                    // service, until the first round settles).
+                    return Some(self.permit());
+                };
+                self.renew(lease).await.ok()?;
+            }
+            self.confirmed(want)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    /// The grant confirmed by a keep-alive numbered `want` or later, if one
+    /// has come back.
+    fn confirmed(&self, want: u64) -> Option<Permit> {
+        let now = self.clock.now();
+        let s = self.lock();
+        let (seq, alive) = s.answered?;
+        if seq < want {
+            return None;
+        }
+        let epoch = s.lease.map_or(0, |(_, e)| e);
+        let Some((sent, granted)) = alive else {
+            return Some(Permit::fenced(epoch));
+        };
+        if s.lease.is_none() || !PERMIT_STATES.contains(&s.record_state.as_str()) {
+            return Some(Permit::fenced(epoch));
+        }
+        let valid = granted
+            .saturating_sub(self.opts.fence_lead)
+            .saturating_sub(now.saturating_duration_since(sent))
+            .min(self.opts.ttl / 2);
+        if valid.is_zero() {
+            return Some(Permit::fenced(epoch));
+        }
+        Some(Permit::valid(epoch, valid))
     }
 
     /// One round (see the module docs): renew the lease held; without one,
@@ -275,6 +379,7 @@ impl DcLease {
         if s.deadline.is_some_and(|d| now >= d) {
             tracing::warn!(dc = %self.dc, holder = %self.holder, "DC lease deadline passed");
             s.deadline = None;
+            s.deadline_wall = None;
             s.lease = None;
         }
         r
@@ -335,20 +440,42 @@ impl DcLease {
 
     async fn renew(&self, lease: LeaseId) -> Result<()> {
         let ts = self.clock.now();
+        let wall_ts = self.clock.wall();
+        let seq = self.sent.fetch_add(1, Ordering::SeqCst) + 1;
         let budget = self.renew_budget(ts);
         let r = tokio::time::timeout(budget, self.store.keep_alive(lease)).await;
         match r {
             Ok(Ok(Some(granted))) => {
                 let mut s = self.lock();
+                // With confirmed grants a grant's keep-alive runs beside the
+                // round's: an answer that comes back after the lease was
+                // dropped (its deadline passed meanwhile) or replaced
+                // extends nothing (sim_dc seed 18000039, SE2104).
+                if self.opts.confirm && s.lease.is_none_or(|(l, _)| l != lease) {
+                    return Ok(());
+                }
                 let to = ts + granted;
                 s.deadline = Some(s.deadline.map_or(to, |d| d.max(to)));
+                let wall_end = wall_ts + granted;
+                s.deadline_wall = Some(s.deadline_wall.map_or(wall_end, |d| d.max(wall_end)));
+                if s.answered.is_none_or(|(n, _)| n < seq) {
+                    s.answered = Some((seq, Some((ts, granted))));
+                }
                 Ok(())
             }
             Ok(Ok(None)) => {
                 tracing::warn!(dc = %self.dc, holder = %self.holder, "DC lease ended");
                 let mut s = self.lock();
+                if self.opts.confirm && s.lease.is_none_or(|(l, _)| l != lease) {
+                    // A lease this controller no longer holds ended.
+                    return Ok(());
+                }
                 s.lease = None;
                 s.deadline = None;
+                s.deadline_wall = None;
+                if s.answered.is_none_or(|(n, _)| n < seq) {
+                    s.answered = Some((seq, None));
+                }
                 Ok(())
             }
             Ok(Err(e)) => Err(e),
@@ -367,6 +494,7 @@ impl DcLease {
         lkey: &Key,
     ) -> Result<()> {
         let t0 = self.clock.now();
+        let t0_wall = self.clock.wall();
         let lease = self.store.grant_lease(self.opts.ttl).await?;
         let epoch = rec.body.dc_epoch + 1;
         rec.body.dc_epoch = epoch;
@@ -401,6 +529,7 @@ impl DcLease {
                 let mut s = self.lock();
                 s.lease = Some((lease, epoch));
                 s.deadline = Some(t0 + self.opts.ttl);
+                s.deadline_wall = Some(t0_wall + self.opts.ttl);
                 Ok(())
             }
             Ok(_) => {

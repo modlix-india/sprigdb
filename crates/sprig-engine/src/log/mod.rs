@@ -245,6 +245,11 @@ struct UnitState {
     mu: Mutex<()>,
     cv: Condvar,
     notify: tokio::sync::Notify,
+    /// The node's DC write fence (SE2104), on replicated logs that have
+    /// one: an entry that meets its durability class only once the fence no
+    /// longer allows the unit answers 39501 "outcome unknown". Set once per
+    /// unit's proposal progress, so a ticket stays its old size.
+    fence: std::sync::OnceLock<Arc<sprig_common::dcfence::WriteFence>>,
 }
 
 impl UnitState {
@@ -325,7 +330,10 @@ impl Ticket {
 
     /// `Ok` once `done`, else the failure a replicated log reported.
     fn outcome(&self, done: bool) -> Result<()> {
-        if done || !self.failed(&self.unit) {
+        if done {
+            return self.fenced();
+        }
+        if !self.failed(&self.unit) {
             return Ok(());
         }
         Err(if self.unit.failed_unknown.load(Ordering::Acquire) {
@@ -339,6 +347,20 @@ impl Ticket {
                 "the unit's leader changed before the write committed; retry it",
             )
         })
+    }
+
+    /// Checks the node's DC write fence for an entry that met its class:
+    /// once the fence no longer allows the unit, the write's outcome can't
+    /// be acknowledged (another DC may hold the unit by now): 39501
+    /// "outcome unknown".
+    fn fenced(&self) -> Result<()> {
+        match self.unit.fence.get() {
+            Some(f) if !f.allows(self.unit_id.0) => {
+                f.count_unknown_outcome();
+                Err(f.outcome_unknown())
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Whether the entry already meets its durability class.
@@ -424,6 +446,15 @@ pub struct ProposalProgress {
 }
 
 impl ProposalProgress {
+    /// Attaches the node's DC write fence (SE2104) to every ticket of this
+    /// progress, once (later calls keep the first): a commit that becomes
+    /// durable after the fence lapsed answers 39501 "outcome unknown".
+    pub fn attach_fence(&self, fence: &Arc<sprig_common::dcfence::WriteFence>) {
+        if self.state.fence.get().is_none() {
+            let _ = self.state.fence.set(Arc::clone(fence));
+        }
+    }
+
     /// Progress with nothing durable yet.
     #[must_use]
     pub fn new() -> Self {

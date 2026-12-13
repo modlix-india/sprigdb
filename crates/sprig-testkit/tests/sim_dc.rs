@@ -5,9 +5,14 @@
 //!   cuts (both ways and one way), whole-DC freezes and kills, WAN delay.
 //!   Every acknowledged write reaches every replica, learners included;
 //!   replicas converge; reads on learners see consistent cuts; a DC's
-//!   controller grants permits only while its DC lease exists (the
-//!   frozen-clock window after a thaw is measured, N3P-8); every DC takes
-//!   its lease back once it returns.
+//!   controller grants permits only while its DC lease exists, a thaw
+//!   included (confirmed grants, SE2104; stored regressions 8200507 and
+//!   22200086 failed on the code before it); every DC takes its lease back
+//!   once it returns.
+//! - `dc_fence`, `dc_fence_counting`: the DC fence at the unit (SE2104):
+//!   permits at every engine node; no commit acknowledged by a DC whose lease
+//!   is gone, but the measured residual window of a node frozen with its DC
+//!   (none with counting clocks).
 //! - `dc_spread_voters`: one voter in each of three DCs (n3-m19's shape)
 //!   under the same faults.
 //! - `dc_wan_delay_reaches_learners`: a commit reaches a learner in the
@@ -44,6 +49,18 @@ fn suite(name: &str, cfg: DcSimConfig, seeds: u64) {
                     d.run(&plan).await;
                     let s = d.check().await?;
                     world.record(format!("stats {s:?}"));
+                    if std::env::var_os("SPRIG_DC_OVERRUN_REPORT").is_some()
+                        && (s.frozen_overruns > 0 || s.fence_residual_acks > 0)
+                    {
+                        eprintln!(
+                            "overrun seed {} samples {} max_ms {} residual_acks {} residual_max_ms {}",
+                            world.seed(),
+                            s.frozen_overruns,
+                            s.max_frozen_overrun.as_millis(),
+                            s.fence_residual_acks,
+                            s.fence_residual_max.as_millis()
+                        );
+                    }
                     let mut t = t.lock().unwrap();
                     t.0 += 1;
                     let a = &mut t.1;
@@ -58,6 +75,10 @@ fn suite(name: &str, cfg: DcSimConfig, seeds: u64) {
                     a.permits_valid += s.permits_valid;
                     a.frozen_overruns += s.frozen_overruns;
                     a.max_frozen_overrun = a.max_frozen_overrun.max(s.max_frozen_overrun);
+                    a.fence_acks += s.fence_acks;
+                    a.fence_residual_acks += s.fence_residual_acks;
+                    a.fence_residual_max = a.fence_residual_max.max(s.fence_residual_max);
+                    a.fence_conflicting_acks += s.fence_conflicting_acks;
                     Ok(())
                 }
             },
@@ -69,6 +90,34 @@ fn suite(name: &str, cfg: DcSimConfig, seeds: u64) {
 #[test]
 fn dc_learners() {
     suite("dc_learners", DcSimConfig::default(), 50);
+}
+
+/// SE2104, the DC fence at the unit: every engine node holds a permit of
+/// its DC's controller, linked to its Raft node's write fence. Under DC
+/// cuts (both ways and one way), whole-DC freezes and kills, no commit is
+/// acknowledged by a node of a DC whose lease the global tier no longer
+/// holds, but in the residual window of a node frozen with its DC (counted,
+/// with its longest stretch after the thaw).
+#[test]
+fn dc_fence() {
+    let cfg = DcSimConfig {
+        fence: true,
+        ..DcSimConfig::default()
+    };
+    suite("dc_fence", cfg, 50);
+}
+
+/// [`dc_fence`] with counting clocks (an x86 TSC on a plain KVM stop): a
+/// node finds its own stop and drops its permit at once, so no window is
+/// excused at all.
+#[test]
+fn dc_fence_counting() {
+    let mut cfg = DcSimConfig {
+        fence: true,
+        ..DcSimConfig::default()
+    };
+    cfg.repl.counting_clock = true;
+    suite("dc_fence_counting", cfg, 20);
 }
 
 #[test]

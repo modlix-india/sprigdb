@@ -151,6 +151,18 @@ pub fn engine_error(e: &SprigError, multi: bool) -> MongoError {
             m
         };
     }
+    // The node's DC permit lapsed (SE2104): to a driver, a primary that
+    // stepped down, as `failover::fence` answers the statement gate. A
+    // commit whose outcome is unknown (made durable after the lapse) isn't
+    // labelled retryable: it may have been written.
+    if e.code() == Some(SprigCode::DcFenced) {
+        let m = MongoError::new(code::NOT_WRITABLE_PRIMARY, format!("not primary: {e}"));
+        return if e.retryable {
+            m.label("RetryableWriteError")
+        } else {
+            m
+        };
+    }
     MongoError::new(
         code::INTERNAL_ERROR,
         format!("storage engine: {}", e.message),
@@ -1463,5 +1475,30 @@ impl DocStore {
         }
         self.replace_meta(tenant, meta).await?;
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod dc_fence_tests {
+    use sprig_common::{SprigCode, SprigError};
+
+    use super::engine_error;
+    use sprig_proto_mongo::errors::code;
+
+    /// SE2104: a write refused at the unit because its DC's permit lapsed
+    /// is `NotWritablePrimary` (10107) naming 39501, retryable when nothing
+    /// was written and not when the outcome is unknown.
+    #[test]
+    fn a_fenced_dc_is_not_writable_primary() {
+        let refused = SprigError::new(SprigCode::DcFenced, "data center dc-a is fenced");
+        let m = engine_error(&refused, false);
+        assert_eq!(m.code, code::NOT_WRITABLE_PRIMARY);
+        assert!(m.message.contains("39501"), "{}", m.message);
+        assert!(m.labels.contains(&"RetryableWriteError"));
+        let mut unknown = SprigError::new(SprigCode::DcFenced, "outcome is unknown");
+        unknown.retryable = false;
+        let m = engine_error(&unknown, false);
+        assert_eq!(m.code, code::NOT_WRITABLE_PRIMARY);
+        assert!(!m.labels.contains(&"RetryableWriteError"));
     }
 }

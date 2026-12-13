@@ -29,6 +29,13 @@ impl Ticket for EngineTicket {
 }
 
 fn conv(e: &SprigError) -> StoreError {
+    // The DC lost its write permit (39501, SE2104): answered at once as
+    // `-ERR` with the code, never retried here (the permit won't come back
+    // within a batch's retries, and an outcome-unknown commit must not be
+    // sent twice).
+    if e.code() == Some(sprig_common::SprigCode::DcFenced) {
+        return StoreError::fatal(e.to_string());
+    }
     StoreError {
         message: e.message.clone(),
         retryable: e.retryable,
@@ -456,5 +463,23 @@ impl Batch for SessionBatch<'_> {
         Err(StoreError::fatal(
             "a batch inside a caller's transaction commits with that transaction",
         ))
+    }
+}
+
+#[cfg(test)]
+mod dc_fence_tests {
+    use super::*;
+
+    /// SE2104: 39501 reaches a Redis client as `-ERR` with the code, at
+    /// once (never retried: an outcome-unknown commit must not run twice).
+    #[test]
+    fn a_fenced_dc_is_an_error_reply_never_retried() {
+        let e = SprigError::new(
+            sprig_common::SprigCode::DcFenced,
+            "data center dc-a is fenced",
+        );
+        let s = conv(&e);
+        assert!(!s.retryable);
+        assert!(s.message.contains("39501"), "{}", s.message);
     }
 }

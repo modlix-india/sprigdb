@@ -1,0 +1,9 @@
+suite = "dc_spread_voters"
+seed = 29200258
+failure = "dc dc-a: its controller grants a valid permit (epoch 2, 1500 ms) while the global tier holds no DC lease of that epoch"
+
+[[plan.faults]]
+at_ms = 11069
+kind = "freeze"
+node = "ctl-a"
+for_ms = 5827

@@ -25,12 +25,19 @@
 //! standbys are. Every check above covers them too: cuts read on them, every
 //! acknowledged row present on them, their checksums equal to the voters'.
 //! `sim::dc` places voters and learners in simulated data centres.
+//!
+//! DC permits ([`ReplSimConfig::permits`], none by default; SE2104): each
+//! node holds a `PermitHolder` renewing from the sources the hook names,
+//! linked to a [`WriteFence`] set on its Raft node, as a gateway across
+//! data centres does; every acknowledged commit is then reported to the
+//! hook's [`PermitHook::on_ack`] with the node that committed it.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use sprig_common::dcfence::WriteFence;
 use sprig_common::time::Clock;
 use sprig_engine::keys::{KeyPrefix, kind};
 use sprig_engine::log::{SimDisk, SyncMode};
@@ -41,6 +48,8 @@ use sprig_raft::{
     ConfChangeSingle, ConfChangeType, ConfChangeV2, EngineNode, EngineNodeOptions, MemLogStore,
     NodeId, RaftConfig, Transport,
 };
+
+use sprig_meta::permit::{PermitHolder, PermitSource};
 
 use super::raft::{RaftCluster, RaftSimConfig, TrueClock, name};
 use super::{FaultPlan, SimNet, SimResult, SimRng, World};
@@ -68,6 +77,34 @@ pub struct ReplSimConfig {
     /// leader adds them (as it adds read copies and standbys). Empty: every
     /// node is a voter.
     pub learners: Vec<NodeId>,
+    /// DC permits at every node (see the module docs); `None`: no fence.
+    pub permits: Option<PermitHook>,
+    /// Each node's clock has a cycle counter that keeps counting while the
+    /// node is frozen (an x86 TSC on a plain KVM stop: SE1821).
+    pub counting_clock: bool,
+}
+
+/// A node's DC and the permit sources its holder renews from.
+pub type PermitSources = Arc<dyn Fn(NodeId) -> (String, Vec<Arc<dyn PermitSource>>) + Send + Sync>;
+
+/// Hears of each acknowledged commit, with the node that committed it.
+pub type AckHook = Arc<dyn Fn(NodeId) -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
+
+/// What the nodes' permit holders renew from, and who hears of each
+/// acknowledged commit (SE2104).
+#[derive(Clone)]
+pub struct PermitHook {
+    /// A node's DC and the sources its holder renews from.
+    pub sources: PermitSources,
+    /// Called as a commit on node `id` is acknowledged, before the client
+    /// counts it.
+    pub on_ack: AckHook,
+}
+
+impl std::fmt::Debug for PermitHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PermitHook").finish_non_exhaustive()
+    }
 }
 
 impl Default for ReplSimConfig {
@@ -84,6 +121,8 @@ impl Default for ReplSimConfig {
                 ..RaftConfig::default()
             },
             learners: Vec::new(),
+            permits: None,
+            counting_clock: false,
         }
     }
 }
@@ -152,6 +191,8 @@ struct Member {
     clock: Arc<TrueClock>,
     dir: PathBuf,
     current: Mutex<Option<(Engine, Arc<EngineNode>)>>,
+    /// The current incarnation's DC write fence, with permits on.
+    fence: Mutex<Option<Arc<WriteFence>>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -205,11 +246,17 @@ impl ReplCluster {
     /// Starts every node under the world's supervisor.
     #[must_use]
     pub fn start(world: &World, cfg: ReplSimConfig) -> Arc<Self> {
+        // Runs started in this process: suites running at once in one
+        // process may run the same seed (dc_fence and dc_fence_counting
+        // store the same regression seed), and each run needs a directory
+        // of its own (as SE2142 did for the engine simulation).
+        static RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let origin = tokio::time::Instant::now();
         let base = std::env::temp_dir().join(format!(
-            "sprig-sim-repl-{}-{}",
+            "sprig-sim-repl-{}-{}-{}",
             std::process::id(),
-            world.seed()
+            world.seed(),
+            RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         let _ = std::fs::remove_dir_all(&base);
         let members = (1..=cfg.nodes)
@@ -217,9 +264,12 @@ impl ReplCluster {
                 Arc::new(Member {
                     id,
                     disk: MemLogStore::new(),
-                    clock: Arc::new(TrueClock::new(world.clock(&name(id)), origin)),
+                    clock: Arc::new(
+                        TrueClock::new(world.clock(&name(id)), origin).counting(cfg.counting_clock),
+                    ),
                     dir: base.join(format!("n{id}")),
                     current: Mutex::new(None),
+                    fence: Mutex::new(None),
                 })
             })
             .collect();
@@ -239,9 +289,11 @@ impl ReplCluster {
     fn spawn_member(&self, m: &Arc<Member>) {
         let m = Arc::clone(m);
         let raft = self.cfg.raft.clone();
+        let permits = self.cfg.permits.clone();
         self.world.spawn_node(&name(m.id), move |ctx| {
             let m = Arc::clone(&m);
             let raft = raft.clone();
+            let permits = permits.clone();
             async move {
                 if ctx.incarnation > 0 {
                     let loss = m
@@ -296,9 +348,27 @@ impl ReplCluster {
                         return;
                     }
                 };
+                // A new process: a new holder with no permit until it renews.
+                let holder = permits.as_ref().map(|p| {
+                    let (dc, sources) = (p.sources)(m.id);
+                    let clock = Arc::clone(&m.clock) as Arc<dyn Clock>;
+                    let fence = Arc::new(WriteFence::new(dc, Arc::clone(&clock)));
+                    fence.set_enforcing(true);
+                    let h = Arc::new(PermitHolder::new(format!("n{}", m.id), "gateway", clock));
+                    h.link_fence(Arc::clone(&fence));
+                    en.node().set_write_fence(Arc::clone(&fence));
+                    *lock(&m.fence) = Some(fence);
+                    (h, sources)
+                });
                 *lock(&m.current) = Some((engine, Arc::clone(&en)));
                 let node = en.node().clone();
                 let _close = CloseOnDrop(en, Arc::clone(&m));
+                let renew = async move {
+                    match holder {
+                        Some((h, sources)) => h.run(sources, Duration::from_secs(1)).await,
+                        None => std::future::pending().await,
+                    }
+                };
                 let mut ep = ctx.world.net().endpoint(&ctx.node);
                 let rx = node.clone();
                 let recv = async move {
@@ -310,6 +380,7 @@ impl ReplCluster {
                     biased;
                     () = node.run() => {}
                     () = recv => {}
+                    () = renew => {}
                 }
             }
         });
@@ -330,10 +401,24 @@ impl ReplCluster {
     /// A running node that leads `unit` for its engine, highest epoch
     /// (term) first.
     fn leader(&self, unit: UnitId) -> Option<Engine> {
+        self.leader_id(unit).map(|(_, e)| e)
+    }
+
+    /// [`Self::leader`] with its node id.
+    fn leader_id(&self, unit: UnitId) -> Option<(NodeId, Engine)> {
         (1..=self.cfg.nodes)
-            .filter_map(|id| self.engine(id))
-            .filter(|e| e.leader_epoch(unit) > 0)
-            .max_by_key(|e| e.leader_epoch(unit))
+            .filter_map(|id| self.engine(id).map(|e| (id, e)))
+            .filter(|(_, e)| e.leader_epoch(unit) > 0)
+            .max_by_key(|(_, e)| e.leader_epoch(unit))
+    }
+
+    /// Node `id`'s current DC write fence, with permits on.
+    #[must_use]
+    pub fn fence(&self, id: NodeId) -> Option<Arc<WriteFence>> {
+        let m = self
+            .members
+            .get(usize::try_from(id).ok()?.checked_sub(1)?)?;
+        lock(&m.fence).clone()
     }
 
     /// The Raft node of a running member that leads `unit`, highest epoch
@@ -482,7 +567,9 @@ impl ReplCluster {
                 .await;
             let tenant = tenant_of(rng.below(self.cfg.tenants));
             let unit = Engine::unit_of_tenant(tenant);
-            let Some(e) = self.leader(unit) else { continue };
+            let Some((leader, e)) = self.leader_id(unit) else {
+                continue;
+            };
             let from = rng.below(self.cfg.accounts);
             let to = (from + 1 + rng.below(self.cfg.accounts - 1)) % self.cfg.accounts;
             let amount = 1 + i64::try_from(rng.below(9)).unwrap_or(0);
@@ -520,6 +607,9 @@ impl ReplCluster {
             .await;
             match res {
                 Ok(()) => {
+                    if let Some(p) = &self.cfg.permits {
+                        (p.on_ack)(leader).await;
+                    }
                     lock(&self.stats).transfers += 1;
                     lock(&self.stats).rows += 1;
                     lock(&self.acked).push((tenant, id));

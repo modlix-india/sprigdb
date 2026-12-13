@@ -123,6 +123,9 @@ impl FailoverSettings {
     pub fn lease_opts(&self) -> sprig_meta::dclease::DcLeaseOpts {
         let mut o = sprig_meta::dclease::DcLeaseOpts::new(self.dc_lease, self.fence_lead);
         o.self_fence = self.self_fence;
+        // Across data centres with self-fencing on, each grant is confirmed
+        // by a keep-alive sent after its request arrived (SE2104).
+        o.confirm = self.self_fence && sprig_common::dcfence::multi_dc();
         o
     }
 }

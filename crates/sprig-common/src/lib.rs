@@ -19,6 +19,7 @@
 pub mod audit;
 pub mod config;
 pub mod cpu;
+pub mod dcfence;
 pub mod diskpace;
 pub mod error;
 pub mod https;

@@ -1,0 +1,17 @@
+suite = "dc_fence_counting"
+seed = 18000039
+failure = "dc dc-w: its controller grants a valid permit (epoch 0, 1500 ms) while the global tier holds no DC lease of that epoch"
+
+[[plan.faults]]
+at_ms = 9641
+kind = "partition"
+a = ["n4", "n5", "ctl-b", "etcd-b"]
+b = ["n1", "n2", "n3", "ctl-a", "etcd-a", "ctl-w", "etcd-w", "etcd"]
+for_ms = 1224
+
+[[plan.faults]]
+at_ms = 21001
+kind = "one_way"
+from = ["n1", "n2", "n3", "ctl-a", "etcd-a", "n4", "n5", "ctl-b", "etcd-b", "etcd"]
+to = ["ctl-w", "etcd-w"]
+for_ms = 3741

@@ -195,7 +195,7 @@ fn internal(e: &SprigError) -> TopicError {
 /// confirm what it holds, a retriable answer that sends the client back to
 /// Metadata; otherwise an unknown server error.
 fn data_err(e: &SprigError) -> TopicError {
-    if e.code() == Some(SprigCode::ShardMoved) {
+    if matches!(e.code(), Some(SprigCode::ShardMoved | SprigCode::DcFenced)) {
         return terr(err::NOT_LEADER_OR_FOLLOWER, e.to_string());
     }
     if e.retryable {
@@ -215,11 +215,12 @@ fn named_elsewhere(unit: u64) -> SprigError {
     )
 }
 
-/// A refused append: on a replica that doesn't lead the tenant's unit,
+/// A refused append: on a replica that doesn't lead the tenant's unit, or
+/// whose data center lost its write permit (39501, SE2104),
 /// `NOT_LEADER_OR_FOLLOWER` (the client refreshes Metadata, which names the
 /// leader, and retries there); otherwise a storage error.
 fn append_err(e: &SprigError) -> TopicError {
-    if e.code() == Some(SprigCode::ShardMoved) {
+    if matches!(e.code(), Some(SprigCode::ShardMoved | SprigCode::DcFenced)) {
         return terr(err::NOT_LEADER_OR_FOLLOWER, e.to_string());
     }
     terr(err::KAFKA_STORAGE_ERROR, e.to_string())
@@ -1742,5 +1743,25 @@ mod admin_error_tests {
         let broken = SprigError::internal("broken");
         assert!(!broken.retryable);
         assert_eq!(internal(&broken).code, err::UNKNOWN_SERVER_ERROR);
+    }
+}
+
+#[cfg(test)]
+mod dc_fence_tests {
+    use super::*;
+
+    /// SE2104: a produce refused because the DC lost its write permit, or
+    /// answered "outcome unknown" after the lapse, is
+    /// `NOT_LEADER_OR_FOLLOWER` to a Kafka client (it refreshes Metadata).
+    #[test]
+    fn a_fenced_dc_answers_not_leader_or_follower() {
+        let e = SprigError::new(SprigCode::DcFenced, "data center dc-a is fenced");
+        assert_eq!(append_err(&e).code, err::NOT_LEADER_OR_FOLLOWER);
+        assert_eq!(data_err(&e).code, err::NOT_LEADER_OR_FOLLOWER);
+        assert!(
+            append_err(&e).message.contains("39501"),
+            "{:?}",
+            append_err(&e)
+        );
     }
 }

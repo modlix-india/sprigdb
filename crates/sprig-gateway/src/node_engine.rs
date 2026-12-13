@@ -1773,6 +1773,12 @@ fn start_raft(engine: &Engine, r: &RaftSetup, dir: PathBuf) -> Result<()> {
     // an index its log starts after ("no longer holds entry 1"); the open
     // failed and was tried again (`engine()` calls this again, a no-op).
     crate::changelog::open_on(engine);
+    // The DC write fence at the unit, when the permit loop made one
+    // (across data centres, SE2104; it may start after this, and then sets
+    // it itself).
+    if let Some(f) = sprig_common::dcfence::global() {
+        node.node().set_write_fence(f);
+    }
     node.spawn().map_err(|e| raft_err(e.to_string()))?;
     let mut voters: Vec<u64> = r.peers.iter().map(|(p, _)| *p).collect();
     voters.sort_unstable();

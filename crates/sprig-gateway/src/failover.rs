@@ -28,6 +28,17 @@
 //!   anyway, and the permit is still renewed). Neither aborts. A process
 //!   that was paused as a whole (SIGSTOP, a frozen VM) only fences on
 //!   resume.
+//! - **The fence at the unit, for every protocol (SE2104).** In an
+//!   installation that spans data centres (`SPRIGDB_ENGINE_MULTI_DC`), the
+//!   permit also feeds the node's [`WriteFence`]: while it lapsed (and
+//!   permits are armed, with self-fencing on) the node's Raft groups
+//!   propose nothing and answer no lease read, so a write on any protocol
+//!   gets 39501 in that protocol's form, and a commit that became durable
+//!   only after the lapse answers 39501 "outcome unknown". A clock the node
+//!   finds to have stood still ends the permit at once (SE1821's rule), and
+//!   the permit needs the wall clock inside it too (N3P-8). Units of
+//!   zero-loss tenants are never fenced by a permit ([`zero_loss_unit`]).
+//!   The statement gate above stays as a second check for SQL.
 //! - **Opting out.** With `failover.self_fence = false` for the DC, the
 //!   gateway never refuses writes for a missing permit (such a DC skips
 //!   self-fencing and never fails over automatically).
@@ -42,6 +53,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use sprig_common::dcfence::WriteFence;
 use sprig_common::ids::DcId;
 use sprig_common::time::{Clock, SystemClock};
 use sprig_common::{CancellationToken, Result, SprigCode, SprigError};
@@ -71,6 +83,28 @@ pub struct GatewayFence {
     watchdog: Mutex<Option<Watchdog>>,
     /// The runtime's own stall watch (diagnosis only, see the module docs).
     runtime_watch: Mutex<Option<RuntimeWatch>>,
+    /// The fence at the unit (SE2104), across data centres only.
+    unit_fence: Option<Arc<WriteFence>>,
+}
+
+/// Whether this node's fence at the unit is enforced and its permit lapsed
+/// (SE2104): protocols that hold connections rather than answer per write
+/// (AMQP) close them while it holds.
+#[must_use]
+pub fn unit_fenced() -> bool {
+    get()
+        .and_then(|f| f.unit_fence())
+        .is_some_and(|u| u.enforcing() && !u.permit_holds())
+}
+
+/// Whether `unit` belongs to a zero-loss tenant, whose units a DC permit
+/// never fences (M19 fences them with Raft: their voters span DCs). No
+/// record field says so yet: no tenant is zero-loss today, so the answer
+/// is always no. M19 answers it from the unit's descriptor.
+#[must_use]
+pub fn zero_loss_unit(unit: u64) -> bool {
+    let _ = unit;
+    false
 }
 
 /// Watches a heartbeat the gateway's runtime raises every 100 ms: stuck for
@@ -169,7 +203,19 @@ pub fn start(
         return Arc::clone(f);
     }
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let holder = Arc::new(PermitHolder::new(gateway_id, "gateway", clock));
+    let holder = Arc::new(PermitHolder::new(gateway_id, "gateway", Arc::clone(&clock)));
+    // The fence at the unit, only across data centres (SE2104): with the
+    // switch off nothing below links, enforces or checks it.
+    let unit_fence = sprig_common::dcfence::multi_dc().then(|| {
+        let f = Arc::new(WriteFence::new(dc.as_str(), clock));
+        f.set_exempt(Box::new(zero_loss_unit));
+        holder.link_fence(Arc::clone(&f));
+        let f = sprig_common::dcfence::install(f);
+        if let Some(n) = crate::node_engine::raft_node() {
+            n.set_write_fence(Arc::clone(&f));
+        }
+        f
+    });
     let keeper = Arc::new(PermitKeeper::new(Arc::clone(&holder)));
     let stall = live.map_or(Duration::from_secs(1), |l| watchdog_ms(l, &dc));
     let beat = keeper.heartbeat();
@@ -201,6 +247,7 @@ pub fn start(
         rate: AtomicU32::new(0),
         watchdog: Mutex::new(Some(watchdog)),
         runtime_watch: Mutex::new(RuntimeWatch::start(stall, stop.clone())),
+        unit_fence,
     });
     let fence = Arc::clone(FENCE.get_or_init(|| fence));
     spawn_permit_loop(Arc::clone(&keeper), dc_store, stop.clone());
@@ -286,7 +333,37 @@ impl GatewayFence {
             rate: AtomicU32::new(0),
             watchdog: Mutex::new(None),
             runtime_watch: Mutex::new(None),
+            unit_fence: None,
         })
+    }
+
+    /// A fence for tests with the fence at the unit linked to `keeper`'s
+    /// holder (as across data centres).
+    #[cfg(test)]
+    #[must_use]
+    pub fn for_tests_with_unit_fence(
+        dc: DcId,
+        keeper: Arc<PermitKeeper>,
+        unit_fence: Arc<WriteFence>,
+    ) -> Arc<Self> {
+        keeper.holder().link_fence(Arc::clone(&unit_fence));
+        Arc::new(Self {
+            dc,
+            keeper,
+            live: None,
+            self_fence: std::sync::atomic::AtomicBool::new(true),
+            admission: Mutex::new((0, Admission::new(Instant::now(), 7))),
+            rate: AtomicU32::new(0),
+            watchdog: Mutex::new(None),
+            runtime_watch: Mutex::new(None),
+            unit_fence: Some(unit_fence),
+        })
+    }
+
+    /// The fence at the unit, across data centres (SE2104).
+    #[must_use]
+    pub fn unit_fence(&self) -> Option<&Arc<WriteFence>> {
+        self.unit_fence.as_ref()
     }
 
     /// This gateway's DC.
@@ -366,6 +443,29 @@ impl GatewayFence {
         }
         let h = self.keeper.holder();
         let armed = self.keeper.armed();
+        if let Some(f) = &self.unit_fence {
+            // Replication may have started after the fence was made.
+            if let Some(n) = crate::node_engine::raft_node()
+                && n.write_fence().is_none()
+            {
+                n.set_write_fence(Arc::clone(f));
+            }
+            // Enforced at the unit only while permits are armed and the DC
+            // self-fences, as the statement gate is.
+            f.set_enforcing(armed && self.self_fence.load(Ordering::SeqCst));
+            let c = f.counts();
+            metrics::counter!("sprig_gateway_fenced_proposals_total").absolute(c.proposals_refused);
+            metrics::counter!("sprig_gateway_fenced_lease_reads_total")
+                .absolute(c.lease_reads_refused);
+            metrics::counter!("sprig_gateway_fenced_unknown_outcomes_total")
+                .absolute(c.unknown_outcomes);
+            metrics::counter!("sprig_gateway_permit_clock_stops_total").absolute(c.stops);
+            metrics::gauge!("sprig_gateway_unit_fence_enforcing").set(if f.enforcing() {
+                1.0
+            } else {
+                0.0
+            });
+        }
         metrics::gauge!("sprig_gateway_permit_remaining_seconds").set(h.remaining().as_secs_f64());
         metrics::gauge!("sprig_gateway_fenced").set(if armed && !h.writable() { 1.0 } else { 0.0 });
         let rate = self.admission_rate();
@@ -562,5 +662,42 @@ mod tests {
         assert!((5..=15).contains(&ok), "admitted {ok} after 200 ms at 50/s");
         let pkt = admission_err_packet(Duration::from_millis(1500));
         assert_eq!(&pkt[..3], &[0xff, 0x6b, 0x9a], "ERR 39531, little-endian");
+    }
+
+    /// SE2104: across DCs the permit feeds the fence at the unit, enforced
+    /// only once permits are armed (and self-fencing is on), as the
+    /// statement gate is; zero-loss units (none today) are never fenced.
+    #[tokio::test]
+    async fn the_unit_fence_follows_the_permit_once_armed() {
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let holder = Arc::new(PermitHolder::new("gw", "gateway", Arc::clone(&clock)));
+        let keeper = Arc::new(PermitKeeper::new(Arc::clone(&holder)));
+        let unit = Arc::new(WriteFence::new("fra1", clock));
+        unit.set_exempt(Box::new(zero_loss_unit));
+        let f = GatewayFence::for_tests_with_unit_fence(
+            DcId::new("fra1").unwrap(),
+            Arc::clone(&keeper),
+            Arc::clone(&unit),
+        );
+        f.report();
+        assert!(
+            !unit.enforcing(),
+            "not armed: the unit fence isn't enforced"
+        );
+        assert!(unit.allows(7));
+        keeper.arm();
+        f.report();
+        assert!(unit.enforcing());
+        assert!(!unit.allows(7), "armed without a permit");
+        assert!(!zero_loss_unit(7), "no tenant is zero-loss yet");
+        let src: Vec<Arc<dyn PermitSource>> =
+            vec![Arc::new(Fixed(Permit::valid(1, Duration::from_secs(5))))];
+        assert!(holder.renew_once(&src, Duration::from_secs(1)).await);
+        assert!(unit.allows(7));
+        f.self_fence.store(false, Ordering::SeqCst);
+        holder.force_fence();
+        assert!(!unit.allows(7), "forced: the unit fence follows");
+        f.report();
+        assert!(unit.allows(7), "self_fence off: never enforced");
     }
 }

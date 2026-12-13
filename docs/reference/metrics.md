@@ -9,7 +9,7 @@ source: the metric macros in the source tree, and docs/metrics-help.toml
 
 Every metric SprigDB records, as exported on each process's telemetry port (`/metrics`, Prometheus text) and through OTLP. Counters end in `_total`; durations are histograms in seconds.
 
-468 metrics in 56 groups.
+474 metrics in 56 groups.
 
 ## `sprig_advisor_*`
 
@@ -276,6 +276,10 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_gateway_draining` | gauge | - | sprig-gateway | Whether this gateway is draining (shutting down or drained by an operator). Unit: 0 or 1. |
 | `sprig_gateway_engine_seconds` | histogram | `protocol` | sprig-gateway | Time statements spent inside the storage engine: its reads, writes, locks, commits and their replication, counted once however the calls nest; `protocol` is the front end. A statement's `sprig_gateway_query_duration_seconds` is this plus `sprig_gateway_overhead_seconds`. Unit: seconds. |
 | `sprig_gateway_fenced` | gauge | - | sprig-gateway | Whether this gateway refuses writes because its data-centre permit lapsed. Unit: 0 or 1. |
+| `sprig_gateway_fenced_lease_reads_total` | counter | - | sprig-gateway | Reads this node would have served from its Raft leader lease but didn't, because its data-centre permit had lapsed (SE2104); they were served after a ReadIndex round instead. Unit: count. |
+| `sprig_gateway_fenced_proposals_total` | counter | - | sprig-gateway | Writes this node's Raft leader refused with `ER_SPRIG_DC_FENCED` because its data-centre permit had lapsed (`failover.self_fence` on, several data centres; SE2104). Unit: count. |
+| `sprig_gateway_fenced_sessions_closed_total` | counter | `protocol` | sprig-gateway | Client connections closed because this node's data-centre permit lapsed; `protocol` is the front end (`amqp`). Unit: count. |
+| `sprig_gateway_fenced_unknown_outcomes_total` | counter | - | sprig-gateway | Commits that became durable after this node's data-centre permit lapsed, answered `ER_SPRIG_DC_FENCED` with outcome unknown instead of OK (SE2104). Unit: count. |
 | `sprig_gateway_fenced_writes_total` | counter | - | sprig-gateway | Writes refused with `ER_SPRIG_DC_FENCED` because the gateway had no valid data-centre permit. Unit: count. |
 | `sprig_gateway_graph_offloaded_total` | counter | - | sprig-gateway | Graph operations run on a blocking thread so they don't hold the gateway's async workers. Unit: count. |
 | `sprig_gateway_graph_unslotted_total` | counter | - | sprig-gateway | Graph operations offloaded without a free offload slot. Unit: count. |
@@ -287,6 +291,7 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_gateway_long_polls_total` | counter | - | sprig-gateway | Single polls of a request that held an async worker of the gateway for 250 ms or more. Unit: count. |
 | `sprig_gateway_offloaded_steps_total` | counter | - | sprig-common | Large synchronous steps (such as sorting or hashing) moved off the gateway's async workers. Unit: count. |
 | `sprig_gateway_overhead_seconds` | histogram | `protocol` | sprig-gateway | Time statements spent in the gateway itself: the statement's time minus its time inside the storage engine (reads, writes, locks, commits and their replication); `protocol` is the front end. The 2 ms overhead SLO is on this. Unit: seconds. |
+| `sprig_gateway_permit_clock_stops_total` | counter | - | sprig-gateway | Times this node found its clock had stood still (a paused VM) and dropped its data-centre write permit at once, until a renewal sent after the stop (SE1821, SE2104). Unit: count. |
 | `sprig_gateway_permit_remaining_seconds` | gauge | - | sprig-gateway | Time left on this gateway's data-centre write permit; at 0 it refuses writes. Unit: seconds. |
 | `sprig_gateway_query_duration_seconds` | histogram | `protocol`, `tenant` | sprig-gateway | End-to-end statement duration as the client sees it: admission, gateway and storage engine; `protocol` is the front end, `tenant` the tenant id for busy tenants (empty otherwise). Unit: seconds. |
 | `sprig_gateway_recovery_fenced_writes_total` | counter | - | sprig-gateway | Writes refused with `ER_SPRIG_RECOVERY_FENCED` because the tenant's copy here is fenced after a failover. Unit: count. |
@@ -299,6 +304,7 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_gateway_tls_handshakes_total` | counter | `listener`, `outcome`, `version` | sprig-gateway | TLS handshakes on client listeners; `listener` is the listener, `version` the negotiated TLS version (`none` on failure), `outcome` the result. Unit: count. |
 | `sprig_gateway_traffic_reports_total` | counter | `result` | sprig-gateway | Traffic reports this gateway sent to tenants' home data centres for data-centre placement, one per home data centre every `routing.traffic_report_seconds`, with each tenant's reads and writes by client data centre; `result` is `ok`, or `failed` when the counts are kept for the next report. Unit: count. |
 | `sprig_gateway_unacknowledged_writes_total` | counter | - | sprig-gateway | Writes that finished after the gateway's data-centre permit lapsed, answered with `ER_SPRIG_DC_FENCED` instead of OK. Unit: count. |
+| `sprig_gateway_unit_fence_enforcing` | gauge | - | sprig-gateway | Whether this node's storage units obey its data-centre write permit (`failover.self_fence` on, several data centres, the permit armed): writes and lease reads stop the moment it lapses (SE2104). Unit: 0 or 1. |
 
 ## `sprig_graph_*`
 

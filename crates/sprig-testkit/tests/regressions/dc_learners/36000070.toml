@@ -1,0 +1,17 @@
+suite = "dc_learners"
+seed = 36000070
+failure = "dc dc-w: its controller grants a valid permit (epoch 0, 1500 ms) while the global tier holds no DC lease of that epoch"
+
+[[plan.faults]]
+at_ms = 20296
+kind = "one_way"
+from = ["n4", "n5", "ctl-b", "etcd-b", "ctl-w", "etcd-w", "etcd"]
+to = ["n1", "n2", "n3", "ctl-a", "etcd-a"]
+for_ms = 3276
+
+[[plan.faults]]
+at_ms = 20819
+kind = "one_way"
+from = ["n1", "n2", "n3", "ctl-a", "etcd-a", "n4", "n5", "ctl-b", "etcd-b", "etcd"]
+to = ["ctl-w", "etcd-w"]
+for_ms = 3430

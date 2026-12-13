@@ -894,6 +894,10 @@ struct Inner {
     /// ([`Node::want_closed`]): sent at the end of the driver's next turn,
     /// one frame per leader.
     close_wants: Mutex<BTreeMap<NodeId, BTreeMap<GroupId, u64>>>,
+    /// The DC write fence (SE2104), once set ([`Node::set_write_fence`]):
+    /// while its permit lapsed, the node proposes nothing and answers no
+    /// lease read for the units it fences.
+    write_fence: std::sync::OnceLock<Arc<sprig_common::dcfence::WriteFence>>,
 }
 
 /// A node hosting Raft groups. Clones share the node.
@@ -1123,6 +1127,7 @@ impl Node {
             held: Mutex::new(BTreeSet::new()),
             lease_reads: AtomicBool::new(lease_reads),
             lease_epoch: AtomicU64::new(0),
+            write_fence: std::sync::OnceLock::new(),
             lease_fence: AtomicU64::new(0),
             peer_clocks: crate::clockwatch::PeerClocks::default(),
             stop_watch: crate::clockwatch::StopWatch::default(),
@@ -1708,6 +1713,11 @@ impl Node {
         for c in self.read_groups().values() {
             c.lease_until.store(0, Ordering::SeqCst);
         }
+        // The DC permit goes too, until a renewal sent after now (SE2104,
+        // SE1821's rule for permits).
+        if let Some(f) = self.inner.write_fence.get() {
+            f.clock_stopped();
+        }
         // One stop may show several times (a reader and the driver, many
         // peers' frames): counted once per lease and kind of evidence.
         let lease = crate::clockwatch::nanos(self.inner.cfg.lease);
@@ -1807,6 +1817,26 @@ impl Node {
     #[must_use]
     pub fn counting_clock(&self) -> bool {
         self.inner.stop_watch.counting()
+    }
+
+    /// Sets the DC write fence (SE2104; once, later calls are ignored).
+    /// While it doesn't allow a unit, proposals of that unit fail with
+    /// 39501 (nothing written) and its leader answers no read under its
+    /// lease (reads confirm leadership with a quorum); a clock this node
+    /// finds to have stood still ends the fence's permit at once.
+    pub fn set_write_fence(&self, fence: Arc<sprig_common::dcfence::WriteFence>) {
+        let _ = self.inner.write_fence.set(fence);
+    }
+
+    /// The DC write fence, if set.
+    #[must_use]
+    pub fn write_fence(&self) -> Option<&Arc<sprig_common::dcfence::WriteFence>> {
+        self.inner.write_fence.get()
+    }
+
+    /// Whether the DC write fence (if set) allows `group` now.
+    fn fence_allows(&self, group: GroupId) -> bool {
+        self.inner.write_fence.get().is_none_or(|f| f.allows(group))
     }
 
     /// The part of a lease this node's leaders use: [`RaftConfig::usable_lease`],
@@ -1981,6 +2011,13 @@ impl Node {
     ) -> Result<(u64, u64), RaftError> {
         let cell = self.cell(group).ok_or(RaftError::NoGroup(group))?;
         let mut g = self.leading(&cell)?;
+        if !self.fence_allows(group) {
+            // The DC's write permit lapsed (SE2104): nothing is written.
+            if let Some(f) = self.inner.write_fence.get() {
+                f.count_refused_proposal();
+                return Err(RaftError::DcFenced(f.dc().to_owned()));
+            }
+        }
         if term.is_some_and(|t| t != g.raw.raft.term) {
             return Err(RaftError::NotLeader {
                 leader: Some(self.inner.id),
@@ -2128,6 +2165,14 @@ impl Node {
         {
             return None;
         }
+        if !self.fence_allows(g.id) {
+            // A leader whose DC permit lapsed may already be replaced in
+            // another DC: no read under its lease (SE2104).
+            if let Some(f) = self.inner.write_fence.get() {
+                f.count_refused_lease_read();
+            }
+            return None;
+        }
         let (start, end) =
             g.lease
                 .valid_until(&g.applied_conf, self.inner.id, now, self.usable_lease())?;
@@ -2156,10 +2201,17 @@ impl Node {
 
     /// Whether a lease published as lasting `until` (0: none) may answer a
     /// read now, without the group's lock: lease reads on, not run out on
-    /// this clock, and this clock not found to have stood still since the
-    /// driver's last turn.
-    fn published_lease_holds(&self, until: u64) -> bool {
+    /// this clock, this clock not found to have stood still since the
+    /// driver's last turn, and the DC write fence allowing `group`.
+    fn published_lease_holds(&self, group: GroupId, until: u64) -> bool {
         if until == 0 || !self.lease_reads() {
+            return false;
+        }
+        if !self.fence_allows(group) {
+            // The DC's write permit lapsed (SE2104).
+            if let Some(f) = self.inner.write_fence.get() {
+                f.count_refused_lease_read();
+            }
             return false;
         }
         let src = self.inner.clock.stop_sources();
@@ -2189,7 +2241,7 @@ impl Node {
         let Some(cell) = self.cell(group) else {
             return false;
         };
-        self.published_lease_holds(cell.lease_until.load(Ordering::SeqCst))
+        self.published_lease_holds(group, cell.lease_until.load(Ordering::SeqCst))
     }
 
     /// Before this replica answers a read from its own state as `group`'s
@@ -2209,7 +2261,7 @@ impl Node {
     /// [`RaftError::NotLeader`], [`RaftError::NoGroup`], [`RaftError::Closed`].
     pub fn leader_barrier(&self, group: GroupId) -> Result<Option<ReadSlot>, RaftError> {
         let cell = self.cell(group).ok_or(RaftError::NoGroup(group))?;
-        if self.published_lease_holds(cell.lease_until.load(Ordering::SeqCst)) {
+        if self.published_lease_holds(group, cell.lease_until.load(Ordering::SeqCst)) {
             bump(&self.inner.counters.lease_reads, 1);
             return Ok(None);
         }

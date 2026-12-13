@@ -2517,3 +2517,88 @@ fn a_frame_with_a_leader_message_not_stepped_is_not_acknowledged() {
     rt.block_on(n.turn(Instant::now(), 0, true)).expect("turn");
     assert_eq!(cap.acks_to(1), vec![3]);
 }
+
+/// A write fence on `SystemClock` time, enforced, with a permit of `valid`.
+fn dc_fence(valid: Duration) -> Arc<sprig_common::dcfence::WriteFence> {
+    let f = Arc::new(sprig_common::dcfence::WriteFence::new(
+        "dc-a",
+        Arc::new(SystemClock) as Arc<dyn Clock>,
+    ));
+    f.set_enforcing(true);
+    let (now, wall) = (SystemClock.now(), SystemClock.wall());
+    f.publish(Some((now, now + valid, wall + valid)));
+    f
+}
+
+/// SE2104: while the DC's write permit lapsed, the unit's leader proposes
+/// nothing (39501, nothing written) and answers no read under its lease;
+/// reads go on through a quorum. Renewed, both come back.
+#[test]
+fn a_lapsed_dc_permit_stops_proposals_and_lease_reads() {
+    let (c, _clock) = leader_with_stop_clock(false);
+    let fence = dc_fence(Duration::from_secs(60));
+    c.node(1).set_write_fence(Arc::clone(&fence));
+    let s = c
+        .node(1)
+        .propose(1, toy::put(1, 5), Durability::Strict)
+        .expect("a permit: proposes");
+    assert!(matches!(s.wait_timeout(WAIT), Some(Ok(_))));
+    until("the lease", || {
+        matches!(c.node(1).leader_barrier(1), Ok(None)).then_some(())
+    });
+    let last = c.node(1).status(1).expect("status").last_index;
+    fence.publish(None);
+    let Err(e) = c.node(1).propose(1, toy::put(1, 6), Durability::Strict) else {
+        panic!("lapsed: refused");
+    };
+    assert_eq!(e, RaftError::DcFenced("dc-a".into()));
+    assert_eq!(
+        sprig_common::SprigError::from(e).code(),
+        Some(sprig_common::SprigCode::DcFenced)
+    );
+    assert_eq!(
+        c.node(1).status(1).expect("status").last_index,
+        last,
+        "nothing written"
+    );
+    assert!(!c.node(1).lease_holds(1), "no lease read");
+    let slot = c
+        .node(1)
+        .leader_barrier(1)
+        .expect("still leads")
+        .expect("asks a quorum");
+    assert!(matches!(slot.wait_timeout(WAIT), Some(Ok(_))));
+    assert_eq!(c.get(1, 1), Some(5), "reads go on");
+    let counts = fence.counts();
+    assert!(counts.proposals_refused >= 1 && counts.lease_reads_refused >= 1);
+    // Renewed.
+    let (now, wall) = (SystemClock.now(), SystemClock.wall());
+    let d = Duration::from_secs(60);
+    fence.publish(Some((now, now + d, wall + d)));
+    c.put(1, 1, 7);
+    until("the lease again", || {
+        matches!(c.node(1).leader_barrier(1), Ok(None)).then_some(())
+    });
+}
+
+/// SE2104 with SE1821's rule: a clock the node finds to have stood still
+/// (here a cycle counter that kept counting) ends the DC permit at once,
+/// though the permit's own clock says it has a minute left.
+#[test]
+fn a_stopped_clock_ends_the_dc_permit_at_once() {
+    let (c, clock) = leader_with_stop_clock(true);
+    until("a calibrated counter", || {
+        c.node(1).counting_clock().then_some(())
+    });
+    let fence = dc_fence(Duration::from_secs(60));
+    c.node(1).set_write_fence(Arc::clone(&fence));
+    assert!(fence.allows(1));
+    until("the lease again", || {
+        matches!(c.node(1).leader_barrier(1), Ok(None)).then_some(())
+    });
+    let _new = freeze_leader(&c, &clock);
+    assert!(!c.node(1).lease_holds(1), "the counter shows the stop");
+    assert!(!fence.allows(1), "the permit went with the leases");
+    assert!(fence.counts().stops >= 1);
+    c.net.isolate(1, false);
+}

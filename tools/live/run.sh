@@ -77,6 +77,12 @@
 #                 linked at a 100 ms round trip: each commit takes about one round trip more,
 #                 and as before once unlinked), then a clean shutdown (no process or etcd
 #                 container left). Needs Docker, curl, jq, mysql and the stack's binaries.
+#   dc-fence      the DC fence at the unit (seam D4, SE2104): the dc-smoke stack with
+#                 self-fencing on (SPRIG_LIVE_SELF_FENCE=1). sprig-gateway's dc_fence_live:
+#                 writes on dc-a over SQL, Redis, MongoDB, Kafka and AMQP; dc-a's controller
+#                 stopped (SIGSTOP), every protocol answers its 39501 form within the DC
+#                 lease plus the fence lead; resumed, every protocol writes again within
+#                 15 s. Needs Docker, curl, jq and the stack's binaries.
 #
 # Variables: SPRIG_LIVE_REF_PORT (reference servers' host port base, default
 # 45500), CARGO_TEST_ARGS (extra cargo test arguments, e.g. --release),
@@ -607,6 +613,18 @@ suite() {
         STACK_STARTED=1
         "$STACK" up --dcs a:3,b:3,w:1 --wan a-b=30,a-w=60,b-w=80
         dc_smoke
+        ;;
+    dc-fence)
+        local c
+        for c in docker curl jq; do need_cmd "$c"; done
+        STACK_STARTED=1
+        SPRIG_LIVE_SELF_FENCE=1 "$STACK" up --dcs a:3,b:3,w:1 --wan a-b=30,a-w=60,b-w=80
+        "$STACK" tenant dcfence dc-fence-pw >/dev/null
+        local line
+        while IFS= read -r line; do
+            [[ $line == SPRIG_LIVE_SPRIGCTL=* ]] || export "${line?}"
+        done < <("$STACK" env dcfence dc-fence-pw)
+        tests sprig-gateway dc_fence_live -- --nocapture
         ;;
     *) die "unknown suite $1 (run.sh list)" ;;
     esac

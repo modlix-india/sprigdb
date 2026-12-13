@@ -548,6 +548,11 @@ const CLOCK_LOOK: std::time::Duration = std::time::Duration::from_millis(200);
 /// connection is open here: a login handed to the node leading the tenant
 /// (which a stopped node never is) has left before, and is not cut. The
 /// watch ends with the connection.
+///
+/// The same close ends a connection while this node's DC write permit
+/// lapsed (SE2104, across data centres): a publish there can't be
+/// acknowledged, and the client reconnects (to the DC that took over, or
+/// here once the permit is renewed).
 fn clock_close(close: sprig_common::CancellationToken) {
     tokio::spawn(async move {
         loop {
@@ -558,6 +563,13 @@ fn clock_close(close: sprig_common::CancellationToken) {
             if crate::ops::clock::not_serving() {
                 metrics::counter!("sprig_node_sessions_closed_clock_total").increment(1);
                 tracing::debug!("AMQP connection closed: this node serves nothing (its clock)");
+                close.cancel();
+                return;
+            }
+            if crate::failover::unit_fenced() {
+                metrics::counter!("sprig_gateway_fenced_sessions_closed_total", "protocol" => "amqp")
+                    .increment(1);
+                tracing::debug!("AMQP connection closed: this DC's write permit lapsed (39501)");
                 close.cancel();
                 return;
             }

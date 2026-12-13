@@ -20,12 +20,26 @@
 //!
 //! [`PermitHolder::run`] is a plain future, like `DcLease::run`: a paused
 //! process stops renewing.
+//!
+//! **The fence at the unit (SE2104).** A holder linked to a node's
+//! [`WriteFence`] ([`PermitHolder::link_fence`]; gateways do it when the
+//! installation spans data centres) publishes every permit there, so the
+//! node's Raft groups stop proposing and stop lease reads when it lapses,
+//! for every protocol. Linked, a permit also follows two more rules:
+//!
+//! - **a stopped clock (SE1821)**: when the node finds its clock stood
+//!   still, the permit ends at once, and only a renewal sent after the
+//!   stop installs a new one;
+//! - **two clocks (N3P-8)**: the permit holds while both the monotonic and
+//!   the wall clock are before its end, each counted from the request's
+//!   send time (a resumed VM's wall clock is set forward again).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
+use sprig_common::dcfence::WriteFence;
 use sprig_common::time::Clock;
 use sprig_common::{Result, SprigCode, SprigError};
 
@@ -90,6 +104,10 @@ struct HolderState {
     expiry: Option<Instant>,
     dc_epoch: u64,
     admit_per_second: u32,
+    /// With a fence linked: the permit's end on the wall clock, and the
+    /// send time of the latest renewal that set `expiry`.
+    wall_expiry: Option<SystemTime>,
+    granted_sent: Option<Instant>,
 }
 
 /// One holder's permit (see the module docs).
@@ -99,6 +117,7 @@ pub struct PermitHolder {
     state: Mutex<HolderState>,
     forced: AtomicBool,
     ticks: AtomicU64,
+    fence: OnceLock<Arc<WriteFence>>,
 }
 
 impl std::fmt::Debug for PermitHolder {
@@ -132,7 +151,49 @@ impl PermitHolder {
             state: Mutex::new(HolderState::default()),
             forced: AtomicBool::new(false),
             ticks: AtomicU64::new(0),
+            fence: OnceLock::new(),
         }
+    }
+
+    /// Links the node's write fence (SE2104; see the module docs). The
+    /// fence must read the holder's clock. Once; later calls are ignored.
+    pub fn link_fence(&self, fence: Arc<WriteFence>) {
+        if self.fence.set(fence).is_ok() {
+            self.publish();
+        }
+    }
+
+    /// The linked fence, if any.
+    #[must_use]
+    pub fn fence(&self) -> Option<&Arc<WriteFence>> {
+        self.fence.get()
+    }
+
+    /// Mirrors the permit into the linked fence.
+    fn publish(&self) {
+        let Some(f) = self.fence.get() else {
+            return;
+        };
+        let granted = if self.forced.load(Ordering::SeqCst) {
+            None
+        } else {
+            let s = self.lock();
+            match (s.granted_sent, s.expiry, s.wall_expiry) {
+                (Some(sent), Some(e), Some(w)) => Some((sent, e, w)),
+                _ => None,
+            }
+        };
+        f.publish(granted);
+    }
+
+    /// Whether the permit in `s` survives the linked fence's rules (a
+    /// stopped clock since its renewal was sent; its wall-clock end).
+    fn fence_rules_hold(&self, s: &HolderState) -> bool {
+        let Some(f) = self.fence.get() else {
+            return true;
+        };
+        s.granted_sent.is_some_and(|t| f.sent_after_stop(t))
+            && s.wall_expiry.is_some_and(|w| self.clock.wall() < w)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HolderState> {
@@ -146,7 +207,8 @@ impl PermitHolder {
             return false;
         }
         let now = self.clock.now();
-        self.lock().expiry.is_some_and(|e| now < e)
+        let s = self.lock();
+        s.expiry.is_some_and(|e| now < e) && self.fence_rules_hold(&s)
     }
 
     /// When the permit ends, on the holder's clock.
@@ -162,8 +224,11 @@ impl PermitHolder {
             return Duration::ZERO;
         }
         let now = self.clock.now();
-        self.lock()
-            .expiry
+        let s = self.lock();
+        if !self.fence_rules_hold(&s) {
+            return Duration::ZERO;
+        }
+        s.expiry
             .map_or(Duration::ZERO, |e| e.saturating_duration_since(now))
     }
 
@@ -189,11 +254,13 @@ impl PermitHolder {
     /// direct fence.
     pub fn force_fence(&self) {
         self.forced.store(true, Ordering::SeqCst);
+        self.publish();
     }
 
     /// Clears a forced fence (the renew loop is ticking again).
     pub fn clear_forced(&self) {
         self.forced.store(false, Ordering::SeqCst);
+        self.publish();
     }
 
     /// Whether the watchdog fenced the holder.
@@ -209,6 +276,7 @@ impl PermitHolder {
         for s in sources {
             // Read before sending: delays only end the permit earlier.
             let ts = self.clock.now();
+            let wall_ts = self.clock.wall();
             match tokio::time::timeout(timeout, s.renew(&self.req)).await {
                 Ok(Ok(p)) => {
                     let mut st = self.lock();
@@ -216,12 +284,30 @@ impl PermitHolder {
                     st.admit_per_second = p.admit_per_second;
                     if p.fenced {
                         st.expiry = None;
+                    } else if let Some(f) = self.fence.get() {
+                        // Linked (SE2104): an answer to a renewal sent
+                        // before the clock was found to have stood still
+                        // installs nothing; a permit from before the stop
+                        // is replaced, never extended.
+                        if f.sent_after_stop(ts) {
+                            let valid = Duration::from_millis(u64::from(p.valid_ms));
+                            let (to, wall_end) = (ts + valid, wall_ts + valid);
+                            let keep = st.granted_sent.is_some_and(|g| f.sent_after_stop(g))
+                                && st.expiry.is_some_and(|e| e > to);
+                            if !keep {
+                                st.expiry = Some(to);
+                                st.wall_expiry = Some(wall_end);
+                                st.granted_sent = Some(ts);
+                            }
+                        }
                     } else {
                         let to = ts + Duration::from_millis(u64::from(p.valid_ms));
                         // A later answer never shortens what an earlier
                         // one granted, but a refusal ends it at once.
                         st.expiry = Some(st.expiry.map_or(to, |e| e.max(to)));
                     }
+                    drop(st);
+                    self.publish();
                     break;
                 }
                 Ok(Err(e)) => tracing::debug!(error = %e, "permit renewal failed"),
