@@ -282,6 +282,27 @@ fn now_ms() -> u64 {
 }
 
 /// The units led here with a step to take.
+/// The descriptor of `desc`'s tenant's own unit, when `desc` is a unit's
+/// own descriptor marked `with_tenant` (a queue shard, SE2390).
+fn tenant_copy(
+    dir: &sprig_catalog::units::UnitDirectory,
+    desc: &UnitDescriptor,
+    own: bool,
+) -> Option<UnitDescriptor> {
+    let t = sprig_engine::Engine::unit_of_tenant(desc.tenant).0;
+    (own && desc.with_tenant)
+        .then(|| dir.get(t).filter(|d| d.unit == t))
+        .flatten()
+}
+
+/// Whether node `n` may take `desc`'s leadership in a move from `from`: it
+/// takes leadership, and a queue shard's goes only where a copy of its
+/// tenant's unit (`tenant`) is while one of its voters holds one (SE2390).
+fn may_lead(desc: &UnitDescriptor, tenant: Option<&UnitDescriptor>, from: u64, n: u64) -> bool {
+    nodes::takes_leadership(n)
+        && node_engine::shard_leaders::may_lead_with_tenant(desc, tenant, from, n)
+}
+
 fn work() -> Vec<Work> {
     let (Some(raft), Some(dir)) = (node_engine::engine_raft(), node_engine::unit_directory())
     else {
@@ -361,6 +382,9 @@ fn work() -> Vec<Work> {
                     })
             });
         let age = Duration::from_millis(now_ms().saturating_sub(m.since_ms));
+        // A queue shard's leadership goes only where its tenant is (SE2390).
+        let td = tenant_copy(&dir, &desc, own);
+        let leads = |n: u64| may_lead(&desc, td.as_ref(), m.from, n);
         let step = decide(
             &m,
             &Seen {
@@ -374,7 +398,7 @@ fn work() -> Vec<Work> {
                 age,
             },
             nodes::is_lost,
-            nodes::takes_leadership,
+            leads,
         );
         if step != Step::Wait {
             out.push(Work {

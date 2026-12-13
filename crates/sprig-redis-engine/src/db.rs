@@ -28,6 +28,8 @@ use crate::exec::{self, Cx};
 use crate::layout::Space;
 use crate::store::{Batch, StoreError, Ticket, Unit};
 
+#[cfg(test)]
+mod flush_tests;
 mod kv;
 mod script;
 mod search;

@@ -179,8 +179,11 @@ fn opts(addr: SocketAddr, user: &str, pw: &str, tls: bool) -> OptsBuilder {
     }
 }
 
+/// A connection; a hang fails after 60 s. On a busy build machine a whole
+/// test of three TLS connects took up to 8.6 s (p99 of 300 runs at load
+/// 40+), and a 10 s bound failed one in 60 gateway-lib runs (SE2378).
 async fn connect(o: OptsBuilder) -> mysql_async::Result<Conn> {
-    tokio::time::timeout(Duration::from_secs(10), Conn::new(o))
+    tokio::time::timeout(Duration::from_secs(60), Conn::new(o))
         .await
         .expect("connect timed out")
 }

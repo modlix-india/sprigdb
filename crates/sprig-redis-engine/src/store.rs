@@ -146,6 +146,37 @@ pub trait Batch: Send {
         self.scan(start, end, limit)
     }
 
+    /// Deletes up to `limit` entries of `[start, end)` as they are now
+    /// (every one at its latest version), in key order, and answers the
+    /// last key deleted (`None`: the range is empty). The batch must be
+    /// the only one that may write there (it holds the key the entries
+    /// belong to), and nothing waits; or, with `wait`, it waits for a batch
+    /// that holds an entry (a `FLUSHDB` waits for the commands in flight
+    /// on the keys it reaches).
+    ///
+    /// The default reads a page and deletes each entry, which locks them
+    /// one at a time; an engine batch locks the whole page with one
+    /// locking scan, one request per unit led on another node rather than
+    /// one per entry (SE2400).
+    ///
+    /// # Errors
+    /// The engine's.
+    fn delete_page(
+        &mut self,
+        start: &[u8],
+        end: &[u8],
+        limit: usize,
+        wait: bool,
+    ) -> StoreResult<Option<Bytes>> {
+        let _ = wait;
+        let got = self.scan_latest(start, end, limit)?;
+        let last = got.last().map(|(k, _)| k.clone());
+        for (k, _) in got {
+            self.delete(k)?;
+        }
+        Ok(last)
+    }
+
     /// Writes `key`.
     ///
     /// # Errors

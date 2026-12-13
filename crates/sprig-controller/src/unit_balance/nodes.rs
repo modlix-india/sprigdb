@@ -64,6 +64,10 @@ pub struct Unit {
     pub last_move: Option<(u64, u64, u64)>,
     /// Its size in bytes, when known (0: unknown).
     pub bytes: u64,
+    /// A queue shard led only where a copy of its tenant's unit is
+    /// (`UnitDescriptor::with_tenant`, SE2390): no move leaves it without a
+    /// voter on such a node (SE2391).
+    pub with_tenant: bool,
 }
 
 /// The balancer's limits.
@@ -167,6 +171,39 @@ fn domain(nodes: &BTreeMap<u64, &Node>, id: u64) -> String {
         Some(n) if !n.failure_domain.is_empty() => n.failure_domain.clone(),
         _ => format!("\u{0}node-{id}"),
     }
+}
+
+/// SE2391: whether moving `u`'s voter `src` to `dst` leaves every unit of
+/// its tenant marked `with_tenant` (a queue shard) that has a voter on a
+/// node holding a copy of the tenant's unit with one still
+/// (`sprig_catalog::units::check_with_tenant`'s rule, which refuses such a
+/// move).
+fn keeps_tenant_copies(units: &[Unit], u: &Unit, src: u64, dst: u64) -> bool {
+    use sprig_catalog::units::keeps_tenant_copy;
+    let moved =
+        |v: &[u64]| -> Vec<u64> { v.iter().map(|x| if *x == src { dst } else { *x }).collect() };
+    let holders = |t: &Unit, voters: &[u64]| -> Vec<u64> {
+        voters.iter().chain(&t.learners).copied().collect()
+    };
+    if u.unit == u.tenant {
+        let now = holders(u, &u.voters);
+        let after = holders(u, &moved(&u.voters));
+        return units
+            .iter()
+            .filter(|s| s.tenant == u.tenant && s.with_tenant && s.unit != u.unit)
+            .all(|s| !keeps_tenant_copy(&s.voters, &now) || keeps_tenant_copy(&s.voters, &after));
+    }
+    if !u.with_tenant {
+        return true;
+    }
+    let Some(t) = units
+        .iter()
+        .find(|t| t.unit == t.tenant && t.tenant == u.tenant)
+    else {
+        return true;
+    };
+    let h = holders(t, &t.voters);
+    !keeps_tenant_copy(&u.voters, &h) || keeps_tenant_copy(&moved(&u.voters), &h)
 }
 
 /// The actions of one pass (module docs).
@@ -299,6 +336,7 @@ pub fn plan(nodes: &[Node], units: &[Unit], rules: &Rules, now_ms: u64) -> Vec<A
                                 && (from != dst || since >= rules.no_return_ms)
                         })
                     })
+                    .filter(|u| keeps_tenant_copies(units, u, src, dst))
                     .filter(|u| {
                         let d = domain(&by_id, dst);
                         !u.voters
@@ -379,6 +417,7 @@ mod tests {
             moving: None,
             last_move: None,
             bytes: 0,
+            with_tenant: false,
         }
     }
 
@@ -409,6 +448,33 @@ mod tests {
             .unwrap();
         // Node 4 already holds one of tenant 1's shards: tenant 2's unit goes.
         assert_eq!(first, (2, 4));
+    }
+
+    /// SE2391: the balancer plans no move that leaves a queue shard
+    /// (`with_tenant`) without a voter on a node holding its tenant's unit,
+    /// neither of the shard nor of the tenant's unit; unmarked, it does.
+    #[test]
+    fn no_move_leaves_a_queue_shard_without_its_tenant() {
+        let nodes: Vec<Node> = (1..=6).map(node).collect();
+        let shard = |with_tenant| Unit {
+            unit: 0x2000_0000_0010_0002,
+            with_tenant,
+            ..unit_of(1, [1, 4, 5], 4)
+        };
+        let moves = |units: &[Unit]| {
+            plan(&nodes, units, &Rules::default(), 0)
+                .into_iter()
+                .filter(|a| matches!(a, Action::Move { .. }))
+                .count()
+        };
+        let plain = vec![unit_of(1, [1, 2, 3], 1), shard(false)];
+        assert!(moves(&plain) > 0, "node 1 holds two units, node 6 none");
+        let marked = vec![unit_of(1, [1, 2, 3], 1), shard(true)];
+        assert_eq!(moves(&marked), 0);
+        assert!(!keeps_tenant_copies(&marked, &marked[0], 1, 6));
+        assert!(!keeps_tenant_copies(&marked, &marked[1], 1, 6));
+        assert!(keeps_tenant_copies(&marked, &marked[1], 5, 6));
+        assert!(keeps_tenant_copies(&marked, &marked[0], 2, 6));
     }
 
     fn unit_of(tenant: u64, voters: [u64; 3], home: u64) -> Unit {

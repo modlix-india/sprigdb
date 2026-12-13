@@ -577,3 +577,259 @@ async fn rs_1_a_database_splits_by_hash_slot() {
         assert!(scan_all(&mut g).await.is_empty());
     }
 }
+
+/// A command with its own reply limit (`FLUSHDB` is timed, not cut at the
+/// 20 s of [`Raw::cmd`]), retried while the answer is TRYAGAIN.
+async fn run_within(c: &mut Raw, args: &[&str], limit: Duration) -> Reply {
+    let t0 = Instant::now();
+    loop {
+        let mut out = format!("*{}\r\n", args.len()).into_bytes();
+        for a in args {
+            out.extend_from_slice(format!("${}\r\n{a}\r\n", a.len()).as_bytes());
+        }
+        c.s.write_all(&out).await.unwrap();
+        let r = tokio::time::timeout(limit, c.reply())
+            .await
+            .unwrap_or_else(|_| panic!("{args:?}: no reply within {limit:?}"));
+        match &r {
+            Reply::Err(e) if e.starts_with("TRYAGAIN") && t0.elapsed() < limit => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Reply::Err(e) => panic!("{args:?}: {e}"),
+            _ => return r,
+        }
+    }
+}
+
+/// Gateway `n`'s counters and histograms whose names start with `prefix`,
+/// summed by name and labels (the readyz port serves `/metrics`); empty
+/// without `SPRIG_LIVE_PORT`.
+async fn metrics(n: u64, prefix: &str) -> std::collections::BTreeMap<String, f64> {
+    let mut out = std::collections::BTreeMap::new();
+    let Ok(base) = std::env::var("SPRIG_LIVE_PORT") else {
+        return out;
+    };
+    let port = base.parse::<u64>().unwrap() + 90 + n;
+    let Ok(mut s) = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}")).await else {
+        return out;
+    };
+    let req = format!("GET /metrics HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut body = Vec::new();
+    s.read_to_end(&mut body).await.unwrap();
+    for l in String::from_utf8_lossy(&body).lines() {
+        if l.starts_with('#') || !l.starts_with(prefix) {
+            continue;
+        }
+        if let Some((k, v)) = l.rsplit_once(' ')
+            && let Ok(v) = v.parse::<f64>()
+        {
+            *out.entry(k.to_owned()).or_insert(0.0) += v;
+        }
+    }
+    out
+}
+
+/// What changed in a gateway's remote-participant counters since `was`.
+fn delta(
+    was: &std::collections::BTreeMap<String, f64>,
+    now: &std::collections::BTreeMap<String, f64>,
+) -> String {
+    now.iter()
+        .filter(|(k, _)| k.contains("_sum") || k.contains("_count") || k.contains("_total"))
+        .filter_map(|(k, v)| {
+            let d = v - was.get(k).copied().unwrap_or(0.0);
+            (d > 0.0).then(|| format!("{k}={d:.3}"))
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The node leading each of `units`, as the gateways report them (0: no
+/// leader known).
+async fn leaders(units: &[u64]) -> Vec<u64> {
+    let mut out = vec![0; units.len()];
+    for n in 1..=NODES {
+        let (st, v) = http("GET", &http_addr(n), "/admin/v1/engine/units", None).await;
+        if st != 200 {
+            continue;
+        }
+        for u in v["units"].as_array().into_iter().flatten() {
+            if let Some(i) = units.iter().position(|x| Some(*x) == u["unit"].as_u64())
+                && u["leading"] == true
+            {
+                out[i] = v["node"].as_u64().unwrap_or(0);
+            }
+        }
+    }
+    out
+}
+
+/// Waits (60 s at most) until `units` are led by three nodes, as spread
+/// shard leaders place them, so a `FLUSHDB` meets shards led elsewhere
+/// wherever it runs (writes from one node draw shards' leadership to it
+/// for a while, SE1600). Their leaders.
+async fn spread(units: &[u64]) -> Vec<u64> {
+    let t0 = Instant::now();
+    loop {
+        let l = leaders(units).await;
+        let distinct: BTreeSet<u64> = l.iter().copied().filter(|x| *x != 0).collect();
+        if distinct.len() >= 3 || t0.elapsed() > Duration::from_secs(60) {
+            return l;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// Every gateway's remote-participant counters.
+async fn all_metrics() -> Vec<std::collections::BTreeMap<String, f64>> {
+    let mut v = Vec::new();
+    for n in 1..=NODES {
+        v.push(metrics(n, "sprig_unit_peer_participant").await);
+    }
+    v
+}
+
+/// Writes `keys` string keys (`MSET`, 500 a command) and 4 hashes of
+/// [`BIG`] fields to the connection's database.
+async fn fill(c: &mut Raw, keys: usize) {
+    for chunk in (0..keys).collect::<Vec<_>>().chunks(500) {
+        let mut m = vec!["MSET".to_owned()];
+        for i in chunk {
+            m.extend([format!("f:{i}"), format!("v{i}")]);
+        }
+        let a: Vec<&str> = m.iter().map(String::as_str).collect();
+        assert_eq!(run(c, &a).await, Reply::Ok("OK".into()), "MSET");
+    }
+    for k in 0..4 {
+        let mut h = vec!["HSET".to_owned(), format!("fh:{k}")];
+        for i in 0..BIG {
+            h.extend([format!("f{i}"), format!("x{i}")]);
+        }
+        let a: Vec<&str> = h.iter().map(String::as_str).collect();
+        run(c, &a).await;
+    }
+}
+
+/// 2. `FLUSHDB` of a database split four ways (shard leaders spread)
+/// against the same database unsplit, at `RS2_SIZES` string keys (default
+/// 2,000, 8,000 and 20,000) plus four big hashes (SE2400). Prints each
+/// time with gateway 1's remote-participant calls, and holds the split
+/// database's `FLUSHDB` of the largest size to `RS2_BOUND_MS` (default
+/// 8,000 ms) and to `RS2_RATIO` (default 3) times the unsplit one's.
+#[tokio::test]
+#[ignore = "needs the live stack (see the module's doc)"]
+async fn rs_2_flushdb_of_a_split_database_scales() {
+    let env = Env::new().await;
+    let tenant = env.tenant_id().await;
+    let sizes: Vec<usize> = std::env::var("RS2_SIZES")
+        .unwrap_or_else(|_| "2000,8000,20000".into())
+        .split(',')
+        .map(|s| s.trim().parse().unwrap())
+        .collect();
+    let bound = Duration::from_millis(
+        std::env::var("RS2_BOUND_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8_000),
+    );
+    let ratio: f64 = std::env::var("RS2_RATIO")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3.0);
+    let (plain, split) = ("2", "3");
+    let mut c = redis(1).await;
+    // Database 3 split four ways, from a few keys.
+    run(&mut c, &["SELECT", split]).await;
+    run(&mut c, &["FLUSHDB"]).await;
+    let sharded = |l: &Value| {
+        l["objects"]
+            .as_array()
+            .is_some_and(|v| v.iter().any(|o| o["redis_db"] == 3))
+    };
+    if !sharded(&list(tenant).await) {
+        fill(&mut c, 200).await;
+        let started = shards(
+            "split",
+            &json!({"tenant": tenant, "object": "redis:3", "ways": 4}),
+        )
+        .await;
+        retired(tenant, started["job"].as_u64().unwrap()).await;
+    }
+    let l = list(tenant).await;
+    assert!(sharded(&l), "database 3 is split");
+    let units: Vec<u64> = l["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["redis_db"] == 3)
+        .unwrap()["map"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["unit"].as_u64())
+        .collect();
+    assert_eq!(units.len(), 4, "database 3's shard units: {l}");
+    let mut times = Vec::new();
+    for &n in &sizes {
+        for db in [plain, split] {
+            run(&mut c, &["SELECT", db]).await;
+            run_within(&mut c, &["FLUSHDB"], Duration::from_secs(300)).await;
+            fill(&mut c, n).await;
+            let size = run(&mut c, &["DBSIZE"]).await.int();
+            assert_eq!(size, i64::try_from(n + 4).unwrap(), "db {db}: DBSIZE");
+            let led = if db == split {
+                spread(&units).await
+            } else {
+                Vec::new()
+            };
+            let was = all_metrics().await;
+            let t0 = Instant::now();
+            run_within(&mut c, &["FLUSHDB"], Duration::from_secs(300)).await;
+            let took = t0.elapsed();
+            let now = all_metrics().await;
+            let calls: Vec<String> = (0..was.len())
+                .map(|i| format!("gw{}[{}]", i + 1, delta(&was[i], &now[i])))
+                .collect();
+            println!(
+                "rs2: db {db} ({}) keys {n}: FLUSHDB {} ms; shard leaders {led:?}; {}",
+                if db == split { "4 units" } else { "1 unit" },
+                took.as_millis(),
+                calls.join(" ")
+            );
+            for g in 1..=NODES {
+                let mut r = redis(g).await;
+                run(&mut r, &["SELECT", db]).await;
+                assert_eq!(
+                    run(&mut r, &["DBSIZE"]).await.int(),
+                    0,
+                    "gw{g}: db {db} after FLUSHDB"
+                );
+            }
+            times.push((n, db, took));
+        }
+    }
+    let n = *sizes.iter().max().unwrap();
+    let at = |db: &str| {
+        times
+            .iter()
+            .find(|(k, d, _)| *k == n && *d == db)
+            .map(|t| t.2)
+            .unwrap()
+    };
+    let (p, s) = (at(plain), at(split));
+    println!(
+        "rs2: RESULT keys {n}: split {} ms, unsplit {} ms, ratio {:.2}",
+        s.as_millis(),
+        p.as_millis(),
+        s.as_secs_f64() / p.as_secs_f64().max(0.001)
+    );
+    assert!(
+        s <= bound,
+        "FLUSHDB of {n} keys over 4 units took {s:?} (bound {bound:?})"
+    );
+    assert!(
+        s.as_secs_f64() <= ratio * p.as_secs_f64().max(0.2),
+        "FLUSHDB over 4 units {s:?} against {p:?} on one unit (ratio bound {ratio})"
+    );
+}

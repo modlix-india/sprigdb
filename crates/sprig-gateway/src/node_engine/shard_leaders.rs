@@ -121,6 +121,55 @@ pub(super) fn spread_leader(voters: &[u64], unit: u64) -> Option<u64> {
     voters.get(usize::try_from(at).ok()?).copied()
 }
 
+/// Where a unit with a descriptor of its own marked `with_tenant` (a shard
+/// of the tenant's queues, SE2390) is led, given `base`, the leader its
+/// kind's rule chose, and `tenant`, its tenant's own unit's descriptor:
+/// `base` when that node holds a copy of the tenant's unit (a voter or a
+/// read copy), else one of `d`'s voters that does (spread over them, in id
+/// order, as [`spread_leader`] spreads), else `base`. Its leader serves
+/// clients that read the tenant's catalog (a queue's owner runs where its
+/// unit is led), and a node without a copy of the tenant's unit can't load
+/// it (39110): before, a queue shard moved to such a node refused every
+/// publish while it was led there (SE2257). Partition groups keep their
+/// own rule ([`crate::ops::groups::group_leader`]). An unmarked unit, or
+/// no tenant descriptor known: `base`.
+pub(crate) fn with_tenant_leader(
+    d: &sprig_catalog::units::UnitDescriptor,
+    tenant: Option<&sprig_catalog::units::UnitDescriptor>,
+    base: Option<u64>,
+) -> Option<u64> {
+    let Some(t) = tenant.filter(|_| d.with_tenant) else {
+        return base;
+    };
+    let holds = |n: &u64| t.voters.contains(n) || t.learners.contains(n);
+    if base.is_some_and(|b| holds(&b)) {
+        return base;
+    }
+    let mut able: Vec<u64> = d.voters.iter().copied().filter(|n| holds(n)).collect();
+    if able.is_empty() {
+        return base;
+    }
+    able.sort_unstable();
+    spread_leader(&able, d.unit).or_else(|| able.first().copied())
+}
+
+/// Whether node `n` may take `d`'s leadership by [`with_tenant_leader`]'s
+/// rule: any node for an unmarked unit; for a marked one, a node holding a
+/// copy of the tenant's unit when one of `d`'s voters (other than
+/// `leaving`) does. A move's hand-off asks this (SE2390).
+pub(crate) fn may_lead_with_tenant(
+    d: &sprig_catalog::units::UnitDescriptor,
+    tenant: Option<&sprig_catalog::units::UnitDescriptor>,
+    leaving: u64,
+    n: u64,
+) -> bool {
+    let Some(t) = tenant.filter(|_| d.with_tenant) else {
+        return true;
+    };
+    let holds = |n: u64| t.voters.contains(&n) || t.learners.contains(&n);
+    holds(n) || !d.voters.iter().any(|v| *v != leaving && holds(*v))
+}
+
 /// Whether `unit` follows the spread rule now: shard leaders spread, it is
 /// a shard's unit, whole here (born), and not the source of a building
 /// split or merge.
@@ -428,5 +477,80 @@ mod tests {
         let mut h = Holds::default();
         assert!(!h.held(5, true, 1, s(0), Duration::ZERO));
         assert!(!h.held(5, false, 2, s(1), Duration::ZERO));
+    }
+
+    fn desc(unit: u64, voters: &[u64], learners: &[u64]) -> sprig_catalog::units::UnitDescriptor {
+        sprig_catalog::units::UnitDescriptor {
+            tenant: 23_000_000_000,
+            unit,
+            voters: voters.to_vec(),
+            learners: learners.to_vec(),
+            home: voters[0],
+            ..Default::default()
+        }
+    }
+
+    /// SE2390 (SE2257's case): tenant 23,000,000,000 on [1, 2, 3]; its
+    /// queue shard 3, placed on its own, moved off node 2 to node 4, which
+    /// holds no copy of the tenant's unit. Spread over the shard's voters it
+    /// would be led on node 4, which can't load the tenant's catalog; marked
+    /// `with_tenant`, it is led on a voter that holds one.
+    #[test]
+    fn a_queue_shard_moved_off_the_tenants_copies_is_led_where_one_is() {
+        let t = 23_000_000_000;
+        let tenant = desc(t, &[1, 2, 3], &[]);
+        let mut shard = desc(unit(t, 3), &[1, 3, 4], &[]);
+        let spread = spread_leader(&[1, 3, 4], shard.unit);
+        assert_eq!(
+            spread,
+            Some(4),
+            "the spread rule's choice: the node without a copy"
+        );
+        // Unmarked (an SQL table's shard): the spread rule stands.
+        assert_eq!(with_tenant_leader(&shard, Some(&tenant), spread), Some(4));
+        shard.with_tenant = true;
+        let led = with_tenant_leader(&shard, Some(&tenant), spread);
+        assert!(led.is_some_and(|n| tenant.holds(n)), "{led:?}");
+        assert_eq!(led, spread_leader(&[1, 3], shard.unit));
+        // The home rule's choice (node 4 made home by the move) too.
+        assert!(
+            with_tenant_leader(&shard, Some(&tenant), Some(4)).is_some_and(|n| n == 1 || n == 3)
+        );
+        // A choice that holds a copy stands.
+        assert_eq!(with_tenant_leader(&shard, Some(&tenant), Some(3)), Some(3));
+        // A read copy of the tenant on node 4 counts, as a voter does.
+        let with_copy = desc(t, &[1, 2, 3], &[4]);
+        assert_eq!(
+            with_tenant_leader(&shard, Some(&with_copy), spread),
+            Some(4)
+        );
+        // No voter holds a copy, or no tenant descriptor known: as before.
+        let far = sprig_catalog::units::UnitDescriptor {
+            with_tenant: true,
+            ..desc(unit(t, 3), &[4, 5, 6], &[])
+        };
+        assert_eq!(with_tenant_leader(&far, Some(&tenant), Some(5)), Some(5));
+        assert_eq!(with_tenant_leader(&shard, None, spread), Some(4));
+    }
+
+    /// SE2390: a move of a marked shard hands its leadership only to a node
+    /// with a copy of the tenant's unit while another voter has one.
+    #[test]
+    fn a_queue_shards_move_hands_its_leadership_where_the_tenant_is() {
+        let t = 23_000_000_000;
+        let tenant = desc(t, &[1, 2, 3], &[]);
+        let mut shard = desc(unit(t, 3), &[1, 2, 3], &[]);
+        // Unmarked: anyone.
+        assert!(may_lead_with_tenant(&shard, Some(&tenant), 2, 4));
+        shard.with_tenant = true;
+        assert!(!may_lead_with_tenant(&shard, Some(&tenant), 2, 4));
+        assert!(may_lead_with_tenant(&shard, Some(&tenant), 2, 3));
+        // Only the leaving voter holds a copy: the target may lead.
+        let lone = sprig_catalog::units::UnitDescriptor {
+            with_tenant: true,
+            ..desc(unit(t, 3), &[2, 5, 6], &[])
+        };
+        assert!(may_lead_with_tenant(&lone, Some(&tenant), 2, 4));
+        assert!(may_lead_with_tenant(&shard, None, 2, 4));
     }
 }

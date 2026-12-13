@@ -1357,15 +1357,26 @@ fn preferred_any(all: &[u64], unit: u64) -> Option<u64> {
             let td = dir.get(own).filter(|t| t.unit == own);
             return Some(crate::ops::groups::group_leader(&d, td.as_ref()));
         }
-        if spread || sprig_streams::seg::group_of_unit(unit).is_some() {
-            let mut voters = d.voters;
+        let base = if spread || sprig_streams::seg::group_of_unit(unit).is_some() {
+            let mut voters = d.voters.clone();
             voters.sort_unstable();
             if spread {
-                return shard_leaders::spread_leader(&voters, unit);
+                shard_leaders::spread_leader(&voters, unit)
+            } else {
+                preferred_leader(&voters, unit)
             }
-            return preferred_leader(&voters, unit);
+        } else {
+            Some(d.home)
+        };
+        // SE2390: a unit placed on its own whose leader serves the tenant's
+        // clients (a queue shard) is led where a copy of the tenant's unit
+        // is, while one of its voters holds one.
+        if d.unit == unit && d.with_tenant {
+            let own = sprig_engine::Engine::unit_of_tenant(d.tenant).0;
+            let td = dir.get(own).filter(|t| t.unit == own);
+            return shard_leaders::with_tenant_leader(&d, td.as_ref(), base);
         }
-        return Some(d.home);
+        return base;
     }
     if spread {
         return shard_leaders::spread_leader(all, unit);

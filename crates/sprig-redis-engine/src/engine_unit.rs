@@ -177,12 +177,29 @@ impl Unit for EngineUnit {
 
 impl EngineBatch {
     /// Locks `key` (an element, counter or expiry entry under a key the
-    /// batch already holds, so nobody else can hold it: never waits).
+    /// batch already holds, so no other command can hold it: never waits).
+    /// Another batch may still hold it for a moment after this one got the
+    /// key: a commit gives its locks back a part of the lock table at a
+    /// time, and a `FLUSHDB` holds what it deletes until it commits. That
+    /// refusal is retryable, so the batch runs again after a short wait,
+    /// waiting for its keys, rather than answering an error (SE2400).
     fn own(&mut self, key: &Bytes) -> StoreResult<()> {
         self.txn
             .lock_blocking(key, LockRequest::write().with_wait(Wait::NoWait))
             .map(|_| ())
-            .map_err(|e| conv(&e))
+            .map_err(|e| {
+                let mut s = conv(&e);
+                if matches!(
+                    e.kind,
+                    sprig_common::ErrorKind::Standard {
+                        errno: 1205 | 3572,
+                        ..
+                    }
+                ) {
+                    s.retryable = true;
+                }
+                s
+            })
     }
 }
 
@@ -265,6 +282,40 @@ impl Batch for EngineBatch {
 
     fn restart_reads(&mut self) -> StoreResult<bool> {
         self.txn.restart_read(self.mark).map_err(|e| conv(&e))
+    }
+
+    // One locking scan per page: on a unit led on another node, one
+    // request locks the page's entries (and leaves them known as locked
+    // here, so the deletes ask nothing more), where locking each entry
+    // before its delete cost a round trip per entry (SE2400). Under a key
+    // the batch holds nobody else can hold an entry, so nothing waits;
+    // a `FLUSHDB` (`wait`) waits as a command waits for its keys.
+    fn delete_page(
+        &mut self,
+        start: &[u8],
+        end: &[u8],
+        limit: usize,
+        wait: bool,
+    ) -> StoreResult<Option<Bytes>> {
+        let r = KeyRange::new(start, end);
+        let got = self
+            .txn
+            .scan_lock_blocking(
+                &r,
+                Dir::Forward,
+                limit,
+                if wait {
+                    LockRequest::write()
+                } else {
+                    LockRequest::write().with_wait(Wait::NoWait)
+                },
+            )
+            .map_err(|e| conv(&e))?;
+        let last = got.last().map(|(k, _)| k.clone());
+        for (k, _) in got {
+            self.txn.delete(k).map_err(|e| conv(&e))?;
+        }
+        Ok(last)
     }
 
     fn put(&mut self, key: Bytes, value: Bytes) -> StoreResult<()> {

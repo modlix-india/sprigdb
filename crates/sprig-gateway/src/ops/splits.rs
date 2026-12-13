@@ -602,11 +602,31 @@ fn adopted() -> std::sync::MutexGuard<'static, Option<HashSet<u64>>> {
     ADOPTED.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Whether job `spec`'s new shards hold the tenant's queues: the job
+/// moves the queues object, or (a re-split or merge of shards, whose job
+/// names no object) the queues' map here names one of its shards.
+fn holds_queues(spec: &SplitSpec) -> bool {
+    const QUEUES: u32 = sprig_engine::keys::QUEUES_OBJECT;
+    if spec.objects.contains(&QUEUES) {
+        return true;
+    }
+    node_engine::engine()
+        .ok()
+        .and_then(|e| e.object_map(spec.tenant, QUEUES))
+        .is_some_and(|m| {
+            let shards = m.shards();
+            spec.targets.iter().any(|t| shards.contains(&t.shard))
+        })
+}
+
 /// S1b, after a job cut over: each new shard gets a descriptor of its own,
 /// a copy of the one its first source follows (the voters its group
 /// started with), written once (an existing one wins); each retired source
 /// that is a shard unit with a descriptor of its own loses it. Run by the
-/// sources' leader; reruns write nothing new.
+/// sources' leader; reruns write nothing new. A shard of the tenant's
+/// queues is marked `with_tenant` (led where a copy of the tenant's unit
+/// is, SE2390), also when its descriptor was written before the mark
+/// existed (each process reruns this once per retired job).
 async fn adopt(spec: &SplitSpec) {
     let (Some(dc), Some(dir)) = (super::dc(), node_engine::unit_directory()) else {
         return;
@@ -618,8 +638,19 @@ async fn adopt(spec: &SplitSpec) {
         return;
     };
     let mut ok = true;
+    let with_tenant = from.with_tenant || holds_queues(spec);
     for t in spec.target_units() {
-        if dir.get(t.0).is_some_and(|d| d.unit == t.0) {
+        if let Some(have) = dir.get(t.0).filter(|d| d.unit == t.0) {
+            if with_tenant && !have.with_tenant {
+                match sprig_catalog::units::mark_with_tenant(dc.as_ref(), spec.tenant, t.0).await {
+                    Ok(Some(stored)) => dir.put(stored),
+                    Ok(None) => {}
+                    Err(e) => {
+                        ok = false;
+                        tracing::debug!(unit = t.0, error = %e, "split: a queue shard's descriptor wasn't marked now");
+                    }
+                }
+            }
             continue;
         }
         let mut d = from.clone();
@@ -627,6 +658,7 @@ async fn adopt(spec: &SplitSpec) {
         d.moving = None;
         d.last_move = None;
         d.learners.clear();
+        d.with_tenant = with_tenant;
         match sprig_catalog::units::place_once(dc.as_ref(), &d, &[]).await {
             Ok(stored) => {
                 tracing::info!(tenant = spec.tenant, unit = t.0, voters = ?stored.voters, home = stored.home, "split: a new shard is placed on its own");

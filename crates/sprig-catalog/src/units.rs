@@ -95,6 +95,14 @@ pub struct UnitDescriptor {
     /// The unit's region (N3 M20); empty until M20 fills it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub region: String,
+    /// A unit with a descriptor of its own whose leader serves clients
+    /// through its tenant's catalog (a shard of the tenant's queues: each
+    /// queue's owner runs where its unit is led, SE2390): it is led only on
+    /// a node holding a copy of the tenant's unit (a voter or a read copy)
+    /// while one of its voters does. A node without one can't load the
+    /// tenant's catalog (39110).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub with_tenant: bool,
 }
 
 /// A replica outside the home DC: its node and that node's DC.
@@ -467,9 +475,12 @@ pub async fn start_move_unit(
     reason: &str,
 ) -> Result<UnitDescriptor> {
     let invalid = |m: String| SprigError::new(SprigCode::AdminRequestInvalid, m);
+    let others = tenant_units(store, tenant).await?;
     let mut refused: Option<SprigError> = None;
     let r = update_unit(store, tenant, unit, |d| {
-        refused = check_move(d, from, to).err();
+        refused = check_move(d, from, to)
+            .and_then(|()| check_with_tenant(d, &others, from, to))
+            .err();
         if refused.is_some() {
             return false;
         }
@@ -492,6 +503,121 @@ pub async fn start_move_unit(
         return Err(e);
     }
     r.ok_or_else(|| invalid(format!("unit {unit} of tenant {tenant} has no descriptor")))
+}
+
+/// Marks `tenant`'s unit `unit` (a descriptor of its own) `with_tenant`,
+/// compare-and-set (SE2390); a descriptor marked already is left as it is,
+/// so reruns write nothing. `None` when the unit has no descriptor.
+///
+/// # Errors
+/// The store's.
+pub async fn mark_with_tenant(
+    store: &dyn MetaStore,
+    tenant: u64,
+    unit: u64,
+) -> Result<Option<UnitDescriptor>> {
+    update_unit(store, tenant, unit, |d| {
+        let new = !d.with_tenant;
+        d.with_tenant = true;
+        new
+    })
+    .await
+}
+
+/// Every descriptor of `tenant`'s units (its own and those placed on
+/// their own).
+async fn tenant_units(store: &dyn MetaStore, tenant: u64) -> Result<Vec<UnitDescriptor>> {
+    let page = store
+        .list(&tenant_prefix(store, tenant)?, ListOpts::default())
+        .await?;
+    Ok(page
+        .kvs
+        .iter()
+        .filter_map(|kv| decode(&kv.value).ok())
+        .collect())
+}
+
+/// `voters` with `from` replaced by `to`.
+fn moved(voters: &[u64], from: u64, to: u64) -> Vec<u64> {
+    voters
+        .iter()
+        .map(|v| if *v == from { to } else { *v })
+        .collect()
+}
+
+/// Whether a unit marked `with_tenant` with voters `voters` keeps one on a
+/// node of `holders` (those holding a copy of its tenant's unit, SE2391).
+#[must_use]
+pub fn keeps_tenant_copy(voters: &[u64], holders: &[u64]) -> bool {
+    voters.iter().any(|v| holders.contains(v))
+}
+
+/// The nodes holding a copy of `tenant`'s own unit: its voters and read
+/// copies, as [`UnitDescriptor::with_tenant`]'s rule counts them.
+#[must_use]
+pub fn tenant_holders(tenant: &UnitDescriptor) -> Vec<u64> {
+    tenant
+        .voters
+        .iter()
+        .chain(&tenant.learners)
+        .copied()
+        .collect()
+}
+
+/// SE2391: a move from voter `from` to node `to` of `d` (one of a tenant's
+/// units; `others`, every descriptor of the tenant's units) must leave every
+/// unit marked `with_tenant` (a queue shard) a voter on a node holding a
+/// copy of the tenant's unit, when it has one now. Such a unit led nowhere
+/// else could only be led where the tenant's catalog can't load, and its
+/// queues would refuse every publish (SE2257).
+///
+/// # Errors
+/// 39792 naming the unit left without one.
+pub fn check_with_tenant(
+    d: &UnitDescriptor,
+    others: &[UnitDescriptor],
+    from: u64,
+    to: u64,
+) -> Result<()> {
+    let refuse = |shard: &UnitDescriptor, holders: &[u64]| {
+        Err(SprigError::new(
+            SprigCode::AdminRequestInvalid,
+            format!(
+                "moving unit {} of tenant {} from node {from} to node {to} would leave unit {} \
+                 (a queue shard, led only where a copy of the tenant's unit is) with no voter \
+                 among the nodes holding the tenant's unit {holders:?}; move it to one of those \
+                 nodes, or add a read copy of the tenant there first",
+                d.unit, d.tenant, shard.unit
+            ),
+        ))
+    };
+    if d.unit == d.tenant {
+        let now = tenant_holders(d);
+        let mut after = moved(&d.voters, from, to);
+        after.extend(d.learners.iter().copied());
+        for s in others.iter().filter(|s| s.with_tenant && s.unit != d.unit) {
+            if keeps_tenant_copy(&s.voters, &now) && !keeps_tenant_copy(&s.voters, &after) {
+                return refuse(s, &after);
+            }
+        }
+        return Ok(());
+    }
+    if !d.with_tenant {
+        return Ok(());
+    }
+    let Some(t) = others
+        .iter()
+        .find(|t| t.unit == t.tenant && t.tenant == d.tenant)
+    else {
+        return Ok(());
+    };
+    let holders = tenant_holders(t);
+    if keeps_tenant_copy(&d.voters, &holders)
+        && !keeps_tenant_copy(&moved(&d.voters, from, to), &holders)
+    {
+        return refuse(d, &holders);
+    }
+    Ok(())
 }
 
 /// Whether a move of `d`'s unit from `from` to `to` may start now.
@@ -1745,6 +1871,136 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&kv.value).unwrap();
         assert_eq!(v["home"], 2);
         assert_eq!(v["from_a_newer_build"]["x"], 1);
+    }
+
+    /// SE2390: `with_tenant` reads as false from a record without it, is
+    /// left out of a record when false, and survives a rewrite.
+    #[tokio::test]
+    async fn a_queue_shards_with_tenant_mark_reads_writes_and_stays() {
+        let s = store();
+        let old: UnitDescriptor =
+            serde_json::from_str(r#"{"tenant":30,"unit":31,"voters":[1,2,3],"home":1}"#).unwrap();
+        assert!(!old.with_tenant);
+        assert!(!serde_json::to_string(&old).unwrap().contains("with_tenant"));
+        let d = UnitDescriptor {
+            unit: 31,
+            with_tenant: true,
+            ..desc(30, &[1, 2, 3])
+        };
+        place_once(s.as_ref(), &d, &[]).await.unwrap();
+        set_home_unit(s.as_ref(), 30, 31, 2).await.unwrap();
+        let back = read_unit(s.as_ref(), 30, 31).await.unwrap().unwrap();
+        assert_eq!((back.home, back.with_tenant), (2, true));
+    }
+
+    /// SE2390 (lead): a descriptor an older build wrote (no `with_tenant`,
+    /// and a field of a newer build) loads unmarked, is marked by a rerun
+    /// of the adoption, keeps the other field, and a second rerun writes
+    /// nothing; an older build's reader ignores the mark.
+    #[tokio::test]
+    async fn an_older_descriptor_loads_and_is_marked_on_rerun() {
+        #[derive(serde::Deserialize)]
+        struct Older {
+            unit: u64,
+            voters: Vec<u64>,
+            home: u64,
+        }
+        let s = store();
+        let key = unit_key(s.as_ref(), 30, 31).unwrap();
+        s.txn(sprig_meta::Txn {
+            when: Vec::new(),
+            then: vec![Op::Put {
+                key: key.clone(),
+                value: br#"{"v":1,"tenant":30,"unit":31,"voters":[1,3,4],"home":4,"generation":2,"from_a_newer_build":7}"#.to_vec(),
+                lease: None,
+            }],
+            otherwise: Vec::new(),
+        })
+        .await
+        .unwrap();
+        let old = read_unit(s.as_ref(), 30, 31).await.unwrap().unwrap();
+        assert!(!old.with_tenant);
+        let marked = mark_with_tenant(s.as_ref(), 30, 31).await.unwrap().unwrap();
+        assert!(marked.with_tenant);
+        assert_eq!(marked.generation, 3);
+        let kv = s
+            .get(&key, Consistency::Linearizable)
+            .await
+            .unwrap()
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&kv.value).unwrap();
+        assert_eq!(
+            (v["with_tenant"].as_bool(), v["from_a_newer_build"].as_u64()),
+            (Some(true), Some(7))
+        );
+        let again = mark_with_tenant(s.as_ref(), 30, 31).await.unwrap().unwrap();
+        assert_eq!(again.generation, 3, "a rerun writes nothing");
+        assert!(
+            mark_with_tenant(s.as_ref(), 30, 99)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // An older build's reader (no such field) reads the marked record.
+        let r: Older = serde_json::from_slice(&kv.value).unwrap();
+        assert_eq!((r.unit, r.voters, r.home), (31, vec![1, 3, 4], 4));
+    }
+
+    /// SE2391: a move that would leave a queue shard (`with_tenant`) with
+    /// no voter on a node holding a copy of the tenant's unit is refused,
+    /// whether the shard or the tenant's unit moves; other moves aren't.
+    #[tokio::test]
+    async fn a_move_leaving_a_queue_shard_without_the_tenant_is_refused() {
+        let s = store();
+        let tenant = desc(40, &[1, 2, 3]);
+        place_once(s.as_ref(), &tenant, &[]).await.unwrap();
+        let shard = UnitDescriptor {
+            unit: 41,
+            with_tenant: true,
+            ..desc(40, &[1, 4, 5])
+        };
+        place_once(s.as_ref(), &shard, &[]).await.unwrap();
+        let plain = UnitDescriptor {
+            unit: 42,
+            ..desc(40, &[1, 4, 5])
+        };
+        place_once(s.as_ref(), &plain, &[]).await.unwrap();
+        // The shard's last voter on the tenant's nodes leaves for node 6.
+        let e = start_move_unit(s.as_ref(), 40, 41, 1, 6, "test")
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), Some(SprigCode::AdminRequestInvalid));
+        assert!(
+            e.message.contains("unit 41") && e.message.contains("read copy"),
+            "{}",
+            e.message
+        );
+        // An unmarked unit moves.
+        start_move_unit(s.as_ref(), 40, 42, 1, 6, "test")
+            .await
+            .unwrap();
+        // The tenant's unit leaves node 1, the shard's only node with it.
+        let e = start_move(s.as_ref(), 40, 1, 7, "test").await.unwrap_err();
+        assert!(e.message.contains("unit 41"), "{}", e.message);
+        // The shard's move off node 5 keeps node 1: allowed; so is the
+        // tenant's onto node 4, a node the shard has.
+        start_move_unit(s.as_ref(), 40, 41, 5, 6, "test")
+            .await
+            .unwrap();
+        let t = start_move(s.as_ref(), 40, 2, 4, "test").await.unwrap();
+        assert!(t.moving.is_some());
+        // A read copy of the tenant counts.
+        let mut with_copy = desc(40, &[1, 2, 3]);
+        with_copy.learners = vec![6];
+        assert!(check_with_tenant(&shard, std::slice::from_ref(&with_copy), 1, 6).is_ok());
+        assert!(check_with_tenant(&shard, std::slice::from_ref(&tenant), 1, 6).is_err());
+        assert!(check_with_tenant(&shard, &[tenant], 4, 6).is_ok());
+        // A shard already without one isn't held back.
+        let far = UnitDescriptor {
+            voters: vec![7, 8, 9],
+            ..shard
+        };
+        assert!(check_with_tenant(&far, &[with_copy], 7, 5).is_ok());
     }
 
     #[tokio::test]

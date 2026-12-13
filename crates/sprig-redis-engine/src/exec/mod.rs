@@ -32,7 +32,7 @@ use sprig_redis::reply;
 
 use sprig_engine::shards::rules;
 
-use crate::layout::{Body, KIND_ELEM, KIND_ZSCORE, Meta, Space, Type};
+use crate::layout::{Body, KIND_ELEM, KIND_META, KIND_ZSCORE, Meta, Space, Type};
 use crate::store::{Batch, StoreError};
 
 /// A command's outcome: its reply, or an engine failure that ends the
@@ -566,21 +566,20 @@ impl<B: Batch> Cx<'_, B> {
         self.delete_range(&start, &end)
     }
 
-    /// Deletes every entry in `[start, end)`, as it is now.
+    /// Deletes every entry in `[start, end)` under a key the batch holds,
+    /// as it is now, a page at a time (each page locked in one go, SE2400).
     pub(crate) fn delete_range(&mut self, start: &[u8], end: &[u8]) -> Result<(), StoreError> {
+        self.delete_pages(start, end, false)
+    }
+
+    fn delete_pages(&mut self, start: &[u8], end: &[u8], wait: bool) -> Result<(), StoreError> {
         // Each page starts after the last: deleted entries aren't walked
         // again.
         let mut from = start.to_vec();
-        loop {
-            let got = self.b.scan_latest(&from, end, 1024)?;
-            let Some((last, _)) = got.last() else {
-                return Ok(());
-            };
-            from = crate::layout::after(last);
-            for (k, _) in got {
-                self.b.delete(k)?;
-            }
+        while let Some(last) = self.b.delete_page(&from, end, 1024, wait)? {
+            from = crate::layout::after(&last);
         }
+        Ok(())
     }
 
     /// Deletes collection `m`'s elements (and score index, field-expiry
@@ -668,9 +667,19 @@ impl<B: Batch> Cx<'_, B> {
 
     /// Deletes every key of `space`.
     pub(crate) fn flush_space(&mut self, space: Space) -> Result<(), StoreError> {
-        let start = space.prefix(KIND_ELEM);
-        let end = space.prefix_end(KIND_ZSCORE);
-        self.delete_range(&start, &end)
+        // Every key's metadata entry first, waiting for the commands that
+        // hold one (SE2400): a command takes its keys' metadata before any
+        // of their other entries, so once the flush holds a key's metadata
+        // no command is between the two on it, and later ones wait for the
+        // flush; the rest of the database is then the flush's alone (bar
+        // keys made meanwhile, whose commands it waits for). The rest is
+        // walked around the metadata already deleted: a page of a unit led
+        // elsewhere leaves out what this batch deleted, so a page of those
+        // alone would look like the end.
+        let (meta, scan_index) = (space.prefix(KIND_META), space.scan_index_range().0);
+        self.delete_pages(&meta, &scan_index, true)?;
+        self.delete_pages(&space.prefix(KIND_ELEM), &meta, true)?;
+        self.delete_pages(&scan_index, &space.prefix_end(KIND_ZSCORE), true)
     }
 
     /// A copy of collection `m` of `from` as a new value at `key` in `to`:

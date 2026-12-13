@@ -24,6 +24,14 @@
 //! there. Every check runs through ordinary and reader sessions on every
 //! gateway.
 //!
+//! After the move each queue takes [`AFTER_MOVE`] more publishes, read at
+//! once and again after the stale-replica sweep (SE2255). The spare node
+//! holds no copy of the tenant's unit, so it can't load the tenant's
+//! catalog: a queue shard led there refused every publish (SE2257). Each
+//! moved queue shard must be led on a node holding a copy of the tenant's
+//! unit, and each queue's first publish after the move must be confirmed
+//! within [`FIRST_CONFIRM`] (SE2390).
+//!
 //! ```sh
 //! SPRIG_LIVE_PLACEMENT=on SPRIGDB_ENGINE_SHARD_PLACEMENT=own SPRIGDB_ENGINE_SESSIONS_ANYWHERE=on \
 //!   SPRIGDB_ENGINE_REMOTE_PARTICIPANT=on tools/live/stack.sh up 4
@@ -62,6 +70,11 @@ const NODES: u64 = 4;
 const QUEUES: usize = 6;
 const MSGS: usize = 40;
 const HELD: usize = 5;
+/// Messages per queue published after the move.
+const AFTER_MOVE: usize = 3;
+/// The longest wait for a queue's first confirmed publish after its shard
+/// moved (SE2390; before it, none came within 30 s: SE2257).
+const FIRST_CONFIRM: Duration = Duration::from_secs(10);
 
 fn var(k: &str) -> String {
     std::env::var(k).unwrap_or_else(|_| panic!("{k} is not set ({IGNORE})"))
@@ -252,6 +265,44 @@ async fn publish(ch: &Channel, q: &str, body: &str) -> bool {
     matches!(c, Confirmation::Ack(_))
 }
 
+/// [`publish`] until it is confirmed (a queue's unit may be changing
+/// leaders right after a move): up to 30 s. Returns how long it took.
+async fn publish_sure(ch: &Channel, q: &str, body: &str) -> Duration {
+    let t0 = Instant::now();
+    while !publish(ch, q, body).await {
+        assert!(
+            t0.elapsed() < Duration::from_secs(30),
+            "{body} not confirmed"
+        );
+        println!("queues: {body} not confirmed; publishing again");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    t0.elapsed()
+}
+
+/// Which node leads each of `units`, as gateway `n`'s units report says
+/// (`None`: not listed there, or no leader known).
+async fn leaders(n: u64, units: &[u64]) -> Vec<(u64, Option<u64>)> {
+    let (_, rep) = http(
+        "GET",
+        &var(&format!("SPRIG_LIVE_GW{n}_HTTP")),
+        "/admin/v1/engine/units",
+        None,
+    )
+    .await;
+    let all = rep["units"].as_array().cloned().unwrap_or_default();
+    units
+        .iter()
+        .map(|u| {
+            let l = all
+                .iter()
+                .find(|x| x["unit"].as_u64() == Some(*u))
+                .and_then(|x| x["leader"].as_u64());
+            (*u, l)
+        })
+        .collect()
+}
+
 fn opts(n: u64, db: &str) -> OptsBuilder {
     let addr = var(&format!("SPRIG_LIVE_GW{n}_MYSQL"));
     let (host, port) = addr.rsplit_once(':').unwrap();
@@ -372,7 +423,7 @@ async fn check_all(phase: &str, expect: &[Vec<String>]) {
                 assert_eq!(
                     (ready.as_str(), unacked.as_str()),
                     (
-                        (MSGS - HELD).to_string().as_str(),
+                        (want.len() - HELD).to_string().as_str(),
                         HELD.to_string().as_str()
                     ),
                     "{phase}: gw{n} {db}: mq_info('{q}') ready/unacked"
@@ -507,10 +558,89 @@ async fn qb_1_sql_reads_of_a_queue_agree_on_every_gateway() {
         }
     }
     println!("queues: moved in {:?}", t0.elapsed());
-    // The old replicas go with the stale-replica sweep.
-    tokio::time::sleep(Duration::from_secs(10)).await;
+    // What node `m` still holds of the moved units (its own Raft view):
+    // a replica that left, if not dropped yet, no longer follows commits.
+    let moved: Vec<u64> = shards
+        .iter()
+        .map(|&s| sprig_engine::shards::shard_unit(tenant, s).unwrap().0)
+        .collect();
+    let (st, rep) = http(
+        "GET",
+        &var(&format!("SPRIG_LIVE_GW{m}_HTTP")),
+        "/admin/v1/engine/units",
+        None,
+    )
+    .await;
+    println!(
+        "queues: node {m}'s units report: {st}, {} units",
+        rep["units"].as_array().map_or(0, Vec::len)
+    );
+    for u in rep["units"].as_array().cloned().unwrap_or_default() {
+        if u["unit"].as_u64().is_some_and(|x| moved.contains(&x)) {
+            println!(
+                "queues: node {m} still holds unit {}: voters {} learners {} leader {} applied {}",
+                u["unit"], u["voters"], u["learners"], u["leader"], u["applied"]
+            );
+        }
+    }
+    // Where the moved shards are led: node `to` holds no copy of the
+    // tenant's unit, so none of them may be led there (SE2390).
+    let d = units::read(dc.as_ref(), tenant).await.unwrap().unwrap();
+    let led = leaders(to, &moved).await;
+    println!(
+        "queues: moved shards' leaders {led:?} (tenant voters {:?}, read copies {:?})",
+        d.voters, d.learners
+    );
+    // Messages published after the move (SE2255): node `m`'s reads must
+    // see them, not its left replica's copy. Each queue's first one is
+    // confirmed within FIRST_CONFIRM (SE2390; SE2257 saw none in 30 s).
+    let mut waits = Vec::new();
+    for (i, bodies) in expect.iter_mut().enumerate() {
+        for k in MSGS..MSGS + AFTER_MOVE {
+            let body = format!("q{i}-m{k}");
+            let w = publish_sure(&ch, &qname(i), &body).await;
+            if k == MSGS {
+                waits.push(w);
+            }
+            bodies.push(body);
+        }
+    }
+    println!(
+        "queues: first confirm after the move, ms per queue: {:?}",
+        waits.iter().map(Duration::as_millis).collect::<Vec<_>>()
+    );
+    let slowest = waits.iter().max().copied().unwrap_or_default();
+    assert!(
+        slowest <= FIRST_CONFIRM,
+        "a queue's first publish after the move took {slowest:?} to be confirmed"
+    );
+    // Every moved shard led where the tenant's unit is, within
+    // FIRST_CONFIRM of now.
+    let t0 = Instant::now();
+    loop {
+        let led = leaders(to, &moved).await;
+        let off: Vec<_> = led
+            .iter()
+            .filter(|(_, l)| l.is_none_or(|l| !d.holds(l)))
+            .collect();
+        if off.is_empty() {
+            println!("queues: moved shards led where the tenant's unit is: {led:?}");
+            break;
+        }
+        assert!(
+            t0.elapsed() < FIRST_CONFIRM,
+            "queue shard units led on no node with a copy of the tenant's unit (voters {:?}, read copies {:?}): {off:?}",
+            d.voters,
+            d.learners
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    // At once (node `m`'s left replicas may not be dropped yet), then after
+    // the stale-replica sweep (every 10 s).
     let (hc, hch) = hold(amqp(1).await).await;
     check_all("moved", &expect).await;
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    check_all("swept", &expect).await;
     let _ = hch.close(0, short("done")).await;
     let _ = hc.close(0, short("done")).await;
     let _ = c1.close(0, short("done")).await;

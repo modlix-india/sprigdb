@@ -231,6 +231,7 @@ pub async fn view(dc: &dyn MetaStore) -> Result<(Vec<Node>, Vec<Unit>, BTreeMap<
             moving: d.moving.map(|m| (m.from, m.to)),
             last_move: d.last_move.map(|m| (m.from, m.to, m.since_ms)),
             bytes: 0,
+            with_tenant: d.with_tenant,
         })
         .collect();
     Ok((nodes, us, states))

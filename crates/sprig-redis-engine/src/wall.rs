@@ -168,6 +168,17 @@ impl<B: Batch> Batch for WalledBatch<B> {
         self.inner.scan_latest(start, end, limit)
     }
 
+    fn delete_page(
+        &mut self,
+        start: &[u8],
+        end: &[u8],
+        limit: usize,
+        wait: bool,
+    ) -> StoreResult<Option<Bytes>> {
+        self.wall.range(start, end)?;
+        self.inner.delete_page(start, end, limit, wait)
+    }
+
     fn put(&mut self, key: Bytes, value: Bytes) -> StoreResult<()> {
         self.wall.key(&key)?;
         self.inner.put(key, value)
