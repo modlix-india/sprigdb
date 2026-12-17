@@ -149,6 +149,17 @@ enum Outcome {
     Aborted,
 }
 
+impl Outcome {
+    /// `Some(true)`: committed; `Some(false)`: aborted; `None`: not known.
+    fn committed(self) -> Option<bool> {
+        match self {
+            Outcome::Pending => None,
+            Outcome::Committed(_) => Some(true),
+            Outcome::Aborted => Some(false),
+        }
+    }
+}
+
 /// One unit's share of a commit across units.
 #[derive(Debug, Clone, Default)]
 pub(super) struct Share {
@@ -1136,6 +1147,7 @@ impl TxnShared {
                 self.locks.release_all(*t);
             }
         }
+        self.note_cross_released(c.txn, &c.also, c.outcome.committed());
     }
 
     /// Releases every lock owner of `c` once `ticket` is durable.
@@ -1144,11 +1156,13 @@ impl TxnShared {
         for t in &c.also {
             self.hold_until_durable(ticket.clone(), *t);
         }
+        self.note_cross_released(c.txn, &c.also, c.outcome.committed());
     }
 
     // ----- the coordinator ------------------------------------------------------
 
-    /// Commits `shares` (one per unit, two or more) atomically.
+    /// Commits `shares` (one per unit, two or more) atomically. `plain`:
+    /// a session's `COMMIT` (see [`TxnShared::commit_full`], SE2370).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn commit_across(
         &self,
@@ -1159,6 +1173,7 @@ impl TxnShared {
         first: Option<u64>,
         dep: &DurableTicket,
         remote: &Remotes,
+        plain: bool,
     ) -> Result<Committed> {
         // Locks and commit points live on each unit's leader, so every unit
         // must be led where the transaction runs. Units led by other nodes
@@ -1231,6 +1246,12 @@ impl TxnShared {
             .filter(|u| !remote.contains_key(u))
             .map(|u| (*u, path.leader_epoch_of(*u)))
             .collect();
+        // A plain commit's doom is checked under these epochs (SE2370): a
+        // take that doomed it after its first check either shows here, or
+        // moved an epoch the commit point then refuses.
+        if plain {
+            self.doom_error(txn)?;
+        }
         // Every other key the transaction holds exclusively goes into its
         // unit's prepare record, so a participant that learns the outcome
         // late keeps blocking writers of those keys too.
@@ -3405,6 +3426,7 @@ mod tests {
             None,
             &DurableTicket::Ready,
             &Remotes::new(),
+            false,
         );
         assert!(r.is_err(), "the anchor's entries were lost: aborted");
         // The participant's log goes on: its prepare entry lands, then

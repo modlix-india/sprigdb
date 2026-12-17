@@ -1673,12 +1673,12 @@ impl UnitReader for SlowCopies {
 
 /// Engine `local` as a coordinator whose shard units are all read through
 /// `reader`.
-struct ThroughCopies {
+struct ThroughCopies<R: UnitReader + 'static = SlowCopies> {
     local: Engine,
-    reader: Arc<SlowCopies>,
+    reader: Arc<R>,
 }
 
-impl CommitPath for ThroughCopies {
+impl<R: UnitReader + 'static> CommitPath for ThroughCopies<R> {
     fn store(&self) -> &dyn crate::store::SortedStore {
         CommitPath::store(&self.local)
     }
@@ -1859,5 +1859,164 @@ fn a_scan_readies_its_shards_copies_side_by_side() {
     assert!(
         took < Duration::from_millis(250),
         "{took:?} (one after another: 400 ms)"
+    );
+}
+
+// ----- a batch of keys over several shards asks their units at once -------
+
+/// A reader of every shard unit on engine `leader` whose gets take 100 ms
+/// (a round trip to another node), counting how many ran at once and
+/// whether each ran under the statement's read policy.
+struct SlowGets {
+    leader: Engine,
+    gets: Mutex<Vec<u64>>,
+    running: AtomicUsize,
+    most: AtomicUsize,
+    in_policy: AtomicUsize,
+}
+
+impl UnitReader for SlowGets {
+    fn get(&self, at: &ReadAt, keys: &[&[u8]]) -> Result<RemoteRead<Vec<Option<Bytes>>>> {
+        let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+        self.most.fetch_max(now, Ordering::SeqCst);
+        if crate::reads::current().is_some() {
+            self.in_policy.fetch_add(1, Ordering::SeqCst);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        self.gets.lock().unwrap().push(at.unit);
+        let r = self.leader.read_at_keys(at, keys);
+        self.running.fetch_sub(1, Ordering::SeqCst);
+        r
+    }
+    fn scan(&self, at: &ReadAt, req: &ScanReq<'_>) -> Result<RemoteRead<ScanPage>> {
+        self.leader.read_at_scan(at, req)
+    }
+}
+
+/// SE2450 (SE2408's follow-up): a multi-key read whose keys sit in four
+/// shard units led elsewhere asks the four leaders at once, not one after
+/// another: about 100 ms, not 400, each get under the statement's read
+/// policy, and the answers in the order the keys were given.
+#[test]
+fn a_batch_asks_its_remote_units_at_once() {
+    let dir = TempDir::new("readat-gets-parallel");
+    let e = open(&dir);
+    let ids: Vec<u32> = (0..64).collect();
+    let ks: Vec<Vec<u8>> = ids.iter().map(|&i| logical(i)).collect();
+    let vals: Vec<String> = ids.iter().map(|i| format!("v{i}")).collect();
+    let rows_in: Vec<(&[u8], Option<&str>)> = ks
+        .iter()
+        .zip(&vals)
+        .map(|(k, v)| (k.as_slice(), Some(v.as_str())))
+        .collect();
+    put(&e, &rows_in);
+    split_in_four(&e);
+    let reader = Arc::new(SlowGets {
+        leader: e.clone(),
+        gets: Mutex::new(Vec::new()),
+        running: AtomicUsize::new(0),
+        most: AtomicUsize::new(0),
+        in_policy: AtomicUsize::new(0),
+    });
+    let p: Arc<dyn CommitPath> = Arc::new(ThroughCopies {
+        local: e.clone(),
+        reader: Arc::clone(&reader),
+    });
+    // Keys in reverse with a missing one in the middle: answers stay
+    // aligned with the keys as given.
+    let mut want: Vec<Vec<u8>> = ks.iter().rev().cloned().collect();
+    want.insert(10, logical(9_999));
+    let refs: Vec<&[u8]> = want.iter().map(Vec::as_slice).collect();
+    let policy = crate::reads::ReadPolicy::new(crate::reads::ReadMode::Exact, Duration::ZERO, 0);
+    let t0 = std::time::Instant::now();
+    let got = crate::reads::sync_scope(policy, || {
+        let mut t = Txn::begin_on(Arc::clone(&p), TxnOptions::mariadb());
+        t.get_snapshot_many(&refs)
+    })
+    .unwrap();
+    let took = t0.elapsed();
+    let mut expect: Vec<Option<Bytes>> = vals.iter().rev().map(|v| Some(b(v))).collect();
+    expect.insert(10, None);
+    assert_eq!(got, expect, "every key's own row, in the order given");
+    let mut units = reader.gets.lock().unwrap().clone();
+    units.sort_unstable();
+    let n = units.len();
+    units.dedup();
+    assert_eq!(units.len(), 4, "the four shards' leaders asked: {units:?}");
+    assert_eq!(n, 4, "once each");
+    assert_eq!(
+        reader.most.load(Ordering::SeqCst),
+        4,
+        "asked one after another ({took:?})"
+    );
+    assert_eq!(
+        reader.in_policy.load(Ordering::SeqCst),
+        4,
+        "under the policy"
+    );
+    eprintln!("a_batch_asks_its_remote_units_at_once: {took:?}");
+}
+
+/// SE2450: with the units asked at once, one unit's uncertainty answer is
+/// the read's error, and the statement restarts from it as before (the
+/// other units' answers are dropped with the read).
+#[test]
+fn an_uncertain_unit_in_a_batch_fails_the_read_as_before() {
+    struct OneUnsure {
+        leader: Engine,
+        unsure: u64,
+        calls: AtomicUsize,
+    }
+    impl UnitReader for OneUnsure {
+        fn get(&self, at: &ReadAt, keys: &[&[u8]]) -> Result<RemoteRead<Vec<Option<Bytes>>>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if at.unit == self.unsure {
+                return Ok(RemoteRead {
+                    outcome: ReadOutcome::Uncertain(Uncertain {
+                        ts: Ts(at.rts.0 + 5),
+                        key: Vec::new(),
+                    }),
+                    observed: at.rts,
+                    waited: Duration::ZERO,
+                });
+            }
+            self.leader.read_at_keys(at, keys)
+        }
+        fn scan(&self, at: &ReadAt, req: &ScanReq<'_>) -> Result<RemoteRead<ScanPage>> {
+            self.leader.read_at_scan(at, req)
+        }
+    }
+    let dir = TempDir::new("readat-gets-unsure");
+    let e = open(&dir);
+    let ks: Vec<Vec<u8>> = (0..64).map(logical).collect();
+    let rows_in: Vec<(&[u8], Option<&str>)> =
+        ks.iter().map(|k| (k.as_slice(), Some("v"))).collect();
+    put(&e, &rows_in);
+    split_in_four(&e);
+    let unsure = crate::shards::shard_unit(TENANT, 4).unwrap().0;
+    let reader = Arc::new(OneUnsure {
+        leader: e.clone(),
+        unsure,
+        calls: AtomicUsize::new(0),
+    });
+    let p: Arc<dyn CommitPath> = Arc::new(ThroughCopies {
+        local: e.clone(),
+        reader: Arc::clone(&reader),
+    });
+    let refs: Vec<&[u8]> = ks.iter().map(Vec::as_slice).collect();
+    let mut t = Txn::begin_on(Arc::clone(&p), TxnOptions::mariadb());
+    t.begin_statement();
+    let rts = t.read_ts();
+    let err = t.get_snapshot_many(&refs).unwrap_err();
+    assert_eq!(
+        uncertain_of(&err).map(|u| u.ts),
+        Some(Ts(rts.0 + 5)),
+        "{err}"
+    );
+    assert!(reader.calls.load(Ordering::SeqCst) >= 1);
+    assert_eq!(
+        t.restart_statement().unwrap(),
+        Some(Ts(rts.0 + 5)),
+        "the statement restarts at the conflicting version"
     );
 }

@@ -108,6 +108,19 @@ pub async fn settings_catalog_in(
 pub struct TenantServices {
     /// Catalog snapshots.
     pub cache: TenantCache,
+    /// Catalog snapshots read on the tenant unit's leader (through
+    /// [`Self::writers`]), for a node that holds no copy of the tenant's
+    /// unit and so can't load it from its own records (39110): only the
+    /// backup policy of a shard led there reads it (SE2393), each read
+    /// checked against the directory entry read just before it, since
+    /// nothing here (no replication of the tenant's records, no pin)
+    /// reloads these snapshots. It shares the directory feed with
+    /// [`Self::cache`].
+    pub remote_cache: TenantCache,
+    /// The directory feed both caches follow; a policy read through
+    /// [`Self::remote_cache`] is reused only while this feed shows the
+    /// tenant's catalog version unmoved (SE2393).
+    pub feed: Arc<dyn sprig_catalog::DirectoryFeed>,
     /// Six-scope resolution with watches.
     pub settings: Settings,
     /// This gateway's DC.
@@ -255,15 +268,15 @@ impl TenantServices {
         sprig_catalog::migrate::mirror_formats(Arc::clone(&records));
         // The catalog is engine records only: no MariaDB catalog (SE911).
         let source = LocatedSource {
-            inner: RecordsSource::new(Arc::clone(&records), extensions)?,
+            inner: RecordsSource::new(Arc::clone(&records), extensions.clone())?,
             locator: Arc::clone(&locator),
         };
-        let feed = DirectoryWatch::start(Arc::clone(&global))?;
+        let feed = Arc::new(DirectoryWatch::start(Arc::clone(&global))?);
         let settings = Settings::new(live.clone());
         let cache = TenantCache::start(
             registry,
             Arc::new(source),
-            Arc::new(feed),
+            Arc::clone(&feed) as Arc<dyn sprig_catalog::DirectoryFeed>,
             Some(Arc::new(settings.clone())),
             CacheConfig::default(),
         );
@@ -283,6 +296,18 @@ impl TenantServices {
             Arc::clone(&records),
             Arc::clone(&stores.dc),
         ));
+        // The same catalogs read on the tenant unit's leader, for a node
+        // holding no copy of it (SE2393).
+        let remote_cache = TenantCache::start(
+            registry,
+            Arc::new(LocatedSource {
+                inner: RecordsSource::new(Arc::clone(&writers), extensions)?,
+                locator: Arc::clone(&locator),
+            }),
+            Arc::clone(&feed) as Arc<dyn sprig_catalog::DirectoryFeed>,
+            None,
+            CacheConfig::default(),
+        );
         let catalog = Versioner::new(
             MariaBackend::records_only(Arc::clone(&writers)).with_clock(Arc::clone(&clock)),
             Arc::new(DirectoryAllocator::new(Arc::clone(&global))),
@@ -317,6 +342,8 @@ impl TenantServices {
         .with_guard(settings_guard(live));
         let svc = Arc::new(Self {
             cache,
+            remote_cache,
+            feed,
             settings,
             dc,
             catalog,

@@ -403,3 +403,68 @@ fn the_leader_bound_is_bytes_or_age() {
         std::time::Duration::from_secs(3600)
     ));
 }
+
+/// SE2426 (a): a unit nothing of which was ever archived (no head, no
+/// segment), backed up at some index, whose new leader's log starts past
+/// that index (it joined by a snapshot after its voters were all replaced)
+/// flags a gap when it takes the lead, so a new backup is asked for.
+/// Before, its archive just went on from its floor: the entries between
+/// the backup and the floor were in no archive, and a restore to a moment
+/// after the backup failed (39999 "a gap at log entry ...").
+#[test]
+fn a_new_leader_past_the_backup_with_nothing_archived_flags_the_gap() {
+    let d = Dir::new("snapshot-gap");
+    let e = open_engine(&d.0.join("engine"), StoreKind::Rocks);
+    let leading = Arc::new(AtomicBool::new(false));
+    let mut cfg = backup_cfg(&d);
+    cfg.archive = ArchiveConfig {
+        close_after: std::time::Duration::ZERO,
+        follow_every: std::time::Duration::ZERO,
+        ..ArchiveConfig::default()
+    };
+    let l = Arc::clone(&leading);
+    cfg.leads = Some(Arc::new(move |_| l.load(Ordering::SeqCst)));
+    let a = BackupService::open(e.clone(), cfg, Arc::new(common::TestKeys)).unwrap();
+    for i in 0..50u32 {
+        commit(&e, &[(key(T, i), Some(format!("a{i}")))]);
+    }
+    settle(&e, T);
+    a.backup_now(T).unwrap();
+    let target = a.target(T).unwrap();
+    assert!(
+        read_head(target.as_ref(), &common::TestKeys, UnitId(T))
+            .unwrap()
+            .is_none()
+    );
+    for i in 50..100u32 {
+        commit(&e, &[(key(T, i), Some(format!("b{i}")))]);
+    }
+    settle(&e, T);
+    // As a replica given a snapshot: its log (and floor) start past the
+    // backup's index.
+    let applied = e.last_applied_of(UnitId(T));
+    e.set_log_floors("backup", &[(UnitId(T), applied - 5)])
+        .unwrap();
+    leading.store(true, Ordering::SeqCst);
+    let p = a.archive_pass(true).unwrap();
+    assert_eq!(p.gaps, vec![T], "{p:?}");
+
+    // A unit whose floor is at the backup's index: no gap.
+    let d2 = Dir::new("snapshot-nogap");
+    let e2 = open_engine(&d2.0.join("engine"), StoreKind::Rocks);
+    let mut cfg2 = backup_cfg(&d2);
+    cfg2.leads = Some(Arc::new(|_| true));
+    let b = BackupService::open(e2.clone(), cfg2, Arc::new(common::TestKeys)).unwrap();
+    for i in 0..50u32 {
+        commit(&e2, &[(key(T, i), Some(format!("a{i}")))]);
+    }
+    settle(&e2, T);
+    b.backup_now(T).unwrap();
+    for i in 50..100u32 {
+        commit(&e2, &[(key(T, i), Some(format!("b{i}")))]);
+    }
+    settle(&e2, T);
+    let p = b.archive_pass(true).unwrap();
+    assert!(p.gaps.is_empty(), "{p:?}");
+    assert!(p.segments >= 1, "{p:?}");
+}

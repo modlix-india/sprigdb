@@ -461,3 +461,133 @@ fn an_xa_commit_across_units_is_not_prepared_again_after_a_crash() {
         settle(&e);
     }
 }
+
+/// Prepares XA branch `xid` over units 3 and 4 (its record in unit 3).
+fn prepare_across(e: &Engine, xid: &[u8]) {
+    let mut t = e.begin(TxnOptions::mariadb()).unwrap();
+    t.put(key(3, "a").to_vec(), Bytes::from_static(b"1"))
+        .unwrap();
+    t.put(key(4, "b").to_vec(), Bytes::from_static(b"1"))
+        .unwrap();
+    t.xa_prepare(xid).unwrap().wait().unwrap();
+}
+
+/// SE2358: an `XA COMMIT` across units whose coordinator stopped before
+/// the commit point leaves the branch prepared, holding its rows, and
+/// claimable again once the resolver aborted that commit: a retried `XA
+/// COMMIT` commits it, without a restart. Before, the claim lasted until a
+/// restart and every retry got 1397.
+#[test]
+fn an_xa_commit_whose_coordinator_stopped_can_be_retried_once_its_resolver_aborted_it() {
+    use sprig_engine::txn::{CommitPath, Txn};
+    for (store, wait) in modes() {
+        let dir = Dir::new("cross-xa-retry");
+        let e = open(&dir, store, wait);
+        let path: Arc<dyn CommitPath> = Arc::new(e.clone());
+        prepare_across(&e, b"x2");
+        e.txn_shared()
+            .set_cross_unit_faults(Some(Arc::new(|s| match s {
+                CrossStage::Prepared => CrossFault::CoordinatorLost,
+                _ => CrossFault::Go,
+            })));
+        assert!(Txn::xa_commit(&path, b"x2").is_err());
+        e.txn_shared().set_cross_unit_faults(None);
+        settle(&e);
+        // Still prepared, its rows held (SE2357).
+        assert_eq!(Txn::xa_recover(&path), vec![b"x2".to_vec()]);
+        assert!(!lockable(&e, 4, "b"), "{store:?} wait={wait}");
+        assert_eq!(get(&e, 4, "b"), None);
+        match Txn::xa_commit(&path, b"x2") {
+            Ok(c) => c.wait().unwrap(),
+            Err(err) => panic!(
+                "the retried XA COMMIT was refused ({store:?} wait={wait}): {} {err}",
+                errno(&err)
+            ),
+        }
+        assert_eq!(get(&e, 3, "a").as_deref(), Some(&b"1"[..]));
+        assert_eq!(get(&e, 4, "b").as_deref(), Some(&b"1"[..]));
+        assert!(Txn::xa_recover(&path).is_empty());
+        drop(path);
+        settle(&e);
+        assert!(lockable(&e, 3, "a") && lockable(&e, 4, "b"));
+    }
+}
+
+/// SE2358: an `XA COMMIT` across units whose coordinator stopped after the
+/// commit point is committed by the resolver, and the branch then leaves
+/// the list (`XA RECOVER`) without a restart; a retry answers 1397.
+/// Before, it stayed listed and claimed until a restart.
+#[test]
+fn an_xa_commit_whose_coordinator_stopped_after_its_commit_point_leaves_the_list_once_resolved() {
+    use sprig_engine::txn::{CommitPath, Txn};
+    for (store, wait) in modes() {
+        let dir = Dir::new("cross-xa-point");
+        let e = open(&dir, store, wait);
+        let path: Arc<dyn CommitPath> = Arc::new(e.clone());
+        prepare_across(&e, b"x3");
+        e.txn_shared()
+            .set_cross_unit_faults(Some(Arc::new(|s| match s {
+                CrossStage::CommitPoint => CrossFault::CoordinatorLost,
+                _ => CrossFault::Go,
+            })));
+        assert!(Txn::xa_commit(&path, b"x3").is_err());
+        e.txn_shared().set_cross_unit_faults(None);
+        settle(&e);
+        assert_eq!(get(&e, 3, "a").as_deref(), Some(&b"1"[..]));
+        assert_eq!(get(&e, 4, "b").as_deref(), Some(&b"1"[..]));
+        assert!(
+            Txn::xa_recover(&path).is_empty(),
+            "a committed branch is still listed ({store:?} wait={wait})"
+        );
+        // 1397 once the record's deletion applied (39110 until then: the
+        // record is still in the store, SE2198).
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            let err = Txn::xa_commit(&path, b"x3").map(|_| ()).unwrap_err();
+            if errno(&err) == 1397 {
+                break;
+            }
+            assert!(
+                err.retryable && Instant::now() < until,
+                "{store:?} wait={wait}: {err}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        until_lockable(&e, &[(3, "a"), (4, "b")], &format!("{store:?} wait={wait}"));
+        drop(path);
+    }
+}
+
+/// SE2358: the same for `XA ROLLBACK`: stopped before the commit point, the
+/// branch can be rolled back again once resolved; its rows go.
+#[test]
+fn an_xa_rollback_whose_coordinator_stopped_can_be_retried_once_its_resolver_aborted_it() {
+    use sprig_engine::txn::{CommitPath, Txn};
+    for (store, wait) in modes() {
+        let dir = Dir::new("cross-xa-rb");
+        let e = open(&dir, store, wait);
+        let path: Arc<dyn CommitPath> = Arc::new(e.clone());
+        prepare_across(&e, b"x4");
+        e.txn_shared()
+            .set_cross_unit_faults(Some(Arc::new(|s| match s {
+                CrossStage::Prepared => CrossFault::CoordinatorLost,
+                _ => CrossFault::Go,
+            })));
+        assert!(Txn::xa_rollback(&path, b"x4").is_err());
+        e.txn_shared().set_cross_unit_faults(None);
+        settle(&e);
+        assert_eq!(Txn::xa_recover(&path), vec![b"x4".to_vec()]);
+        match Txn::xa_rollback(&path, b"x4") {
+            Ok(t) => drop(t),
+            Err(err) => panic!(
+                "the retried XA ROLLBACK was refused ({store:?} wait={wait}): {} {err}",
+                errno(&err)
+            ),
+        }
+        settle(&e);
+        assert!(Txn::xa_recover(&path).is_empty());
+        assert_eq!(get(&e, 4, "b"), None);
+        until_lockable(&e, &[(3, "a"), (4, "b")], &format!("{store:?} wait={wait}"));
+        drop(path);
+    }
+}

@@ -4204,3 +4204,128 @@ fn a_share_keeps_its_rows_when_the_branchs_record_unit_moves_before_the_share_is
         },
     );
 }
+
+/// SE2370: a plain `COMMIT` whose unit's leadership left this node and came
+/// back between the commit's doom check and its proposal is refused
+/// (retryable): it locked under the old leadership, and another write was
+/// committed while the unit was led elsewhere. Before, the proposal read
+/// the unit's epoch late and went in under the new one, so the commit
+/// wrote over that write (a lost update).
+#[test]
+fn a_commit_whose_unit_was_taken_again_after_its_doom_check_is_refused() {
+    within(
+        XA_TEST_LIMIT,
+        "a_commit_whose_unit_was_taken_again_after_its_doom_check_is_refused",
+        || {
+            use sprig_engine::txn::LockRequest;
+            use std::sync::Mutex;
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::sync::mpsc;
+            let c = Cluster::new("commit-pinned-epoch");
+            let t = TENANT + 75;
+            let u = Engine::unit_of_tenant(t);
+            c.replicas[&1].node.start_unit(u, &VOTERS).unwrap();
+            let k = Bytes::from(key(t, 1));
+            c.put(u, &k, b"100");
+            let l = c.leader(u);
+            let other = VOTERS.into_iter().find(|id| *id != l).unwrap();
+            let (at_probe_tx, at_probe) = mpsc::channel::<()>();
+            let (go_on, go_on_rx) = mpsc::channel::<()>();
+            let go_on_rx = Arc::new(Mutex::new(go_on_rx));
+            let fired = Arc::new(AtomicBool::new(false));
+            c.replicas[&l]
+                .engine
+                .txn_shared()
+                .set_commit_probe(Some(Arc::new(move |_| {
+                    if fired.swap(true, Ordering::AcqRel) {
+                        return;
+                    }
+                    let _ = at_probe_tx.send(());
+                    let _ = go_on_rx.lock().unwrap().recv();
+                })));
+            let outcome = std::thread::scope(|s| {
+                let h = s.spawn(|| {
+                    let e = &c.replicas[&l].engine;
+                    let mut w = e.begin(TxnOptions::default()).unwrap();
+                    assert!(w.lock_blocking(&k, LockRequest::for_update()).unwrap());
+                    w.put(k.to_vec(), Bytes::from_static(b"stale")).unwrap();
+                    w.commit().and_then(|c| c.wait())
+                });
+                at_probe.recv().unwrap();
+                // Between the check and the proposal: the leadership leaves,
+                // another write commits there, and the leadership comes back.
+                lead_on(&c, u, other);
+                c.put(u, &k, b"moved");
+                lead_on(&c, u, l);
+                go_on.send(()).unwrap();
+                h.join().unwrap()
+            });
+            c.replicas[&l].engine.txn_shared().set_commit_probe(None);
+            let err = outcome
+                .expect_err("a commit decided under the old leadership went in under the new one");
+            assert!(err.retryable, "{err:?}");
+            c.converged(u);
+            for id in VOTERS {
+                assert_eq!(
+                    c.get(id, &k).as_deref(),
+                    Some(&b"moved"[..]),
+                    "the write made while the unit was led elsewhere was lost on {id}"
+                );
+            }
+        },
+    );
+}
+
+/// SE2370's A/B: plain single-row commits on one unit's leader from
+/// `SPRIG_COMMIT_RATE_THREADS` threads (16) for `SPRIG_COMMIT_RATE_SECS`
+/// (10); prints the rate. Ignored: a measurement, not a check.
+#[test]
+#[ignore = "a measurement: SE2370's A/B"]
+fn plain_commits_measure_their_rate() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let env = |n: &str, d: u64| {
+        std::env::var(n)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(d)
+    };
+    let (threads, secs) = (
+        env("SPRIG_COMMIT_RATE_THREADS", 16),
+        env("SPRIG_COMMIT_RATE_SECS", 10),
+    );
+    let c = Cluster::new("commit-rate");
+    let t = TENANT + 76;
+    let u = Engine::unit_of_tenant(t);
+    c.replicas[&1].node.start_unit(u, &VOTERS).unwrap();
+    c.put(u, &key(t, 0), b"0");
+    let l = c.leader(u);
+    let done = AtomicU64::new(0);
+    let failed = AtomicU64::new(0);
+    let until = Instant::now() + Duration::from_secs(secs);
+    std::thread::scope(|s| {
+        for w in 0..threads {
+            let (c, done, failed) = (&c, &done, &failed);
+            s.spawn(move || {
+                let e = &c.replicas[&l].engine;
+                let mut i = 0u64;
+                while Instant::now() < until {
+                    i += 1;
+                    let k = key(t, 1 + w * 1_000_000 + i % 1_000);
+                    let mut tx = e.begin(TxnOptions::default()).unwrap();
+                    tx.put(k, Bytes::from(i.to_be_bytes().to_vec())).unwrap();
+                    match tx.commit().and_then(|c| c.wait()) {
+                        Ok(()) => done.fetch_add(1, Ordering::Relaxed),
+                        Err(_) => failed.fetch_add(1, Ordering::Relaxed),
+                    };
+                }
+            });
+        }
+    });
+    let n = done.load(Ordering::Relaxed);
+    #[allow(clippy::cast_precision_loss)]
+    let rate = n as f64 / secs as f64;
+    println!(
+        "commit rate: {rate:.0}/s ({n} commits, {} failed, {threads} threads, {secs} s)",
+        failed.load(Ordering::Relaxed)
+    );
+}

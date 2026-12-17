@@ -333,7 +333,9 @@ impl Router {
     /// A proposal to `unit` under leader epoch `epoch`: refused
     /// (retryable) when this node's epoch for the unit is another by now.
     /// A replicated unit's entry is also bound to the Raft term of that
-    /// epoch, so it can't land in a later term of this node.
+    /// epoch, so it can't land in a later term of this node. Under epoch 0
+    /// (not led here) it is refused as a write to a unit this node doesn't
+    /// lead is, which also starts the unit's group here if it isn't yet.
     pub(crate) fn propose_under(
         &self,
         unit: UnitId,
@@ -341,6 +343,11 @@ impl Router {
         payload: Vec<u8>,
         durability: Durability,
     ) -> Result<Ticket> {
+        if epoch == 0 {
+            // SE2370: a plain commit's proposal comes here also when this
+            // node didn't lead the unit at its doom check.
+            self.route_write(unit)?;
+        }
         if epoch == 0 || self.leaders.epoch(unit) != epoch {
             return Err(SprigError::new(
                 SprigCode::ShardMoved,

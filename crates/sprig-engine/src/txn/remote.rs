@@ -329,6 +329,73 @@ pub(super) fn prepare_all(items: &[(Arc<dyn UnitReader>, ReadAt)]) {
     });
 }
 
+/// One unit's part of a multi-key read: its reader, the read, and its keys
+/// (at most [`MAX_GET_KEYS`]).
+pub(super) struct GetPart<'a> {
+    pub(super) reader: Arc<dyn UnitReader>,
+    pub(super) at: ReadAt,
+    pub(super) keys: Vec<&'a [u8]>,
+}
+
+impl GetPart<'_> {
+    fn get(&self) -> Result<RemoteRead<Vec<Option<Bytes>>>> {
+        self.reader.get(&self.at, &self.keys)
+    }
+}
+
+/// Runs every part's [`UnitReader::get`] at once (SE2450): each on its own
+/// thread but the first, under the statement's read policy and in the
+/// caller's runtime context (so time reads as on the caller: a paused
+/// test or simulation clock is the runtime's), off the runtime's worker,
+/// so a read of keys led on several other nodes costs one round trip, not
+/// one per unit. The answers come in the parts' order. A part whose thread
+/// can't start is read on this thread afterwards.
+pub(super) fn get_all(parts: &[GetPart<'_>]) -> Vec<Result<RemoteRead<Vec<Option<Bytes>>>>> {
+    let Some((first, rest)) = parts.split_first() else {
+        return Vec::new();
+    };
+    if rest.is_empty() {
+        return vec![first.get()];
+    }
+    let policy = crate::reads::current();
+    let rt = tokio::runtime::Handle::try_current().ok();
+    super::mvcc::off_worker(|| {
+        std::thread::scope(|s| {
+            let started: Vec<_> = rest
+                .iter()
+                .map(|part| {
+                    let p = policy.clone();
+                    let rt = rt.clone();
+                    let run = move || {
+                        let _rt = rt.as_ref().map(tokio::runtime::Handle::enter);
+                        match p {
+                            Some(p) => crate::reads::sync_scope(p, || part.get()),
+                            None => part.get(),
+                        }
+                    };
+                    std::thread::Builder::new()
+                        .name("unit-get".into())
+                        .spawn_scoped(s, run)
+                        .map_err(|e| {
+                            // This part is read here, after the first.
+                            tracing::debug!(error = %e, "could not start a unit read");
+                        })
+                        .ok()
+                })
+                .collect();
+            let mut out = Vec::with_capacity(parts.len());
+            out.push(first.get());
+            for (part, h) in rest.iter().zip(started) {
+                out.push(match h {
+                    Some(h) => h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)),
+                    None => part.get(),
+                });
+            }
+            out
+        })
+    })
+}
+
 /// A reader session's reads of a unit on this node's own copy of it
 /// (SE2230), at the view's timestamp and with its uncertainty window, as
 /// the unit's leader answers them ([`crate::Engine::read_at_keys`]), once

@@ -1101,6 +1101,25 @@ impl Archiver {
                 );
                 (floor, true)
             }
+            // No head and no segment: nothing of this unit was archived.
+            // A backup holding the unit at an index below this node's
+            // floor leaves the entries between them in no archive (this
+            // node joined by a snapshot, its voters all replaced before a
+            // pass ran): a gap, so a new backup is asked for (SE2426). A
+            // log from its first entry (floor 0) can leave no gap: the
+            // manifests aren't listed then.
+            None if floor > 0 => match backed_up_at(target, keys, u)? {
+                Some(b) if b < floor => {
+                    tracing::warn!(
+                        unit = u.0,
+                        from = b + 1,
+                        to = floor,
+                        "archive gap: nothing archived since the backup, and this node's log starts past it"
+                    );
+                    (floor, true)
+                }
+                _ => (floor, false),
+            },
             _ => (floor, false),
         };
         // A head this node can continue from: its index is the floor (a
@@ -1476,6 +1495,20 @@ pub fn segments(
         .collect();
     out.sort();
     Ok(out)
+}
+
+/// The applied index unit `u` had in its tenant's newest backup holding
+/// it, if one does (SE2426).
+fn backed_up_at(
+    target: &dyn BackupTarget,
+    keys: &dyn KeyProvider,
+    u: UnitId,
+) -> Result<Option<u64>> {
+    let key = keys.key_in(target, tenant_of(u))?;
+    Ok(crate::backup::list(target, &key, tenant_of(u))?
+        .iter()
+        .rev()
+        .find_map(|m| m.units.iter().find(|x| x.unit == u.0).map(|x| x.index)))
 }
 
 #[cfg(test)]

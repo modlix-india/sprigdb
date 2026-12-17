@@ -29,6 +29,10 @@
 //!   `MAX(id)`, and `LIKE`, which the planner filters): answers exact, and
 //!   the rows its shards' leaders elsewhere read at most 1.3 times the rows
 //!   of those shards for each statement.
+//! - `pd_6_a_statistics_pass_reads_each_row_about_once` (SE2455): `ANALYZE
+//!   TABLE` from each gateway, whose pass over the table reads the shards
+//!   led elsewhere on their leaders: at most 1.3 times the rows of those
+//!   shards.
 //!
 //! ```sh
 //! SPRIGDB_ENGINE_GLOBAL_SNAPSHOT=on SPRIGDB_ENGINE_SHARD_LEADERS=spread \
@@ -41,8 +45,8 @@
 //!
 //! `SPRIG_PD_FILTERS` (default 240) filters, `SPRIG_PD_ROWS` (default
 //! 3,000) rows, `SPRIG_PD_SEED` (default 1), `SPRIG_PD_BIG` (default
-//! 100,000) rows for P2 and `pd_4`, `SPRIG_PD_PAGE` (default 1,000) rows
-//! per page for `pd_4`. Gateway n's metrics are read at
+//! 100,000) rows for P2 and `pd_4` to `pd_6`, `SPRIG_PD_PAGE` (default
+//! 1,000) rows per page for `pd_4`. Gateway n's metrics are read at
 //! `127.0.0.1:<SPRIG_LIVE_PORT + 90 + n>/metrics`. Each test works in a
 //! database of its own, dropped at its start.
 
@@ -1216,5 +1220,69 @@ async fn pd_5_planner_reads_read_each_row_about_once() {
         }
     }
     println!("pd5: worst rows read on the leaders per row of their shards {worst:.3}x");
+    assert!(worst <= 1.3, "the leaders read {worst:.3}x their rows");
+}
+
+// ----- SE2455 -----------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "live: 3 gateways with spread shard leaders and global snapshot (see the module doc)"]
+async fn pd_6_a_statistics_pass_reads_each_row_about_once() {
+    let env = env().await;
+    let big = num("SPRIG_PD_BIG", 100_000);
+    let tenant = env.tenant_id().await;
+    let home = env.home(tenant).await;
+    fill_big(&env.opts(home, None, false), "pda_db", big).await;
+    let leaders = spread(&env, tenant, 4).await;
+    println!("pd6: {big} rows, shard leaders {leaders:?}, home {home}");
+    let all = [1u64, 2, 3];
+    let mut worst: f64 = 0.0;
+    for n in all {
+        let mut c = env.conn(n, "pda_db", false).await;
+        let elsewhere = leaders.values().filter(|l| **l != n).count() as u64;
+        let theirs = big * elsewhere / leaders.len() as u64;
+        let (drift, waited) = env.quiet(&all, SCANNED).await;
+        println!(
+            "pd6: before gw{n}: {drift} rows read in the background while waiting {waited} ms"
+        );
+        // A pass that meets a newer version inside the clock uncertainty
+        // window answers a retryable 1213 in its rows: it is run again, and
+        // only the pass that ends OK is counted.
+        let mut tries = 0;
+        let (ms, read) = loop {
+            tries += 1;
+            let s0 = env.metric(&all, SCANNED, "").await;
+            let t0 = Instant::now();
+            let rows: Vec<Row> = c.query("ANALYZE TABLE big").await.unwrap();
+            let ms = t0.elapsed().as_millis();
+            let read = env.metric(&all, SCANNED, "").await - s0;
+            let text: Vec<String> = rows
+                .iter()
+                .map(|r| r.get::<String, _>(3).unwrap_or_default())
+                .collect();
+            if text.iter().any(|t| t == "OK") {
+                break (ms, read);
+            }
+            println!("pd6: gw{n} analyze try {tries}: {text:?} ({read} rows read)");
+            assert!(
+                tries < 5 && text.iter().any(|t| t.starts_with("1213 ")),
+                "gw{n}: ANALYZE TABLE answered {text:?}"
+            );
+            env.quiet(&all, SCANNED).await;
+        };
+        let r = if theirs > 0 {
+            read / theirs as f64
+        } else {
+            0.0
+        };
+        println!(
+            "pd6: gw{n} analyze: {ms} ms; shards led elsewhere {elsewhere}, their rows about {theirs}; \
+             rows read on their leaders {read} ({r:.3}x)"
+        );
+        if theirs > 0 {
+            worst = worst.max(r);
+        }
+    }
+    println!("pd6: worst rows read on the leaders per row of their shards {worst:.3}x");
     assert!(worst <= 1.3, "the leaders read {worst:.3}x their rows");
 }

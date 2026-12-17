@@ -185,7 +185,7 @@ fn other_parts(
 }
 
 /// An XID as text for logs.
-fn xid_text(xid: &[u8]) -> String {
+pub(super) fn xid_text(xid: &[u8]) -> String {
     xid.iter().fold(String::from("0x"), |mut s, b| {
         use std::fmt::Write as _;
         let _ = write!(s, "{b:02x}");
@@ -397,6 +397,7 @@ impl Txn {
             home,
             shares: parts.keys().copied().collect(),
             finishing: false,
+            claim: 0,
         };
         let queued = if parts.is_empty() {
             let mut p = Payload::with_capacity(key.len() + record.len() + 16);
@@ -514,6 +515,7 @@ impl Txn {
             .iter()
             .map(|u| Extra::Delete(Cf::Data, share_key(*u, xid)))
             .collect();
+        shared.xa_finishing(xid, &p, false);
         let done = shared.commit_writes_noted(
             &**path,
             p.id,
@@ -524,11 +526,9 @@ impl Txn {
         );
         // A commit across units whose coordinator stopped part way has an
         // outcome only its resolver learns: the XID stays claimed (neither
-        // commit nor rollback can run on it) until a restart reads the truth
-        // back from the store.
-        if done.is_ok() || !shared.cross_holds_locks(p.id) {
-            shared.xa_finished(xid, done.is_ok());
-        }
+        // commit nor rollback can run on it) until that resolver finishes
+        // it (SE2358).
+        shared.xa_end_claim(xid, &p, false, done.is_ok());
         let (cts, ticket) = match done {
             Ok(d) => d,
             Err(e) => {
@@ -576,6 +576,7 @@ impl Txn {
                 .iter()
                 .map(|u| Extra::Delete(Cf::Data, share_key(*u, xid)))
                 .collect();
+            shared.xa_finishing(xid, &p, true);
             let done = shared.commit_writes_noted(
                 &**path,
                 p.id,
@@ -584,9 +585,7 @@ impl Txn {
                 Some(&key),
                 &notes,
             );
-            if done.is_ok() || !shared.cross_holds_locks(p.id) {
-                shared.xa_finished(xid, done.is_ok());
-            }
+            shared.xa_end_claim(xid, &p, true, done.is_ok());
             let ticket = match done {
                 Ok((_, t)) => t,
                 Err(e) => {
@@ -917,6 +916,7 @@ impl TxnShared {
                 durability: None,
                 home,
                 finishing: false,
+                claim: 0,
             },
         );
     }

@@ -2124,12 +2124,7 @@ impl Txn {
                 rest.push(i);
             }
         }
-        for (r, idx) in remote {
-            let ks: Vec<&[u8]> = idx.iter().map(|&i| keys[i]).collect();
-            for (i, v) in idx.into_iter().zip(self.get_remote(r, &ks)?) {
-                out[i] = v;
-            }
-        }
+        self.get_remote_units(remote, keys, &mut out)?;
         if rest.is_empty() {
             return Ok(out);
         }
@@ -2155,6 +2150,51 @@ impl Txn {
         }
         self.check_led()?;
         Ok(out)
+    }
+
+    /// [`Txn::get_snapshot_many`]'s keys of units read on their leaders
+    /// elsewhere (`remote`: index in `self.remote`, indexes in `keys`),
+    /// into `out`. Two or more units, each with keys for one get, are asked
+    /// at once (`super::remote::get_all`, SE2450): the read waits for one
+    /// round trip, not one per unit. Their answers are taken in unit order,
+    /// and the first error is the read's, as when they were asked one
+    /// after another (the later units' answers then go unused).
+    fn get_remote_units(
+        &mut self,
+        remote: Vec<(usize, Vec<usize>)>,
+        keys: &[&[u8]],
+        out: &mut [Option<Bytes>],
+    ) -> Result<()> {
+        let one_get = remote
+            .iter()
+            .all(|(_, idx)| idx.len() <= super::remote::MAX_GET_KEYS);
+        if remote.len() < 2 || !one_get {
+            for (r, idx) in remote {
+                let ks: Vec<&[u8]> = idx.iter().map(|&i| keys[i]).collect();
+                for (i, v) in idx.into_iter().zip(self.get_remote(r, &ks)?) {
+                    out[i] = v;
+                }
+            }
+            return Ok(());
+        }
+        let rts = self.read_ts_checked()?;
+        let parts: Vec<super::remote::GetPart<'_>> = remote
+            .iter()
+            .map(|(r, idx)| super::remote::GetPart {
+                reader: Arc::clone(&self.remote[*r].reader),
+                at: self.read_at_of(*r, rts),
+                keys: idx.iter().map(|&i| keys[i]).collect(),
+            })
+            .collect();
+        let got = super::remote::get_all(&parts);
+        for ((r, idx), read) in remote.into_iter().zip(got) {
+            let mut rows = self.remote_rows(r, read?)?;
+            rows.resize(idx.len(), None);
+            for (i, v) in idx.into_iter().zip(rows) {
+                out[i] = v;
+            }
+        }
+        Ok(())
     }
 
     /// The newest version of `key`, pending or applied, with its timestamp.
@@ -4254,6 +4294,7 @@ impl Txn {
             &notes,
             &self.dep,
             &remote,
+            true,
         );
         // Proxies that only locked are rolled back now; those with writes
         // were prepared or committed (and a failed commit rolls them back).

@@ -15,6 +15,10 @@
 //!           UPDATE keeps its histogram until it is named again
 //! stored    in one small transaction of its own (super::record_key)
 //! ```
+//!
+//! On a split table whose shards are led on other nodes, both passes read
+//! in cut batches (SE2242): each such shard's leader reads about the rows
+//! a batch keeps, not a batch of its own for each (SE2455).
 
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -27,6 +31,7 @@ use sprig_plan::stats::{ColumnSample, ColumnStats, DEFAULT_BUCKETS, IndexStats, 
 
 use super::super::keys;
 use super::super::row::{self, Datum};
+use super::super::store::Tx;
 use super::super::table::TableDef;
 use super::super::{Engine, Pace};
 
@@ -34,7 +39,8 @@ use super::super::{Engine, Pace};
 pub(crate) const SAMPLE: usize = 20_000;
 /// Entries of one index read before its counts are scaled.
 const INDEX_CAP: u64 = 4_000_000;
-/// Entries read per store call.
+/// Entries read per store call (a cut batch, read partly elsewhere, may
+/// hold more; one with fewer is the range's last).
 const BATCH: usize = 1024;
 
 /// What a statement asked of a collection besides the usual.
@@ -229,6 +235,21 @@ fn gave_way(def: &TableDef) -> SprigError {
     ))
 }
 
+/// The next batch of `[lo, end)`: [`BATCH`] entries, or a cut batch when
+/// some of the range is read on a shard's leader elsewhere (an empty filter
+/// sends none), which may hold more. With [`Tx::scan`] each shard led
+/// elsewhere read a whole batch for every batch kept: a pass over a table
+/// split four ways read its rows about four times there (SE2455).
+///
+/// # Errors
+/// The store's.
+fn read(tx: &mut Tx, lo: &[u8], end: &[u8]) -> Result<Vec<(Bytes, Bytes)>> {
+    if tx.reads_remotely(lo, end) {
+        return Ok(tx.scan_pushed(lo, end, false, BATCH, &Bytes::new())?.0);
+    }
+    tx.scan(lo, end, false, BATCH)
+}
+
 /// [`analyze_on`]; `gives_way`: see [`analyze_giving_way`].
 ///
 /// # Errors
@@ -265,7 +286,7 @@ async fn collect(
             tx.rollback();
             return Err(gave_way(def));
         }
-        let batch = tx.scan(&lo, &end, false, BATCH)?;
+        let batch = read(&mut tx, &lo, &end)?;
         for (k, v) in &batch {
             rows += 1;
             if let Some(r) = pk_runs.as_mut()
@@ -284,7 +305,7 @@ async fn collect(
         }
         pace.add(batch.len()).await;
         match batch.last() {
-            Some((k, _)) if batch.len() == BATCH => lo = keys::prefix_end(k),
+            Some((k, _)) if batch.len() >= BATCH => lo = keys::prefix_end(k),
             _ => break,
         }
     }
@@ -310,7 +331,7 @@ async fn collect(
                 tx.rollback();
                 return Err(gave_way(def));
             }
-            let batch = tx.scan(&lo, &end, false, BATCH)?;
+            let batch = read(&mut tx, &lo, &end)?;
             for (k, _) in &batch {
                 if let Some(tail) = k.get(prefix.len()..) {
                     runs.add(tail);
@@ -318,7 +339,7 @@ async fn collect(
             }
             pace.add(batch.len()).await;
             match batch.last() {
-                Some((k, _)) if batch.len() == BATCH && runs.seen < INDEX_CAP => {
+                Some((k, _)) if batch.len() >= BATCH && runs.seen < INDEX_CAP => {
                     lo = keys::prefix_end(k);
                 }
                 _ => break,

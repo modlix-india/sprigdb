@@ -93,6 +93,26 @@ pub(crate) struct PreparedTxn {
     /// A session is committing or rolling it back right now. It stays
     /// listed meanwhile, so its XID stays taken.
     pub(crate) finishing: bool,
+    /// The generation of the claim that set `finishing` (SE2358; 0: never
+    /// claimed since it was listed). A claim's late end touches the branch
+    /// only under its own generation.
+    pub(crate) claim: u64,
+}
+
+/// An `XA COMMIT` or `XA ROLLBACK` across units under way, by the branch's
+/// lock owner (SE2358).
+#[derive(Debug)]
+struct XaFinish {
+    xid: Vec<u8>,
+    /// Its claim's generation.
+    claim: u64,
+    rollback: bool,
+    /// Its coordinator stopped part way and returned: the resolver that
+    /// finishes its commit across units ends the claim.
+    left: bool,
+    /// The commit across units' outcome, once its locks were released
+    /// (`true`: committed).
+    outcome: Option<bool>,
 }
 
 /// Commit timestamps taken and not yet published, and the newest one
@@ -160,6 +180,10 @@ pub struct TxnShared {
     recovered: OnceLock<()>,
     /// Prepared (XA) transactions, by XID.
     prepared: Mutex<HashMap<Vec<u8>, PreparedTxn>>,
+    /// A test's probe between a plain commit's doom check and its
+    /// proposal (SE2370; [`TxnShared::set_commit_probe`]).
+    commit_probe: RwLock<Option<CommitProbe>>,
+    commit_probe_on: AtomicBool,
     /// Lock owners of prepared XA branches' share records in units led
     /// here whose branch isn't listed here (its record's unit is led by
     /// another node), by unit and XID (SE2290).
@@ -172,6 +196,13 @@ pub struct TxnShared {
     /// Lock owners of branches no longer listed here whose rows in units
     /// still led here are being handed to their shares' owners (SE2331).
     xa_leaving: Mutex<Vec<TxnId>>,
+    /// Claim generations handed out (SE2358).
+    xa_claims: AtomicU64,
+    /// `XA COMMIT`s and `XA ROLLBACK`s across units under way (SE2358),
+    /// and how many (read without the lock by every release of a commit
+    /// across units).
+    xa_finishing: Mutex<HashMap<TxnId, XaFinish>>,
+    xa_finishing_n: AtomicUsize,
     /// Commits across units not yet finished.
     pub(crate) cross: cross::CrossTable,
     /// Status counters.
@@ -261,12 +292,18 @@ struct QueueState {
     active: bool,
 }
 
+/// SE2370's test seam ([`TxnShared::set_commit_probe`]): runs with the
+/// committing transaction's id.
+pub(crate) type CommitProbe = Arc<dyn Fn(TxnId) + Send + Sync>;
+
 /// One queued single-unit commit, owned so the combiner can commit it.
 struct CommitJob {
     writes: Vec<(Bytes, Option<Bytes>)>,
     delete: Option<Vec<u8>>,
     extras: Vec<super::transaction::Extra>,
     durability: Option<Durability>,
+    /// The unit's leader epoch it is proposed under, if pinned (SE2370).
+    epoch: Option<u64>,
     state: Mutex<JobState>,
     woken: Condvar,
 }
@@ -289,12 +326,14 @@ impl CommitJob {
         delete: Option<Vec<u8>>,
         extras: Vec<super::transaction::Extra>,
         durability: Option<Durability>,
+        epoch: Option<u64>,
     ) -> Self {
         Self {
             writes,
             delete,
             extras,
             durability,
+            epoch,
             state: Mutex::new(JobState::Waiting),
             woken: Condvar::new(),
         }
@@ -388,10 +427,15 @@ impl TxnShared {
             releaser: OnceLock::new(),
             recovered: OnceLock::new(),
             prepared: Mutex::new(HashMap::new()),
+            commit_probe: RwLock::new(None),
+            commit_probe_on: AtomicBool::new(false),
             xa_shares: Mutex::new(HashMap::new()),
             xa_shares_done: Mutex::new(std::collections::HashSet::new()),
             xa_tries: Mutex::new(HashMap::new()),
             xa_leaving: Mutex::new(Vec::new()),
+            xa_claims: AtomicU64::new(0),
+            xa_finishing: Mutex::new(HashMap::new()),
+            xa_finishing_n: AtomicUsize::new(0),
             cross: cross::CrossTable::default(),
             stats: TxnStats::default(),
         }
@@ -591,7 +635,127 @@ impl TxnShared {
         let mut list = lock_or_recover(&self.prepared);
         let p = list.get_mut(xid).filter(|p| !p.finishing)?;
         p.finishing = true;
+        p.claim = self.xa_claims.fetch_add(1, Ordering::Relaxed) + 1;
         Some(p.clone())
+    }
+
+    /// SE2358: notes that `p`'s claim (`XA COMMIT`, or `XA ROLLBACK` when
+    /// `rollback`) is about to run a commit across units under `p.id`, so
+    /// a resolver that finishes that commit later can end the claim.
+    pub(crate) fn xa_finishing(&self, xid: &[u8], p: &PreparedTxn, rollback: bool) {
+        let mut m = lock_or_recover(&self.xa_finishing);
+        let fresh = m
+            .insert(
+                p.id,
+                XaFinish {
+                    xid: xid.to_vec(),
+                    claim: p.claim,
+                    rollback,
+                    left: false,
+                    outcome: None,
+                },
+            )
+            .is_none();
+        if fresh {
+            self.xa_finishing_n.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// SE2358: ends the claim of `p` (by `XA COMMIT`, or `XA ROLLBACK`
+    /// when `rollback`) after its commit across units returned (`ok`).
+    /// Committed: the branch leaves the list. Refused: it stays prepared
+    /// and can be claimed again, unless the commit across units still
+    /// holds the branch's locks (its coordinator stopped part way): then
+    /// the resolver that finishes it ends the claim with its outcome.
+    /// Before, such a claim lasted until a restart: every retry of the
+    /// branch's `XA COMMIT` or `XA ROLLBACK` got 1397, also once the
+    /// resolver had aborted the commit, and a committed branch stayed
+    /// listed by `XA RECOVER`.
+    pub(crate) fn xa_end_claim(&self, xid: &[u8], p: &PreparedTxn, rollback: bool, ok: bool) {
+        let holds = !ok && self.cross_holds_locks(p.id);
+        let outcome = {
+            let mut m = lock_or_recover(&self.xa_finishing);
+            match m.get_mut(&p.id) {
+                // The resolver ends it (its release comes after this check
+                // took the table of commits across units, so it finds
+                // `left` set: it records its outcome under this lock).
+                Some(f) if holds && f.outcome.is_none() => {
+                    f.left = true;
+                    return;
+                }
+                Some(_) => {
+                    let f = m.remove(&p.id);
+                    self.xa_finishing_n.fetch_sub(1, Ordering::AcqRel);
+                    f.and_then(|f| f.outcome)
+                }
+                None => None,
+            }
+        };
+        if ok {
+            self.xa_finished(xid, true);
+        } else {
+            self.finish_claim(xid, p.claim, outcome == Some(true), rollback);
+        }
+    }
+
+    /// SE2358: a commit across units of `txn` (and `also`) released its
+    /// locks with `outcome` (`true`: committed; `None`: not known here).
+    /// A branch's `XA COMMIT` or `XA ROLLBACK` that returned before it ends
+    /// its claim now; one still running learns the outcome. Called under
+    /// the table of commits across units.
+    pub(super) fn note_cross_released(&self, txn: TxnId, also: &[TxnId], outcome: Option<bool>) {
+        if self.xa_finishing_n.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let Some(committed) = outcome else { return };
+        let mut ended = Vec::new();
+        {
+            let mut m = lock_or_recover(&self.xa_finishing);
+            for t in std::iter::once(txn).chain(also.iter().copied()) {
+                let Some(f) = m.get_mut(&t) else { continue };
+                if f.left {
+                    if let Some(f) = m.remove(&t) {
+                        self.xa_finishing_n.fetch_sub(1, Ordering::AcqRel);
+                        ended.push(f);
+                    }
+                } else {
+                    f.outcome = Some(committed);
+                }
+            }
+        }
+        for f in ended {
+            tracing::info!(
+                xid = %super::xa::xid_text(&f.xid),
+                committed,
+                rollback = f.rollback,
+                "XA: a commit across units its XA COMMIT or XA ROLLBACK left part way is finished; the claim ends"
+            );
+            self.finish_claim(&f.xid, f.claim, committed, f.rollback);
+        }
+    }
+
+    /// Ends claim `claim` of `xid`, if it is still the branch's: committed
+    /// (the branch leaves the list; a rollback's share owners go too), or
+    /// not (it stays prepared, claimable again).
+    fn finish_claim(&self, xid: &[u8], claim: u64, committed: bool, late_rollback: bool) {
+        let mine = {
+            let mut list = lock_or_recover(&self.prepared);
+            let mine = list
+                .get(xid)
+                .is_some_and(|p| p.finishing && p.claim == claim);
+            if mine {
+                if committed {
+                    list.remove(xid);
+                } else if let Some(p) = list.get_mut(xid) {
+                    p.finishing = false;
+                }
+            }
+            mine
+        };
+        if mine && committed && late_rollback {
+            self.release_xa_shares(xid);
+            self.note_rollback();
+        }
     }
 
     /// Whether `t` is the lock owner of a prepared XA branch listed here.
@@ -605,6 +769,43 @@ impl TxnShared {
         lock_or_recover(&self.prepared)
             .get(xid)
             .is_some_and(|p| p.finishing)
+    }
+
+    /// The error a transaction doomed by a leadership change or by the
+    /// deadlock detector across nodes gets (as `Txn::check_doomed`).
+    pub(super) fn doom_error(&self, txn: TxnId) -> Result<()> {
+        match self.locks.doom_of(txn) {
+            None => Ok(()),
+            Some(crate::locks::Doom::LeaderChange) => Err(super::errors::leader_lost()),
+            Some(crate::locks::Doom::Deadlock) => Err(super::errors::deadlock()),
+        }
+    }
+
+    /// A test seam (SE2370): `probe` runs between a plain commit's doom
+    /// check and its proposal, on the committing thread, with the
+    /// transaction's id. `None` removes it.
+    #[doc(hidden)]
+    pub fn set_commit_probe(&self, probe: Option<Arc<dyn Fn(TxnId) + Send + Sync>>) {
+        let on = probe.is_some();
+        *self
+            .commit_probe
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = probe;
+        self.commit_probe_on.store(on, Ordering::Release);
+    }
+
+    fn run_commit_probe(&self, txn: TxnId) {
+        if !self.commit_probe_on.load(Ordering::Acquire) {
+            return;
+        }
+        let probe = self
+            .commit_probe
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(p) = probe {
+            p(txn);
+        }
     }
 
     /// Ends a claim: the transaction is finished (`done`) and leaves the
@@ -950,6 +1151,7 @@ impl TxnShared {
             notes,
             &DurableTicket::Ready,
             &Remotes::new(),
+            false,
         )?;
         Ok((done.cts, done.ticket.max(done.later)))
     }
@@ -1027,6 +1229,8 @@ impl TxnShared {
     /// one commit timestamp. `dep` is what the transaction read while it
     /// was pending: on a log whose units become durable independently, it
     /// must be durable before the commit is written to another unit.
+    /// `plain`: a session's `COMMIT`, whose locks a leadership change may
+    /// have doomed (SE2370); not an XA branch's or a bookkeeping commit.
     #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     pub(crate) fn commit_full(
         &self,
@@ -1038,6 +1242,7 @@ impl TxnShared {
         notes: &[super::transaction::Extra],
         dep: &DurableTicket,
         remote: &Remotes,
+        plain: bool,
     ) -> Result<Committed> {
         use super::transaction::Extra;
         self.drive_cross(path);
@@ -1180,7 +1385,8 @@ impl TxnShared {
                     )
                 })
                 .collect();
-            let done = self.commit_across(path, txn, shares, durability, first, dep, &far)?;
+            let done =
+                self.commit_across(path, txn, shares, durability, first, dep, &far, plain)?;
             self.wait_visible(done.cts);
             crate::reads::note_commit(done.cts.0);
             let n = self.stats.commits.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1206,6 +1412,23 @@ impl TxnShared {
         {
             path.settle(dep)?;
         }
+        // SE2370: a plain commit goes in under the epoch its unit had when
+        // its doom was checked. `lead_at` dooms the unit's lock holders
+        // before it sets the new epoch, so an epoch read before the check
+        // is either the one after a doom the check sees, or one that has
+        // passed when the proposal is refused. Before, the check came
+        // first and the proposal read the epoch late: a take in between
+        // let a transaction that locked and read under the old leadership
+        // commit under the new one.
+        let pinned = match parts.keys().next() {
+            Some(&u) if plain && path.unit_has_leader(u) => {
+                let epoch = path.leader_epoch_of(u);
+                self.doom_error(txn)?;
+                self.run_commit_probe(txn);
+                Some((u, epoch))
+            }
+            _ => None,
+        };
         let (cts, tickets) = if self.commit_batching() && parts.len() == 1 {
             let Some((u, part)) = parts.into_iter().next() else {
                 return Err(sprig_common::SprigError::internal("commit: no part"));
@@ -1215,6 +1438,7 @@ impl TxnShared {
                 part.delete.map(<[u8]>::to_vec),
                 part.extras.into_iter().cloned().collect(),
                 durability,
+                pinned.map(|(_, e)| e),
             ));
             let (cts, tickets) = self.commit_batched(path, u, &job)?;
             parts = BTreeMap::new();
@@ -1234,7 +1458,15 @@ impl TxnShared {
                     )
                 })
                 .collect();
-            let tickets = match path.propose_many(payloads, durability) {
+            let proposed = match pinned {
+                Some((u, e)) if payloads.len() == 1 => {
+                    let p = payloads.into_iter().next().map(|(_, p)| p);
+                    path.propose_led(u, e, p.unwrap_or_default(), durability)
+                        .map(|t| vec![t])
+                }
+                _ => path.propose_many(payloads, durability),
+            };
+            let tickets = match proposed {
                 Ok(t) => t,
                 Err(e) => {
                     self.publish_commit_ts(cts);
@@ -1376,7 +1608,13 @@ impl TxnShared {
     ) -> Result<(Ts, Vec<DurableTicket>)> {
         let cts = self.take_commit_ts();
         let payload = unit_payload(&job.writes, job.delete.as_deref(), job.extras.iter(), cts);
-        let tickets = match path.propose_many(vec![(unit, payload)], job.durability) {
+        let proposed = match job.epoch {
+            Some(e) => path
+                .propose_led(unit, e, payload, job.durability)
+                .map(|t| vec![t]),
+            None => path.propose_many(vec![(unit, payload)], job.durability),
+        };
+        let tickets = match proposed {
             Ok(t) => t,
             Err(e) => {
                 self.publish_commit_ts(cts);

@@ -177,10 +177,11 @@ fn note_if_deleted(tenant: u64) {
 /// ancestors', then the DC's and global ones (SE760). A tenant whose
 /// catalog isn't cached is loaded; one that can't be read gets its policy
 /// last read (up to [`POLICY_STALE_MAX`]), else an error, so its archive
-/// and backups wait with its log held.
+/// and backups wait with its log held. On a node holding no copy of the
+/// tenant's unit the catalog is read on the unit's leader, and the policy
+/// is used only while it is proven current ([`remote_read`], SE2393).
 fn policy(tenant: u64) -> Result<Policy> {
-    static MEMO: OnceLock<std::sync::Mutex<std::collections::HashMap<u64, (Instant, Policy)>>> =
-        OnceLock::new();
+    static MEMO: OnceLock<std::sync::Mutex<std::collections::HashMap<u64, Memo>>> = OnceLock::new();
     let Some(live) = LIVE.get() else {
         // No tenant catalogs in this process (tools, tests).
         return Ok(Policy::default());
@@ -214,41 +215,151 @@ fn policy(tenant: u64) -> Result<Policy> {
             &"the gateway is starting",
         ));
     };
+    let Some(svc) = t.svc.upgrade() else {
+        return Err(crate::tenant::settings_unavailable(
+            &"the tenant services stopped",
+        ));
+    };
     let memo = MEMO.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     let last = memo
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(&tenant)
         .cloned();
-    if let Some((at, p)) = &last
-        && at.elapsed() < POLICY_TTL
+    let dir = Directory::of(svc.feed.as_ref(), TenantId(tenant));
+    if let Some(m) = &last
+        && m.reusable(dir)
     {
-        return Ok(p.clone());
+        return Ok(m.policy.clone());
     }
-    let read = t
-        .svc
-        .upgrade()
-        .ok_or_else(|| crate::tenant::settings_unavailable(&"the tenant services stopped"))
-        .and_then(|svc| {
-            let cat = catalog_blocking(&svc.cache, &t.rt, TenantId(tenant))?;
-            Ok(policy_in(&svc, &cat))
-        });
+    let read = local_or_remote(
+        || catalog_blocking(&svc.cache, &t.rt, TenantId(tenant)).map(|c| (c, None)),
+        || remote_catalog_blocking(&svc, &t.rt, TenantId(tenant)).map(|(c, p)| (c, Some(p))),
+        || holds_tenant_unit(tenant),
+    )
+    .map(|(cat, proven)| (policy_in(&svc, &cat), proven));
     match read {
-        Ok(p) => {
+        Ok((p, proven)) => {
             let mut m = memo
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if m.len() > 100_000 {
                 m.clear();
             }
-            m.insert(tenant, (Instant::now(), p.clone()));
+            m.insert(
+                tenant,
+                Memo {
+                    at: Instant::now(),
+                    policy: p.clone(),
+                    proven,
+                },
+            );
             Ok(p)
         }
-        Err(e) => match last {
-            Some((at, p)) if at.elapsed() < POLICY_STALE_MAX => Ok(p),
-            _ => Err(e),
-        },
+        Err(e) => or_last(
+            Err(e),
+            last.filter(|m| m.still_current(dir))
+                .map(|m| (m.at, m.policy)),
+        ),
     }
+}
+
+/// A policy read, as [`policy`] keeps it for reuse.
+#[derive(Debug, Clone)]
+struct Memo {
+    /// When it was read.
+    at: Instant,
+    /// The policy.
+    policy: Policy,
+    /// Read on the tenant unit's leader (SE2393): the directory's catalog
+    /// version its snapshot was proven to cover ([`remote_read`]). `None`:
+    /// read from this node's own copy of the tenant's unit.
+    proven: Option<u64>,
+}
+
+/// What this node's directory watch knows of a tenant's entry now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Directory {
+    /// The watch runs (it delivers every change of the entry).
+    live: bool,
+    /// The entry's catalog version as the watch last delivered it; `None`
+    /// when the tenant isn't followed.
+    catalog: Option<u64>,
+}
+
+impl Directory {
+    fn of(feed: &dyn sprig_catalog::DirectoryFeed, tenant: TenantId) -> Self {
+        Self {
+            live: feed.staleness().is_zero(),
+            catalog: feed.cached(tenant).map(|d| d.catalog_version),
+        }
+    }
+}
+
+impl Memo {
+    /// Whether the policy is current by what this node knows: one read from
+    /// its own copy always is (that copy is kept current by replication);
+    /// one read on the tenant unit's leader only while the directory's
+    /// catalog version hasn't moved past the version it was proven at,
+    /// with the watch running. Every catalog change, settings included
+    /// (an ancestor's reach a tenant as a change of its own copy, SE2427),
+    /// moves that version before it commits.
+    fn still_current(&self, dir: Directory) -> bool {
+        self.proven
+            .is_none_or(|p| dir.live && dir.catalog.is_some_and(|d| d <= p))
+    }
+
+    /// Whether [`policy`] serves it again without reading: read within
+    /// [`POLICY_TTL`] and [`still_current`](Self::still_current). A change
+    /// reaches a policy read on the tenant's leader within the watch's
+    /// delay plus one read, not a whole reuse window.
+    fn reusable(&self, dir: Directory) -> bool {
+        self.at.elapsed() < POLICY_TTL && self.still_current(dir)
+    }
+}
+
+/// `read`, or when it failed the tenant's own policy read last, up to
+/// [`POLICY_STALE_MAX`] old; else the failure: never a default policy (a
+/// tenant whose settings can't be read waits, its log held, and its
+/// archive shows as stalled, SE760, SE1161). [`policy`] passes a policy
+/// read on the tenant's leader only while it is still current
+/// ([`Memo::still_current`]).
+fn or_last(read: Result<Policy>, last: Option<(Instant, Policy)>) -> Result<Policy> {
+    match (read, last) {
+        (Ok(p), _) => Ok(p),
+        (Err(_), Some((at, p))) if at.elapsed() < POLICY_STALE_MAX => Ok(p),
+        (Err(e), _) => Err(e),
+    }
+}
+
+/// A tenant's catalog for its policy: this node's own (`local`), or, on a
+/// node holding no copy of the tenant's unit (`holds` false: a shard of
+/// the tenant led here), the one read on the unit's leader (`remote`,
+/// SE2393; before, such a shard's archive stalled here, 39301). Both
+/// failing: `local`'s error.
+fn local_or_remote<T>(
+    local: impl FnOnce() -> Result<T>,
+    remote: impl FnOnce() -> Result<T>,
+    holds: impl FnOnce() -> bool,
+) -> Result<T> {
+    match local() {
+        Ok(c) => Ok(c),
+        Err(e) if !holds() => remote().map_err(|r| {
+            tracing::debug!(error = %r, "backups: the tenant's catalog couldn't be read on its unit's leader either");
+            e
+        }),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether this node holds a copy of `tenant`'s own unit (a voter or a
+/// read copy), where its catalog loads from its own records; also when it
+/// can't tell (no engine, or the unit isn't replicated).
+fn holds_tenant_unit(tenant: u64) -> bool {
+    let unit = sprig_engine::Engine::unit_of_tenant(tenant);
+    crate::node_engine::engine()
+        .ok()
+        .is_none_or(|e| !e.is_replicated_unit(unit) || e.units().iter().any(|(u, _)| *u == unit))
 }
 
 /// `cat`'s tenant's `backup.*` policy.
@@ -285,6 +396,123 @@ fn catalog_blocking(
     rx.recv_timeout(LOAD_WAIT).map_err(|_| {
         crate::tenant::settings_unavailable(&"the tenant's catalog didn't load in time")
     })?
+}
+
+/// How long a catalog version the directory allocated may stay
+/// uncommitted on the tenant unit's leader before [`remote_read`] takes it
+/// as never committed (a change that was dropped: a gap). Until then a
+/// policy read on the leader can't be proven current, and the archive
+/// waits.
+const GAP_TRUST: Duration = Duration::from_secs(30);
+
+/// Directory versions [`remote_read`] found not yet committed on the
+/// tenant's leader, and since when.
+type Uncommitted = std::sync::Mutex<std::collections::HashMap<TenantId, (u64, Instant)>>;
+
+/// `tenant`'s catalog read through `cache` (over the records of the
+/// tenant unit's leader), with the directory's catalog version it is
+/// proven to cover (SE2393):
+///
+/// - the directory entry is read first, linearizably ([`refresh`]): every
+///   change allocated before it has a version at or below what it reads;
+/// - the snapshot must be at that version or above. A cached one below it
+///   (its load failed, or an earlier load took the version as a gap while
+///   the change was still committing) is loaded again from the leader;
+/// - a version still not committed there [`GAP_TRUST`] after this node
+///   first saw it is taken as a gap, as the cache takes one.
+///
+/// Anything else is refused (39301): the archive waits rather than run
+/// by settings that may be old (a moved location, a shorter window).
+/// Before, the read took whatever snapshot `get(Latest)` returned, which
+/// is the cached one when a load fails.
+///
+/// [`refresh`]: sprig_catalog::DirectoryFeed::refresh
+async fn remote_read(
+    cache: &sprig_catalog::TenantCache,
+    feed: &dyn sprig_catalog::DirectoryFeed,
+    tenant: TenantId,
+    uncommitted: &Uncommitted,
+    trust: Duration,
+) -> Result<(Arc<sprig_catalog::TenantCatalog>, u64)> {
+    let unavailable = |e: &dyn std::fmt::Display| crate::tenant::settings_unavailable(e);
+    let want = feed
+        .refresh(tenant)
+        .await
+        .map_err(|e| unavailable(&e))?
+        .catalog_version;
+    let mut cat = cache
+        .get(
+            tenant,
+            sprig_catalog::Freshness::Cached { min_version: want },
+        )
+        .await
+        .map_err(|e| unavailable(&e))?;
+    if cat.version < want
+        && let Ok(Some(c)) = cache.reload_after_miss(tenant).await
+        && c.version > cat.version
+    {
+        cat = c;
+    }
+    let mut u = uncommitted
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if cat.version >= want {
+        u.remove(&tenant);
+        let v = cat.version;
+        return Ok((cat, v));
+    }
+    let since = match u.get(&tenant) {
+        Some((v, at)) if *v == want => *at,
+        _ => {
+            u.insert(tenant, (want, Instant::now()));
+            Instant::now()
+        }
+    };
+    if since.elapsed() >= trust {
+        return Ok((cat, want));
+    }
+    Err(unavailable(&format_args!(
+        "catalog version {want} isn't committed on the tenant's leader yet (read {}); \
+         its backup settings can't be proven current here",
+        cat.version
+    )))
+}
+
+/// [`remote_read`] over `svc`'s remote cache, waited for here (a backup
+/// thread). Refusals are logged at most once per tenant per
+/// [`POLICY_STALE_MAX`].
+fn remote_catalog_blocking(
+    svc: &Arc<crate::tenant::TenantServices>,
+    rt: &tokio::runtime::Handle,
+    tenant: TenantId,
+) -> Result<(Arc<sprig_catalog::TenantCatalog>, u64)> {
+    static UNCOMMITTED: OnceLock<Uncommitted> = OnceLock::new();
+    static WARNED: OnceLock<std::sync::Mutex<std::collections::HashMap<TenantId, Instant>>> =
+        OnceLock::new();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let s = Arc::clone(svc);
+    rt.spawn(async move {
+        let u = UNCOMMITTED.get_or_init(Default::default);
+        let _ = tx.send(remote_read(&s.remote_cache, s.feed.as_ref(), tenant, u, GAP_TRUST).await);
+    });
+    let r = rx.recv_timeout(LOAD_WAIT).unwrap_or_else(|_| {
+        Err(crate::tenant::settings_unavailable(
+            &"the tenant's catalog didn't load in time from its unit's leader",
+        ))
+    });
+    if let Err(e) = &r {
+        let mut w = WARNED
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if w.get(&tenant)
+            .is_none_or(|at| at.elapsed() > POLICY_STALE_MAX)
+        {
+            w.insert(tenant, Instant::now());
+            tracing::warn!(%tenant, error = %e, "backups: this node holds no copy of the tenant's unit, and its backup settings couldn't be read current on the unit's leader; the archive of the tenant's units led here waits");
+        }
+    }
+    r
 }
 
 fn rate_mb_per_sec() -> u64 {
@@ -725,6 +953,171 @@ mod tests {
         let s = sprig_engine::shards::shard_unit(t, 4).unwrap();
         assert_eq!(owner(s), Some((t, Extra::Shard(4))));
         assert_eq!(owner(sprig_engine::UnitId(t)), None);
+    }
+
+    /// SE2393: a node holding no copy of the tenant's unit reads the
+    /// tenant's catalog on the unit's leader when its own load fails; a
+    /// node holding one doesn't (its own failure stands); both failing is
+    /// the local failure (39301), never a default.
+    #[test]
+    fn a_policy_is_read_on_the_tenants_leader_where_no_copy_is() {
+        let unavailable =
+            || -> Result<u32> { Err(crate::tenant::settings_unavailable(&"39110: no copy here")) };
+        assert_eq!(local_or_remote(|| Ok(1), || Ok(2), || false).unwrap(), 1);
+        assert_eq!(local_or_remote(unavailable, || Ok(2), || false).unwrap(), 2);
+        let asked = std::cell::Cell::new(false);
+        let e = local_or_remote(
+            unavailable,
+            || {
+                asked.set(true);
+                Ok(2)
+            },
+            || true,
+        )
+        .unwrap_err();
+        assert!(!asked.get(), "a node holding a copy doesn't read remotely");
+        assert_eq!(e.code(), Some(SprigCode::AuthUnavailable));
+        let e = local_or_remote(
+            unavailable,
+            || -> Result<u32> { Err(SprigError::new(SprigCode::MetaUnavailable, "no leader")) },
+            || false,
+        )
+        .unwrap_err();
+        assert_eq!(e.code(), Some(SprigCode::AuthUnavailable), "{e}");
+    }
+
+    /// SE2393: a policy read on the tenant unit's leader is served again
+    /// only while the directory's catalog version hasn't moved past the
+    /// version it was proven at, with the watch running, and within
+    /// [`POLICY_TTL`]; a failed read falls back to it only while it is
+    /// still current. One read from this node's own copy keeps the reuse
+    /// window and the fallback as before.
+    #[test]
+    fn a_remote_policy_is_reused_only_while_the_directory_stands_still() {
+        let p = Policy {
+            enabled: true,
+            pitr_days: 2,
+            daily_keep_days: 9,
+            location: "/a".into(),
+        };
+        let remote = Memo {
+            at: Instant::now(),
+            policy: p.clone(),
+            proven: Some(5),
+        };
+        let dir = |live, catalog| Directory { live, catalog };
+        assert!(remote.reusable(dir(true, Some(5))));
+        assert!(remote.reusable(dir(true, Some(4))));
+        assert!(
+            !remote.reusable(dir(true, Some(6))),
+            "a change after the read"
+        );
+        assert!(
+            !remote.reusable(dir(false, Some(5))),
+            "the watch isn't running"
+        );
+        assert!(
+            !remote.reusable(dir(true, None)),
+            "the tenant isn't followed"
+        );
+        let old = Memo {
+            at: Instant::now()
+                .checked_sub(POLICY_TTL + Duration::from_secs(1))
+                .unwrap(),
+            ..remote.clone()
+        };
+        assert!(!old.reusable(dir(true, Some(5))));
+        assert!(old.still_current(dir(true, Some(5))));
+        let local = Memo {
+            proven: None,
+            ..remote.clone()
+        };
+        assert!(local.reusable(dir(false, None)));
+        assert!(local.still_current(dir(true, Some(9))));
+        // The fallback after a failed read, as `policy` passes it.
+        let down = || -> Result<Policy> { Err(crate::tenant::settings_unavailable(&"no leader")) };
+        let last = |m: &Memo, d| {
+            Some(m.clone())
+                .filter(|m| m.still_current(d))
+                .map(|m| (m.at, m.policy))
+        };
+        assert_eq!(or_last(down(), last(&old, dir(true, Some(5)))).unwrap(), p);
+        let e = or_last(down(), last(&old, dir(true, Some(6)))).unwrap_err();
+        assert_eq!(e.code(), Some(SprigCode::AuthUnavailable));
+        assert!(or_last(down(), last(&local, dir(true, Some(6)))).is_ok());
+    }
+
+    /// SE2393 (fail-first): a catalog read on the tenant unit's leader is
+    /// taken only when it covers the directory's catalog version. On
+    /// 16-17 Dec the far node kept an old `backup.location` (and an old
+    /// window) after a change: `get(Latest)` returns the cached snapshot
+    /// when a load fails. Here a change the leader can't serve yet (the
+    /// loads fail) is refused, never answered from the old snapshot; a
+    /// version still not committed after the trust window is a gap, taken;
+    /// the next committed change is read.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_remote_read_never_serves_a_catalog_older_than_the_directory() {
+        let t = TenantId(44);
+        let c = crate::tenant::testcache::TestCache::start(t).await;
+        let u = Uncommitted::default();
+        let trust = Duration::from_millis(300);
+        let read = || remote_read(&c.cache, c.feed.as_ref(), t, &u, trust);
+        let (cat, proven) = read().await.unwrap();
+        assert_eq!((cat.version, proven), (0, 0));
+        // A committed change is read.
+        c.commit_setting(t, "backup.location", json!("/b")).await;
+        let (cat, proven) = read().await.unwrap();
+        assert_eq!((cat.version, proven), (1, 1));
+        // The directory moves on; the leader can't be read.
+        c.set_directory(t, 2).await;
+        c.mem.set_failing(true);
+        let e = read().await.unwrap_err();
+        assert_eq!(e.code(), Some(SprigCode::AuthUnavailable), "{e}");
+        // The leader answers, without version 2 (dropped, or committing).
+        c.mem.set_failing(false);
+        let e = read().await.unwrap_err();
+        assert!(e.to_string().contains("isn't committed"), "{e}");
+        tokio::time::sleep(trust).await;
+        let (cat, proven) = read().await.unwrap();
+        assert_eq!((cat.version, proven), (1, 2), "an old gap is taken");
+        // The next change commits above the gap and is read.
+        c.commit_setting(t, "backup.location", json!("/c")).await;
+        let (cat, proven) = read().await.unwrap();
+        assert_eq!((cat.version, proven), (3, 3));
+        assert!(u.lock().unwrap().is_empty());
+    }
+
+    /// SE2393 (lead): the tenant's leader unreachable, a policy never read
+    /// here is refused (the archive stalls, as the gauge and alert show);
+    /// one read within [`POLICY_STALE_MAX`] stands in (the tenant's own
+    /// settings); an older one doesn't. Never a default policy.
+    #[test]
+    fn an_unreadable_policy_is_the_last_one_read_or_refused() {
+        let down = || -> Result<Policy> { Err(crate::tenant::settings_unavailable(&"no leader")) };
+        let own = Policy {
+            enabled: true,
+            pitr_days: 2,
+            daily_keep_days: 9,
+            location: "/elsewhere".into(),
+        };
+        let e = or_last(down(), None).unwrap_err();
+        assert_eq!(e.code(), Some(SprigCode::AuthUnavailable));
+        let p = or_last(down(), Some((Instant::now(), own.clone()))).unwrap();
+        assert_eq!((p.pitr_days, p.location.as_str()), (2, "/elsewhere"));
+        let old = Instant::now()
+            .checked_sub(POLICY_STALE_MAX + Duration::from_secs(1))
+            .unwrap();
+        assert!(or_last(down(), Some((old, own.clone()))).is_err());
+        let fresh = Policy {
+            pitr_days: 3,
+            ..own.clone()
+        };
+        assert_eq!(
+            or_last(Ok(fresh), Some((Instant::now(), own)))
+                .unwrap()
+                .pitr_days,
+            3
+        );
     }
 
     /// SE760 (M2): a backup thread asking for a tenant whose cache slot is
