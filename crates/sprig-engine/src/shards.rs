@@ -54,7 +54,7 @@ use sprig_common::{Result, SprigCode, SprigError};
 use crate::keys::typed::{KeyColumn, decode_column};
 use crate::keys::{self, KeyRange};
 use crate::log::UnitId;
-use crate::store::{BatchOp, Cf, IterOpts, SortedStore, StoreBatch};
+use crate::store::{BatchOp, Cf, IterOpts, SortedStore, StoreBatch, WalMode};
 
 pub mod rules;
 pub use rules::{Placement, redis_slot};
@@ -1409,6 +1409,12 @@ pub(crate) struct Shards {
     /// this node's clock hasn't been moved above the other source's
     /// versions, and its copy lacks that source's keys.
     half_born: RwLock<HashMap<UnitId, u64>>,
+    /// Held by a cutover's apply from reading its targets' birth records
+    /// to writing them (SE2364): a merge's sources are separate groups, and
+    /// a replica or a restart's replay may apply their cutovers at once on
+    /// two apply threads. Each read the record before the other wrote it,
+    /// named only its own source, and the target stayed half born for good.
+    cutovers: Mutex<()>,
     /// Targets born here since the engine opened, with their birth's
     /// timestamp (SE2362). A commit on another thread takes its timestamp
     /// before `admit`: one taken before the birth moved this node's clock
@@ -2353,6 +2359,14 @@ impl Shards {
                 let mut st = (*s).clone();
                 st.phase = Phase::Retired;
                 st.cut_ts = max_ts;
+                // The targets' records are read and written under the
+                // latch, and written before it is let go (SE2364): another
+                // source's cutover then reads this one's cut. The batch
+                // holds only this cutover's writes (`apply_split` wrote
+                // what came before); it goes in ahead of the source's
+                // applied index, as a large entry's parts do, and a replay
+                // of the entry finds the source retired and does nothing.
+                let one_at_a_time = lock(&self.cutovers);
                 batch.put(Cf::Data, split_key(unit, *job), st.encode());
                 let mut born = Vec::new();
                 for t in st.spec.target_units() {
@@ -2369,6 +2383,8 @@ impl Shards {
                             init_index: *init_index,
                         },
                     };
+                    #[cfg(test)]
+                    tests::cutover_pause(*job);
                     if rec.job != *job {
                         continue;
                     }
@@ -2425,6 +2441,9 @@ impl Shards {
                         });
                     }
                 }
+                store.write(batch, WalMode::Off)?;
+                *batch = StoreBatch::new();
+                drop(one_at_a_time);
                 self.set_source(unit, st);
                 self.unfence(unit);
                 Ok(born)

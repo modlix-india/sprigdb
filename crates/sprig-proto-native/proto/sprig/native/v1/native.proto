@@ -92,6 +92,9 @@ message Request {
     OpenChannel open_channel = 1;
     CloseChannel close_channel = 2;
     SqlRequest sql = 3;
+    // On channel 0: where the tenant's data is served (answered by a
+    // Layout frame, kind 128).
+    LayoutRequest layout = 4;
   }
   // Read options, for any statement.
   ReadOptions read = 10;
@@ -115,6 +118,30 @@ message OpenChannel {
 
 message CloseChannel {
   uint32 channel = 1;
+}
+
+message LayoutRequest {}
+
+// Kind 128 (optional range), server to client: the answer to a layout
+// request, the request's last frame. Addresses are host:port of each node's
+// native listener. A driver opens its sessions on the node that leads the
+// tenant's unit and reader sessions on its other copies.
+message Layout {
+  // The node answering.
+  string node = 1;
+  // The tenant's unit first; empty when units aren't placed (one node, or
+  // every node holds every unit): stay where you are.
+  repeated UnitLayout units = 2;
+}
+
+message UnitLayout {
+  uint64 unit = 1;
+  // The node leading the unit; empty when not known now (an election).
+  string leader = 2;
+  // The nodes holding a voting copy (the leader among them) and the read
+  // copies (learners).
+  repeated string voters = 3;
+  repeated string learners = 4;
 }
 
 message ReadOptions {

@@ -83,7 +83,10 @@ impl std::fmt::Debug for Login {
 /// A connection's settings.
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// `host:port` of the native listener (port 54726 by default).
+    /// `host:port` of the native listener (port 54726 by default), or
+    /// several separated by commas (seed addresses): a connection logs in
+    /// through the first that answers, in order. A DNS name that resolves
+    /// to several addresses is tried address by address.
     pub addr: String,
     /// TLS; required by default.
     pub tls: Tls,
@@ -97,26 +100,28 @@ pub struct Config {
     pub application: Option<String>,
     /// How long connecting and logging in may take.
     pub connect_timeout: Duration,
+    /// More connection attributes, sent in `Hello` beside `application`
+    /// (`sprig_read_from = follower` makes the connection's sessions read
+    /// from copies, as on 3306).
+    pub attributes: Vec<(String, String)>,
 }
 
 /// The native listener's default port.
 pub const DEFAULT_PORT: u16 = 54726;
 
 impl Config {
-    /// A connection to `addr` (`host` or `host:port`) logging in with
-    /// `login`, with TLS required, lz4 then zstd offered, and a 10 s
-    /// connect timeout.
+    /// A connection to `addr` (`host` or `host:port`, or several separated
+    /// by commas) logging in with `login`, with TLS required, lz4 then zstd
+    /// offered, and a 10 s connect timeout.
     #[must_use]
     pub fn new(addr: &str, login: Login) -> Self {
-        let addr = if addr
-            .rsplit_once(':')
-            .is_some_and(|(_, p)| p.parse::<u16>().is_ok())
-            && !addr.ends_with(']')
-        {
-            addr.to_owned()
-        } else {
-            format!("{addr}:{DEFAULT_PORT}")
-        };
+        let addr = addr
+            .split(',')
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .map(with_port)
+            .collect::<Vec<_>>()
+            .join(",");
         Self {
             addr,
             tls: Tls::default(),
@@ -124,17 +129,39 @@ impl Config {
             compression: vec![Compression::Lz4, Compression::Zstd],
             application: None,
             connect_timeout: Duration::from_secs(10),
+            attributes: Vec::new(),
         }
     }
 
-    /// The host part of `addr`, without brackets.
-    pub(crate) fn host(&self) -> &str {
-        let h = self
-            .addr
-            .rsplit_once(':')
-            .map_or(self.addr.as_str(), |(h, _)| h);
-        h.trim_start_matches('[').trim_end_matches(']')
+    /// The seed addresses `addr` names, in order.
+    #[must_use]
+    pub fn seeds(&self) -> Vec<String> {
+        self.addr
+            .split(',')
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .map(with_port)
+            .collect()
     }
+}
+
+/// `addr` with the default port when it names none.
+fn with_port(addr: &str) -> String {
+    if addr
+        .rsplit_once(':')
+        .is_some_and(|(_, p)| p.parse::<u16>().is_ok())
+        && !addr.ends_with(']')
+    {
+        addr.to_owned()
+    } else {
+        format!("{addr}:{DEFAULT_PORT}")
+    }
+}
+
+/// The host part of `addr` (one `host:port`), without brackets.
+pub(crate) fn host_of(addr: &str) -> &str {
+    let h = addr.rsplit_once(':').map_or(addr, |(h, _)| h);
+    h.trim_start_matches('[').trim_end_matches(']')
 }
 
 #[cfg(test)]
@@ -158,8 +185,19 @@ mod tests {
             Config::new("db.example.com:6000", pw()).addr,
             "db.example.com:6000"
         );
-        assert_eq!(Config::new("[::1]:6000", pw()).host(), "::1");
-        assert_eq!(Config::new("10.0.0.1", pw()).host(), "10.0.0.1");
+        assert_eq!(host_of(&Config::new("[::1]:6000", pw()).addr), "::1");
+        assert_eq!(host_of(&Config::new("10.0.0.1", pw()).addr), "10.0.0.1");
+    }
+
+    #[test]
+    fn several_seed_addresses_each_get_the_default_port() {
+        let c = Config::new("a.example.com, b.example.com:6000,,[::1]", pw());
+        assert_eq!(c.addr, "a.example.com:54726,b.example.com:6000,[::1]:54726");
+        assert_eq!(
+            c.seeds(),
+            ["a.example.com:54726", "b.example.com:6000", "[::1]:54726"]
+        );
+        assert_eq!(Config::new("db", pw()).seeds(), ["db:54726"]);
     }
 
     #[test]

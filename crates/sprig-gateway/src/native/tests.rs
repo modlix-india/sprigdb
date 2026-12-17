@@ -11,8 +11,8 @@ use sprig_proto_mysql::resultset::{ColumnFlags, column_type as ct};
 use sprig_proto_native::frame::{Frame, FrameCodec, Kind, PREFACE};
 use sprig_proto_native::messages::{
     AuthChallenge, AuthOk, AuthResponse, AuthStart, CloseChannel, ColumnType, Credit, Done, Error,
-    Goaway, Hello, OpenChannel, Ping, ReadOptions, Request, ResultHeader, SqlRequest, Welcome,
-    request, ryw_token, sql_request,
+    Goaway, Hello, Layout, LayoutRequest, OpenChannel, Ping, ReadOptions, Request, ResultHeader,
+    SqlRequest, Welcome, request, ryw_token, sql_request,
 };
 use sprig_proto_native::rows::{
     Date, DateTime, Decimal, RowEncoder, Time, Value, WireType, decode_batch,
@@ -1095,4 +1095,28 @@ async fn a_tenant_served_elsewhere_ends_the_connection_with_goaway() {
     assert_eq!(goaway, Some(39_502));
     served.task.await.unwrap().unwrap();
     assert!(served.sessions.list().is_empty());
+}
+
+#[tokio::test]
+async fn a_layout_request_answers_where_the_tenant_is_served() {
+    let served = serve(Limits::default()).await;
+    let mut c = Client::new(served.client);
+    assert_eq!(c.login("acme.ann", PASSWORD).await.1.kind, Kind::AuthOk);
+    let req = Request {
+        body: Some(request::Body::Layout(LayoutRequest {})),
+        ..Request::default()
+    };
+    c.request(0, 9, &req).await;
+    let f = c.frame().await;
+    assert_eq!(
+        (f.kind, f.channel, f.request, f.last),
+        (Kind::LAYOUT, 0, 9, true)
+    );
+    // One node, no replication: no unit names a node, so the driver stays.
+    let l: Layout = f.decode().unwrap();
+    assert!(l.units.is_empty(), "{l:?}");
+    // The connection goes on.
+    assert_eq!(c.open(1, 10).await.kind, Kind::Done);
+    drop(c);
+    served.task.await.unwrap().unwrap();
 }

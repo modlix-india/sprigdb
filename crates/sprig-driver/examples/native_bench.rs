@@ -7,7 +7,13 @@
 //! native_bench --side native --addr 127.0.0.1:45110 --user acme.app --password ... --db natbench \
 //!              --workload point --threads 64 --seconds 20
 //! native_bench --side mysql  --addr 127.0.0.1:45106 ... (the same)
+//! native_bench --side cluster --addr 127.0.0.1:45110,127.0.0.1:45210 ... --max-sockets 1
 //! ```
+//!
+//! `--side cluster` is the smart driver (SE2495): one `Cluster` for every
+//! thread, each thread a session (a channel) on at most `--max-sockets`
+//! sockets per node (default 1), on the node leading the tenant. The
+//! others give each thread its own connection.
 //!
 //! Workloads (each thread has its own connection and session; statements
 //! are prepared once per thread on both sides):
@@ -36,7 +42,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use mysql_async::prelude::Queryable;
-use sprig_driver::{Config, Connection, Login, Tls, Value};
+use sprig_driver::{Cluster, ClusterOptions, Config, Connection, Login, Tls, Value};
 
 struct Args(HashMap<String, String>);
 
@@ -229,6 +235,73 @@ async fn native_thread(a: Arc<Args>, t: u64, warm: Instant, stop: Arc<AtomicBool
     tally
 }
 
+fn native_cfg(a: &Args) -> Config {
+    let mut cfg = Config::new(
+        &a.get("addr"),
+        Login::Password {
+            user: a.get("user"),
+            password: a.get("password"),
+        },
+    );
+    if !a.has("tls") {
+        cfg.tls = Tls::Off;
+    }
+    cfg.compression = Vec::new();
+    cfg
+}
+
+async fn cluster_thread(
+    a: Arc<Args>,
+    cluster: Cluster,
+    t: u64,
+    warm: Instant,
+    stop: Arc<AtomicBool>,
+) -> Tally {
+    let s = cluster.session(Some(&a.get("db"))).await.expect("session");
+    let workload = a.get("workload");
+    let rows = a.num("rows", 100_000);
+    let mut keys = Keys(0x9E37_79B9_7F4A_7C15 ^ (t + 1));
+    let mut tally = Tally::default();
+    let stmt = match workload.as_str() {
+        "point" => Some(s.prepare(POINT).await.expect("prepare")),
+        "insert" => Some(s.prepare(INSERT).await.expect("prepare")),
+        "update" => Some(s.prepare(UPDATE).await.expect("prepare")),
+        _ => None,
+    };
+    let mut seq = 0u64;
+    let run = a.num("run", 0);
+    while !stop.load(Ordering::Relaxed) {
+        let t0 = Instant::now();
+        let read = match workload.as_str() {
+            "point" | "update" => s
+                .execute(
+                    stmt.as_ref().unwrap(),
+                    &[Value::Int(i64::try_from(keys.next(rows)).unwrap())],
+                )
+                .await
+                .map(|r| r.rows.len() as u64),
+            "insert" => {
+                seq += 1;
+                let id = i64::try_from(run * 1_000_000_000_000 + t * 1_000_000_000 + seq).unwrap();
+                s.execute(
+                    stmt.as_ref().unwrap(),
+                    &[Value::Int(id), Value::Text(format!("w{id}"))],
+                )
+                .await
+                .map(|_| 0)
+            }
+            "scan" => s.query(SCAN).await.map(|r| r.rows.len() as u64),
+            w => panic!("unknown workload {w}"),
+        };
+        let n = read.unwrap_or_else(|e| panic!("cluster {workload}: {e}"));
+        if t0 >= warm {
+            tally.lat_us.push(us(t0.elapsed()));
+            tally.rows += n;
+        }
+    }
+    tally
+}
+
 async fn mysql_thread(a: Arc<Args>, t: u64, warm: Instant, stop: Arc<AtomicBool>) -> Tally {
     let db = a.get("db");
     let mut c = mysql_async::Conn::new(mysql_opts(
@@ -326,7 +399,21 @@ fn main() {
     let threads = a.num("threads", 64);
     let seconds = a.num("seconds", 20);
     let warmup = a.num("warmup", 3);
+    let mut sockets = String::new();
     let r = rt.block_on(async {
+        let cluster = if side == "cluster" {
+            let opts = ClusterOptions {
+                max_sockets_per_node: usize::try_from(a.num("max-sockets", 1)).unwrap(),
+                ..ClusterOptions::default()
+            };
+            Some(
+                Cluster::connect(&native_cfg(&a), opts)
+                    .await
+                    .expect("cluster"),
+            )
+        } else {
+            None
+        };
         let start = Instant::now();
         let warm = start + Duration::from_secs(warmup);
         let stop = Arc::new(AtomicBool::new(false));
@@ -334,8 +421,11 @@ fn main() {
         for t in 0..threads {
             let (a, stop) = (Arc::clone(&a), Arc::clone(&stop));
             let native = side == "native";
+            let cluster = cluster.clone();
             tasks.push(tokio::spawn(async move {
-                if native {
+                if let Some(c) = cluster {
+                    cluster_thread(a, c, t, warm, stop).await
+                } else if native {
                     native_thread(a, t, warm, stop).await
                 } else {
                     mysql_thread(a, t, warm, stop).await
@@ -350,6 +440,13 @@ fn main() {
             all.lat_us.extend(x.lat_us);
             all.rows += x.rows;
         }
+        if let Some(c) = &cluster {
+            sockets = format!(
+                " sockets={} leader={}",
+                c.sockets().len(),
+                c.layout().leader
+            );
+        }
         (all, seconds)
     });
     let (mut all, secs) = r;
@@ -362,7 +459,7 @@ fn main() {
         ops as f64 / secs as f64
     };
     println!(
-        "side={} workload={workload} threads={threads} ops={ops} rows={} per_s={per_s:.1} p50_us={} p99_us={}",
+        "side={} workload={workload} threads={threads} ops={ops} rows={} per_s={per_s:.1} p50_us={} p99_us={}{sockets}",
         a.get("side"),
         all.rows,
         pct(&all.lat_us, 500),

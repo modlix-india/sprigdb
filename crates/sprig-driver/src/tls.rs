@@ -63,14 +63,14 @@ fn client_config(tls: &Tls) -> Result<rustls::ClientConfig> {
     Ok(cfg)
 }
 
-/// TLS over `tcp` to `cfg`'s listener.
-pub(crate) async fn connect(cfg: &Config, tcp: TcpStream) -> Result<Box<dyn Io>> {
+/// TLS over `tcp` to the listener at `addr`, one of `cfg`'s.
+pub(crate) async fn connect(cfg: &Config, addr: &str, tcp: TcpStream) -> Result<Box<dyn Io>> {
     let name = match &cfg.tls {
         Tls::Required {
             server_name: Some(n),
             ..
         } => n.clone(),
-        _ => cfg.host().to_owned(),
+        _ => crate::config::host_of(addr).to_owned(),
     };
     let name =
         ServerName::try_from(name).map_err(|e| Error::Config(format!("server name: {e}")))?;

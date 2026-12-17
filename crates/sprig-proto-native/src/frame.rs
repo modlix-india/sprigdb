@@ -96,6 +96,11 @@ impl Kind {
     /// The first optional kind number.
     pub const FIRST_OPTIONAL: u8 = 128;
 
+    /// 128, server: the tenant's layout, the answer to a `layout` request
+    /// on channel 0 (`messages::Layout`). In the optional range, so a
+    /// receiver that never asks for it never has to know it.
+    pub const LAYOUT: Self = Self::Optional(128);
+
     /// The kind for a header byte.
     ///
     /// # Errors

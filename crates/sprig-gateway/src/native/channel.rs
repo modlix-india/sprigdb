@@ -422,6 +422,15 @@ impl Chan {
         session.set_state(SessionState::Ready);
         // performance_schema.session_connect_attrs, as on 3306.
         session.connect_attrs.clone_from(&env.connect_attrs);
+        // A reader login's channels read from this node's copy, read-only,
+        // as a 3306 reader session does (SE2498).
+        if let Some(from) = super::conn::reader_login(&env.connect_attrs) {
+            session.handle().set_reader();
+            session.reader = Some(Arc::new(crate::reader::Reader::new(
+                from,
+                env.principal.tenant.map_or(0, |t| t.0),
+            )));
+        }
         let fs = engine.frontend.current();
         let proto = ProtoState {
             persona: Persona::MySql84,
@@ -567,6 +576,9 @@ impl Chan {
                 Some(request::Body::OpenChannel(_) | request::Body::CloseChannel(_)) => Err(
                     protocol_error("channels are opened and closed on channel 0"),
                 ),
+                Some(request::Body::Layout(_)) => {
+                    Err(protocol_error("the layout is asked for on channel 0"))
+                }
                 None => Err(protocol_error("a request without a body")),
             }
         };

@@ -450,16 +450,5 @@ async fn leader_addr(tenant: u64) -> String {
     let crate::node_engine::UnitLeader::Node(n) = crate::node_engine::tenant_leader(tenant) else {
         return String::new();
     };
-    let Some(host) = crate::forward::host() else {
-        return String::new();
-    };
-    let Ok(Ok(recs)) =
-        tokio::time::timeout(std::time::Duration::from_secs(1), host.peers.gateways()).await
-    else {
-        return String::new();
-    };
-    recs.iter()
-        .find(|r| r.raft_node == Some(n))
-        .and_then(|r| Some(format!("{}:{}", r.addr, r.listeners.get("native")?)))
-        .unwrap_or_default()
+    super::layout::node_addr(n).await
 }

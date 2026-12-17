@@ -2998,3 +2998,183 @@ fn a_cutover_held_by_a_prepared_branch_refuses_new_branches_in_its_span() {
     );
     bank_whole(&e, &ready_spec(54), 7, "995");
 }
+
+/// SE2364's test pause: a cutover of job [`CUTOVER_PAUSE_JOB`] waits this
+/// many milliseconds after it read each target's birth record, so two
+/// sources' cutovers applied at once both read it before either wrote it
+/// (as they did without the latch). Other tests' jobs never wait.
+static CUTOVER_PAUSE: AtomicU64 = AtomicU64::new(0);
+const CUTOVER_PAUSE_JOB: u64 = 2364;
+
+pub(super) fn cutover_pause(job: u64) {
+    let ms = CUTOVER_PAUSE.load(Ordering::Acquire);
+    if ms > 0 && job == CUTOVER_PAUSE_JOB {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+}
+
+/// SE2364: tenant `T`'s table split into shards 2 and 3, then a merge of
+/// both into shard 6 built and copied on each source, its cutovers not yet
+/// applied. Returns the units of shards 2, 3 and 6.
+fn a_merge_ready_to_cut_over(e: &Engine) -> (UnitId, UnitId, UnitId) {
+    let tu = UnitId(T);
+    for i in 0..16 {
+        put(e, key(0, 1, i), "1000").unwrap();
+    }
+    let split = SplitSpec {
+        job: 2363,
+        tenant: T,
+        sources: vec![0],
+        objects: vec![1],
+        targets: vec![
+            Target { lo: 0, shard: 2 },
+            Target {
+                lo: 1 << 63,
+                shard: 3,
+            },
+        ],
+        dist: Vec::new(),
+    };
+    step(e, tu, &SplitCmd::Build(split));
+    copy_all(e, tu, 2363, 1 << 20);
+    cutover(e, tu, 2363);
+    let (s2, s3, s6) = (
+        shard_unit(T, 2).unwrap(),
+        shard_unit(T, 3).unwrap(),
+        shard_unit(T, 6).unwrap(),
+    );
+    let merge = SplitSpec {
+        job: CUTOVER_PAUSE_JOB,
+        tenant: T,
+        sources: vec![2, 3],
+        objects: vec![],
+        targets: vec![Target { lo: 0, shard: 6 }],
+        dist: Vec::new(),
+    };
+    for s in [s2, s3] {
+        step(e, s, &SplitCmd::Build(merge.clone()));
+        copy_all(e, s, CUTOVER_PAUSE_JOB, 1 << 20);
+    }
+    (s2, s3, s6)
+}
+
+/// The merge's cutover of source `s` as its log's next entry.
+fn cutover_entry(e: &Engine, s: UnitId) -> crate::log::LogEntry {
+    let cmd = SplitCmd::Cutover {
+        job: CUTOVER_PAUSE_JOB,
+        voters: vec![1],
+        init_index: 0,
+        cut_ts: 0,
+    };
+    crate::log::LogEntry::new(1, e.consensus().applied_index(s) + 1, cmd.payload(s))
+}
+
+/// SE2364: a merge's two sources cut over at once on two threads, as a
+/// restart's replay (or a replica) applies their logs on two apply threads.
+/// The target is born, takes writes, and is still whole after a reopen.
+/// Before, each cutover read the target's birth record before the other
+/// wrote it, so the record named one source: the target stayed half born,
+/// and every write into it was refused (39110) for good.
+#[test]
+fn a_merges_cutovers_applied_at_once_give_birth_to_its_target() {
+    let dir = TempDir::new("shards-cutovers-at-once");
+    let mut e = Engine::open(cfg(dir.path())).unwrap();
+    let (s2, s3, s6) = a_merge_ready_to_cut_over(&e);
+    // Both cutovers through the state machine, each on a thread of its
+    // own, the second starting while the first waits after its read.
+    CUTOVER_PAUSE.store(300, Ordering::Release);
+    let sm = e.state_machine();
+    let threads: Vec<_> = [s2, s3]
+        .into_iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let entry = cutover_entry(&e, s);
+            let sm = Arc::clone(&sm);
+            std::thread::spawn(move || {
+                if i > 0 {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                sm.apply(s, &[entry]).unwrap();
+            })
+        })
+        .collect();
+    for t in threads {
+        t.join().unwrap();
+    }
+    drop(sm);
+    CUTOVER_PAUSE.store(0, Ordering::Release);
+    for s in [s2, s3] {
+        let phase = e
+            .split_states(s)
+            .into_iter()
+            .find(|st| st.spec.job == CUTOVER_PAUSE_JOB)
+            .map(|st| st.phase);
+        assert_eq!(phase, Some(Phase::Retired));
+    }
+    let whole = |e: &Engine, when: &str| {
+        assert!(
+            e.unit_whole(s6),
+            "{when}: both sources cut over, but the target is half born"
+        );
+    };
+    whole(&e, "after the cutovers");
+    put(&e, key(6, 1, 1000), "after").unwrap();
+    drop(e);
+    e = Engine::open(cfg(dir.path())).unwrap();
+    whole(&e, "after a reopen");
+    put(&e, key(6, 1, 1001), "reopened").unwrap();
+    assert_eq!(get(&e, &key(6, 1, 1000)).as_deref(), Some("after"));
+    a_replayed_cutover_changes_nothing(&e, [s2, s3], s6);
+    whole(&e, "after the cutovers replayed");
+    put(&e, key(6, 1, 1002), "replayed").unwrap();
+}
+
+/// A crash between a cutover's own write and its group's applied index
+/// replays the entry (SE2364): each source's cutover applied again changes
+/// nothing: no shard counted twice in the target's birth record, no birth
+/// told again, each source's cut kept.
+fn a_replayed_cutover_changes_nothing(e: &Engine, sources: [UnitId; 2], target: UnitId) {
+    let record = || {
+        let b = e
+            .store()
+            .get(
+                Cf::Data,
+                &keys::unit_meta_key(target.0, BORN),
+                crate::store::ReadTier::All,
+            )
+            .unwrap()
+            .expect_ready()
+            .unwrap()
+            .unwrap();
+        BornRecord::decode(&b).unwrap()
+    };
+    let cut_ts = || {
+        sources.map(|u| {
+            e.split_states(u)
+                .into_iter()
+                .find(|st| st.spec.job == CUTOVER_PAUSE_JOB)
+                .unwrap()
+                .cut_ts
+        })
+    };
+    let before = record();
+    let mut cut = before.cut.clone();
+    cut.sort_unstable();
+    assert_eq!(cut, vec![2, 3], "the target's birth record");
+    let cuts = cut_ts();
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let heard = Arc::clone(&told);
+    let l: BornListener = Arc::new(move |b: &Born| heard.lock().unwrap().push(b.unit));
+    e.on_unit_born(&l);
+    let sm = e.state_machine();
+    for s in sources {
+        sm.apply(s, &[cutover_entry(e, s)]).unwrap();
+    }
+    assert_eq!(record().encode(), before.encode(), "a replayed cutover");
+    assert_eq!(cut_ts(), cuts, "a replayed cutover moved a source's cut");
+    assert!(
+        told.lock().unwrap().is_empty(),
+        "a replayed cutover told a birth again: {:?}",
+        told.lock().unwrap()
+    );
+}

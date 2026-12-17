@@ -143,7 +143,7 @@ pub struct Limits {
 pub struct Session {
     shared: Arc<Shared>,
     channel: u16,
-    limits: Limits,
+    limits: Mutex<Limits>,
     running: Arc<Mutex<HashSet<u32>>>,
     closed: bool,
     /// The newest read-your-writes token the server sent, and one to send
@@ -234,7 +234,7 @@ impl Session {
         Ok(Self {
             shared,
             channel,
-            limits: Limits::default(),
+            limits: Mutex::new(Limits::default()),
             running: Arc::new(Mutex::new(HashSet::new())),
             closed: false,
             tokens: Mutex::default(),
@@ -319,7 +319,12 @@ impl Session {
 
     /// Sets the row and byte caps and the deadline of later requests.
     pub fn set_limits(&mut self, limits: Limits) {
-        self.limits = limits;
+        self.apply_limits(limits);
+    }
+
+    /// [`Session::set_limits`] for a session shared between tasks.
+    pub(crate) fn apply_limits(&self, limits: Limits) {
+        *self.limits.lock().unwrap_or_else(PoisonError::into_inner) = limits;
     }
 
     fn request(
@@ -343,14 +348,15 @@ impl Session {
             sql.params = enc.finish().to_vec();
             sql.param_scales = scales;
         }
-        let deadline_ms = self.limits.deadline.map_or(0, |d| {
+        let limits = *self.limits.lock().unwrap_or_else(PoisonError::into_inner);
+        let deadline_ms = limits.deadline.map_or(0, |d| {
             u32::try_from(d.as_millis()).unwrap_or(u32::MAX).max(1)
         });
         let req = Request {
             body: Some(request::Body::Sql(sql)),
             read: self.take_read(),
-            max_rows: self.limits.max_rows,
-            max_bytes: self.limits.max_bytes,
+            max_rows: limits.max_rows,
+            max_bytes: limits.max_bytes,
             deadline_ms,
             ..Request::default()
         };

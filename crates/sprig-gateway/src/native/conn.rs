@@ -352,6 +352,11 @@ pub(super) struct NativeResume {
     /// The connection attributes from the client's `Hello`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     attrs: Vec<(String, String)>,
+    /// A reader login (its attributes ask to read from copies): the node
+    /// it is handed to serves it from a copy ([`crate::forward::service`]
+    /// reads this field by name).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    reader: bool,
 }
 
 impl NativeResume {
@@ -369,6 +374,7 @@ impl NativeResume {
             max_pipelined: limits.max_pipelined,
             initial_window_bytes: limits.initial_window_bytes,
             attrs,
+            reader: false,
         }
     }
 
@@ -436,6 +442,14 @@ fn client_attrs(hello: &Hello, max_bytes: usize) -> Vec<(String, String)> {
     kept
 }
 
+/// What a reader login asks for: `sprig_read_from` (`follower` or
+/// `nearest`) and `sprig_max_lag_ms` among the client's attributes, read
+/// as 3306 reads them ([`crate::reader::mysql_login`]). `None`: a normal
+/// login.
+pub(super) fn reader_login(attrs: &[(String, String)]) -> Option<crate::reader::ReadFrom> {
+    crate::reader::mysql_login(None, attrs).map(|(from, _)| from)
+}
+
 /// How the handshake ended.
 enum Greeted {
     /// Logged in.
@@ -456,14 +470,26 @@ struct Elsewhere {
     resume: NativeResume,
 }
 
-/// The node to hand this login to and its tenant, if not this one.
-async fn route(fe: &NativeFrontend, facts: &ConnFacts, start: &AuthStart) -> Option<(u64, u64)> {
+/// The node to hand this login to and its tenant, if not this one. A
+/// reader login (`sprig_read_from` in the client's attributes, as on 3306)
+/// stays on any node holding a copy of the tenant's unit.
+async fn route(
+    fe: &NativeFrontend,
+    facts: &ConnFacts,
+    start: &AuthStart,
+    reader: bool,
+) -> Option<(u64, u64)> {
     if !crate::forward::enabled() {
         return None;
     }
     let name = login_name(facts, start)?;
     let tenant = fe.auth.tenant_of(facts, &name).await?;
-    match crate::forward::route(tenant, Protocol::Native).await {
+    let route = if reader {
+        crate::forward::route_reader(tenant, Protocol::Native, u64::from(facts.peer.port())).await
+    } else {
+        crate::forward::route(tenant, Protocol::Native).await
+    };
+    match route {
         crate::forward::Route::Node(n) => Some((n, tenant)),
         crate::forward::Route::Here => {
             crate::forward::count_direct(Protocol::Native);
@@ -684,16 +710,25 @@ async fn handshake<R: AsyncRead + Unpin>(
         EXTERNAL => EXTERNAL,
         _ => "other",
     };
+    let reads_copies = reader_login(attrs).is_some();
     if resume.is_none()
-        && let Some((to, tenant)) = route(fe, facts, &start).await
+        && let Some((to, tenant)) = route(fe, facts, &start, reads_copies).await
     {
+        // A driver that connects straight to the serving node is told
+        // where that is instead (SE2497); with no address known, the login
+        // is handed over as for any client.
+        if super::layout::wants_redirect(attrs) && redirect(out, mechanism, f.request, to).await {
+            return Ok(Greeted::Gone);
+        }
         metrics::counter!("sprig_native_logins_total", "mechanism" => mechanism, "result" => "forwarded")
             .increment(1);
+        let mut resume = NativeResume::new(limits, compression, connection_id, attrs.clone());
+        resume.reader = reads_copies;
         return Ok(Greeted::Elsewhere(Elsewhere {
             to,
             tenant,
             auth_start: f,
-            resume: NativeResume::new(limits, compression, connection_id, attrs.clone()),
+            resume,
         }));
     }
     let logged_in = login(fe, reader, out, facts, &start, f.request).await;
@@ -713,6 +748,28 @@ async fn handshake<R: AsyncRead + Unpin>(
             Ok(Greeted::Gone)
         }
     }
+}
+
+/// Answers `AuthStart` (`request`) with 39502 naming node `to`'s native
+/// listener, for a driver that connects there itself (SE2497). `false` when
+/// the registry has no address for it: the login is handed over instead.
+async fn redirect(out: &Out, mechanism: &'static str, request: u32, to: u64) -> bool {
+    let addr = super::layout::node_addr(to).await;
+    if addr.is_empty() {
+        return false;
+    }
+    metrics::counter!("sprig_native_logins_total", "mechanism" => mechanism, "result" => "redirected")
+        .increment(1);
+    let e = SprigError::new(
+        SprigCode::SessionMoved,
+        format!("this tenant is served on another node: connect to {addr}"),
+    );
+    let mut msg = convert::error_message(&e);
+    msg.leader = addr;
+    let _ = out
+        .send(Frame::message(Kind::Error, 0, request, &msg).last())
+        .await;
+    true
 }
 
 /// Runs the login `start` begins; sends `AuthOk` when it succeeds.
@@ -906,6 +963,13 @@ impl Mux {
                         );
                         refuse(self.out(), f.request, &e).await;
                     }
+                    Some(request::Body::Layout(_)) => {
+                        let tenant = self.env.principal.tenant.map(|t| t.0);
+                        let l = super::layout::layout(tenant).await;
+                        self.out()
+                            .send(Frame::message(Kind::LAYOUT, 0, f.request, &l).last())
+                            .await?;
+                    }
                     None => {
                         refuse(
                             self.out(),
@@ -1085,6 +1149,31 @@ mod handoff_tests {
         old.as_object_mut().unwrap().remove("attrs");
         let back: NativeResume = serde_json::from_value(old).unwrap();
         assert!(back.attrs.is_empty());
+    }
+
+    #[test]
+    fn a_reader_login_says_so_in_its_resume() {
+        let attrs = vec![
+            ("_client_name".to_owned(), "t".to_owned()),
+            ("sprig_read_from".to_owned(), "follower".to_owned()),
+        ];
+        assert!(reader_login(&attrs).is_some());
+        assert!(reader_login(&attrs[..1]).is_none());
+        let nearest = vec![("SPRIG_READ_FROM".to_owned(), "nearest".to_owned())];
+        assert!(reader_login(&nearest).is_some());
+        let leader = vec![("sprig_read_from".to_owned(), "leader".to_owned())];
+        assert!(reader_login(&leader).is_none());
+        let mut r = NativeResume::new(&Limits::default(), Compression::None, 1, attrs);
+        let plain = serde_json::to_string(&r).unwrap();
+        assert!(!plain.contains("\"reader\""), "{plain}");
+        r.reader = true;
+        // The serving node's hand-off service reads `"reader": true` by name.
+        let json = serde_json::to_string(&r).unwrap();
+        assert!(json.contains("\"reader\":true"), "{json}");
+        let back: NativeResume = serde_json::from_str(&json).unwrap();
+        assert!(back.reader);
+        let old: NativeResume = serde_json::from_str(&plain).unwrap();
+        assert!(!old.reader);
     }
 
     #[test]

@@ -21,7 +21,8 @@ use bytes::BytesMut;
 use sprig_proto_mongo::scram::ScramClient;
 use sprig_proto_native::frame::{Compression, Frame, FrameCodec, Kind, PREFACE};
 use sprig_proto_native::messages::{
-    AuthChallenge, AuthOk, AuthResponse, AuthStart, Goaway, Hello, Ping, Welcome,
+    AuthChallenge, AuthOk, AuthResponse, AuthStart, Goaway, Hello, Layout, LayoutRequest, Ping,
+    Request, Welcome, request,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -244,6 +245,8 @@ impl Shared {
 pub struct Connection {
     shared: Arc<Shared>,
     logged_in: LoggedIn,
+    /// The seed address the connection reached.
+    addr: String,
     reader: JoinHandle<()>,
     writer: Option<JoinHandle<()>>,
 }
@@ -265,18 +268,37 @@ impl Connection {
     /// errors); [`Error::Io`], [`Error::Tls`] and [`Error::Timeout`] when
     /// the listener can't be reached; [`Error::Config`] for a login the
     /// server doesn't offer on this connection.
+    ///
+    /// With several seed addresses (`Config::addr` separated by commas),
+    /// each is tried in turn, each within `connect_timeout`, until one
+    /// logs in; a refused login (a server error other than a retryable one)
+    /// ends the attempt at once. The last address's error is returned.
     pub async fn connect(cfg: &Config) -> Result<Self> {
-        tokio::time::timeout(cfg.connect_timeout, Self::open(cfg))
-            .await
-            .map_err(|_| Error::Timeout("connecting and logging in"))?
+        let seeds = cfg.seeds();
+        let mut last = Error::Config("no address to connect to".into());
+        for addr in &seeds {
+            match tokio::time::timeout(cfg.connect_timeout, Self::open(cfg, addr)).await {
+                Ok(Ok(c)) => return Ok(c),
+                Ok(Err(e)) => {
+                    if matches!(&e, Error::Server(se) if !se.retryable)
+                        || matches!(e, Error::Config(_) | Error::Protocol(_))
+                    {
+                        return Err(e);
+                    }
+                    last = e;
+                }
+                Err(_) => last = Error::Timeout("connecting and logging in"),
+            }
+        }
+        Err(last)
     }
 
-    async fn open(cfg: &Config) -> Result<Self> {
-        let tcp = TcpStream::connect(&cfg.addr).await?;
+    async fn open(cfg: &Config, addr: &str) -> Result<Self> {
+        let tcp = TcpStream::connect(addr).await?;
         let _ = tcp.set_nodelay(true);
         let mut stream: Box<dyn Io> = match &cfg.tls {
             Tls::Off => Box::new(tcp),
-            Tls::Required { .. } => crate::tls::connect(cfg, tcp).await?,
+            Tls::Required { .. } => crate::tls::connect(cfg, addr, tcp).await?,
         };
         let mut hs = Handshake {
             buf: BytesMut::with_capacity(8 * 1024),
@@ -297,6 +319,7 @@ impl Connection {
                 .application
                 .iter()
                 .map(|a| ("application".to_owned(), a.clone()))
+                .chain(cfg.attributes.iter().cloned())
                 .collect(),
         };
         hs.send(&mut stream, &Frame::message(Kind::Hello, 0, 1, &hello))
@@ -337,6 +360,7 @@ impl Connection {
         Ok(Self {
             shared,
             logged_in,
+            addr: addr.to_owned(),
             reader,
             writer: Some(writer),
         })
@@ -363,6 +387,48 @@ impl Connection {
     #[must_use]
     pub fn logged_in(&self) -> &LoggedIn {
         &self.logged_in
+    }
+
+    /// The address the connection reached (one of the seeds).
+    #[must_use]
+    pub fn addr(&self) -> &str {
+        &self.addr
+    }
+
+    /// Sessions (channels) open on the connection now.
+    #[must_use]
+    pub fn open_sessions(&self) -> usize {
+        lock(&self.shared.channels)
+            .iter()
+            .skip(1)
+            .filter(|used| **used)
+            .count()
+    }
+
+    /// Requests sent so far (a counter that wraps): how busy the
+    /// connection's one reader is.
+    pub(crate) fn requests_sent(&self) -> u32 {
+        self.shared.next_request.load(Ordering::Relaxed)
+    }
+
+    /// Where the tenant's data is served, as the server knows it now
+    /// (SE2496). `None` from a server that doesn't answer layout requests.
+    ///
+    /// # Errors
+    /// [`Error::Closed`] once the connection is closed.
+    pub async fn layout(&self) -> Result<Option<Layout>> {
+        let req = Request {
+            body: Some(request::Body::Layout(LayoutRequest {})),
+            ..Request::default()
+        };
+        let (_, mut rx) = self.shared.request(0, Kind::Request, &req)?;
+        let f = rx.recv().await.ok_or_else(|| self.shared.why_gone(0))?;
+        match f.kind {
+            k if k == Kind::LAYOUT => Ok(Some(f.decode()?)),
+            // An older server: a request it can't read.
+            Kind::Error => Ok(None),
+            k => Err(Error::Protocol(format!("layout answered {}", k.name()))),
+        }
     }
 
     /// Whether the connection is closed (by `Goaway`, the network, or

@@ -117,7 +117,7 @@ pub struct Request {
     /// W3C traceparent, optional.
     #[prost(string, tag = "14")]
     pub traceparent: ::prost::alloc::string::String,
-    #[prost(oneof = "request::Body", tags = "1, 2, 3")]
+    #[prost(oneof = "request::Body", tags = "1, 2, 3, 4")]
     pub body: ::core::option::Option<request::Body>,
 }
 /// Nested message and enum types in `Request`.
@@ -131,6 +131,10 @@ pub mod request {
         CloseChannel(super::CloseChannel),
         #[prost(message, tag = "3")]
         Sql(super::SqlRequest),
+        /// On channel 0: where the tenant's data is served (answered by a
+        /// Layout frame, kind 128).
+        #[prost(message, tag = "4")]
+        Layout(super::LayoutRequest),
     }
 }
 #[allow(clippy::all)]
@@ -151,6 +155,39 @@ pub struct OpenChannel {
 pub struct CloseChannel {
     #[prost(uint32, tag = "1")]
     pub channel: u32,
+}
+#[allow(clippy::all)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct LayoutRequest {}
+/// Kind 128 (optional range), server to client: the answer to a layout
+/// request, the request's last frame. Addresses are host:port of each node's
+/// native listener. A driver opens its sessions on the node that leads the
+/// tenant's unit and reader sessions on its other copies.
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct Layout {
+    /// The node answering.
+    #[prost(string, tag = "1")]
+    pub node: ::prost::alloc::string::String,
+    /// The tenant's unit first; empty when units aren't placed (one node, or
+    /// every node holds every unit): stay where you are.
+    #[prost(message, repeated, tag = "2")]
+    pub units: ::prost::alloc::vec::Vec<UnitLayout>,
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct UnitLayout {
+    #[prost(uint64, tag = "1")]
+    pub unit: u64,
+    /// The node leading the unit; empty when not known now (an election).
+    #[prost(string, tag = "2")]
+    pub leader: ::prost::alloc::string::String,
+    /// The nodes holding a voting copy (the leader among them) and the read
+    /// copies (learners).
+    #[prost(string, repeated, tag = "3")]
+    pub voters: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(string, repeated, tag = "4")]
+    pub learners: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]

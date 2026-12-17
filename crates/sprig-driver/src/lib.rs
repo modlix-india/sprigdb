@@ -39,6 +39,10 @@
 //! - **Pools** ([`Pool`]): sessions over a few connections, handed out
 //!   with [`Pool::get`] and back when dropped. A session inside a
 //!   transaction is closed rather than reused.
+//! - **Clusters** ([`Cluster`], SE2495): seed addresses, the tenant's
+//!   layout, and sessions as channels on a few sockets to the node that
+//!   serves the tenant, with no hop between nodes; a session reopens on the
+//!   new leader after a failure, and reader sessions read from copies.
 //! - **Read your writes**: each result carries the session's token
 //!   ([`ResultSet::ryw_token`]); [`Session::read_after`] on another session,
 //!   on any connection, makes its reads see those writes.
@@ -47,6 +51,7 @@
 //!   tenant moved to another node: 39000, 39502), requests fail with
 //!   [`Error::Closed`] and its reason; connect again, through any node.
 
+mod cluster;
 mod config;
 mod connection;
 mod error;
@@ -54,11 +59,16 @@ mod pool;
 mod session;
 mod tls;
 
+pub use cluster::{
+    Cluster, ClusterLayout, ClusterOptions, ClusterSession, ClusterStatement, ReadFrom,
+    SocketStatus,
+};
 pub use config::{Config, DEFAULT_PORT, Login, Tls};
 pub use connection::{Connection, LoggedIn, ServerInfo};
 pub use error::{Error, Result, ServerError};
 pub use pool::{Pool, PoolConfig, PoolStatus, PooledSession};
 pub use session::{Column, Limits, ResultSet, Session, Statement};
 pub use sprig_proto_native::frame::Compression;
+pub use sprig_proto_native::messages::{Layout, UnitLayout};
 pub use sprig_proto_native::rows::{Date, DateTime, Decimal, Time, Value, WireType};
 pub use tls::ALPN;

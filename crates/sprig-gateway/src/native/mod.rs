@@ -33,6 +33,7 @@
 mod channel;
 mod conn;
 mod convert;
+mod layout;
 pub mod login;
 mod sink;
 #[cfg(test)]

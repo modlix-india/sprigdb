@@ -418,11 +418,36 @@ async fn move_voter(dc: &dyn MetaStore, tenant: u64, unit: u64, from: u64, to: u
     }
 }
 
-/// `metric` on gateway `n`, summed over its label sets.
+/// Gateway `n`'s telemetry listener (its `/metrics` and readyz), as
+/// tools/live/stack.sh places it: `SPRIG_LIVE_PORT` + 90 + n for gateways
+/// 1 to 5, then 20 ports a gateway from + 520 (+ 12 for this listener).
+/// SE2477: `base() + 90 + 6` reached no listener, so every gauge read on
+/// gw6 was 0, and `bp_2` failed whenever the moved shard was led there.
+fn telemetry_port(n: u64) -> u64 {
+    if n <= 5 {
+        base() + 90 + n
+    } else {
+        base() + 520 + 20 * (n - 6) + 12
+    }
+}
+
+/// `metric` on gateway `n`, summed over its label sets. A telemetry
+/// listener that doesn't answer within 10 s fails the test: a gauge read
+/// as 0 there passes or fails a check by accident.
 async fn metric(n: u64, name: &str) -> f64 {
-    let addr = format!("127.0.0.1:{}", base() + 90 + n);
-    let Ok(mut s) = TcpStream::connect(&addr).await else {
-        return 0.0;
+    let addr = format!("127.0.0.1:{}", telemetry_port(n));
+    let t0 = Instant::now();
+    let mut s = loop {
+        match TcpStream::connect(&addr).await {
+            Ok(s) => break s,
+            Err(e) => {
+                assert!(
+                    t0.elapsed() < Duration::from_secs(10),
+                    "gw{n}'s telemetry listener {addr}: {e}"
+                );
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
     };
     let req = format!("GET /metrics HTTP/1.0\r\nHost: {addr}\r\n\r\n");
     s.write_all(req.as_bytes()).await.unwrap();
@@ -831,6 +856,13 @@ async fn placed_scenario(nested: bool) {
         .filter(|v| *v != 1)
         .take(2)
         .collect();
+    println!(
+        "bp: before the kill: the tenant's unit {} led on {:?}, the moved shard {} on {:?}",
+        sprig_engine::Engine::unit_of_tenant(tenant).0,
+        leader(sprig_engine::Engine::unit_of_tenant(tenant).0).await,
+        far,
+        leader(far).await
+    );
     for v in &down {
         assert!(stack(&["kill", &format!("gw{v}")]), "kill gw{v}");
     }
@@ -844,6 +876,13 @@ async fn placed_scenario(nested: bool) {
     );
     let t0 = Instant::now();
     let stalled_on = loop {
+        println!(
+            "bp: after {:?}: the tenant's unit led on {:?}, the moved shard {} on {:?}",
+            t0.elapsed(),
+            leader(sprig_engine::Engine::unit_of_tenant(tenant).0).await,
+            far,
+            leader(far).await
+        );
         let mut seen = None;
         for &n in &spare {
             let (st, v) = admin(n, "/admin/v1/engine/backups:archive", &json!({})).await;
