@@ -9,7 +9,7 @@ source: the settings registry (sprig-settings)
 
 Every setting SprigDB declares, with its default, the scopes that may set it, hard bounds and when a change applies. Settings resolve from the most specific scope: object, database, tenant and its ancestors, cluster, data center, global, then the built-in default. Read them with `SHOW SPRIG SETTINGS`, change them with `ALTER TENANT|DATABASE|TABLE … SPRIG SET (key = value)` or `sprigctl settings`.
 
-589 settings in 57 groups.
+593 settings in 57 groups.
 
 ## `advisor`
 
@@ -358,7 +358,9 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 | `failover.dc_lease_seconds` | int | `10` | dc, global (operator only) | 2 to 600 | live | DC lease TTL |
 | `failover.fence_lead_ms` | int | `3000` | dc, global (operator only) | 100 to 600000 | live | Fence this long before a lease could expire |
 | `failover.mode` | text | `auto` | tenant, cluster, dc, global (operator only) | auto, approve, manual | live | auto, approve (held for approval; global scope only) or manual (the dry run) |
+| `failover.rpo_seconds` | int | `5` | tenant, dc, global (operator only) | 0 to 86400 | live | Most data loss, in seconds of a standby's learner lag, a tenant accepts on an automatic DC failover; the standby DC's controller counts tenants whose lag is over it in sprig_controller_tenants_over_rpo. Needs SPRIGDB_ENGINE_MULTI_DC |
 | `failover.self_fence` | bool | `true` | dc, global (operator only) | - | live | False also disables automatic DC failover |
+| `failover.standby_dcs` | int | `1` | tenant, dc, global | 0 to 3 | live | How many DCs hold a standby copy of each of the tenant's units (0: none). Needs SPRIGDB_ENGINE_MULTI_DC |
 | `failover.standby_mode` | text | `on` | tenant, dc, global (operator only) | on, approve, recommend, off | live | Automatic standby creation and removal: on, approve, recommend or off |
 | `failover.watchdog_ms` | int | `1000` | dc, global (operator only) | 50 to 60000 | live | Stall that triggers a direct fence |
 
@@ -611,6 +613,7 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 | `placement.presplit` | int | `0` | tenant, dc, global | 0 to 4 | live | Shards each new SQL table or graph of the tenant is split into when it is created, and its queues when a durable queue is declared while they aren't split (0 or 1: none); for running test suites over shards |
 | `placement.read_copies` | int | `0` | tenant, dc, global | 0 to 16 | live | Extra read-only copies (non-voting learners) of each of the tenant's units, serving reads from copies |
 | `placement.read_copy_dcs` | text | `` | tenant, dc, global | - | live | Data centres the tenant's read copies (placement.read_copies) go in, comma-separated and filled in turn; empty: the home DC. Needs the engine cluster across DCs (SPRIGDB_ENGINE_MULTI_DC); a DC the tenant's residency doesn't allow gets none |
+| `placement.standby_dc` | text | `` | tenant, dc, global | - | live | The DCs that hold standby copies of the units homed in a DC, comma-separated in order of preference (set per DC: pairs or a ring; per tenant to override); empty: the next DCs by id. Only DCs the tenant's residency allows are used. Needs SPRIGDB_ENGINE_MULTI_DC |
 
 ## `queue`
 
@@ -680,6 +683,7 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 | `replication.scan_pushdown` | bool | `true` | dc, global (operator only) | - | live | A plain read of a table's rows by its primary key sends its WHERE with each page it reads on a shard led on another node, which answers only the rows the filter keeps (off: every row comes back and is filtered here) |
 | `replication.sessions_anywhere` | bool | `false` | dc, global (operator only) | - | live | With replication.remote_participant on, a MySQL, MariaDB or native session of a tenant whose units are led on more than one node stays on the node it reached, which coordinates its transactions (off: every session goes to the node leading the tenant's own unit) |
 | `replication.snapshot_mb_per_second` | int | `160` | dc, global (operator only) | 0 to 100000 | live | MB per second a node sends unit snapshots at, over all its transfers (0: no limit) |
+| `replication.standby_mb_per_second` | int | `40` | dc, global (operator only) | 0 to 100000 | live | MB per second a node sends a unit snapshot to a node in another DC at (seeding standbys and read copies there), set per sending DC; such transfers go one at a time on a sender of their own, so re-replication within the DC never waits behind them, and never above replication.snapshot_mb_per_second (0: that rate only). Needs SPRIGDB_ENGINE_MULTI_DC |
 
 ## `residency`
 

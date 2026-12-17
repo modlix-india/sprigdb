@@ -992,6 +992,8 @@ struct FilterPath {
     /// A range of table 1 in shard 0 is placed in two parts: shard 0
     /// (read here) and shard 2 (a unit led elsewhere).
     split: AtomicBool,
+    /// With `split`: shard 3 too (another part led elsewhere).
+    wide: AtomicBool,
 }
 
 impl CommitPath for FilterPath {
@@ -1059,11 +1061,18 @@ impl CommitPath for FilterPath {
             && range.start.get(8..12) == Some(&[0u8; 4][..])
             && range.start.len() >= 16
         {
-            let s2 = KeyRange {
-                start: crate::shards::with_shard(&range.start, 2),
-                end: range.end.as_ref().map(|e| crate::shards::with_shard(e, 2)),
+            let part = |shard| KeyRange {
+                start: crate::shards::with_shard(&range.start, shard),
+                end: range
+                    .end
+                    .as_ref()
+                    .map(|e| crate::shards::with_shard(e, shard)),
             };
-            return Some(vec![range.clone(), s2]);
+            let mut parts = vec![range.clone(), part(2)];
+            if self.wide.load(Ordering::Relaxed) {
+                parts.push(part(3));
+            }
+            return Some(parts);
         }
         self.inner.place_range(range)
     }
@@ -1107,6 +1116,7 @@ fn a_filtered_scan_sends_its_filter_with_each_remote_page_only() {
         inner: routed,
         reader: Arc::clone(&reader),
         split: AtomicBool::new(false),
+        wide: AtomicBool::new(false),
     });
     let p: Arc<dyn CommitPath> = path.clone();
     let x = b("x");
@@ -1241,6 +1251,7 @@ fn a_filtered_scan_of_a_split_range_reads_each_remote_row_about_once() {
         },
         reader: Arc::clone(&reader),
         split: AtomicBool::new(true),
+        wide: AtomicBool::new(false),
     });
     let shared: Arc<dyn CommitPath> = path.clone();
     let lo0 = KeyPrefix {
@@ -1294,6 +1305,123 @@ fn a_filtered_scan_of_a_split_range_reads_each_remote_row_about_once() {
             "{dir:?}: {read} rows read there in {batches} batches"
         );
         assert!(batches >= 12, "{dir:?}: {batches} batches");
+    }
+}
+
+/// A scan without a filter of a range placed in a part read here and two
+/// parts led elsewhere, batch by batch as the SQL layer reads it: the
+/// batches are cut as a filtered scan's are, and a page isn't fetched only
+/// to look at its first row, so each row there is read about once over the
+/// whole scan. A batch of [`Txn::scan`] reads `limit` rows of each part and
+/// keeps `limit` of them (SE2242).
+#[test]
+fn an_unfiltered_scan_of_a_split_range_reads_each_remote_row_about_once() {
+    let da = TempDir::new("readat-cut-plain-a");
+    let db = TempDir::new("readat-cut-plain-b");
+    let a = open(&da);
+    let leader = open(&db);
+    // Rows 0..300: one in ten here (shard 0); of the rest, the odd ones on
+    // shard 2 and the even ones on shard 3, both led elsewhere.
+    let name = |i: usize| format!("r{i:03}");
+    let shard_of = |i: usize| match (i % 10, i % 2) {
+        (0, _) => 0,
+        (_, 1) => 2,
+        _ => 3,
+    };
+    let here: Vec<Vec<u8>> = (0..300)
+        .filter(|i| shard_of(*i) == 0)
+        .map(|i| key_in(TENANT, 0, &name(i)))
+        .collect();
+    let there: Vec<Vec<u8>> = (0..300)
+        .filter(|i| shard_of(*i) != 0)
+        .map(|i| key_in(TENANT, shard_of(i), &name(i)))
+        .collect();
+    put(
+        &a,
+        &here
+            .iter()
+            .map(|k| (k.as_slice(), Some("y")))
+            .collect::<Vec<_>>(),
+    );
+    put(
+        &leader,
+        &there
+            .iter()
+            .map(|k| (k.as_slice(), Some("y")))
+            .collect::<Vec<_>>(),
+    );
+    a.txn_shared().observe(leader.txn_shared().now());
+    let reader = Arc::new(Filtering {
+        leader: leader.clone(),
+        seen: Mutex::new(Vec::new()),
+        read: AtomicUsize::new(0),
+    });
+    let path = Arc::new(FilterPath {
+        inner: Routed {
+            local: a.clone(),
+            reader: Arc::new(Direct {
+                leader: leader.clone(),
+                calls: AtomicUsize::new(0),
+            }),
+            on: AtomicBool::new(true),
+        },
+        reader: Arc::clone(&reader),
+        split: AtomicBool::new(true),
+        wide: AtomicBool::new(true),
+    });
+    let shared: Arc<dyn CommitPath> = path.clone();
+    let lo0 = KeyPrefix {
+        tenant: TENANT,
+        shard: 0,
+        object: 1,
+        kind: kind::PRIMARY,
+        index: 0,
+    }
+    .to_vec();
+    let hi0 = crate::keys::prefix_end(&lo0).unwrap();
+    let want: Vec<Vec<u8>> = (0..300).map(|i| key_in(TENANT, 0, &name(i))).collect();
+    let none = Bytes::new();
+    for dir in [Dir::Forward, Dir::Reverse] {
+        reader.read.store(0, Ordering::Relaxed);
+        reader.seen.lock().unwrap().clear();
+        let mut t = Txn::begin_on(Arc::clone(&shared), TxnOptions::mariadb());
+        assert!(t.reads_remotely(&KeyRange::new(lo0.clone(), hi0.clone())));
+        let (mut lo, mut hi) = (lo0.clone(), hi0.clone());
+        let mut got = Vec::new();
+        let mut batches = 0;
+        loop {
+            let (batch, left_out) = t
+                .scan_filtered(&KeyRange::new(lo.clone(), hi.clone()), dir, 8, &none)
+                .unwrap();
+            assert_eq!(left_out, 0);
+            batches += 1;
+            let full = batch.len() >= 8;
+            got.extend(batch.iter().map(|(k, _)| k.clone()));
+            match batch.last() {
+                Some((k, _)) if full && dir == Dir::Reverse => hi.clone_from(k),
+                Some((k, _)) if full => {
+                    lo.clone_from(k);
+                    lo.push(0);
+                }
+                _ => break,
+            }
+        }
+        t.rollback();
+        let mut want = want.clone();
+        if dir == Dir::Reverse {
+            want.reverse();
+        }
+        assert_eq!(got, want, "{dir:?}");
+        // No page carries a filter.
+        assert!(reader.seen.lock().unwrap().iter().all(Option::is_none));
+        // 270 rows there, each read about once: at most 1.3 times.
+        let read = reader.read.load(Ordering::Relaxed);
+        assert!(
+            read * 10 <= there.len() * 13,
+            "{dir:?}: {read} rows read there for {} in {batches} batches",
+            there.len()
+        );
+        assert!(batches >= 10, "{dir:?}: {batches} batches");
     }
 }
 

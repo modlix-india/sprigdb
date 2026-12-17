@@ -13,6 +13,12 @@
 //! unique values claimed once, entries where SE582 puts them, equal
 //! checksums) hold on every seed.
 //!
+//! Some of its row writes are XA branches (SE2195): prepared, paused,
+//! then committed on whichever node leads the row's unit by then; every
+//! prepared branch commits, since a cutover waits for a branch holding
+//! rows of its span (before, the cutover moved the row and XA COMMIT was
+//! refused on every try).
+//!
 //! `redis_slots_split_and_merge`: the same with a Redis database as the
 //! moving object (SE1646): it leaves shard 0 under the hash-slot rule, its
 //! rows are Redis keys (some sharing a hash tag) and its unique values
@@ -42,7 +48,13 @@ use sprig_testkit::sim::shards::{ShardCluster, ShardRunStats, ShardSimConfig};
 
 #[test]
 fn shards_split_and_merge_on_engine_units() {
-    run("shards", ShardSimConfig::default());
+    run(
+        "shards",
+        ShardSimConfig {
+            xa: 0.15,
+            ..ShardSimConfig::default()
+        },
+    );
 }
 
 #[test]
@@ -107,6 +119,12 @@ fn run(suite: &str, cfg: ShardSimConfig) {
     // leadership transfers.
     if t.0 >= 10 {
         let s = &t.1;
+        if suite == "shards" {
+            assert!(
+                s.xa_committed > 0 && s.xa_moved > 0 && s.xa_waits > 0,
+                "XA branches never committed, moved or held a cutover: {s:?}"
+            );
+        }
         assert!(
             s.logical_writes > 0
                 && s.claims > 0

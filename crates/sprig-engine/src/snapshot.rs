@@ -910,9 +910,10 @@ impl Engine {
         Ok(index)
     }
 
-    /// Tells every registered part that this node's replica of `unit` is
-    /// gone (its keys were dropped): their state of it goes too. Bytes of
-    /// the unit left aside for a part not registered yet are dropped.
+    /// Tells every registered part, then every apply observer, that this
+    /// node's replica of `unit` is gone (its keys were dropped): their state
+    /// of it goes too. Bytes of the unit left aside for a part not
+    /// registered yet are dropped.
     pub fn forget_unit_parts(&self, unit: UnitId) {
         self.pending_parts()
             .lock()
@@ -926,6 +927,10 @@ impl Engine {
         for p in parts {
             p.forget(unit);
         }
+        // The apply observers' state of it (apply-time index files) goes
+        // before its floors: an index still running could raise its floor
+        // again after them.
+        self.note_forgotten(unit);
         if let Err(e) = self.forget_log_floors_of(unit) {
             tracing::warn!(unit = unit.0, error = %e, "a departed unit's log floors weren't dropped");
         }

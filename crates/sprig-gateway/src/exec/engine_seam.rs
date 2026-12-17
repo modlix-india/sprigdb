@@ -190,10 +190,10 @@ pub(super) struct EngineState {
     /// `innodb_lock_wait_timeout` as the session last set it, in seconds
     /// (`None`: the default).
     lock_wait: Option<u64>,
-    /// The session set its results character set since login (`SET
-    /// NAMES`, `SET character_set_results`): the MySQL port then reports
-    /// that character set's collation instead of the handshake's.
-    results_set: bool,
+    /// What last set the session's results character set since login
+    /// (`SET NAMES`, `SET CHARACTER SET`, `SET character_set_results`):
+    /// the collation the results report follows it (SE2396).
+    results_from: crate::engine::meta::ResultsFrom,
     /// A prepared statement was prepared again by itself and its result's
     /// columns are no longer the ones the client was told: the next
     /// answer says so in its status flags, as the servers' does.
@@ -1221,7 +1221,7 @@ impl PassSession {
         let lex = self.lex_opts().0;
         let current = self.current_logical().map(Arc::<str>::from);
         let lock_wait = self.eng.lock_wait;
-        let results_set = self.eng.results_set;
+        let results_from = self.eng.results_from.clone();
         let v = {
             let sv = &*self.sv_init(cx);
             let get = |k: &str| sv.vars.get(k).map(String::as_str);
@@ -1269,7 +1269,7 @@ impl PassSession {
                     handshake,
                     get("character_set_results"),
                     get("collation_connection"),
-                    results_set,
+                    &results_from,
                     sv.login_charset.is_some(),
                 ),
                 env: crate::engine::assign::Env {
@@ -2500,7 +2500,7 @@ impl PassSession {
         self.eng.txn.clear_next();
         self.eng.lock_wait = None;
         self.eng.ddl_wait = None;
-        self.eng.results_set = false;
+        self.eng.results_from = crate::engine::meta::ResultsFrom::Login;
         self.eng.diag.restart();
         self.eng.stale();
     }
@@ -2698,8 +2698,10 @@ impl PassSession {
                 lock_wait,
                 results_charset,
             } => {
+                // A results character set the gateway didn't read: the
+                // variables as kept.
                 if results_charset {
-                    self.eng.results_set = true;
+                    self.eng.results_from = crate::engine::meta::ResultsFrom::Vars;
                 }
                 // Turning autocommit on (from off) commits; so does a value
                 // that can't be read here.
@@ -2911,7 +2913,7 @@ impl PassSession {
             if self.eng.txn.is_open() || (!mysql && self.engine_vars(cx).autocommit_off) {
                 return Err(session::xa_outside());
             }
-            return session::xa_finish(e, &xid.engine_key(tenant), commit).await;
+            return session::xa_finish(e, tenant, &xid.engine_key(tenant), commit).await;
         };
         if !self.eng.txn.xa_is(xid) {
             return Err(if mysql {
@@ -2984,8 +2986,9 @@ impl PassSession {
             number(b"bqual_length"),
             data,
         ];
+        let xids = session::xa_recover(e, tenant)?;
         out.begin_rows(&columns, RowFormat::Text).await?;
-        for xid in session::xa_recover(e, tenant) {
+        for xid in xids {
             let format = xid.format.to_string();
             let gtrid_len = xid.gtrid.len().to_string();
             let bqual_len = xid.bqual.len().to_string();

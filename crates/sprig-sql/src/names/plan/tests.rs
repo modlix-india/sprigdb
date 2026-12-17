@@ -240,15 +240,16 @@ fn statements_split_after_rewrite_and_track_use() {
             a => panic!("{a:?}"),
         })
         .collect();
-    assert_eq!(sqls[0], "SELECT 'billing'");
+    assert_eq!(
+        sqls[0],
+        "SELECT CONCAT(CAST('billing' AS CHAR(64))) AS `DATABASE()`"
+    );
     assert_eq!(sqls[1], "USE `t42_d2_g2_s2`");
     assert_eq!(sqls[2], "SHOW TABLES WHERE `Tables_in_t42_d2_g2_s2` = 'a'");
     assert!(sqls[3].starts_with("SELECT * FROM (SELECT `TABLE_CATALOG`"));
-    assert!(
-        p.forward_sql()
-            .unwrap()
-            .starts_with(b"SELECT 'billing';USE `t42_d2_g2_s2`;SHOW")
-    );
+    assert!(p.forward_sql().unwrap().starts_with(
+        b"SELECT CONCAT(CAST('billing' AS CHAR(64))) AS `DATABASE()`;USE `t42_d2_g2_s2`;SHOW"
+    ));
     assert!(p.single().is_none());
     let p = plan_on("SHOW DATABASES; SELECT 1", Persona::MariaDb).unwrap();
     assert!(p.forward_sql().is_none());

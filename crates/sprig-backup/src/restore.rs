@@ -706,27 +706,10 @@ fn finish_cross(engine: &Engine, units: &[(UnitId, Vec<u8>)], bound: u64) -> Res
         let fixes = sprig_engine::txn::finish_prepared(engine.store().as_ref(), u.0)?;
         all.push((*u, fixes));
     }
+    let mut counts = Vec::with_capacity(all.len());
     for (u, fixes) in all {
-        let mut records = sprig_engine::txn::transaction_records(engine.store().as_ref(), u.0)?;
-        // An XA branch prepared before the moment and still open at it is
-        // restored as rolled back (SE2354): its prepare record goes, with
-        // the writes it held back. Its outcome is its resource manager's,
-        // and a restored copy is another database the manager never sees;
-        // whether the record came back depended on the entries after it.
-        let xa = xa_records(engine, u)?;
-        if !xa.is_empty() {
-            tracing::info!(
-                unit = u.0,
-                branches = xa.len(),
-                "restore: XA branches open at the moment are rolled back"
-            );
-        }
-        records.extend(xa);
-        if fixes.is_empty() && records.is_empty() {
-            continue;
-        }
         let mut index = engine.last_applied_of(u);
-        let mut entries = Vec::with_capacity(fixes.len() + 1);
+        let mut entries = Vec::with_capacity(fixes.len());
         let (mut applied, mut dropped, mut later) = (0u64, 0u64, 0u64);
         for (payload, at) in fixes {
             let payload = match at {
@@ -755,15 +738,43 @@ fn finish_cross(engine: &Engine, units: &[(UnitId, Vec<u8>)], bound: u64) -> Res
             index += 1;
             entries.push(LogEntry::new(1, index, payload));
         }
+        if !entries.is_empty() {
+            engine.state_machine().apply(u, &entries)?;
+        }
+        counts.push((u, index, applied, dropped, later));
+    }
+    // The records go once every share is applied: a share applied above
+    // can put an XA record (an `XA PREPARE` across units puts its share
+    // record through one, SE2331), and listed before it, that record
+    // stayed in the restored tenant (SE2430).
+    for (u, index, applied, dropped, later) in counts {
+        let mut records = sprig_engine::txn::transaction_records(engine.store().as_ref(), u.0)?;
+        // An XA branch prepared before the moment and still open at it is
+        // restored as rolled back (SE2354): its prepare record goes, with
+        // the writes it held back. Its outcome is its resource manager's,
+        // and a restored copy is another database the manager never sees;
+        // whether the record came back depended on the entries after it.
+        let xa = xa_records(engine, u)?;
+        if !xa.is_empty() {
+            tracing::info!(
+                unit = u.0,
+                branches = xa.len(),
+                "restore: XA branches open at the moment are rolled back"
+            );
+        }
+        records.extend(xa);
+        if applied + dropped + later == 0 && records.is_empty() {
+            continue;
+        }
         if !records.is_empty() {
             let mut p = Payload::with_capacity(records.iter().map(Vec::len).sum::<usize>() + 16);
             for k in &records {
                 p.delete(Cf::Data, k);
             }
-            index += 1;
-            entries.push(LogEntry::new(1, index, p.into_bytes()));
+            engine
+                .state_machine()
+                .apply(u, &[LogEntry::new(1, index + 1, p.into_bytes())])?;
         }
-        engine.state_machine().apply(u, &entries)?;
         tracing::info!(
             unit = u.0,
             applied,
@@ -930,6 +941,9 @@ fn replay_unit(
     let mut held: Vec<(LogEntry, bool)> = Vec::new();
     // What the moment left out of `held`, by kind (SE2352).
     let mut left_out = LeftOut::default();
+    // Finishing entries without a timestamp left to the finish, kept for a
+    // cutover of this unit after them (SE2430).
+    let mut deferred: Vec<LogEntry> = Vec::new();
     let mut batch_bytes = 0usize;
     let flush = |batch: &mut Vec<LogEntry>, bytes: &mut usize| -> Result<()> {
         if !batch.is_empty() {
@@ -1002,6 +1016,26 @@ fn replay_unit(
             };
             let ts = x.committed.or(cut).or(notes).unwrap_or(a.ts);
             if x.forgets || (x.finishes && ts == 0 && !x.bare) {
+                // Left to the finish, unless a cutover of this unit comes
+                // after it: live, a cutover applies only once its source
+                // holds no prepare record, so every finishing entry before
+                // it in the log applied first, and its commit, finished
+                // before the cutover's timestamp was taken, is at or below
+                // it (the source's clock moved past the commit). Replayed
+                // without them, the cutover found their prepare records
+                // and waited for a re-proposal no replay makes: the job
+                // never cut over in the restored tenant, and a merge's
+                // target was never born (SE2430). A record's deletion
+                // stays left out: other units' finish reads the record.
+                if !x.forgets {
+                    let data = match &rekey {
+                        None => a.data,
+                        Some(r) => rekey_payload(&a.data, r).ok_or_else(|| {
+                            err(format!("entry {} in {name} is malformed", a.index))
+                        })?,
+                    };
+                    deferred.push(LogEntry::new(1, a.index, data));
+                }
                 need += 1;
                 continue;
             }
@@ -1040,6 +1074,7 @@ fn replay_unit(
                 need += 1;
                 continue;
             }
+            let cutover = cut.is_some() && is_cutover(u, &a.data);
             let data = match &rekey {
                 None => a.data,
                 Some(r) => rekey_payload(&a.data, r)
@@ -1054,7 +1089,14 @@ fn replay_unit(
             if ts > 0 {
                 last_ts = last_ts.max(ts);
             }
-            for h in held.drain(..).map(|(h, _)| h).chain(std::iter::once(e)) {
+            let mut before: Vec<LogEntry> = held.drain(..).map(|(h, _)| h).collect();
+            if cutover && !deferred.is_empty() {
+                // The source's finishing entries go before its cutover, in
+                // log order with the entries held (SE2430).
+                before.append(&mut deferred);
+                before.sort_by_key(|h| h.index);
+            }
+            for h in before.into_iter().chain(std::iter::once(e)) {
                 batch_bytes += h.data.len();
                 applied_to = h.index;
                 batch.push(h);
@@ -1142,6 +1184,15 @@ fn split_place(u: u64, data: &[u8]) -> Option<u64> {
         SplitCmd::Ingest { at_ts, .. } => Some(at_ts),
         SplitCmd::Build(_) | SplitCmd::Chunk { .. } | SplitCmd::Abort { .. } => None,
     }
+}
+
+/// Whether `data`, an entry of unit `u`'s log, is a split's or merge's
+/// cutover (SE2430).
+fn is_cutover(u: u64, data: &[u8]) -> bool {
+    matches!(
+        sprig_engine::shards::split_command(UnitId(u), data),
+        Some(sprig_engine::shards::SplitCmd::Cutover { .. })
+    )
 }
 
 /// Entries no replay rule places in time that moment replays left out,

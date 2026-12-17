@@ -420,7 +420,8 @@ pub fn holds_replica(tenant: u64) -> bool {
     };
     match node_engine::unit_directory().and_then(|d| d.get(tenant)) {
         Some(d) => d.voters.contains(&me) || d.learners.contains(&me),
-        None => node_engine::unit_directory().is_none(),
+        // A tenant homed in another DC: held here as a standby (SE2103).
+        None => node_engine::unit_directory().is_none() || crate::reader::standby_here(tenant),
     }
 }
 
@@ -452,7 +453,13 @@ pub async fn route_reader(tenant: u64, protocol: Protocol, pick: u64) -> Route {
 #[must_use]
 pub fn reader_target(tenant: u64, pick: u64) -> Option<u64> {
     let me = node_engine::raft_id_from_env()?;
-    let d = node_engine::unit_directory()?.get(tenant)?;
+    let Some(d) = node_engine::unit_directory()?.get(tenant) else {
+        // Homed in another DC: a standby of it in this DC (`nearest`,
+        // SE2103), else none known here.
+        let s = node_engine::standby_directory()?.get(tenant)?;
+        let here = crate::ops::dcs::here()?;
+        return nearest_standby(&s, &here, me, pick);
+    };
     let leader = match node_engine::tenant_leader(tenant) {
         UnitLeader::Node(n) => Some(n),
         UnitLeader::Here => Some(me),
@@ -464,6 +471,26 @@ pub fn reader_target(tenant: u64, pick: u64) -> Option<u64> {
         .chain(d.voters.iter())
         .copied()
         .filter(|n| Some(*n) != leader && *n != me)
+        .collect();
+    if copies.is_empty() {
+        return None;
+    }
+    let i = usize::try_from(pick % copies.len() as u64).unwrap_or(0);
+    Some(copies[i])
+}
+
+/// A standby of `d` in DC `here` other than `me`, chosen by `pick`.
+fn nearest_standby(
+    d: &sprig_catalog::units::UnitDescriptor,
+    here: &str,
+    me: u64,
+    pick: u64,
+) -> Option<u64> {
+    let copies: Vec<u64> = d
+        .standby
+        .iter()
+        .filter(|s| s.dc == here && s.node != me)
+        .map(|s| s.node)
         .collect();
     if copies.is_empty() {
         return None;
@@ -1220,6 +1247,41 @@ async fn moved(tenant: u64, at: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reader_in_the_standby_dc_goes_to_a_standby_there() {
+        let d = sprig_catalog::units::UnitDescriptor {
+            tenant: 7,
+            unit: 7,
+            voters: vec![1, 2, 3],
+            home: 1,
+            standby: vec![
+                sprig_catalog::units::ReplicaDc {
+                    node: 4,
+                    dc: "dc-b".into(),
+                },
+                sprig_catalog::units::ReplicaDc {
+                    node: 7,
+                    dc: "dc-c".into(),
+                },
+                sprig_catalog::units::ReplicaDc {
+                    node: 5,
+                    dc: "dc-b".into(),
+                },
+            ],
+            ..sprig_catalog::units::UnitDescriptor::default()
+        };
+        // In dc-b: one of dc-b's standbys, spread by the pick, never a voter
+        // of the home or another DC's standby.
+        let picks: Vec<_> = (0..4).map(|p| nearest_standby(&d, "dc-b", 6, p)).collect();
+        assert_eq!(picks, vec![Some(4), Some(5), Some(4), Some(5)]);
+        // Never itself: the other one.
+        assert_eq!(nearest_standby(&d, "dc-b", 4, 0), Some(5));
+        assert_eq!(nearest_standby(&d, "dc-c", 9, 3), Some(7));
+        // A DC with no standby of it: none known here.
+        assert_eq!(nearest_standby(&d, "dc-w", 9, 0), None);
+        assert_eq!(nearest_standby(&d, "dc-c", 7, 0), None);
+    }
 
     #[test]
     fn a_node_that_stopped_answering_is_tried_last_for_a_while() {

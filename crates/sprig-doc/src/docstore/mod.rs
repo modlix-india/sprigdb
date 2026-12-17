@@ -169,6 +169,48 @@ pub fn engine_error(e: &SprigError, multi: bool) -> MongoError {
     )
 }
 
+/// How long a collection drop keeps trying through write conflicts and a
+/// unit's leadership moving (SE2401): as a `mongos` waits for a shard's
+/// new primary rather than answering the client (a MongoDB 8.0 `mongos`
+/// answered `dropDatabase` ok after 4.8 s while its shard's primary
+/// stepped down), within the 30 s a driver waits to find a primary.
+const DDL_RETRY_FOR: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// A drop's retries of one step (SE2401): a write conflict (112: a lock
+/// conflict, a deadlock, a split moving rows) or a primary that moved
+/// (10107 labelled `RetryableWriteError`) is met again after a short wait,
+/// for [`DDL_RETRY_FOR`] in all; each step it retries is idempotent (a
+/// delete), so a step whose outcome was unknown is safe to send again.
+struct DdlRetry {
+    until: std::time::Instant,
+    attempt: u32,
+}
+
+impl DdlRetry {
+    fn new() -> Self {
+        Self {
+            until: std::time::Instant::now() + DDL_RETRY_FOR,
+            attempt: 0,
+        }
+    }
+
+    /// Whether to try again after `e`, having waited.
+    async fn again(&mut self, e: &MongoError) -> bool {
+        let transient = e.code == code::WRITE_CONFLICT
+            || (e.code == code::NOT_WRITABLE_PRIMARY && e.labels.contains(&"RetryableWriteError"));
+        if !transient || std::time::Instant::now() >= self.until {
+            return false;
+        }
+        self.attempt += 1;
+        if self.attempt == 1 {
+            tracing::info!(code = e.code, error = %e.message, "a drop step is retried");
+        }
+        let ms = (5u64 << self.attempt.min(7)).min(500);
+        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+        true
+    }
+}
+
 /// One engine transaction serving document commands.
 #[derive(Debug)]
 pub struct DocTxn {
@@ -1010,19 +1052,51 @@ impl DocStore {
     /// Deletes every key in `[lo, hi)` in batches, each its own
     /// transaction (DDL lock held, so nothing writes there).
     async fn delete_range(&self, lo: &[u8], hi: &[u8]) -> Result<(), MongoError> {
+        let mut retry = DdlRetry::new();
         loop {
-            let mut t = self.begin(false);
-            let rows = t.scan(lo, hi, Dir::Forward, 1000)?;
-            if rows.is_empty() {
-                t.rollback();
-                return Ok(());
+            match self.delete_batch(lo, hi).await {
+                Ok(true) => {}
+                Ok(false) => return Ok(()),
+                Err(e) if retry.again(&e).await => {}
+                Err(e) => return Err(e),
             }
-            for (k, _) in rows {
-                t.lock_entry(&k).await?;
-                t.delete(k)?;
-            }
-            t.commit().await?;
         }
+    }
+
+    /// One batch of [`DocStore::delete_range`]: whether it deleted any.
+    async fn delete_batch(&self, lo: &[u8], hi: &[u8]) -> Result<bool, MongoError> {
+        let mut t = self.begin(false);
+        let rows = t.scan(lo, hi, Dir::Forward, 1000)?;
+        if rows.is_empty() {
+            t.rollback();
+            return Ok(false);
+        }
+        for (k, _) in rows {
+            t.lock_entry(&k).await?;
+            t.delete(k)?;
+        }
+        t.commit().await?;
+        Ok(true)
+    }
+
+    /// Deletes key `k` in a transaction of its own, retried as a drop's
+    /// steps are (SE2401).
+    pub(crate) async fn delete_entry(&self, k: Vec<u8>) -> Result<(), MongoError> {
+        let mut retry = DdlRetry::new();
+        loop {
+            match self.delete_once(&k).await {
+                Ok(()) => return Ok(()),
+                Err(e) if retry.again(&e).await => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    async fn delete_once(&self, k: &[u8]) -> Result<(), MongoError> {
+        let mut t = self.begin(false);
+        t.lock_entry(k).await?;
+        t.delete(k.to_vec())?;
+        t.commit().await
     }
 
     /// Drops collection `name` (DDL lock held). Whether it existed.
@@ -1033,11 +1107,12 @@ impl DocStore {
         let Some(c) = self.coll(tenant, name)? else {
             return Ok(false);
         };
-        let mut t = self.begin(false);
-        let rk = layout::coll_record(tenant, &name.db, &name.coll);
-        t.lock_entry(&rk).await?;
-        t.delete(rk)?;
-        t.commit().await?;
+        // Each step is retried through a write conflict or a unit's
+        // leadership moving (SE2401): once the record is gone a client's
+        // retry of the drop finds no collection, so the documents must go
+        // in this call.
+        self.delete_entry(layout::coll_record(tenant, &name.db, &name.coll))
+            .await?;
         self.bump_generation(tenant);
         self.cache().remove(&(tenant, name.clone()));
         if !c.meta.search_indexes.is_empty() {

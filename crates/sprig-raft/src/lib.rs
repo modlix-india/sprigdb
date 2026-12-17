@@ -56,6 +56,7 @@ pub mod consensus;
 pub mod engine_node;
 pub mod engine_snap;
 pub mod error;
+mod lag;
 mod lease;
 mod logger;
 pub mod logstore;

@@ -21,7 +21,9 @@
 //! admin $shardedDataDistribution: per sharded collection and leading
 //!                     gateway, its documents and bytes (bytes from the
 //!                     store's size estimate of each shard; documents the
-//!                     collection's count shared by those bytes)
+//!                     collection's count shared by those bytes); a
+//!                     count that can't be read fails the command, as a
+//!                     mongos does when a shard can't answer (SE2404)
 //! listShards, balancerStatus (mode "off": SprigDB's placement moves shard
 //! units, not a MongoDB balancer), balancerCollectionStatus, isdbgrid,
 //! getShardMap
@@ -356,6 +358,39 @@ async fn config_docs(c: &mut Conn, coll: &str) -> Result<Vec<Document>, MongoErr
     })
 }
 
+/// How long [`sizes_retried`] retries a transient error.
+const SIZES_RETRY_FOR: Duration = Duration::from_secs(10);
+
+/// Whether `e` is one a retry can get past: a write conflict (a lock or a
+/// split's cutover in the way) or a leadership that moved.
+fn transient(e: &MongoError) -> bool {
+    e.code == code::WRITE_CONFLICT
+        || (e.code == code::NOT_WRITABLE_PRIMARY && e.labels.contains(&"RetryableWriteError"))
+}
+
+/// The sizes of `coll`, read again through transient errors for up to
+/// [`SIZES_RETRY_FOR`] (right after `shardCollection` the new shard units'
+/// leaders are still spreading). Past that, or on any other error, the
+/// error: a `mongos` fails the command when a shard can't answer
+/// (code 6, host unreachable), it never counts the shard's documents as 0 (SE2404).
+async fn sizes_retried(
+    store: &sprig_doc::docstore::DocStore,
+    coll: &sprig_doc::docstore::Coll,
+) -> Result<sprig_doc::docstore::stats::Sizes, MongoError> {
+    let until = Instant::now() + SIZES_RETRY_FOR;
+    let mut attempt = 0u32;
+    loop {
+        match store.sizes(coll) {
+            Err(e) if transient(&e) && Instant::now() < until => {
+                attempt += 1;
+                let ms = (5u64 << attempt.min(7)).min(500);
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+            }
+            r => return r,
+        }
+    }
+}
+
 /// `$shardedDataDistribution`: per sharded collection, its documents and
 /// bytes by leading gateway.
 async fn distribution(c: &mut Conn) -> Result<Vec<Document>, MongoError> {
@@ -368,10 +403,13 @@ async fn distribution(c: &mut Conn) -> Result<Vec<Document>, MongoError> {
     };
     let mut out = Vec::new();
     for sh in &sharded {
-        let count = store
-            .coll(tenant, &sprig_doc::docstore::Name::new(&sh.db, &sh.name))?
-            .and_then(|coll| store.sizes(&coll).ok())
-            .map_or(0, |sizes| sizes.count);
+        // A collection dropped since `collections` read it has none; a
+        // read that fails is retried, then fails the command (SE2404).
+        let name = sprig_doc::docstore::Name::new(&sh.db, &sh.name);
+        let count = match store.coll(tenant, &name)? {
+            Some(coll) => sizes_retried(&store, &coll).await?.count,
+            None => 0,
+        };
         // Per leading gateway: bytes and shard units.
         let mut by: Vec<(String, u64, u64)> = Vec::new();
         for (_, shard) in &sh.ranges {
@@ -639,5 +677,15 @@ mod tests {
         for w in hs.windows(2) {
             assert!(hashed_value(w[0]) < hashed_value(w[1]), "{w:?}");
         }
+    }
+
+    #[test]
+    fn only_conflicts_and_moved_leaders_are_retried() {
+        let wc = MongoError::new(code::WRITE_CONFLICT, "w");
+        let moved = MongoError::new(code::NOT_WRITABLE_PRIMARY, "m").label("RetryableWriteError");
+        let fenced = MongoError::new(code::NOT_WRITABLE_PRIMARY, "f");
+        let other = MongoError::new(code::BAD_VALUE, "b");
+        assert!(transient(&wc) && transient(&moved));
+        assert!(!transient(&fenced) && !transient(&other));
     }
 }

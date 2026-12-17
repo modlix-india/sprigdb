@@ -20,6 +20,15 @@
 //!   WHERE k = 7` over 100,000 rows (1%) from each gateway: rows answered
 //!   over `UnitPeer` against rows its leaders read, with push-down on (at
 //!   most 2%) and off (100%).
+//! - `pd_4_a_split_scan_reads_each_row_about_once` (SE2242): each gateway
+//!   reads the whole 100,000-row table in `LIMIT 1000` pages by primary
+//!   key, with no filter: the rows its shards' leaders elsewhere read, at
+//!   most 1.3 times the rows of those shards.
+//! - `pd_5_planner_reads_read_each_row_about_once` (SE2385): each gateway
+//!   reads the whole table through the planner (an aggregate, `SUM(k)` and
+//!   `MAX(id)`, and `LIKE`, which the planner filters): answers exact, and
+//!   the rows its shards' leaders elsewhere read at most 1.3 times the rows
+//!   of those shards for each statement.
 //!
 //! ```sh
 //! SPRIGDB_ENGINE_GLOBAL_SNAPSHOT=on SPRIGDB_ENGINE_SHARD_LEADERS=spread \
@@ -32,7 +41,8 @@
 //!
 //! `SPRIG_PD_FILTERS` (default 240) filters, `SPRIG_PD_ROWS` (default
 //! 3,000) rows, `SPRIG_PD_SEED` (default 1), `SPRIG_PD_BIG` (default
-//! 100,000) rows for P2. Gateway n's metrics are read at
+//! 100,000) rows for P2 and `pd_4`, `SPRIG_PD_PAGE` (default 1,000) rows
+//! per page for `pd_4`. Gateway n's metrics are read at
 //! `127.0.0.1:<SPRIG_LIVE_PORT + 90 + n>/metrics`. Each test works in a
 //! database of its own, dropped at its start.
 
@@ -233,6 +243,25 @@ impl Env {
                 .sum::<f64>();
         }
         s
+    }
+
+    /// Waits (at most 60 s) until `metric` over `ns` holds still for 2 s, so
+    /// reads left over from the fill don't count against the next measured
+    /// statements: the table's statistics are collected again after it grew
+    /// by 10%, and that reads the shards on their leaders (SE2386). Returns
+    /// the rows counted while waiting and the milliseconds waited.
+    async fn quiet(&self, ns: &[u64], metric: &str) -> (f64, u128) {
+        let t0 = Instant::now();
+        let first = self.metric(ns, metric, "").await;
+        let mut prev = first;
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let now = self.metric(ns, metric, "").await;
+            if (now - prev).abs() < 0.5 || t0.elapsed() > Duration::from_secs(60) {
+                return (now - first, t0.elapsed().as_millis());
+            }
+            prev = now;
+        }
     }
 
     /// `replication.scan_pushdown` on or off on every gateway, once each
@@ -913,6 +942,35 @@ async fn pd_2_locking_reads_lock_the_same_rows_and_gaps() {
     assert_eq!(differ, 0, "locks differ with push-down on and off");
 }
 
+/// `db.big` (dropped and made again), split four ways: `rows` rows of
+/// `(id, id % 100, 60 bytes)`.
+async fn fill_big(opts: &OptsBuilder, db: &str, rows: u64) {
+    let mut c = Conn::new(opts.clone()).await.unwrap();
+    run_retrying(&mut c, opts, &format!("DROP DATABASE IF EXISTS {db}")).await;
+    run_retrying(&mut c, opts, &format!("CREATE DATABASE {db}")).await;
+    run_retrying(
+        &mut c,
+        opts,
+        &format!("CREATE TABLE {db}.big (id BIGINT NOT NULL PRIMARY KEY, k INT NOT NULL, pad VARCHAR(100) NOT NULL) SHARDS = 4"),
+    )
+    .await;
+    let mut id = 0;
+    while id < rows {
+        let mut q = format!("INSERT INTO {db}.big VALUES ");
+        for n in 0..1000 {
+            if id >= rows {
+                break;
+            }
+            if n > 0 {
+                q.push(',');
+            }
+            q.push_str(&format!("({id},{},'{}')", id % 100, "p".repeat(60)));
+            id += 1;
+        }
+        run_retrying(&mut c, opts, &q).await;
+    }
+}
+
 // ----- P2 ---------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -923,30 +981,7 @@ async fn pd_3_a_one_percent_filter_moves_one_percent() {
     let tenant = env.tenant_id().await;
     let home = env.home(tenant).await;
     let opts = env.opts(home, None, false);
-    let mut c = Conn::new(opts.clone()).await.unwrap();
-    run_retrying(&mut c, &opts, "DROP DATABASE IF EXISTS pdb_db").await;
-    run_retrying(&mut c, &opts, "CREATE DATABASE pdb_db").await;
-    run_retrying(
-        &mut c,
-        &opts,
-        "CREATE TABLE pdb_db.big (id BIGINT NOT NULL PRIMARY KEY, k INT NOT NULL, pad VARCHAR(100) NOT NULL) SHARDS = 4",
-    )
-    .await;
-    let mut id = 0;
-    while id < big {
-        let mut q = String::from("INSERT INTO pdb_db.big VALUES ");
-        for n in 0..1000 {
-            if id >= big {
-                break;
-            }
-            if n > 0 {
-                q.push(',');
-            }
-            q.push_str(&format!("({id},{},'{}')", id % 100, "p".repeat(60)));
-            id += 1;
-        }
-        run_retrying(&mut c, &opts, &q).await;
-    }
+    fill_big(&opts, "pdb_db", big).await;
     let leaders = spread(&env, tenant, 4).await;
     println!("pd3: {big} rows, shard leaders {leaders:?}, home {home}");
     let all = [1u64, 2, 3];
@@ -1031,4 +1066,155 @@ async fn pd_3_a_one_percent_filter_moves_one_percent() {
         on_read <= off_read,
         "push-down on read {on_read} rows on the leaders, off {off_read}"
     );
+}
+
+// ----- SE2242 -----------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "live: 3 gateways with spread shard leaders and global snapshot (see the module doc)"]
+async fn pd_4_a_split_scan_reads_each_row_about_once() {
+    let env = env().await;
+    let big = num("SPRIG_PD_BIG", 100_000);
+    let page = num("SPRIG_PD_PAGE", 1000);
+    // A filter besides the key range (`k < 50`: every other block of 50
+    // rows), whose pages leave rows out on the leaders.
+    let and = std::env::var("SPRIG_PD_AND")
+        .ok()
+        .filter(|w| !w.is_empty())
+        .map(|w| format!(" AND {w}"))
+        .unwrap_or_default();
+    let tenant = env.tenant_id().await;
+    let home = env.home(tenant).await;
+    fill_big(&env.opts(home, None, false), "pds_db", big).await;
+    let leaders = spread(&env, tenant, 4).await;
+    println!("pd4: {big} rows, shard leaders {leaders:?}, home {home}, pages of {page}{and}");
+    let all = [1u64, 2, 3];
+    let mut worst: f64 = 0.0;
+    for n in all {
+        let mut c = env.conn(n, "pds_db", false).await;
+        let expect: u64 = if and.is_empty() {
+            big
+        } else {
+            c.query_first(format!("SELECT COUNT(*) FROM big WHERE id >= 0{and}"))
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        // The shards led elsewhere hold about their share of the rows (the
+        // rows are placed by a hash of the key).
+        let elsewhere = leaders.values().filter(|l| **l != n).count() as u64;
+        let theirs = big * elsewhere / leaders.len() as u64;
+        let (drift, waited) = env.quiet(&all, SCANNED).await;
+        println!(
+            "pd4: before gw{n}: {drift} rows read in the background while waiting {waited} ms"
+        );
+        let (s0, p0) = (
+            env.metric(&all, SCANNED, "").await,
+            env.metric(&all, PEER_READS, "outcome=\"rows\"").await,
+        );
+        let t0 = Instant::now();
+        let mut last: i64 = -1;
+        let mut got = 0u64;
+        let mut statements = 0;
+        loop {
+            let ids: Vec<i64> = c
+                .query(format!(
+                    "SELECT id FROM big WHERE id > {last}{and} ORDER BY id LIMIT {page}"
+                ))
+                .await
+                .unwrap();
+            statements += 1;
+            let Some(&end) = ids.last() else { break };
+            assert!(ids.windows(2).all(|w| w[0] < w[1]), "gw{n}: out of order");
+            if and.is_empty() {
+                assert_eq!(ids[0], last + 1, "gw{n}: a row missed after {last}");
+            }
+            got += ids.len() as u64;
+            last = end;
+        }
+        let ms = t0.elapsed().as_millis();
+        let read = env.metric(&all, SCANNED, "").await - s0;
+        let pages = env.metric(&all, PEER_READS, "outcome=\"rows\"").await - p0;
+        let (tail, _) = env.quiet(&all, SCANNED).await;
+        if tail > 0.0 {
+            println!("pd4: after gw{n}: {tail} more rows read once its statements ended");
+        }
+        let r = if theirs > 0 {
+            read / theirs as f64
+        } else {
+            0.0
+        };
+        println!(
+            "pd4: gw{n}: {got} rows in {statements} statements, {ms} ms; shards led elsewhere {elsewhere}, \
+             their rows about {theirs}; rows read on their leaders {read} ({r:.3}x), pages {pages}"
+        );
+        assert_eq!(got, expect, "gw{n}");
+        if theirs > 0 {
+            worst = worst.max(r);
+        }
+    }
+    println!("pd4: worst rows read on the leaders per row of their shards {worst:.3}x");
+    assert!(worst <= 1.3, "the leaders read {worst:.3}x their rows");
+}
+
+// ----- SE2385 -----------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "live: 3 gateways with spread shard leaders and global snapshot (see the module doc)"]
+async fn pd_5_planner_reads_read_each_row_about_once() {
+    let env = env().await;
+    let big = num("SPRIG_PD_BIG", 100_000);
+    let tenant = env.tenant_id().await;
+    let home = env.home(tenant).await;
+    fill_big(&env.opts(home, None, false), "pdp_db", big).await;
+    let leaders = spread(&env, tenant, 4).await;
+    println!("pd5: {big} rows, shard leaders {leaders:?}, home {home}");
+    let all = [1u64, 2, 3];
+    // `k` is `id % 100`: its sum over ids 0..big.
+    let sum_k: u64 = (0..big).map(|i| i % 100).sum();
+    let statements = [
+        (
+            "aggregate",
+            "SELECT COUNT(*), SUM(k), MAX(id) FROM big".to_string(),
+        ),
+        (
+            "like",
+            "SELECT COUNT(*), SUM(k), MAX(id) FROM big WHERE pad LIKE 'p%'".to_string(),
+        ),
+    ];
+    let mut worst: f64 = 0.0;
+    for n in all {
+        let mut c = env.conn(n, "pdp_db", false).await;
+        let elsewhere = leaders.values().filter(|l| **l != n).count() as u64;
+        let theirs = big * elsewhere / leaders.len() as u64;
+        for (what, q) in &statements {
+            let (drift, waited) = env.quiet(&all, SCANNED).await;
+            println!(
+                "pd5: before gw{n} {what}: {drift} rows read in the background while waiting {waited} ms"
+            );
+            let s0 = env.metric(&all, SCANNED, "").await;
+            let t0 = Instant::now();
+            let row: Option<(u64, String, u64)> = c.query_first(q.as_str()).await.unwrap();
+            let ms = t0.elapsed().as_millis();
+            let read = env.metric(&all, SCANNED, "").await - s0;
+            let (count, sum, max) = row.expect("one row");
+            assert_eq!(count, big, "gw{n} {what}: count");
+            assert_eq!(sum, sum_k.to_string(), "gw{n} {what}: sum");
+            assert_eq!(max, big - 1, "gw{n} {what}: max");
+            let r = if theirs > 0 {
+                read / theirs as f64
+            } else {
+                0.0
+            };
+            println!(
+                "pd5: gw{n} {what}: {ms} ms; shards led elsewhere {elsewhere}, their rows about {theirs}; \
+                 rows read on their leaders {read} ({r:.3}x)"
+            );
+            if theirs > 0 {
+                worst = worst.max(r);
+            }
+        }
+    }
+    println!("pd5: worst rows read on the leaders per row of their shards {worst:.3}x");
+    assert!(worst <= 1.3, "the leaders read {worst:.3}x their rows");
 }

@@ -1947,3 +1947,272 @@ fn bit_columns_through_derived_tables() {
         assert!(msg.contains("BIT"), "{msg}");
     }
 }
+
+/// Rows read by primary key (`id IN (...)`, a full-text search's rows) are
+/// read in batches of keys, not with one store read per row (one round
+/// trip each where the unit is led on another node), and come back as the
+/// in-memory tables give them, keys without a row left out (SE2405).
+#[tokio::test]
+async fn rows_by_key_are_read_in_batches() {
+    use super::storage::STORE_READS;
+    let (e, f, _d) = shop().await;
+    let db = in_memory(&e, &f).await;
+    let reads = || STORE_READS.with(std::cell::Cell::get);
+    // 20 rows and 2 keys without one, in no key order.
+    let ids: Vec<String> = [
+        7, 300, 1, 24, 13, 2, 19, 5, 22, 11, 3, 400, 17, 9, 21, 4, 15, 8, 23, 6, 12, 10,
+    ]
+    .iter()
+    .map(ToString::to_string)
+    .collect();
+    for sql in [
+        format!(
+            "SELECT id, name, city FROM customers WHERE id IN ({})",
+            ids.join(", ")
+        ),
+        format!(
+            "SELECT id, name FROM customers WHERE id IN ({}) ORDER BY id DESC",
+            ids.join(", ")
+        ),
+        format!(
+            "SELECT id, city FROM customers WHERE id IN ({}) AND city = 'Oslo'",
+            ids.join(", ")
+        ),
+    ] {
+        let before = reads();
+        let got = select(&e, &f, &sql, &[]).await.unwrap();
+        let n = reads() - before;
+        let want = reference(&db, &sql, &[]).unwrap();
+        assert_eq!(sorted(got.clone()), sorted(want.clone()), "{sql}");
+        if sql.contains("ORDER BY") {
+            assert_eq!(got, want, "{sql}: the order");
+        }
+        assert!(!got.is_empty(), "{sql}: selects nothing");
+        assert!((1..=3).contains(&n), "{sql}: {n} store reads for 22 keys");
+    }
+    // `tier` is an ENUM, which the in-memory reference compares as a number:
+    // checked against the answer itself (gold for every third id).
+    let sql = format!(
+        "SELECT id, tier FROM customers WHERE id IN ({}) AND tier = 'gold' ORDER BY id",
+        ids.join(", ")
+    );
+    let before = reads();
+    let got = select(&e, &f, &sql, &[]).await.unwrap();
+    let n = reads() - before;
+    assert_eq!(
+        got.join(","),
+        "3|gold,6|gold,9|gold,12|gold,15|gold,21|gold,24|gold"
+    );
+    assert!((1..=3).contains(&n), "{sql}: {n} store reads for 22 keys");
+}
+
+/// The ids of `orders` another transaction can't lock now: every id up to
+/// 120 but those a `FOR UPDATE SKIP LOCKED` of the whole table gets.
+async fn locked_orders(e: &Engine, f: &Fake) -> Vec<i64> {
+    let mut p = plan::bind(&cx(f), &parse("SELECT id FROM orders"))
+        .unwrap()
+        .unwrap();
+    p.lock = Some(plan::RowLock {
+        exclusive: true,
+        wait: sprig_engine::txn::Wait::SkipLocked,
+    });
+    let mut txn = SessionTxn::default();
+    txn.begin(e, TxnOptions::mariadb(), false, Start::default())
+        .unwrap();
+    let o = e
+        .run_in(TENANT.0, &p, &[], false, txn.statement().unwrap())
+        .await
+        .unwrap();
+    txn.statement_done();
+    txn.rollback();
+    let free: Vec<i64> = o
+        .rows
+        .iter()
+        .map(|r| match r[0] {
+            Datum::Int(v) => v,
+            _ => panic!("an id first"),
+        })
+        .collect();
+    (1..=120).filter(|i| !free.contains(i)).collect()
+}
+
+/// Rows read by primary key lock what they locked before SE2405 (which
+/// reads a batch of keys at a time only where nothing is locked), at each
+/// isolation level: a plain read at REPEATABLE READ or READ COMMITTED locks
+/// nothing. A locking read (`FOR UPDATE`, `FOR SHARE`, and a SERIALIZABLE
+/// transaction's plain read) takes one of two plans, as the process-wide
+/// table statistics left by other tests lead the planner:
+/// - by key (one key at a time where rows are locked): exactly the rows
+///   reached (keys given twice once, keys without a row nothing, the rows
+///   an `OFFSET` passes over included, none past the `LIMIT`);
+/// - the whole table (measured on the code before SE2405 as on this one,
+///   SE2408): every row at REPEATABLE READ and SERIALIZABLE, the matching
+///   rows kept at READ COMMITTED.
+///
+/// The answers are the plain read's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rows_by_key_lock_as_before() {
+    let (e, f, _d) = shop().await;
+    let keys = "70, 300, 11, 24, 13, 99, 5, 70, 13";
+    let all6 = || vec![5, 11, 13, 24, 70, 99];
+    // (statement, the ids it matches, the ids it reaches by key)
+    let shapes: Vec<(String, Vec<i64>, Vec<i64>)> = vec![
+        (
+            format!("SELECT id, status FROM orders WHERE id IN ({keys})"),
+            all6(),
+            all6(),
+        ),
+        (
+            format!("SELECT id, status FROM orders WHERE id IN ({keys}) ORDER BY id LIMIT 3"),
+            all6(),
+            vec![5, 11, 13],
+        ),
+        (
+            format!("SELECT id FROM orders WHERE id IN ({keys}) ORDER BY id DESC LIMIT 2 OFFSET 2"),
+            all6(),
+            vec![13, 24, 70, 99],
+        ),
+        (
+            "SELECT id, amount FROM orders WHERE id IN (300, 400, 13, 13, 500)".to_owned(),
+            vec![13],
+            vec![13],
+        ),
+    ];
+    let s = seed();
+    let a = RunArgs {
+        tenant: TENANT.0,
+        params: &[],
+        seed: &s,
+        deadline: None,
+        stop: None,
+    };
+    let levels = [
+        Isolation::RepeatableRead,
+        Isolation::ReadCommitted,
+        Isolation::Serializable,
+    ];
+    let mut failed = Vec::new();
+    let every: Vec<i64> = (1..=120).collect();
+    for (sql, matched, reached) in &shapes {
+        let plain = select(&e, &f, sql, &[]).await.unwrap();
+        for level in levels {
+            for clause in ["", " FOR UPDATE", " FOR SHARE"] {
+                // The locking clause comes cut from the text, as the
+                // ports pass it.
+                let lock = (!clause.is_empty()).then(|| plan::RowLock {
+                    exclusive: clause == " FOR UPDATE",
+                    wait: sprig_engine::txn::Wait::Block,
+                });
+                let g = bind(&cx(&f), &parse(sql), Some(sql), lock)
+                    .unwrap()
+                    .unwrap();
+                let mut txn = SessionTxn::default();
+                let mut opts = TxnOptions::mariadb();
+                opts.isolation = level;
+                txn.begin(&e, opts, false, Start::default()).unwrap();
+                let rows = e.general_run_in(&g, &a, &mut txn).await.unwrap();
+                txn.statement_done();
+                let what = format!("{sql}{clause} ({level:?})");
+                let mut got = show(&g, &rows.columns, &rows.rows);
+                let mut want = plain.clone();
+                if !sql.contains("ORDER BY") {
+                    got.sort();
+                    want.sort();
+                }
+                if got != want {
+                    failed.push(format!("{what}: rows {got:?}, plain {want:?}"));
+                }
+                // (by key, the whole table)
+                let (by_key, whole): (&[i64], &[i64]) =
+                    if clause.is_empty() && level != Isolation::Serializable {
+                        (&[], &[])
+                    } else if level == Isolation::ReadCommitted {
+                        (reached, matched)
+                    } else {
+                        (reached, &every)
+                    };
+                let held = locked_orders(&e, &f).await;
+                if held != by_key && held != whole {
+                    failed.push(format!(
+                        "{what}: locks {held:?}, want {by_key:?} (by key) or {whole:?}"
+                    ));
+                }
+                txn.rollback();
+                let left = locked_orders(&e, &f).await;
+                if !left.is_empty() {
+                    failed.push(format!("{what}: {left:?} still locked after rollback"));
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// Primary-key lists (one key, a key twice, keys without a row, a few, a
+/// few dozen, more than a hundred in no order) under each shape of
+/// statement answer as the in-memory tables give them (SE2405's batches:
+/// 8 keys, then more; composite keys; joins; LIMIT, OFFSET, ORDER BY both
+/// ways). The same holds on the code before SE2405.
+#[tokio::test]
+async fn in_lists_answer_as_the_in_memory_tables() {
+    let (e, f, _d) = shop().await;
+    let db = in_memory(&e, &f).await;
+    let list = |n: i64, m: i64, of: i64| -> String {
+        (1..=n)
+            .map(|i| ((i * m) % of + 1).to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let lists = [
+        "7".to_owned(),
+        "7, 7".to_owned(),
+        "500, 3, -1".to_owned(),
+        "9, 1, 120, 60, 2, 2, 119, 0, 33".to_owned(),
+        list(33, 37, 140),
+        list(130, 53, 150),
+    ];
+    let shapes = [
+        "SELECT id, amount FROM orders WHERE id IN ({k})",
+        "SELECT id, status FROM orders WHERE id IN ({k}) ORDER BY id",
+        "SELECT id FROM orders WHERE id IN ({k}) ORDER BY id DESC",
+        "SELECT id, amount FROM orders WHERE id IN ({k}) ORDER BY id LIMIT 3",
+        "SELECT id FROM orders WHERE id IN ({k}) ORDER BY id DESC LIMIT 4 OFFSET 2",
+        "SELECT id, ref FROM orders WHERE id IN ({k}) AND status = 'paid'",
+        "SELECT COUNT(*), SUM(amount) FROM orders WHERE id IN ({k})",
+        "SELECT o.id, c.name FROM orders o JOIN customers c ON c.id = o.customer_id WHERE o.id IN ({k})",
+        "SELECT * FROM orders WHERE id IN ({k}) OR id = 77",
+        "SELECT o.id, i.line FROM orders o JOIN items i ON i.order_id = o.id WHERE o.id IN ({k}) ORDER BY o.id, i.line",
+        "SELECT order_id, line, sku FROM items WHERE order_id IN ({k}) AND line IN (1, 2)",
+    ];
+    let mut failed = Vec::new();
+    let mut answered = 0;
+    for shape in shapes {
+        for k in &lists {
+            let sql = shape.replace("{k}", k);
+            let want = reference(&db, &sql, &[]);
+            let got = select(&e, &f, &sql, &[])
+                .await
+                .map_err(|e| format!("{}: {}", e.protocol().mysql_errno, e.message));
+            let same = match (&want, &got) {
+                // Every ORDER BY here orders the rows completely.
+                (Ok(w), Ok(g)) if sql.contains("ORDER BY") => w == g,
+                (Ok(w), Ok(g)) => sorted(w.clone()) == sorted(g.clone()),
+                _ => false,
+            };
+            if !same {
+                failed.push(format!("{sql}\n  memory: {want:?}\n  engine: {got:?}"));
+            }
+            if let Ok(g) = &got
+                && !g.is_empty()
+            {
+                answered += 1;
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+    assert_eq!(shapes.len() * lists.len(), 66);
+    assert!(
+        answered >= 55,
+        "only {answered} of 66 statements select rows"
+    );
+}

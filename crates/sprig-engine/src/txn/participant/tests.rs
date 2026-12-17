@@ -945,3 +945,206 @@ fn a_delegated_commit_releases_the_coordinators_own_locks() {
     lock_free_now(d, &parent, "parent");
     assert_eq!(c.proxies_open() + p.proxies_open(), 0);
 }
+
+/// A physical key of `TENANT`'s `object` in `shard`.
+fn okey(shard: u32, object: u32, s: &str) -> Bytes {
+    let mut k = KeyPrefix {
+        tenant: TENANT,
+        shard,
+        object,
+        kind: kind::PRIMARY,
+        index: 0,
+    }
+    .to_vec();
+    k.extend_from_slice(s.as_bytes());
+    Bytes::from(k)
+}
+
+/// Runs a split step on `e`'s own log and waits until it applied.
+fn split_step(e: &Engine, unit: crate::log::UnitId, cmd: &crate::shards::SplitCmd) {
+    e.propose_split(unit, cmd, crate::log::Durability::Local)
+        .unwrap()
+        .wait_applied()
+        .unwrap();
+}
+
+/// Builds and copies `spec` on `e` (the cutover not yet proposed).
+fn split_build(e: &Engine, unit: crate::log::UnitId, spec: &crate::shards::SplitSpec) {
+    use crate::shards::SplitCmd;
+    split_step(e, unit, &SplitCmd::Build(spec.clone()));
+    let mut after = Vec::new();
+    while let Some((from, to)) = e.next_split_chunk(unit, &after, 1 << 20).unwrap() {
+        split_step(
+            e,
+            unit,
+            &SplitCmd::Chunk {
+                job: spec.job,
+                from,
+                to: to.clone(),
+            },
+        );
+        after = to;
+    }
+}
+
+/// `spec`'s cutover on `e`: `Ok` once applied (a cutover held back is the
+/// error).
+fn split_cutover(e: &Engine, unit: crate::log::UnitId, job: u64) -> Result<()> {
+    e.propose_cutover(unit, job, vec![1], 0, crate::log::Durability::Local)?
+        .wait_applied()?;
+    let cut = e
+        .split_state(unit)
+        .is_some_and(|s| s.spec.job == job && s.phase == crate::shards::Phase::Retired);
+    if cut {
+        Ok(())
+    } else {
+        Err(SprigError::new(
+            SprigCode::ShardBusy,
+            "the cutover applied as nothing",
+        ))
+    }
+}
+
+/// SE2190's limit under S2 (atomfix4): a transaction coordinated on C
+/// share-locks row x of shard 2 through P's proxy, then writes y on C
+/// from what it read, and commits. C's own checks look at C's maps and
+/// hold C's cutovers only, so P can cut shard 2 over between C's check
+/// and C's commit timestamp; a writer of x in its new shard on P then
+/// commits below C's commit, though C read x before that writer changed
+/// it: a read view between the two sees the writer's x without C's y.
+/// C's commit must take its timestamp before P's cutover (or end with
+/// 39424). C has applied the split's build (as a follower of shard 2's
+/// unit would), not its cutover. The test holds C's commit latch to stop
+/// the commit after its checks.
+#[test]
+fn a_commit_that_locked_a_row_on_a_participant_takes_its_timestamp_before_that_cutover() {
+    use crate::shards::{SplitSpec, Target};
+    let pr = pair();
+    let tu = crate::log::UnitId(tenant_unit());
+    // Object 1 split out of shard 0 into shards 2 and 3 on both nodes;
+    // object 2's row y stays in shard 0.
+    let ids: Vec<String> = (0..16).map(|i| format!("r{i:02}")).collect();
+    let rows: Vec<(Bytes, &str)> = ids.iter().map(|i| (okey(0, 1, i), "1000")).collect();
+    let y = okey(0, 2, "y");
+    let first = SplitSpec {
+        job: 1,
+        tenant: TENANT,
+        sources: vec![0],
+        objects: vec![1],
+        targets: vec![
+            Target { lo: 0, shard: 2 },
+            Target {
+                lo: 1 << 63,
+                shard: 3,
+            },
+        ],
+        dist: Vec::new(),
+    };
+    for e in [&pr.c, &pr.p] {
+        let mut all = rows.clone();
+        all.push((y.clone(), "1000"));
+        seed(e, &all);
+        let on = e.remote_participant();
+        e.set_remote_participant(false);
+        split_build(e, tu, &first);
+        split_cutover(e, tu, 1).unwrap();
+        e.set_remote_participant(on);
+    }
+    // x: a row of shard 2.
+    let id = ids
+        .iter()
+        .find(|i| first.route(crate::shards::entry_hash(&okey(0, 1, i)).unwrap()) == 2)
+        .unwrap();
+    let x = okey(2, 1, id);
+    // Shard 2 (the hash's lower half) splits into shards 6 and 7: built on
+    // P, which leads it, and on C, which follows it.
+    let second = SplitSpec {
+        job: 2,
+        tenant: TENANT,
+        sources: vec![2],
+        objects: Vec::new(),
+        targets: vec![
+            Target { lo: 0, shard: 6 },
+            Target {
+                lo: 1 << 62,
+                shard: 7,
+            },
+        ],
+        dist: Vec::new(),
+    };
+    let s2 = crate::log::UnitId(shard_unit(2));
+    for e in [&pr.c, &pr.p] {
+        let on = e.remote_participant();
+        e.set_remote_participant(false);
+        split_build(e, s2, &second);
+        e.set_remote_participant(on);
+    }
+    let x_new = okey(second.route(crate::shards::entry_hash(&x).unwrap()), 1, id);
+    // t1 on C: x FOR SHARE (on P), y FOR UPDATE (on C), y written.
+    let mut t1 = pr.c.begin(TxnOptions::mariadb()).unwrap();
+    assert_eq!(
+        t1.lock_get_blocking(&x, LockRequest::for_share()).unwrap(),
+        Locked::Row(Some(b("1000")))
+    );
+    assert!(t1.has_remote_parts());
+    t1.lock_get_blocking(&y, LockRequest::for_update()).unwrap();
+    t1.put(y.to_vec(), b("2000")).unwrap();
+    let latch = pr.c.txn_shared().latch(tenant_unit());
+    let held = latch.lock().unwrap();
+    let committing = std::thread::spawn(move || {
+        let c = t1.commit()?;
+        let cts = c.cts();
+        c.wait()?;
+        Ok::<_, SprigError>(cts)
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    // P cuts shard 2 over while t1's commit waits, then a writer of x in
+    // its new shard commits there.
+    let p_local = |e: &Engine| {
+        let on = e.remote_participant();
+        e.set_remote_participant(false);
+        let mut t2 = e.begin(TxnOptions::mariadb()).unwrap();
+        assert_eq!(
+            t2.lock_get_blocking(&x_new, LockRequest::for_update())
+                .unwrap(),
+            Locked::Row(Some(b("1000")))
+        );
+        t2.put(x_new.to_vec(), b("995")).unwrap();
+        let c = t2.commit().unwrap();
+        let cts = c.cts();
+        c.wait().unwrap();
+        e.set_remote_participant(on);
+        cts
+    };
+    // The two engines' clocks run in step here only through the calls
+    // between them: C's clock is raised to t2's commit, as a later commit
+    // on C would be by wall time.
+    let early = match split_cutover(&pr.p, s2, 2) {
+        Ok(()) => {
+            let cts = p_local(&pr.p);
+            pr.c.txn_shared().observe(cts);
+            Some(cts)
+        }
+        Err(err) => {
+            assert!(err.retryable, "{err}");
+            None
+        }
+    };
+    drop(held);
+    let t1_done = committing.join().unwrap();
+    settle_all(&pr);
+    let t2_cts = early.unwrap_or_else(|| {
+        split_cutover(&pr.p, s2, 2).unwrap();
+        p_local(&pr.p)
+    });
+    match t1_done {
+        Ok(t1_cts) => assert!(
+            t1_cts < t2_cts,
+            "t1 share-locked x on P before t2 changed it, yet committed above t2 ({t1_cts:?} > {t2_cts:?}): a view at t2's timestamp sees t2's x without t1's y"
+        ),
+        Err(err) => {
+            assert!(err.retryable, "{err}");
+            assert_eq!(err.code(), Some(SprigCode::ShardMapChanged), "{err}");
+        }
+    }
+}

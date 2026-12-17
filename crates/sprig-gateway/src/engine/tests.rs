@@ -2386,9 +2386,9 @@ async fn an_xa_branch_is_prepared_listed_and_finished_by_its_xid() {
     a.txn.xa_prepare(true).await.unwrap();
     assert_eq!(a.txn.xa_phase(), Some(XaPhase::Prepared));
     assert!(!a.txn.is_open() && a.txn.reported());
-    assert_eq!(session::xa_recover(&e, tenant), vec![x1.clone()]);
+    assert_eq!(session::xa_recover(&e, tenant).unwrap(), vec![x1.clone()]);
     assert!(
-        session::xa_recover(&e, tenant + 1).is_empty(),
+        session::xa_recover(&e, tenant + 1).unwrap().is_empty(),
         "another tenant sees none"
     );
     // Its row is locked and its change invisible; another session can't
@@ -2396,7 +2396,7 @@ async fn an_xa_branch_is_prepared_listed_and_finished_by_its_xid() {
     assert_eq!(b.k(&e, &f, 1).await, Some(10));
     let r = b.run(&e, &f, "UPDATE sbtest1 SET k = 0 WHERE id = 1").await;
     assert_eq!(code(r), 1205);
-    let err = session::xa_finish(&e, &k1, true).await.unwrap_err();
+    let err = session::xa_finish(&e, tenant, &k1, true).await.unwrap_err();
     assert_eq!(err.protocol().mysql_errno, 1397);
     a.txn.xa_finish_own(&e, true).await.unwrap();
     assert_eq!(a.txn.xa_phase(), None);
@@ -2417,10 +2417,12 @@ async fn an_xa_branch_is_prepared_listed_and_finished_by_its_xid() {
     m.txn.xa_prepare(false).await.unwrap();
     assert_eq!(m.txn.xa_phase(), None);
     assert!(!m.txn.reported());
-    assert_eq!(session::xa_recover(&e, tenant), vec![x2.clone()]);
-    session::xa_finish(&e, &k2, false).await.unwrap();
+    assert_eq!(session::xa_recover(&e, tenant).unwrap(), vec![x2.clone()]);
+    session::xa_finish(&e, tenant, &k2, false).await.unwrap();
     assert_eq!(b.k(&e, &f, 2).await, Some(20));
-    let err = session::xa_finish(&e, &k2, false).await.unwrap_err();
+    let err = session::xa_finish(&e, tenant, &k2, false)
+        .await
+        .unwrap_err();
     assert_eq!(err.protocol().mysql_errno, 1397);
     // A deadlock (here: the engine ending the transaction) leaves the
     // branch with nothing but XA ROLLBACK; a session that leaves with an
@@ -2432,7 +2434,7 @@ async fn an_xa_branch_is_prepared_listed_and_finished_by_its_xid() {
     c.txn.rollback();
     c.txn.xa_leave();
     assert!(!session::xa_taken(&e, &k3));
-    assert!(session::xa_recover(&e, tenant).is_empty());
+    assert!(session::xa_recover(&e, tenant).unwrap().is_empty());
 }
 
 #[tokio::test]

@@ -173,3 +173,61 @@ fn a_parent_in_a_missing_database_stays_as_written() {
     assert!(rewrite(b"CREATE TABLE nodb.c (id INT PRIMARY KEY)", &ctx).is_err());
     assert!(rewrite(b"SELECT * FROM nodb.t", &ctx).is_err());
 }
+
+/// SE2399: `DATABASE()` in a select list keeps the function's type (both
+/// servers report `VARCHAR(64)`) and, as a whole item without an alias, its
+/// name as written; in other clauses it stays the plain literal the
+/// planners read as a constant.
+#[test]
+fn database_in_a_select_list_keeps_its_type() {
+    let m = MemoryNameMap::new(TenantId(1)).with_db(1, "d", 1, 1);
+    let sub = |sql: &str, current: Option<&str>| {
+        let ctx = RewriteCtx::new(&m, Persona::MySql84).current_db(current);
+        let r = rewrite(sql.as_bytes(), &ctx).unwrap();
+        String::from_utf8(apply_edits(sql.as_bytes(), &r.edits)).unwrap()
+    };
+    let typed = "CONCAT(CAST('d' AS CHAR(64)))";
+    assert_eq!(
+        sub("SELECT DATABASE()", Some("d")),
+        format!("SELECT {typed} AS `DATABASE()`")
+    );
+    assert_eq!(
+        sub("SELECT DATABASE() AS x, CONCAT('a', SCHEMA())", Some("d")),
+        format!("SELECT {typed} AS x, CONCAT('a', {typed})")
+    );
+    assert_eq!(
+        sub("SELECT database(), DATABASE() d, SCHEMA( );", None),
+        "SELECT CONCAT(CAST(NULL AS CHAR(64))) AS `database()`, \
+         CONCAT(CAST(NULL AS CHAR(64))) d, CONCAT(CAST(NULL AS CHAR(64))) AS `SCHEMA( )`;"
+    );
+    assert_eq!(
+        sub(
+            "SELECT DISTINCT DATABASE() IS NULL, DATABASE() = 'd'",
+            Some("d")
+        ),
+        format!("SELECT DISTINCT {typed} IS NULL, {typed} = 'd'")
+    );
+    assert_eq!(
+        sub(
+            "SELECT CASE WHEN 1 THEN DATABASE() END, (DATABASE())",
+            Some("d")
+        ),
+        format!("SELECT CASE WHEN 1 THEN {typed} END, ({typed})")
+    );
+    let s = sub(
+        "SELECT a, DATABASE() FROM d.t WHERE b = DATABASE() ORDER BY DATABASE()",
+        Some("d"),
+    );
+    assert!(
+        s.starts_with(&format!("SELECT a, {typed} AS `DATABASE()` FROM "))
+            && s.ends_with("WHERE b = 'd' ORDER BY 'd'"),
+        "{s}"
+    );
+    assert_eq!(
+        sub(
+            "SELECT (SELECT DATABASE() FROM DUAL WHERE DATABASE() = 'd')",
+            Some("d")
+        ),
+        format!("SELECT (SELECT {typed} AS `DATABASE()` FROM DUAL WHERE 'd' = 'd')")
+    );
+}

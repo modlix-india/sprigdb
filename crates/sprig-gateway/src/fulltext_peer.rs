@@ -472,19 +472,36 @@ pub(crate) struct LoopBack {
     pub m: std::sync::Weak<fulltext::Manager>,
     /// Calls answered.
     pub calls: std::sync::atomic::AtomicU64,
-    /// Set while a call is served: the serving side holds every shard, the
-    /// asking side none.
-    pub serving: std::sync::atomic::AtomicBool,
+    /// Calls being served: while any is, the serving side holds every
+    /// shard, the asking side none.
+    pub serving: std::sync::atomic::AtomicU64,
+    /// How long each call takes at least (a network's round trip).
+    pub pause: Duration,
+    /// The most calls served at once.
+    pub most: std::sync::atomic::AtomicU64,
 }
 
 #[cfg(test)]
 impl LoopBack {
+    /// A loop back for `m`, its calls taking at least `pause`.
+    pub(crate) fn new(m: &std::sync::Arc<fulltext::Manager>, pause: Duration) -> Self {
+        Self {
+            m: std::sync::Arc::downgrade(m),
+            calls: std::sync::atomic::AtomicU64::new(0),
+            serving: std::sync::atomic::AtomicU64::new(0),
+            pause,
+            most: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
     fn serve(&self, m: &fulltext::Manager, req: &FullTextShardRequest, rank: bool) -> Reply {
         use std::sync::atomic::Ordering::SeqCst;
         self.calls.fetch_add(1, SeqCst);
-        self.serving.store(true, SeqCst);
+        let now = self.serving.fetch_add(1, SeqCst) + 1;
+        self.most.fetch_max(now, SeqCst);
+        std::thread::sleep(self.pause);
         let r = serve_with(m, req, rank);
-        self.serving.store(false, SeqCst);
+        self.serving.fetch_sub(1, SeqCst);
         r
     }
 }
@@ -493,7 +510,7 @@ impl LoopBack {
 impl RemoteShards for LoopBack {
     fn copy_here(&self, unit: UnitId) -> bool {
         sprig_engine::shards::shard_of_unit(unit).is_none()
-            || self.serving.load(std::sync::atomic::Ordering::SeqCst)
+            || self.serving.load(std::sync::atomic::Ordering::SeqCst) > 0
     }
 
     fn stats(&self, ask: &ShardAsk) -> Result<Stats> {

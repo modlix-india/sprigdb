@@ -25,6 +25,9 @@
 //!    `config.chunks` (one per shard unit, `MinKey` to `MaxKey`, on listed
 //!    shards), `$shardedDataDistribution`, the other `config` reads; `config`
 //!    is read-only (13).
+//! 4. `ms_4_drop_database_while_shard_leaders_move` (SE2401): `dropDatabase`
+//!    right after `shardCollection`, at growing delays, while the shard
+//!    leaders spread: ok every time, nothing left.
 //!
 //! Needs the local stack of `tools/live/stack.sh` with three gateways and
 //! placement on, and a tenant made by `stack.sh tenant`:
@@ -737,4 +740,137 @@ async fn ms_3_mongos_presentation() {
         .expect_err("a write to config");
     assert_eq!(code_of(&e), 13, "{e:?}");
     c.database(db).drop().await.unwrap();
+}
+
+/// 4. `dropDatabase` right after `shardCollection`, while the spread shard
+/// leaders move (SE2401): ok every time, as a `mongos` answers it through a
+/// migration or a shard's step-down, and nothing of the database is left.
+#[tokio::test]
+#[ignore = "needs the live stack (see the module's doc)"]
+async fn ms_4_drop_database_while_shard_leaders_move() {
+    let c = client(1).await;
+    for i in 0..6u64 {
+        let db = format!("m15drop{i}");
+        let _ = c.database(&db).drop().await;
+        c.database(&db)
+            .collection::<Document>("p")
+            .insert_many(docs(0, 400))
+            .await
+            .unwrap();
+        admin(
+            &c,
+            doc! {"shardCollection": format!("{db}.p"), "key": {"_id": "hashed"}, "numInitialChunks": 3},
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(400 * i)).await;
+        let t0 = Instant::now();
+        let r = c.database(&db).drop().await;
+        println!(
+            "ms4: {db}: dropDatabase {}ms after shardCollection: {} in {} ms",
+            400 * i,
+            r.as_ref()
+                .map_or_else(|e| format!("code {}", code_of(e)), |()| "ok".to_owned()),
+            t0.elapsed().as_millis()
+        );
+        r.unwrap_or_else(|e| panic!("dropDatabase {db}: {e}"));
+        let names = c.database(&db).list_collection_names().await.unwrap();
+        assert!(names.is_empty(), "{db}: {names:?}");
+    }
+}
+
+/// `$shardedDataDistribution` read on every gateway at once after each
+/// `shardCollection`, while the new shard units' leaders spread: each
+/// answer holds every document, or the command fails; never a count of 0
+/// (SE2404). `MS5_ROUNDS` collections (default 6), each read for `MS5_WATCH_MS`
+/// (default 3,000).
+#[tokio::test]
+#[ignore = "needs the live stack (see the module's doc)"]
+async fn ms_5_data_distribution_right_after_shard_collection() {
+    let rounds: u32 = std::env::var("MS5_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(6);
+    let watch_ms: u64 = std::env::var("MS5_WATCH_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3000);
+    let mut reads = 0u32;
+    let c = client(1).await;
+    let mut cs = Vec::new();
+    for n in 1..=NODES {
+        cs.push(client(n).await);
+    }
+    let mut bad = Vec::new();
+    let mut errors = 0u32;
+    for k in 0..rounds {
+        let db = format!("m15dd5x{k}");
+        let _ = c.database(&db).drop().await;
+        c.database(&db)
+            .collection::<Document>("p")
+            .insert_many(docs(0, 400))
+            .await
+            .unwrap();
+        admin(
+            &c,
+            doc! {"shardCollection": format!("{db}.p"), "key": {"_id": "hashed"}, "numInitialChunks": 3},
+        )
+        .await
+        .unwrap();
+        // Every gateway at once, again and again while the new units'
+        // leaders spread.
+        let watch = std::time::Instant::now();
+        while watch.elapsed() < std::time::Duration::from_millis(watch_ms) {
+            let asks = cs.iter().map(|cn| {
+                let ns = format!("{db}.p");
+                async move {
+                    cn.database("admin")
+                        .run_command(doc! {"aggregate": 1, "pipeline": [{"$shardedDataDistribution": {}}, {"$match": {"ns": ns}}], "cursor": {}})
+                        .await
+                }
+            });
+            for (n, r) in futures::future::join_all(asks)
+                .await
+                .into_iter()
+                .enumerate()
+            {
+                let n = n + 1;
+                let dd = match r {
+                    Ok(dd) => dd,
+                    Err(e) => {
+                        // A failed read is a correct answer; a wrong count isn't.
+                        println!("ms5: round {k} gw{n}: error {}: {e}", code_of(&e));
+                        errors += 1;
+                        continue;
+                    }
+                };
+                let rows = dd
+                    .get_document("cursor")
+                    .unwrap()
+                    .get_array("firstBatch")
+                    .unwrap();
+                let owned: i64 = rows
+                    .iter()
+                    .flat_map(|r| r.as_document().unwrap().get_array("shards").unwrap())
+                    .map(|s| {
+                        s.as_document()
+                            .unwrap()
+                            .get_i64("numOwnedDocuments")
+                            .unwrap()
+                    })
+                    .sum();
+                if rows.len() != 1 || !(390..=400).contains(&owned) {
+                    println!("ms5: round {k} gw{n}: owned {owned}: {dd}");
+                    bad.push((k, n, owned));
+                }
+            }
+            reads += 1;
+        }
+        c.database(&db).drop().await.unwrap();
+    }
+    println!(
+        "ms5: {rounds} rounds, {reads} reads of 3 gateways, {} wrong answers, {errors} errors",
+        bad.len()
+    );
+    assert!(bad.is_empty(), "wrong counts (round, gw, owned): {bad:?}");
 }

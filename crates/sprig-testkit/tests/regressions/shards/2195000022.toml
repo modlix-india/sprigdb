@@ -1,0 +1,9 @@
+suite = "shards"
+seed = 2195000022
+failure = "shards: job 3 cut over on only 1 of its sources"
+
+[[plan.faults]]
+at_ms = 4346
+kind = "pause"
+node = "n1"
+for_ms = 1456

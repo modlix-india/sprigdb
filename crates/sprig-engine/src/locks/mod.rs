@@ -160,6 +160,12 @@ pub enum Acquire {
     Deadlock,
     /// The transaction's lock memory is exhausted (1206). Not queued.
     TableFull,
+    /// The key is in a unit this node is taking the leadership of, between
+    /// the doom of the unit's old lock holders and the restore of its
+    /// prepared transactions' locks ([`LockTable::doom_and_close`],
+    /// SE2356). Not queued; the caller rolls back the whole transaction
+    /// (1213, retryable).
+    Closed,
 }
 
 /// What [`LockTable::try_grant`] did.
@@ -173,6 +179,8 @@ enum TryGrant {
     Blocked(Option<LockMode>),
     /// The transaction's lock memory can't take it.
     Full,
+    /// The key is in a closed range ([`Acquire::Closed`]).
+    Closed,
 }
 
 /// The answer to a gap lock request. A gap lock never waits.
@@ -488,6 +496,16 @@ struct StripeTxn {
 struct Stripe {
     keys: HashMap<Bytes, KeyLocks>,
     txns: IdMap<StripeTxn>,
+    /// Ranges no record lock is granted in ([`LockTable::doom_and_close`],
+    /// SE2356). Every stripe has the same list, written with every stripe
+    /// held, so a grant reads the stripe it already holds: no cost while
+    /// the list is empty.
+    closed: Vec<crate::keys::KeyRange>,
+}
+
+/// Whether `key` is in one of a stripe's closed ranges.
+fn closed_to(closed: &[crate::keys::KeyRange], key: &[u8]) -> bool {
+    !closed.is_empty() && closed.iter().any(|r| r.contains(key))
 }
 
 /// A transaction's entry in the hub: its wait and its gap locks.
@@ -707,6 +725,48 @@ impl LockTable {
     /// with 1213, and its rollback releases its locks). Returns them.
     pub fn doom_range(&self, range: &crate::keys::KeyRange) -> Vec<TxnId> {
         let mut g = self.all();
+        Self::doom_in(&mut g, &self.doomed, range)
+    }
+
+    /// [`LockTable::doom_range`], and no record lock is granted in `range`
+    /// from then on ([`Acquire::Closed`]) until [`LockTable::reopen`],
+    /// except the locks [`LockTable::restore_exclusive`] gives back to
+    /// prepared transactions (SE2356). Under one latch of the whole table:
+    /// every holder of a lock in the range when it closes is doomed, so
+    /// while it is closed nothing but doomed transactions and restored
+    /// owners holds a lock there. A node taking a unit's leadership closes
+    /// the unit's range before it restores the unit's prepared
+    /// transactions' locks, and reopens it after: a writer that came in
+    /// between would hold a row a prepared transaction holds, and one of
+    /// the two writes would be lost.
+    pub fn doom_and_close(&self, range: &crate::keys::KeyRange) -> Vec<TxnId> {
+        let mut g = self.all();
+        let out = Self::doom_in(&mut g, &self.doomed, range);
+        for s in &mut g.s {
+            s.closed.push(range.clone());
+        }
+        out
+    }
+
+    /// Ends one [`LockTable::doom_and_close`] of `range`. One stripe at a
+    /// time: a stripe open before the others only lets writers in after
+    /// the restore, as the last one does.
+    pub fn reopen(&self, range: &crate::keys::KeyRange) {
+        for stripe in &*self.stripes {
+            let mut s = latch(stripe);
+            if let Some(i) = s.closed.iter().position(|r| r == range) {
+                s.closed.swap_remove(i);
+            }
+        }
+    }
+
+    /// Whether a record lock on `key` would be refused as closed.
+    #[must_use]
+    pub fn is_closed(&self, key: &[u8]) -> bool {
+        closed_to(&latch(&self.stripes[stripe_of(key)]).closed, key)
+    }
+
+    fn doom_in(g: &mut All<'_>, doomed: &AtomicUsize, range: &crate::keys::KeyRange) -> Vec<TxnId> {
         let mut hit: HashSet<TxnId> = HashSet::new();
         let upper = match &range.end {
             Some(e) => Bound::Excluded(Bytes::copy_from_slice(e)),
@@ -737,9 +797,9 @@ impl LockTable {
         out.sort_unstable();
         for t in &out {
             if g.hub().doomed.insert(*t, Doom::LeaderChange).is_none() {
-                self.doomed.fetch_add(1, Ordering::AcqRel);
+                doomed.fetch_add(1, Ordering::AcqRel);
             }
-            if let Some(slot) = Self::withdraw(&mut g, *t) {
+            if let Some(slot) = Self::withdraw(g, *t) {
                 slot.set(SlotState::Interrupted(Interrupt::Kill));
             }
         }
@@ -787,6 +847,7 @@ impl LockTable {
                     return Acquire::Granted { fresh, upgrade };
                 }
                 TryGrant::Full => return Acquire::TableFull,
+                TryGrant::Closed => return Acquire::Closed,
                 TryGrant::Blocked(_) if !enqueue => {
                     Self::drop_if_empty(&mut s, key);
                     return Acquire::WouldWait;
@@ -836,6 +897,7 @@ impl LockTable {
                     return (Acquire::Granted { fresh, upgrade }, mode);
                 }
                 TryGrant::Full => return (Acquire::TableFull, mode),
+                TryGrant::Closed => return (Acquire::Closed, mode),
                 TryGrant::Blocked(_) if !enqueue => {
                     Self::drop_if_empty(&mut s, key);
                     return (Acquire::WouldWait, mode);
@@ -862,7 +924,10 @@ impl LockTable {
         key: &Bytes,
         mode: LockMode,
     ) -> TryGrant {
-        let Stripe { keys, txns } = stripe;
+        let Stripe { keys, txns, closed } = stripe;
+        if closed_to(closed, key) {
+            return TryGrant::Closed;
+        }
         let tx = self.stripe_txn(txns, si, txn, writes);
         Self::grant_in(
             self.config.max_lock_bytes_per_txn,
@@ -968,11 +1033,19 @@ impl LockTable {
             let Some((_, s)) = cur.as_mut() else {
                 break;
             };
-            let Stripe { keys: map, txns } = &mut **s;
+            let Stripe {
+                keys: map,
+                txns,
+                closed,
+            } = &mut **s;
+            if closed_to(closed, key) {
+                // The caller asks for it alone, and is refused.
+                break;
+            }
             let tx = self.stripe_txn(txns, si, txn, writes);
             match Self::grant_in(max, map, &mut hub, tx, txn, key, mode) {
                 TryGrant::Granted { fresh, upgrade } => new.push(fresh && !upgrade),
-                TryGrant::Blocked(_) | TryGrant::Full => {
+                TryGrant::Blocked(_) | TryGrant::Full | TryGrant::Closed => {
                     if map
                         .get(key)
                         .is_some_and(|e| e.granted.is_empty() && e.waiters.is_empty())
@@ -1008,6 +1081,7 @@ impl LockTable {
                     return Acquire::Granted { fresh, upgrade };
                 }
                 TryGrant::Full => return Acquire::TableFull,
+                TryGrant::Closed => return Acquire::Closed,
                 TryGrant::Blocked(held) => held,
             }
         };
@@ -1017,7 +1091,7 @@ impl LockTable {
         }
         let slot = Arc::new(Slot::default());
         let core = {
-            let Stripe { keys, txns } = &mut *g.s[si];
+            let Stripe { keys, txns, .. } = &mut *g.s[si];
             let entry = keys.entry(key.clone()).or_default();
             entry.waiters.push_back(Waiter {
                 txn,
@@ -1050,14 +1124,35 @@ impl LockTable {
     }
 
     /// Gives `txn` the X lock on `key` outright: no queue, no memory cap.
-    /// Only for rebuilding a prepared transaction's locks after a restart,
-    /// before anything else runs; a lock it must hold can't be refused.
-    pub fn restore_exclusive(&self, txn: TxnId, writes: &Arc<AtomicUsize>, key: &Bytes) {
+    /// Only for rebuilding a prepared transaction's locks (after a restart,
+    /// or where a unit's leadership changes); a lock it must hold can't be
+    /// refused.
+    ///
+    /// Returns the other transactions that held `key` exclusively and
+    /// weren't doomed (SE2331): the caller checks that each is one of its
+    /// own bookkeeping owners of the same rows; any other is a writer that
+    /// got the row while a prepared transaction should have held it.
+    pub fn restore_exclusive(
+        &self,
+        txn: TxnId,
+        writes: &Arc<AtomicUsize>,
+        key: &Bytes,
+    ) -> Vec<TxnId> {
         let si = stripe_of(key);
         let mut s = latch(&self.stripes[si]);
         let mut hub = HubLatch::new(&self.hub);
-        let Stripe { keys, txns } = &mut *s;
+        let Stripe { keys, txns, .. } = &mut *s;
         let entry = keys.entry(key.clone()).or_default();
+        let mut others: Vec<TxnId> = entry
+            .granted
+            .iter()
+            .filter(|(t, m)| *t != txn && *m == LockMode::Exclusive)
+            .map(|(t, _)| *t)
+            .collect();
+        if !others.is_empty() && self.doomed.load(Ordering::Acquire) > 0 {
+            let h = hub.get();
+            others.retain(|t| !h.doomed.contains_key(t));
+        }
         let tx = self.stripe_txn(txns, si, txn, writes);
         if let Some(g) = entry.granted.iter_mut().find(|(t, _)| *t == txn) {
             g.1 = LockMode::Exclusive;
@@ -1067,6 +1162,7 @@ impl LockTable {
             tx.core.charge(key);
         }
         hub.get().xkeys.insert(key.clone(), txn);
+        others
     }
 
     // ----- gap locks ----------------------------------------------------------
@@ -1592,7 +1688,7 @@ impl LockTable {
     /// Grants queued requests on `key` in FIFO order while they are
     /// compatible with what is granted and with earlier waiters.
     fn regrant(stripe: &mut Stripe, hub: &mut HubLatch<'_>, key: &Bytes) {
-        let Stripe { keys, txns } = &mut *stripe;
+        let Stripe { keys, txns, .. } = &mut *stripe;
         let Some(entry) = keys.get_mut(key) else {
             return;
         };
@@ -1818,7 +1914,7 @@ impl LockTable {
             }
             let mut s = latch(stripe);
             let mut shared = Vec::new();
-            let Stripe { keys, txns } = &mut *s;
+            let Stripe { keys, txns, .. } = &mut *s;
             if let Some(tx) = txns.get_mut(&txn) {
                 let mut bytes = 0;
                 tx.keys.retain(|k| {

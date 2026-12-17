@@ -3,9 +3,9 @@
 //! `recovery.stability_minutes` is least-busy placement's, declared in
 //! [`crate::settings`].
 //! (`recovery.max_rebuilds_per_cluster`, the scheduler's rebuild slots,
-//! went in P3 slice 5d; the tenant DC failover's keys (`failover.rpo_seconds`,
-//! `standby_dcs`, `min_sites`, the observers', `recovery.*` traffic steps,
-//! ...) with it in slice 13.)
+//! went in P3 slice 5d; the tenant DC failover's keys (`standby_dcs`,
+//! `min_sites`, the observers', `recovery.*` traffic steps, ...) with it in
+//! slice 13. `failover.rpo_seconds` is back for N3's learner lag, SE2103.)
 
 use std::borrow::Cow;
 use std::time::Duration;
@@ -75,6 +75,12 @@ key! {
     /// `failover.watchdog_ms` (read by gateways and workers by name).
     WATCHDOG_MS: u64 = "failover.watchdog_ms", 1000, DG, 50, 60_000,
     "Stall that triggers a direct fence"
+}
+key! {
+    /// `failover.rpo_seconds` (SE2103): read per tenant by the standby DC's
+    /// `standby_lag` loop.
+    RPO_SECONDS: u64 = "failover.rpo_seconds", 5, Scopes::TREE, 0, 86_400,
+    "Most data loss, in seconds of a standby's learner lag, a tenant accepts on an automatic DC failover; the standby DC's controller counts tenants whose lag is over it in sprig_controller_tenants_over_rpo. Needs SPRIGDB_ENGINE_MULTI_DC"
 }
 
 /// A snapshot of the DC lease's keys.

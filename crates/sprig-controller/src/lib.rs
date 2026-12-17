@@ -98,6 +98,8 @@ pub mod graph_views;
 pub mod node_health;
 // Sink tasks.
 pub mod sinks_loop;
+pub mod standby;
+pub mod standby_lag;
 pub mod tenant_scopes;
 pub mod tenants;
 pub mod tree;
@@ -532,6 +534,30 @@ pub async fn serve(ctx: RoleContext, stores: Stores, clock: Arc<dyn Clock>) -> R
         // The same for DC failover items in the global tier.
         .with_loop(Loop::new(approvals::GlobalApprovalsLoop::new(Arc::clone(&approvals))))
         .global_candidate(cfg.controller.global_candidate);
+    // Standby copies of this DC's units in other DCs (N3 M18 step 3,
+    // SE2102): only with the engine cluster across DCs.
+    let rt = if standby::on() {
+        rt.with_loop(Loop::new(
+            standby::StandbyLoop::new(
+                Some((settings.live.clone(), dc.clone())),
+                Some(Arc::clone(&tenant_scopes)),
+            )
+            .with_relay(Arc::clone(&homes)),
+        ))
+    } else {
+        rt
+    };
+    // The learner lag of the standbys this DC holds, and the tenants over
+    // their RPO (N3 M18 step 4, SE2103): only with the engine cluster
+    // across DCs.
+    let rt = if standby_lag::on() {
+        rt.with_loop(Loop::new(standby_lag::StandbyLagLoop::new(
+            Some((settings.live.clone(), dc.clone())),
+            Some(Arc::clone(&tenant_scopes)),
+        )))
+    } else {
+        rt
+    };
     // The DC lease, permits and the DC's published controllers
     // (failover::role).
     let failover = failover::role::FailoverRole::new(

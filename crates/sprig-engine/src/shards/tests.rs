@@ -406,6 +406,53 @@ fn an_aborted_split_leaves_nothing_and_a_reopen_keeps_building() {
     assert_eq!(get(&e, &key(0, 1, 3)).as_deref(), Some("z"));
 }
 
+/// SE2330: an abort that comes before the job's build (a start that gave
+/// up while its build was still on its way) marks the job, so the late
+/// build is skipped, after a reopen too; a second abort changes nothing,
+/// and another job still builds.
+#[test]
+fn a_build_that_arrives_after_its_jobs_abort_is_skipped() {
+    let dir = TempDir::new("shards-late-build");
+    let tu = UnitId(T);
+    let spec = |job| SplitSpec {
+        job,
+        tenant: T,
+        sources: vec![0],
+        objects: vec![1],
+        targets: vec![
+            Target { lo: 0, shard: 2 },
+            Target {
+                lo: 1 << 63,
+                shard: 3,
+            },
+        ],
+        dist: Vec::new(),
+    };
+    {
+        let e = Engine::open(cfg(dir.path())).unwrap();
+        for i in 0..20 {
+            put(&e, key(0, 1, i), "x").unwrap();
+        }
+        step(&e, tu, &SplitCmd::Abort { job: 7 });
+        step(&e, tu, &SplitCmd::Build(spec(7)));
+        assert!(
+            e.split_state(tu).is_none(),
+            "a late build of an aborted job"
+        );
+        step(&e, tu, &SplitCmd::Abort { job: 7 });
+        assert!(e.split_state(tu).is_none());
+    }
+    let e = Engine::open(cfg(dir.path())).unwrap();
+    step(&e, tu, &SplitCmd::Build(spec(7)));
+    assert!(e.split_state(tu).is_none(), "after a reopen");
+    put(&e, key(0, 1, 3), "y").unwrap();
+    assert_eq!(get(&e, &key(0, 1, 3)).as_deref(), Some("y"));
+    // Another job builds as before.
+    step(&e, tu, &SplitCmd::Build(spec(8)));
+    assert_eq!(e.split_state(tu).unwrap().spec.job, 8);
+    assert_eq!(e.split_state(tu).unwrap().phase, Phase::Building);
+}
+
 /// A write into the span that arrives while the cutover is on its way
 /// waits for it, then is refused.
 #[test]
@@ -426,7 +473,9 @@ fn a_write_during_the_cutover_waits_then_is_refused() {
     copy_all(&e, tu, 4, 1 << 20);
     // Hold the fence closed (as if the cutover's commit were slow): a
     // writer blocks until the fence lifts.
-    let r = e.shards().fenced_propose(tu, 4, &|| false, || Ok(()));
+    let r = e
+        .shards()
+        .fenced_propose(tu, 4, &|| false, &|| None, || Ok(()));
     assert!(r.is_ok());
     assert!(e.cutover_pending(tu));
     let e2 = e.clone();
@@ -1731,11 +1780,13 @@ fn a_merge_target_takes_no_writes_until_every_source_cut_over_here() {
 
 /// SE2360: a merge given up after one of its sources cut over here (only
 /// an operator's abort of the other source can do it) leaves no target half
-/// born: the abort applies on a source that never built here too.
+/// born: the abort applies on a source that never built here too. Also
+/// after a reopen: the abort's mark on the source that never cut over here
+/// keeps the target's birth record from counting as half born again.
 #[test]
 fn an_abort_of_a_merge_clears_its_half_born_target() {
     let dir = TempDir::new("shards-half-born-abort");
-    let e = Engine::open(cfg(dir.path())).unwrap();
+    let mut e = Engine::open(cfg(dir.path())).unwrap();
     let tu = UnitId(T);
     for i in 0..8 {
         put(&e, key(0, 1, i), "1000").unwrap();
@@ -1776,6 +1827,12 @@ fn an_abort_of_a_merge_clears_its_half_born_target() {
     assert!(e.shards().half_born(s6));
     step(&e, s2, &SplitCmd::Abort { job: 15 });
     assert!(!e.shards().half_born(s6));
+    drop(e);
+    e = Engine::open(cfg(dir.path())).unwrap();
+    assert!(
+        !e.shards().half_born(s6),
+        "an aborted merge's target is half born again after a reopen"
+    );
 }
 
 /// SE2140 refuses only locks and writes that straddle a cutover: snapshot
@@ -2371,6 +2428,206 @@ fn an_xa_prepare_after_a_cutover_moved_its_writes_is_refused() {
     assert_eq!(err.code(), Some(SprigCode::ShardMapChanged), "{err}");
 }
 
+/// An XA branch of a transfer of 5 from `x` to `z` (both locked FOR
+/// UPDATE), prepared under `xid`; the prepare is durable.
+fn xa_transfer(e: &Engine, x: &[u8], z: &[u8], xid: &[u8]) -> Result<()> {
+    use crate::txn::LockRequest;
+    let mut t = e.begin(TxnOptions::default())?;
+    let a = lock_num(&mut t, x, LockRequest::for_update())?;
+    let b = lock_num(&mut t, z, LockRequest::for_update())?;
+    t.put(x.to_vec(), (a - 5).to_string().into_bytes())?;
+    t.put(z.to_vec(), (b + 5).to_string().into_bytes())?;
+    t.xa_prepare(xid)?.wait()
+}
+
+fn xa_path(e: &Engine) -> Arc<dyn crate::txn::CommitPath> {
+    Arc::new(e.clone())
+}
+
+/// `XA COMMIT` of `xid`, waited for until it is applied.
+fn xa_commit(e: &Engine, xid: &[u8]) -> Result<()> {
+    let c = crate::txn::Txn::xa_commit(&xa_path(e), xid)?;
+    c.wait()?;
+    match c.log_ticket() {
+        Some(l) => l.wait_applied(),
+        None => Ok(()),
+    }
+}
+
+/// A cutover proposed now: `true` when it applied, `false` when it was
+/// held back by a prepared XA branch (39470, naming `xid`).
+fn try_cutover(e: &Engine, job: u64, xid: &str) -> bool {
+    match e.propose_cutover(UnitId(T), job, vec![1], 0, Durability::Local) {
+        Ok(t) => {
+            settle(e, &t);
+            e.split_state(UnitId(T))
+                .is_some_and(|s| s.spec.job == job && s.phase == Phase::Retired)
+        }
+        Err(err) => {
+            assert_eq!(err.code(), Some(SprigCode::ShardBusy), "{err}");
+            assert!(err.retryable, "{err}");
+            assert!(err.to_string().contains(xid), "{err}");
+            false
+        }
+    }
+}
+
+/// Object 1's 16 rows and object 2's row sum to 17,000, the split cut
+/// over, and row `id` of object 1 reads `want` from the shard `spec`
+/// routes it to.
+fn bank_whole(e: &Engine, spec: &SplitSpec, id: i32, want: &str) {
+    let mut sum = 0i64;
+    for i in 0..16 {
+        sum += get(e, &key(0, 1, i)).unwrap().parse::<i64>().unwrap();
+    }
+    sum += get(e, &key(0, 2, 1)).unwrap().parse::<i64>().unwrap();
+    assert_eq!(sum, 17_000, "the bank's total");
+    assert!(e.object_map(T, 1).is_some(), "the split cut over");
+    let placed = key(target_of(spec, &key(0, 1, id)), 1, id);
+    assert_eq!(
+        get(e, &placed).as_deref(),
+        Some(want),
+        "the row in its new shard"
+    );
+}
+
+/// `split_ready`'s spec, for routing.
+fn ready_spec(job: u64) -> SplitSpec {
+    SplitSpec {
+        job,
+        tenant: T,
+        sources: vec![0],
+        objects: vec![1],
+        targets: vec![
+            Target { lo: 0, shard: 2 },
+            Target {
+                lo: 1 << 63,
+                shard: 3,
+            },
+        ],
+        dist: Vec::new(),
+    }
+}
+
+/// SE2195 (SE2193's case 2): an XA branch prepared with a write in the
+/// moving span holds the cutover back until its XA COMMIT; the commit then
+/// lands, and the row is in its new shard after the cutover. Before, the
+/// cutover went ahead and left the prepared write in the retired span:
+/// XA COMMIT was refused (39110) on every try.
+#[test]
+fn a_cutover_waits_for_a_prepared_xa_write_in_its_span() {
+    let dir = TempDir::new("shards-xa-hold");
+    let e = Engine::open(cfg(dir.path())).unwrap();
+    split_ready(&e, 38);
+    let (x, z) = (key(0, 1, 7), key(0, 2, 1));
+    xa_transfer(&e, &x, &z, b"af4-hold").unwrap();
+    let cut = try_cutover(&e, 38, "af4-hold");
+    if !cut {
+        let (xid, _) = e
+            .cutover_xa_hold(UnitId(T), 38)
+            .expect("the hold is reported");
+        assert_eq!(xid, b"af4-hold");
+    }
+    xa_commit(&e, b"af4-hold").unwrap_or_else(|err| {
+        panic!("XA COMMIT of the branch prepared before the cutover (cut over first: {cut}): {err}")
+    });
+    assert!(
+        cut || try_cutover(&e, 38, "-"),
+        "the cutover goes once the branch is committed"
+    );
+    assert!(e.cutover_xa_hold(UnitId(T), 38).is_none());
+    bank_whole(&e, &ready_spec(38), 7, "995");
+    assert_eq!(get(&e, &z).as_deref(), Some("1005"));
+}
+
+/// SE2195: the hold survives a restart (the branch is read back from its
+/// prepare record); XA COMMIT after the restart lands, then the cutover.
+#[test]
+fn a_prepared_xa_branch_holds_the_cutover_across_a_restart() {
+    let dir = TempDir::new("shards-xa-restart");
+    let (x, z) = (key(0, 1, 7), key(0, 2, 1));
+    {
+        let e = Engine::open(cfg(dir.path())).unwrap();
+        split_ready(&e, 39);
+        xa_transfer(&e, &x, &z, b"af4-restart").unwrap();
+    }
+    let e = Engine::open(cfg(dir.path())).unwrap();
+    assert_eq!(e.split_state(UnitId(T)).unwrap().phase, Phase::Building);
+    let cut = try_cutover(&e, 39, "af4-restart");
+    assert_eq!(
+        crate::txn::Txn::xa_recover(&xa_path(&e)),
+        vec![b"af4-restart".to_vec()]
+    );
+    xa_commit(&e, b"af4-restart")
+        .unwrap_or_else(|err| panic!("XA COMMIT after the restart (cut over first: {cut}): {err}"));
+    assert!(cut || try_cutover(&e, 39, "-"));
+    bank_whole(&e, &ready_spec(39), 7, "995");
+}
+
+/// SE2195: XA ROLLBACK releases the hold; a branch that only locked a
+/// moving row exclusively holds it too; one with nothing in the span
+/// holds nothing.
+#[test]
+fn xa_rollback_releases_the_cutover_and_only_branches_in_the_span_hold_it() {
+    use crate::txn::LockRequest;
+    let dir = TempDir::new("shards-xa-release");
+    let e = Engine::open(cfg(dir.path())).unwrap();
+    split_ready(&e, 40);
+    let (x, z) = (key(0, 1, 7), key(0, 2, 1));
+    // Locked FOR UPDATE, not written.
+    let mut t = e.begin(TxnOptions::default()).unwrap();
+    lock_num(&mut t, &x, LockRequest::for_update()).unwrap();
+    let b = lock_num(&mut t, &z, LockRequest::for_update()).unwrap();
+    t.put(z.clone(), (b + 1).to_string().into_bytes()).unwrap();
+    t.xa_prepare(b"af4-lock").unwrap().wait().unwrap();
+    assert!(
+        !try_cutover(&e, 40, "af4-lock"),
+        "an exclusive lock in the span holds the cutover"
+    );
+    crate::txn::Txn::xa_rollback(&xa_path(&e), b"af4-lock")
+        .unwrap()
+        .wait()
+        .unwrap();
+    // Outside the span (object 2 stays in shard 0): no hold.
+    let mut t = e.begin(TxnOptions::default()).unwrap();
+    let b = lock_num(&mut t, &z, LockRequest::for_update()).unwrap();
+    t.put(z.clone(), (b + 1).to_string().into_bytes()).unwrap();
+    t.xa_prepare(b"af4-out").unwrap().wait().unwrap();
+    assert!(
+        try_cutover(&e, 40, "-"),
+        "the cutover goes after the rollback"
+    );
+    xa_commit(&e, b"af4-out").unwrap();
+    assert_eq!(get(&e, &z).as_deref(), Some("1001"));
+    assert_eq!(get(&e, &x).as_deref(), Some("1000"));
+}
+
+/// SE2195: an XA PREPARE whose branch wrote into a span whose cutover is
+/// on its way (the fence closed) ends with 39424, so it never lands
+/// between the cutover's look for prepared branches and its apply.
+#[test]
+fn an_xa_prepare_while_the_fence_is_closed_is_refused() {
+    use crate::txn::LockRequest;
+    let dir = TempDir::new("shards-xa-fence");
+    let e = Engine::open(cfg(dir.path())).unwrap();
+    split_ready(&e, 41);
+    let x = key(0, 1, 7);
+    let mut t = e.begin(TxnOptions::default()).unwrap();
+    let a = lock_num(&mut t, &x, LockRequest::for_update()).unwrap();
+    t.put(x.clone(), (a - 5).to_string().into_bytes()).unwrap();
+    e.shards().set_no_wait(true);
+    e.shards()
+        .fenced_propose(UnitId(T), 41, &|| false, &|| None, || Ok(()))
+        .unwrap();
+    let err = t
+        .xa_prepare(b"af4-fence")
+        .map(|_| ())
+        .expect_err("a prepare into a fenced span");
+    assert_eq!(err.code(), Some(SprigCode::ShardMapChanged), "{err}");
+    e.lift_cutover_fence(UnitId(T));
+    assert!(crate::txn::Txn::xa_recover(&xa_path(&e)).is_empty());
+}
+
 /// A shard unit's own outbox rows (a dead letter of one of its queues,
 /// SE1657: `E,2` under the shard) survive a re-split of the shard, written
 /// before and during the build, and go together to its first target; a
@@ -2466,4 +2723,114 @@ fn a_shard_units_outbox_rows_follow_its_resplit_and_merge() {
     for id in [1, 3, 9] {
         assert_eq!(raw(&e, &qout(id)), None, "row {id} home");
     }
+}
+
+/// SE2290: a branch across units (the tenant's unit and a shard) keeps a
+/// share record in the shard's unit. A merge of that shard waits for the
+/// branch (39470, naming it) like any cutover of a span it holds rows of,
+/// and once `XA COMMIT` applied the share, no share record is left and the
+/// merge cuts over with the bank whole.
+#[test]
+fn a_merge_of_a_unit_holding_an_xa_share_waits_for_it_and_leaves_no_share_record() {
+    let dir = TempDir::new("shards-xa-share-merge");
+    let e = Engine::open(cfg(dir.path())).unwrap();
+    split_ready(&e, 52);
+    cutover(&e, UnitId(T), 52);
+    let spec = ready_spec(52);
+    let x = key(target_of(&spec, &key(0, 1, 7)), 1, 7);
+    let z = key(0, 2, 1);
+    let su = UnitId(crate::txn::CommitPath::unit_of(&e, &x));
+    assert_ne!(su.0, T, "the row is in a shard's unit");
+    xa_transfer(&e, &x, &z, b"af6-share").unwrap();
+    // The record is in the unit of the branch's first write (in key
+    // order); the share in the other one.
+    let other = if x < z { &z } else { &x };
+    let share_unit = crate::txn::CommitPath::unit_of(&e, other);
+    let share = crate::txn::xa::share_key(share_unit, b"af6-share");
+    let has_share = |e: &Engine| {
+        crate::txn::CommitPath::store(e)
+            .get(crate::store::Cf::Data, &share, crate::store::ReadTier::All)
+            .unwrap()
+            .expect_ready()
+            .unwrap()
+            .is_some()
+    };
+    // The share record is the store's once its entry is applied.
+    let until_share = |want: bool| {
+        let t0 = std::time::Instant::now();
+        while has_share(&e) != want && t0.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        has_share(&e)
+    };
+    assert!(
+        until_share(true),
+        "the branch's other unit holds its share record"
+    );
+    let (s2, s3) = (shard_unit(T, 2).unwrap(), shard_unit(T, 3).unwrap());
+    let merge = SplitSpec {
+        job: 53,
+        tenant: T,
+        sources: vec![2, 3],
+        objects: vec![],
+        targets: vec![Target { lo: 0, shard: 6 }],
+        dist: Vec::new(),
+    };
+    for u in [s2, s3] {
+        step(&e, u, &SplitCmd::Build(merge.clone()));
+        copy_all(&e, u, 53, 1 << 20);
+    }
+    match e.propose_cutover(su, 53, vec![1], 0, Durability::Local) {
+        Ok(_) => panic!("the merge cut over under a prepared branch's share"),
+        Err(err) => {
+            assert_eq!(err.code(), Some(SprigCode::ShardBusy), "{err}");
+            assert!(err.to_string().contains("af6-share"), "{err}");
+        }
+    }
+    xa_commit(&e, b"af6-share").unwrap();
+    e.resolve_cross_unit();
+    assert!(
+        !until_share(false),
+        "no share record is left after the commit"
+    );
+    assert_eq!(get(&e, &x).as_deref(), Some("995"));
+    assert_eq!(get(&e, &z).as_deref(), Some("1005"));
+    for u in [s2, s3] {
+        cutover(&e, u, 53);
+    }
+    let mut sum = get(&e, &z).unwrap().parse::<i64>().unwrap();
+    for i in 0..16 {
+        sum += get(&e, &key(0, 1, i)).unwrap().parse::<i64>().unwrap();
+    }
+    assert_eq!(sum, 17_000, "the bank's total after the merge");
+}
+
+/// SE2293: while a cutover waits for a prepared XA branch in its span, a
+/// new `XA PREPARE` there is refused (39470, retryable), so the branches
+/// already prepared drain and the cutover goes. Before, each new branch
+/// held the span again: under the M17 bank's XA writers a split waited
+/// 300 s behind branch after branch (none prepared for long) and was
+/// given up.
+#[test]
+fn a_cutover_held_by_a_prepared_branch_refuses_new_branches_in_its_span() {
+    let dir = TempDir::new("shards-xa-drain");
+    let e = Engine::open(cfg(dir.path())).unwrap();
+    split_ready(&e, 54);
+    let (x, z) = (key(0, 1, 7), key(0, 2, 1));
+    xa_transfer(&e, &x, &z, b"af6-first").unwrap();
+    assert!(
+        !try_cutover(&e, 54, "af6-first"),
+        "the first branch holds the cutover"
+    );
+    // A second branch in the span, on other rows.
+    let refused = xa_transfer(&e, &key(0, 1, 8), &key(0, 1, 9), b"af6-second");
+    let err = refused.expect_err("a new branch in a span whose cutover waits is refused");
+    assert_eq!(err.code(), Some(SprigCode::ShardBusy), "{err}");
+    assert!(err.retryable, "{err}");
+    xa_commit(&e, b"af6-first").unwrap();
+    assert!(
+        try_cutover(&e, 54, "-"),
+        "the cutover goes once the first branch is committed"
+    );
+    bank_whole(&e, &ready_spec(54), 7, "995");
 }

@@ -446,15 +446,18 @@ pub fn follow_descriptor(
     if let ([e], [l]) = (extra.as_slice(), lacking.as_slice()) {
         return (Some(*e), Some(*l));
     }
-    // Read copies join once the voters are the descriptor's.
+    // Read copies, then standbys (another DC's copies, SE2102), join once
+    // the voters are the descriptor's.
     if extra.is_empty()
         && lacking.is_empty()
         && let Some(l) = d
             .learners
             .iter()
+            .copied()
+            .chain(d.standby.iter().map(|s| s.node))
             .find(|l| !learners.contains(l) && !voters.contains(l))
     {
-        return (None, Some(*l));
+        return (None, Some(l));
     }
     (None, None)
 }
@@ -1221,6 +1224,9 @@ mod tests {
             ..d
         };
         assert_eq!(follow_descriptor(&with, &[2, 3, 4], &[6, 9]), (None, None));
+        // A standby the unit lacks joins it (SE2102), after the read copies.
+        assert_eq!(follow_descriptor(&with, &[2, 3, 4], &[]), (None, Some(6)));
+        assert_eq!(follow_descriptor(&with, &[2, 3, 4], &[6]), (None, Some(9)));
     }
 
     /// SE2186 (readcopy's gap 3): a unit that follows its tenant's

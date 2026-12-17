@@ -152,6 +152,12 @@ pub struct ShardSimConfig {
     /// slot (SE1651): rows are nodes, unique values relationship records
     /// whose ids carry a slot.
     pub graph: bool,
+    /// Share of row writes made as XA branches (SE2195): `XA PREPARE`, a
+    /// pause, then `XA COMMIT` on whichever node leads the branch's unit
+    /// by then (after kills and leadership moves too). Every prepared
+    /// branch must commit: a cutover waits for a branch holding rows of its
+    /// span. 0 by default (SQL tables only).
+    pub xa: f64,
 }
 
 /// A hook on each opened engine: node id, incarnation, the engine, and the
@@ -192,6 +198,7 @@ impl Default for ShardSimConfig {
             plain: false,
             redis: false,
             graph: false,
+            xa: 0.0,
         }
     }
 }
@@ -226,6 +233,15 @@ pub struct ShardRunStats {
     pub reads_at_cutover: u64,
     /// Leadership transfers asked for.
     pub transfers: u64,
+    /// XA branches prepared (acknowledged).
+    pub xa_prepared: u64,
+    /// XA branches committed (acknowledged).
+    pub xa_committed: u64,
+    /// XA COMMITs that went to another node than the branch's prepare (a
+    /// leadership move or a kill in between).
+    pub xa_moved: u64,
+    /// Cutovers refused because a prepared XA branch held rows of the span.
+    pub xa_waits: u64,
 }
 
 impl ShardRunStats {
@@ -244,6 +260,10 @@ impl ShardRunStats {
         self.full_reads += s.full_reads;
         self.reads_at_cutover += s.reads_at_cutover;
         self.transfers += s.transfers;
+        self.xa_prepared += s.xa_prepared;
+        self.xa_committed += s.xa_committed;
+        self.xa_moved += s.xa_moved;
+        self.xa_waits += s.xa_waits;
     }
 }
 
@@ -1539,10 +1559,16 @@ impl ShardCluster {
                     }
                 }
             }
+            if second.is_none() && self.cfg.xa > 0.0 && rng.chance(self.cfg.xa) {
+                let key = self.lay.row_key(key_shard, id);
+                self.xa_write(cid, n, id, key, unit, &e, &value, &rng, deadline)
+                    .await;
+                continue;
+            }
             let started = self.world.elapsed();
             let mut cts = 0u64;
             let res = async {
-                let mut t = e.begin(TxnOptions::default())?;
+                let mut t = e.begin(self.row_opts())?;
                 t.put(self.lay.row_key(key_shard, id), value.as_bytes().to_vec())?;
                 if let Some((id2, s2)) = second {
                     t.put(self.lay.row_key(s2, id2), value.as_bytes().to_vec())?;
@@ -1604,6 +1630,180 @@ impl ShardCluster {
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+
+    /// Options of a row write. With XA branches in the run, a row's lock
+    /// is held across awaits (from `XA PREPARE` to `XA COMMIT`): a write
+    /// that met it would block the world's only thread for the whole lock
+    /// wait, so row writes don't wait for locks then (1205 at once).
+    fn row_opts(&self) -> TxnOptions {
+        let mut o = TxnOptions::default();
+        if self.cfg.xa > 0.0 {
+            o.lock_wait_timeout = Some(Duration::ZERO);
+        }
+        o
+    }
+
+    /// A row write as an XA branch (SE2195): prepared on `e` (the leader of
+    /// the row's unit `unit` when the client looked), paused, then
+    /// committed by its XID on whichever node leads `unit` then, retried
+    /// until it commits. A branch prepared and never committed (up to 30 s
+    /// past the workload) fails the run: before SE2195 a cutover moved the
+    /// branch's row and its XA COMMIT was refused (39110) on every try.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    async fn xa_write(
+        &self,
+        cid: u64,
+        n: u64,
+        id: u64,
+        key: Vec<u8>,
+        unit: UnitId,
+        e: &Engine,
+        value: &str,
+        rng: &SimRng,
+        deadline: tokio::time::Instant,
+    ) {
+        let xid = format!("xa-c{cid}-n{n}").into_bytes();
+        let started = self.world.elapsed();
+        let prepared_on = self.leader(unit).map_or(0, |(id, _)| id);
+        let note = |what: String| {
+            lock(&self.rows).entry(id).or_default().hist.push(format!(
+                "{:.3}-{:.3} {value} xa {what}",
+                started.as_secs_f64(),
+                self.world.elapsed().as_secs_f64(),
+            ));
+        };
+        // The branch is listed where its record is: the unit of its first
+        // write (the engine places a logical key), led anywhere.
+        let home = UnitId(sprig_engine::txn::CommitPath::unit_of(e, &key));
+        let prepared = async {
+            let mut t = e.begin(self.row_opts())?;
+            t.put(key, value.as_bytes().to_vec())?;
+            t.xa_prepare(&xid)
+        };
+        let ticket = match prepared.await {
+            Ok(t) => t,
+            Err(err) => {
+                // Refused before it was queued: nothing of it applies.
+                lock(&self.stats).failed += 1;
+                note(format!("prepare refused: {:?} {}", err.code(), err.message));
+                return;
+            }
+        };
+        // The prepare may be durable even when its wait fails: then XA
+        // COMMIT decides (an unknown XID means it never prepared).
+        let acked = ticket.wait_async().await.is_ok();
+        self.world.record(format!(
+            "shards: XA {} prepared on n{prepared_on} (row {id}, u{:#x}, record in u{:#x}, acked {acked})",
+            String::from_utf8_lossy(&xid),
+            unit.0,
+            home.0
+        ));
+        if acked {
+            lock(&self.stats).xa_prepared += 1;
+        }
+        tokio::time::sleep(rng.duration(Duration::from_millis(1), Duration::from_millis(250)))
+            .await;
+        let limit = deadline + Duration::from_secs(30);
+        let mut last = String::new();
+        let mut unknown_tries = 0u32;
+        let mut target = home;
+        loop {
+            if tokio::time::Instant::now() > limit {
+                if acked {
+                    self.world.fail(format!(
+                        "shards: XA branch {} (row {id}, {value}) prepared at {:.3} s was never committed: {last}",
+                        String::from_utf8_lossy(&xid),
+                        started.as_secs_f64()
+                    ));
+                }
+                note(format!("not committed: {last}"));
+                // Its outcome is open: it may still commit.
+                let mut rows = lock(&self.rows);
+                let r = rows.entry(id).or_default();
+                r.writes
+                    .push((value.to_owned(), started.as_secs_f64(), f64::MAX, false));
+                r.maybe.push(value.to_owned());
+                return;
+            }
+            let Some((at, leader)) = self.leader(target) else {
+                self.kick(target);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                continue;
+            };
+            let path: Arc<dyn sprig_engine::txn::CommitPath> = Arc::new(leader);
+            let done = match sprig_engine::txn::Txn::xa_commit(&path, &xid) {
+                Ok(c) => c.wait_async().await,
+                Err(err) => Err(err),
+            };
+            match done {
+                Ok(()) => {
+                    let mut st = lock(&self.stats);
+                    st.xa_committed += 1;
+                    st.acked += 1;
+                    if at != prepared_on {
+                        st.xa_moved += 1;
+                    }
+                    drop(st);
+                    note(format!("committed on n{at}"));
+                    let mut rows = lock(&self.rows);
+                    let r = rows.entry(id).or_default();
+                    r.writes.push((
+                        value.to_owned(),
+                        started.as_secs_f64(),
+                        self.world.elapsed().as_secs_f64(),
+                        true,
+                    ));
+                    r.acked = Some(value.to_owned());
+                    r.maybe.clear();
+                    return;
+                }
+                Err(err) => {
+                    // A node that doesn't lead the record's unit names it
+                    // (SE2198): go to that unit's leader, as a client
+                    // follows the hint.
+                    if let Some(rest) = err.message.split("is in unit ").nth(1)
+                        && let Ok(u) = rest
+                            .chars()
+                            .take_while(char::is_ascii_digit)
+                            .collect::<String>()
+                            .parse::<u64>()
+                    {
+                        target = UnitId(u);
+                    }
+                    let now = format!("n{at}: {:?} {}", err.code(), err.message);
+                    if now != last {
+                        self.world.record(format!(
+                            "shards: XA COMMIT of {} refused: {now}",
+                            String::from_utf8_lossy(&xid)
+                        ));
+                    }
+                    last = now;
+                    // 1397: no such XID here (yet: a new leader lists the
+                    // branch once it took the unit; or a commit whose
+                    // answer was lost; or a prepare that never got in).
+                    if sprig_engine::txn::errors::errno(&err)
+                        == Some(sprig_engine::txn::xa::ER_XAER_NOTA)
+                    {
+                        unknown_tries += 1;
+                        if unknown_tries > 200 {
+                            note(format!("XID gone: {last}"));
+                            let mut rows = lock(&self.rows);
+                            let r = rows.entry(id).or_default();
+                            r.writes.push((
+                                value.to_owned(),
+                                started.as_secs_f64(),
+                                f64::MAX,
+                                false,
+                            ));
+                            r.maybe.push(value.to_owned());
+                            return;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             }
         }
@@ -1726,6 +1926,31 @@ impl ShardCluster {
             if !all_copied {
                 continue;
             }
+            // As the gateway's job runner (SE2195): a merge cuts no source
+            // over while a prepared XA branch holds rows of any of them, so
+            // it is never left half cut over while it waits.
+            if spec.sources.len() > 1
+                && spec.sources.iter().all(|s| {
+                    let u = unit_of(*s);
+                    self.leader(u).is_some_and(|(_, e)| {
+                        !e.split_state(u)
+                            .is_some_and(|st| st.phase == Phase::Retired)
+                    })
+                })
+                && let Some(xid) = spec.sources.iter().find_map(|s| {
+                    let u = unit_of(*s);
+                    self.leader(u)
+                        .and_then(|(_, e)| e.xa_holds_cutover(u, spec.job))
+                })
+            {
+                lock(&self.stats).xa_waits += 1;
+                self.world.record(format!(
+                    "shards: merge {} waits for XA branch {}",
+                    spec.job,
+                    String::from_utf8_lossy(&xid)
+                ));
+                continue;
+            }
             for &src in &spec.sources {
                 let unit = unit_of(src);
                 let Some((_, e)) = self.leader(unit) else {
@@ -1756,6 +1981,9 @@ impl ShardCluster {
                         self.read_everywhere(rng);
                     }
                     Err(err) => {
+                        if err.message.contains("prepared XA") {
+                            lock(&self.stats).xa_waits += 1;
+                        }
                         self.world.record(format!(
                             "shards: cutover of job {} refused: {err}",
                             spec.job

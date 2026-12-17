@@ -1,4 +1,4 @@
-use super::{Created, Ctx, alter, create, render};
+use super::{Created, Ctx, alter, alter_noting, create, render};
 
 fn cx() -> Ctx {
     Ctx {
@@ -758,7 +758,7 @@ fn functional_key_parts_follow_their_index() {
         assert_eq!(none.cols.len(), 2, "{q}");
     }
     // An index and the column it reads, dropped together; the column
-    // alone is still refused (1054, which the gateway answers as 3837).
+    // alone is still refused (3837, SE2395).
     let tu = made(
         "CREATE TABLE tu (id INT PRIMARY KEY, s VARCHAR(30), t INT, INDEX i ((CAST(s AS SIGNED))))",
     );
@@ -768,7 +768,7 @@ fn functional_key_parts_follow_their_index() {
     assert!(u.checks.is_empty(), "{:?}", u.checks);
     assert_eq!(
         answer(&tu, "alter table tu drop column s", &my).map(|e| e.0),
-        Some(1054)
+        Some(3837)
     );
     // Dropped and added again over the same expression in one statement.
     let tv =
@@ -833,4 +833,458 @@ fn functional_key_parts_follow_their_index() {
         answer(&t, "alter table t add constraint c1 check (a > 1)", &cx()).map(|e| e.0),
         Some(1826)
     );
+}
+
+/// SE2395: on the MySQL port a column that a check, a generated column, a
+/// functional key part or a default expression uses can't be renamed or
+/// dropped; each case as mysql:8.4.11 answers it (sqlcompat3/ref/probeA*).
+#[test]
+#[allow(clippy::too_many_lines)] // one table per case
+fn renames_and_drops_mysql_refuses_for_what_uses_the_column() {
+    let my = Ctx {
+        mysql: true,
+        db_cs: ("utf8mb4".into(), "utf8mb4_0900_ai_ci".into()),
+    };
+    let lex = sprig_sql::lex::LexOptions::mysql84();
+    let text = |sql: &str| {
+        sprig_sql::compat::mysql_text_rewrites(sql.as_bytes(), &lex, 999_999)
+            .map_or_else(|| sql.to_owned(), |v| String::from_utf8(v).unwrap())
+    };
+    let made = |sql: &str| match create(&text(sql), &my) {
+        Ok(Created::Def(d)) => d,
+        Ok(Created::Like(..)) => panic!("{sql}: LIKE"),
+        Err(e) => panic!("{sql}: {} {}", e.protocol().mysql_errno, e.message),
+    };
+    let answer = |d: &super::Def, q: &str| {
+        alter(d, &text(q), &my)
+            .err()
+            .map(|e| (e.protocol().mysql_errno, e.message))
+    };
+    let gen_dep = |c: &str| {
+        Some((
+            3108,
+            format!("Column '{c}' has a generated column dependency."),
+        ))
+    };
+    let check_dep = |k: &str, c: &str| {
+        Some((
+            3959,
+            format!(
+                "Check constraint '{k}' uses column '{c}', hence column cannot be dropped or renamed."
+            ),
+        ))
+    };
+    let default_dep = |c: &str, t: &str| {
+        Some((
+            3766,
+            format!(
+                "Column '{c}' of table '{t}' has a default value expression dependency and cannot be dropped or renamed."
+            ),
+        ))
+    };
+    let fx_dep = |c: &str| {
+        Some((
+            3837,
+            format!(
+                "Column '{c}' has a functional index dependency and cannot be dropped or renamed."
+            ),
+        ))
+    };
+    let cases = |d: &super::Def, refused: &[(&str, Option<(u16, String)>)], taken: &[&str]| {
+        for (q, want) in refused {
+            assert_eq!(&answer(d, q), want, "{q}");
+        }
+        for q in taken {
+            assert_eq!(answer(d, q), None, "{q}");
+        }
+    };
+
+    // Generated columns.
+    let g = made("CREATE TABLE g (a INT, b INT, g INT AS (a+1), s INT AS (b*2) STORED)");
+    cases(
+        &g,
+        &[
+            ("ALTER TABLE g RENAME COLUMN a TO a2", gen_dep("a")),
+            ("ALTER TABLE g RENAME COLUMN A TO a2", gen_dep("a")),
+            ("ALTER TABLE g RENAME COLUMN a TO a", gen_dep("a")),
+            ("ALTER TABLE g RENAME COLUMN a TO A", gen_dep("a")),
+            ("ALTER TABLE g CHANGE a a2 INT", gen_dep("a")),
+            ("ALTER TABLE g CHANGE b b2 INT", gen_dep("b")),
+            ("ALTER TABLE g DROP COLUMN a", gen_dep("a")),
+        ],
+        &[
+            "ALTER TABLE g CHANGE a A INT",
+            "ALTER TABLE g CHANGE a a INT",
+            "ALTER TABLE g MODIFY a BIGINT",
+            "ALTER TABLE g RENAME COLUMN g TO g2",
+            "ALTER TABLE g DROP COLUMN g, RENAME COLUMN a TO a2",
+            "ALTER TABLE g DROP COLUMN a, DROP COLUMN g",
+            "ALTER TABLE g CHANGE g g INT AS (b+1), RENAME COLUMN a TO a2",
+        ],
+    );
+    let g2 = made("CREATE TABLE g2 (a INT, g INT AS (a+1), h INT AS (g+1))");
+    cases(
+        &g2,
+        &[
+            ("ALTER TABLE g2 RENAME COLUMN g TO gg", gen_dep("g")),
+            ("ALTER TABLE g2 DROP COLUMN g", gen_dep("g")),
+        ],
+        &[],
+    );
+
+    // Checks: by name, then the column the statement names first.
+    let c = made(
+        "CREATE TABLE c (a INT, b INT, d INT CHECK (d > 0), CONSTRAINT zc CHECK (a < b), \
+         CONSTRAINT ac CHECK (a > 0), CONSTRAINT bc CHECK (b + a > 0))",
+    );
+    cases(
+        &c,
+        &[
+            ("ALTER TABLE c RENAME COLUMN a TO a2", check_dep("ac", "a")),
+            ("ALTER TABLE c RENAME COLUMN b TO b2", check_dep("bc", "b")),
+            (
+                "ALTER TABLE c RENAME COLUMN d TO d2",
+                check_dep("c_chk_1", "d"),
+            ),
+            ("ALTER TABLE c CHANGE a a2 INT", check_dep("ac", "a")),
+            ("ALTER TABLE c DROP COLUMN a", check_dep("bc", "a")),
+        ],
+        &[
+            "ALTER TABLE c CHANGE a A INT",
+            "ALTER TABLE c RENAME COLUMN a TO a",
+            "ALTER TABLE c RENAME COLUMN a TO A",
+            "ALTER TABLE c CHANGE a a INT",
+            "ALTER TABLE c DROP COLUMN d",
+            "ALTER TABLE c DROP CHECK zc, DROP CHECK bc, RENAME COLUMN b TO b2",
+            "ALTER TABLE c DROP CONSTRAINT zc, DROP CONSTRAINT bc, DROP CHECK ac, RENAME COLUMN a TO a2",
+        ],
+    );
+    let n7 = made(
+        "CREATE TABLE n7 (a INT, b INT, c INT, CONSTRAINT k7 CHECK (c > b), CONSTRAINT k8 CHECK (a > c))",
+    );
+    cases(
+        &n7,
+        &[
+            (
+                "ALTER TABLE n7 RENAME COLUMN b TO b2, RENAME COLUMN c TO c2",
+                check_dep("k7", "b"),
+            ),
+            (
+                "ALTER TABLE n7 RENAME COLUMN c TO c2, RENAME COLUMN b TO b2",
+                check_dep("k7", "c"),
+            ),
+            ("ALTER TABLE n7 DROP COLUMN c", check_dep("k7", "c")),
+            (
+                "ALTER TABLE n7 DROP COLUMN b, DROP COLUMN c",
+                check_dep("k7", "b"),
+            ),
+        ],
+        &[],
+    );
+    let cd = made("CREATE TABLE cd (a INT, b INT, z INT, CONSTRAINT k2 CHECK (a<b))");
+    cases(
+        &cd,
+        &[
+            (
+                "ALTER TABLE cd DROP COLUMN a, DROP COLUMN b",
+                check_dep("k2", "a"),
+            ),
+            (
+                "ALTER TABLE cd DROP COLUMN b, RENAME COLUMN a TO a2",
+                check_dep("k2", "b"),
+            ),
+        ],
+        &["ALTER TABLE cd DROP CONSTRAINT k2, RENAME COLUMN a TO a2"],
+    );
+    let q = made(
+        "CREATE TABLE q (a INT, b INT, CONSTRAINT Zz CHECK (a<b), CONSTRAINT aA CHECK (a+b>0))",
+    );
+    cases(
+        &q,
+        &[("ALTER TABLE q RENAME COLUMN a TO a2", check_dep("aA", "a"))],
+        &[],
+    );
+    // 3959 names the column as the statement writes it.
+    let w = made("CREATE TABLE w (A INT, b INT, CONSTRAINT k1 CHECK (A<b))");
+    cases(
+        &w,
+        &[
+            ("ALTER TABLE w DROP COLUMN a", check_dep("k1", "a")),
+            ("ALTER TABLE w RENAME COLUMN a TO z", check_dep("k1", "a")),
+            ("ALTER TABLE w CHANGE a q INT", check_dep("k1", "a")),
+        ],
+        &[],
+    );
+    let s5 = made(
+        "CREATE TABLE s5 (a INT, b INT, CONSTRAINT `_x` CHECK (a<b), CONSTRAINT `A_k` CHECK (a>0))",
+    );
+    cases(
+        &s5,
+        &[("ALTER TABLE s5 RENAME COLUMN a TO a2", check_dep("_x", "a"))],
+        &[],
+    );
+
+    // Default expressions.
+    let d = made("CREATE TABLE d (a INT, b INT DEFAULT (a + 1), c INT DEFAULT 5)");
+    cases(
+        &d,
+        &[
+            ("ALTER TABLE d RENAME COLUMN a TO a2", default_dep("a", "d")),
+            ("ALTER TABLE d RENAME COLUMN a TO a", default_dep("a", "d")),
+            ("ALTER TABLE d RENAME COLUMN a TO A", default_dep("a", "d")),
+            ("ALTER TABLE d CHANGE a a2 INT", default_dep("a", "d")),
+            ("ALTER TABLE d DROP COLUMN a", default_dep("a", "d")),
+        ],
+        &[
+            "ALTER TABLE d CHANGE a A INT",
+            "ALTER TABLE d CHANGE a a INT",
+            "ALTER TABLE d RENAME COLUMN c TO c2",
+            "ALTER TABLE d ALTER COLUMN b DROP DEFAULT, RENAME COLUMN a TO a2",
+            "ALTER TABLE d ALTER COLUMN b SET DEFAULT 4, RENAME COLUMN a TO a2",
+            "ALTER TABLE d MODIFY b INT DEFAULT 3, RENAME COLUMN a TO a2",
+            "ALTER TABLE d DROP COLUMN b, RENAME COLUMN a TO a2",
+            "ALTER TABLE d DROP COLUMN a, DROP COLUMN b",
+        ],
+    );
+
+    // The order between kinds and columns.
+    for (create_sql, q, want) in [
+        (
+            "CREATE TABLE m (a INT, g INT AS (a+1), x INT DEFAULT (a*2), y INT, CONSTRAINT k1 CHECK (a < y))",
+            "ALTER TABLE m RENAME COLUMN a TO a2",
+            check_dep("k1", "a"),
+        ),
+        (
+            "CREATE TABLE m2 (a INT, g INT AS (a+1), x INT DEFAULT (a*2))",
+            "ALTER TABLE m2 DROP COLUMN a",
+            gen_dep("a"),
+        ),
+        (
+            "CREATE TABLE n8 (a INT, x INT DEFAULT (a+1), g INT AS (a+1))",
+            "ALTER TABLE n8 RENAME COLUMN a TO a2",
+            default_dep("a", "n8"),
+        ),
+        (
+            "CREATE TABLE n (a INT, b INT, g INT AS (b+1), x INT DEFAULT (a*2))",
+            "ALTER TABLE n RENAME COLUMN b TO b2, RENAME COLUMN a TO a2",
+            default_dep("a", "n"),
+        ),
+        (
+            "CREATE TABLE n2 (b INT, a INT, g INT AS (b+1), x INT DEFAULT (a*2))",
+            "ALTER TABLE n2 RENAME COLUMN a TO a2, RENAME COLUMN b TO b2",
+            gen_dep("b"),
+        ),
+        (
+            "CREATE TABLE n3 (b INT, a INT, x INT DEFAULT (b*2), g INT AS (a+1))",
+            "ALTER TABLE n3 RENAME COLUMN a TO a2, RENAME COLUMN b TO b2",
+            default_dep("b", "n3"),
+        ),
+        (
+            "CREATE TABLE n4 (z INT, a INT, CONSTRAINT k CHECK (a > 0), g INT AS (z+1))",
+            "ALTER TABLE n4 RENAME COLUMN z TO z2, RENAME COLUMN a TO a2",
+            check_dep("k", "a"),
+        ),
+        (
+            "CREATE TABLE n5 (z INT, a INT, x INT DEFAULT (a+1), g INT AS (z+1))",
+            "ALTER TABLE n5 DROP COLUMN a, DROP COLUMN z",
+            gen_dep("z"),
+        ),
+        (
+            "CREATE TABLE w (a INT, b INT, g INT AS (a+b))",
+            "ALTER TABLE w RENAME COLUMN a TO t, RENAME COLUMN b TO a, RENAME COLUMN t TO b",
+            gen_dep("a"),
+        ),
+        (
+            "CREATE TABLE f2 (a INT, b INT, g INT AS (b+1), INDEX fi ((a*2)))",
+            "ALTER TABLE f2 RENAME COLUMN b TO b2, RENAME COLUMN a TO a2",
+            fx_dep("a"),
+        ),
+        (
+            "CREATE TABLE f3 (a INT, b INT, x INT DEFAULT (a+1), INDEX fi ((b*2)))",
+            "ALTER TABLE f3 DROP COLUMN a, DROP COLUMN b",
+            default_dep("a", "f3"),
+        ),
+        (
+            "CREATE TABLE n10 (a INT, g INT AS (a+1), INDEX fi ((a*2)))",
+            "ALTER TABLE n10 RENAME COLUMN a TO a2",
+            gen_dep("a"),
+        ),
+        (
+            "CREATE TABLE f4 (a INT, b INT, CONSTRAINT k9 CHECK (b > 0), INDEX fi ((a*2)))",
+            "ALTER TABLE f4 RENAME COLUMN a TO a2, RENAME COLUMN b TO b2",
+            check_dep("k9", "b"),
+        ),
+    ] {
+        let t = made(create_sql);
+        assert_eq!(answer(&t, q), want, "{q}");
+    }
+
+    // 3307 renames the column inside the expressions, as MariaDB does.
+    let Ok(Created::Def(m)) = create(
+        "CREATE TABLE m (a INT, g INT AS (a+1), x INT DEFAULT (a*2), y INT, CONSTRAINT k1 CHECK (a < y))",
+        &cx(),
+    ) else {
+        panic!()
+    };
+    let r = alter(&m, "ALTER TABLE m RENAME COLUMN a TO a2", &cx()).unwrap();
+    let shown = render(&r);
+    assert!(
+        shown.contains("(`a2` + 1)") && shown.contains("CHECK (`a2` < `y`)"),
+        "{shown}"
+    );
+}
+
+/// SE2398: the MariaDB port notes each clause `IF [NOT] EXISTS` skipped,
+/// with MariaDB 11.8's code, text and order (sqlcompat3/ref/probeE*); the
+/// MySQL port notes none.
+#[test]
+#[allow(clippy::too_many_lines)] // one statement per case
+fn skipped_clauses_note_as_mariadb_does() {
+    let Ok(Created::Def(t)) = create(
+        "CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT, KEY k (a), CONSTRAINT c1 CHECK (a > 0), \
+         CONSTRAINT f1 FOREIGN KEY (b) REFERENCES t (id))",
+        &cx(),
+    ) else {
+        panic!()
+    };
+    let notes = |q: &str| match alter_noting(&t, q, &cx()) {
+        Ok((d, n)) => (render(&d) == render(&t), n),
+        Err(e) => panic!("{q}: {} {}", e.protocol().mysql_errno, e.message),
+    };
+    let n = |c: u16, m: &str| (c, m.to_owned());
+    for (q, want) in [
+        (
+            "ALTER TABLE t ADD COLUMN IF NOT EXISTS a INT",
+            vec![n(1060, "Duplicate column name 'a'")],
+        ),
+        (
+            "ALTER TABLE t ADD CONSTRAINT IF NOT EXISTS c1 CHECK (a > 5)",
+            vec![n(1826, "Duplicate CHECK constraint name 'c1'")],
+        ),
+        (
+            "ALTER TABLE t ADD INDEX IF NOT EXISTS k (b)",
+            vec![n(1061, "Duplicate key name 'k'")],
+        ),
+        (
+            "CREATE INDEX IF NOT EXISTS k ON t (b)",
+            vec![n(1061, "Duplicate key name 'k'")],
+        ),
+        (
+            "ALTER TABLE t ADD UNIQUE KEY IF NOT EXISTS k (b)",
+            vec![n(1061, "Duplicate key name 'k'")],
+        ),
+        (
+            "ALTER TABLE t ADD FOREIGN KEY IF NOT EXISTS f1 (b) REFERENCES t (id)",
+            vec![n(1061, "Duplicate key name 'f1'")],
+        ),
+        (
+            "ALTER TABLE t ADD CONSTRAINT f1 FOREIGN KEY IF NOT EXISTS (b) REFERENCES t (id)",
+            vec![n(1061, "Duplicate key name 'f1'")],
+        ),
+        (
+            "ALTER TABLE t ADD PRIMARY KEY IF NOT EXISTS (id)",
+            vec![n(1061, "Multiple primary key defined")],
+        ),
+        (
+            "ALTER TABLE t DROP COLUMN IF EXISTS nope",
+            vec![n(1091, "Can't DROP COLUMN `nope`; check that it exists")],
+        ),
+        (
+            "DROP INDEX IF EXISTS nope ON t",
+            vec![n(1091, "Can't DROP INDEX `nope`; check that it exists")],
+        ),
+        (
+            "ALTER TABLE t ALTER COLUMN IF EXISTS nope SET DEFAULT 1",
+            vec![n(1054, "Unknown column 'nope' in 't'")],
+        ),
+        (
+            "ALTER TABLE t RENAME COLUMN IF EXISTS nope TO n2",
+            vec![n(1054, "Unknown column 'nope' in 't'")],
+        ),
+        (
+            "ALTER TABLE t RENAME INDEX IF EXISTS nope TO n2",
+            vec![n(1176, "Key 'nope' doesn't exist in table 't'")],
+        ),
+        (
+            "ALTER TABLE t ADD CONSTRAINT IF NOT EXISTS c1 CHECK (a > 5), ADD INDEX IF NOT EXISTS k (b), \
+             RENAME INDEX IF EXISTS n1 TO n2, ALTER COLUMN IF EXISTS n3 SET DEFAULT 1, \
+             RENAME COLUMN IF EXISTS n4 TO n5, MODIFY COLUMN IF EXISTS n6 INT, \
+             CHANGE COLUMN IF EXISTS n7 n8 INT, DROP FOREIGN KEY IF EXISTS n9, \
+             DROP CONSTRAINT IF EXISTS n10, DROP INDEX IF EXISTS n11, DROP COLUMN IF EXISTS n12, \
+             ADD COLUMN IF NOT EXISTS a INT, ADD FOREIGN KEY IF NOT EXISTS f1 (b) REFERENCES t (id)",
+            vec![
+                n(1060, "Duplicate column name 'a'"),
+                n(1054, "Unknown column 'n6' in 't'"),
+                n(1054, "Unknown column 'n7' in 't'"),
+                n(1054, "Unknown column 'n3' in 't'"),
+                n(1054, "Unknown column 'n4' in 't'"),
+                n(1091, "Can't DROP FOREIGN KEY `n9`; check that it exists"),
+                n(1091, "Can't DROP CONSTRAINT `n10`; check that it exists"),
+                n(1091, "Can't DROP INDEX `n11`; check that it exists"),
+                n(1091, "Can't DROP COLUMN `n12`; check that it exists"),
+                n(1176, "Key 'n1' doesn't exist in table 't'"),
+                n(1061, "Duplicate key name 'k'"),
+                n(1061, "Duplicate key name 'f1'"),
+                n(1826, "Duplicate CHECK constraint name 'c1'"),
+            ],
+        ),
+    ] {
+        assert_eq!(notes(q), (true, want), "{q}");
+    }
+    // Two of one name in a statement: the second is skipped.
+    let (d, ns) = alter_noting(
+        &t,
+        "ALTER TABLE t ADD COLUMN IF NOT EXISTS z INT, ADD COLUMN IF NOT EXISTS z INT, \
+         ADD INDEX IF NOT EXISTS k2 (z), ADD INDEX IF NOT EXISTS k2 (a)",
+        &cx(),
+    )
+    .unwrap();
+    assert_eq!(
+        ns,
+        vec![
+            n(1060, "Duplicate column name 'z'"),
+            n(1061, "Duplicate key name 'k2'")
+        ]
+    );
+    assert!(render(&d).contains("KEY `k2` (`z`)"), "{}", render(&d));
+    // A new name is added as without `IF NOT EXISTS`.
+    let (d, ns) = alter_noting(
+        &t,
+        "ALTER TABLE t ADD UNIQUE KEY IF NOT EXISTS u (b), RENAME COLUMN IF EXISTS a TO a2",
+        &cx(),
+    )
+    .unwrap();
+    assert!(ns.is_empty(), "{ns:?}");
+    assert!(render(&d).contains("UNIQUE KEY `u` (`b`)") && render(&d).contains("`a2` int"));
+
+    // The MySQL port: none (its own rewrites write these clauses).
+    let my = Ctx {
+        mysql: true,
+        db_cs: ("utf8mb4".into(), "utf8mb4_0900_ai_ci".into()),
+    };
+    let Ok(Created::Def(m)) = create(
+        "CREATE TABLE t (id INT PRIMARY KEY, a INT, CONSTRAINT c1 CHECK (a > 0))",
+        &my,
+    ) else {
+        panic!()
+    };
+    let (_, ns) = alter_noting(
+        &m,
+        "ALTER TABLE t ADD COLUMN IF NOT EXISTS a INT, ADD CONSTRAINT IF NOT EXISTS c1 CHECK (a > 1)",
+        &my,
+    )
+    .unwrap();
+    assert!(ns.is_empty(), "{ns:?}");
+    for q in [
+        "ALTER TABLE t RENAME COLUMN IF EXISTS a TO a2",
+        "ALTER TABLE t ADD UNIQUE KEY IF NOT EXISTS u (a)",
+    ] {
+        assert_eq!(
+            alter_noting(&m, q, &my)
+                .err()
+                .map(|e| e.protocol().mysql_errno),
+            Some(1064),
+            "{q}"
+        );
+    }
 }

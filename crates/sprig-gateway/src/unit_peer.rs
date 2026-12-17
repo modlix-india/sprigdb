@@ -145,7 +145,8 @@ pub fn start(stop: sprig_common::CancellationToken) {
     });
 }
 
-/// The engine's uncertainty counters as metrics (SE1613).
+/// The engine's uncertainty counters (SE1613) and SE2331's restore guard
+/// (SE2334: the live loop fails a run on it) as metrics.
 fn export_uncertainty(e: &Engine) {
     use std::sync::atomic::Ordering;
     let s = &e.txn_shared().stats;
@@ -153,6 +154,8 @@ fn export_uncertainty(e: &Engine) {
         .absolute(s.uncertain_restarts.load(Ordering::Relaxed));
     metrics::counter!("sprig_snapshot_uncertainty_aborts_total")
         .absolute(s.uncertain_aborts.load(Ordering::Relaxed));
+    metrics::counter!("sprig_txn_restore_conflicts_total")
+        .absolute(s.restore_conflicts.load(Ordering::Relaxed));
 }
 
 // ----- the coordinator's side ------------------------------------------------

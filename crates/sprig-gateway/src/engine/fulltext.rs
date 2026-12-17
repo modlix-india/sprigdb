@@ -883,6 +883,13 @@ impl Manager {
             }
         });
         eng.on_unit_born(&born);
+        // A replica that leaves this node takes its indexes (SE2420).
+        let weak = Arc::downgrade(&m);
+        m.d.on_unit_gone(Arc::new(move |unit| {
+            if let Some(m) = weak.upgrade() {
+                m.forget_unit(unit);
+            }
+        }));
         Ok(m)
     }
 
@@ -1186,6 +1193,64 @@ impl Manager {
         self.retain_tables(tenant, &|_| false);
         docs::forget_tenant(self, tenant);
         remove_dir(&self.root.join(format!("u{tenant}")));
+    }
+
+    /// Drops every index of `unit` with its files and floor (a table's kept
+    /// whole on the tenant's unit, a shard's on its shard unit, a
+    /// collection's), then whatever else is left under the unit's directory:
+    /// this node's replica of the unit left it (SE2420). The workers are
+    /// waited for, so nothing writes there afterwards. Returns how many
+    /// indexes it dropped.
+    pub(crate) fn forget_unit(&self, unit: UnitId) -> usize {
+        let mut gone: Vec<Arc<FtIndex>> = Vec::new();
+        {
+            let mut tables = lock(&self.tables);
+            for t in tables.values_mut() {
+                for list in [&mut t.indexes, &mut t.spare] {
+                    let (out, keep): (Vec<_>, Vec<_>) = std::mem::take(list)
+                        .into_iter()
+                        .partition(|x| x.def.unit() == unit);
+                    *list = keep;
+                    gone.extend(out);
+                }
+            }
+            tables.retain(|_, t| !t.indexes.is_empty() || !t.spare.is_empty());
+        }
+        gone.extend(docs::take_unit(unit));
+        for x in &gone {
+            self.d.drop_index_and_wait(&x.handle, applyidx::GONE_WAIT);
+            remove_dir(&x.dir);
+        }
+        // Directories no index names (one that didn't reopen, an older
+        // generation), unless an index of the unit was made meanwhile.
+        let tables = lock(&self.tables);
+        let made = tables.values().any(|t| {
+            t.indexes
+                .iter()
+                .chain(&t.spare)
+                .any(|x| x.def.unit() == unit)
+        }) || docs::holds_unit(unit);
+        let dir = self.root.join(format!("u{}", unit.0));
+        let left = dir.exists();
+        if !made {
+            remove_dir(&dir);
+        }
+        drop(tables);
+        if !gone.is_empty() || left {
+            tracing::info!(
+                unit = unit.0,
+                indexes = gone.len(),
+                "full-text: this node's replica of the unit left; its index files were dropped"
+            );
+        }
+        gone.len()
+    }
+
+    /// The units this node holds full-text index directories of (for the
+    /// orphan sweep, a follow-up; the tests' only user now).
+    #[cfg(test)]
+    pub(crate) fn units_on_disk(&self) -> Vec<u64> {
+        applyidx::units_under(&self.root)
     }
 
     /// Drops every index of tables of `tenant` that `keep` doesn't name
@@ -1554,6 +1619,34 @@ fn page(ranked: &mut Vec<(DocId, f32)>, n: usize, snap: &FtSnapshot) {
     ranked.extend(tied);
 }
 
+/// `f` of every item, in `items`' order: at once, on a thread each, when
+/// there are several (each a call to another node, or a read barrier that
+/// may be one), so a split table's shards cost one round trip, not one per
+/// shard (SE2406). The statement's read policy goes with each call.
+fn each<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    if items.len() < 2 {
+        return items.iter().map(&f).collect();
+    }
+    let policy = sprig_engine::reads::current();
+    let f = &f;
+    std::thread::scope(|s| {
+        let running: Vec<_> = items
+            .iter()
+            .map(|x| {
+                let policy = policy.clone();
+                s.spawn(move || match policy {
+                    Some(p) => sprig_engine::reads::sync_scope(p, || f(x)),
+                    None => f(x),
+                })
+            })
+            .collect();
+        running
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .collect()
+    })
+}
+
 /// The search's order (best score first, then the oldest row), cut to the
 /// first `top`.
 fn order(hits: &mut Vec<Hit>, top: Option<usize>) {
@@ -1908,9 +2001,24 @@ impl StmtSearch {
         far.dedup();
         let mut parts: Vec<Part> = Vec::with_capacity(ixs.len() + far.len());
         let mut global = innodb::Stats::default();
-        for ix in &ixs {
+        // Each shard's read barrier is a round trip to its leader where it
+        // is led elsewhere: all at once then (SE2406). Where this node
+        // leads every shard (its lease answers) or none is replicated: one
+        // after another.
+        let get = |ix: &Arc<FtIndex>| -> Result<FtSnapshot> {
             ix.ready_read(m.dispatcher())?;
-            let snap = ix.kind.store.snapshot();
+            Ok(ix.kind.store.snapshot())
+        };
+        let ready: Vec<Result<FtSnapshot>> = if ixs.iter().all(|ix| {
+            let u = ix.def.unit();
+            !eng.is_replicated_unit(u) || eng.leader_epoch(u) > 0
+        }) {
+            ixs.iter().map(get).collect()
+        } else {
+            each(&ixs, get)
+        };
+        for snap in ready {
+            let snap = snap?;
             global.add(&innodb::stats(node, &snap));
             parts.push(Part::Here(snap));
         }
@@ -1921,41 +2029,54 @@ impl StmtSearch {
                 SprigError::internal("full-text: a shard held elsewhere and no remote search")
             })?;
             let layout = layout_record(eng, t.tenant, t.sp.object)?;
-            for s in far {
-                let mut def = want.clone();
-                def.shard = s;
-                let ask = ShardAsk {
-                    def,
-                    layout: layout.clone(),
-                    query: query.to_vec(),
-                    boolean,
-                };
-                let st = r.stats(&ask)?;
+            let asks: Vec<ShardAsk> = far
+                .into_iter()
+                .map(|s| {
+                    let mut def = want.clone();
+                    def.shard = s;
+                    ShardAsk {
+                        def,
+                        layout: layout.clone(),
+                        query: query.to_vec(),
+                        boolean,
+                    }
+                })
+                .collect();
+            // A call to another node per shard, all at once (SE2406).
+            let stats = each(&asks, |ask| r.stats(ask));
+            for (ask, st) in asks.into_iter().zip(stats) {
+                let st = st?;
                 global.add(&st);
                 parts.push(Part::Far(Box::new(ask), st));
             }
             Some(r)
         };
+        let far_parts: Vec<(&ShardAsk, &innodb::Stats)> = parts
+            .iter()
+            .filter_map(|p| match p {
+                Part::Far(ask, st) => Some((&**ask, st)),
+                Part::Here(_) => None,
+            })
+            .collect();
+        let ranked_far = match remote {
+            Some(r) => each(&far_parts, |(ask, _)| r.rank(ask, &global, top)),
+            None => Vec::new(),
+        };
         let mut hits = Vec::new();
         let mut same = true;
         for p in &parts {
-            match p {
-                Part::Here(snap) => {
-                    let mut ranked = innodb::rank_with(node, snap, &global);
-                    if let Some(n) = top {
-                        page(&mut ranked, n, snap);
-                    }
-                    hits.extend(snap.hits(&ranked));
+            if let Part::Here(snap) = p {
+                let mut ranked = innodb::rank_with(node, snap, &global);
+                if let Some(n) = top {
+                    page(&mut ranked, n, snap);
                 }
-                Part::Far(ask, st) => {
-                    let Some(r) = remote else {
-                        continue;
-                    };
-                    let (h, now) = r.rank(ask, &global, top)?;
-                    same &= now == *st;
-                    hits.extend(h);
-                }
+                hits.extend(snap.hits(&ranked));
             }
+        }
+        for ((_, st), got) in far_parts.iter().zip(ranked_far) {
+            let (h, now) = got?;
+            same &= now == **st;
+            hits.extend(h);
         }
         let epoch = eng.object_map(t.tenant, t.sp.object).map(|x| x.epoch);
         if epoch != Some(map.epoch) || (!same && !last) {
@@ -2027,6 +2148,8 @@ impl StmtSearch {
     }
 }
 
+#[cfg(test)]
+mod gone_tests;
 #[cfg(test)]
 mod split_tests;
 #[cfg(test)]

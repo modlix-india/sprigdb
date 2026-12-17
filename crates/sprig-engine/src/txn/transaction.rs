@@ -1197,6 +1197,22 @@ impl Txn {
         }
     }
 
+    /// For an S2 proxy's prepare (SE2196): holds back this node's cutover
+    /// of every source building here that may move rows the proxy locked
+    /// or `writes` (its share) holds, until the returned value drops (once
+    /// the prepare record is queued: the cutover then waits for it), as a
+    /// commit holds them from its check of its maps to its timestamp.
+    /// `None` while one of those cutovers is on its way.
+    pub(super) fn hold_own_cutovers(
+        &self,
+        writes: &mut dyn Iterator<Item = &[u8]>,
+    ) -> Option<Box<dyn Send>> {
+        match self.maps.as_deref() {
+            None => Some(Box::new(())),
+            Some(maps) => self.path.hold_cutovers(&maps.places, writes),
+        }
+    }
+
     /// At commit (and at an S2 proxy's prepare): whether every object this
     /// transaction locked or wrote is still placed by the map it was locked
     /// or written under (SE2140).
@@ -2232,7 +2248,10 @@ impl Txn {
     /// how many the leaders read and left out (the caller's rows examined).
     /// A sharded range's batch may hold more than `limit` rows (every row
     /// up to where it was cut, [`Txn::scan_placed_filtered`]); a batch with
-    /// fewer than `limit` is the range's last.
+    /// fewer than `limit` is the range's last. An empty `filter` sends none:
+    /// the batches of a sharded range are only cut, so a scan without one
+    /// doesn't read each shard's `limit` rows for a batch that keeps about
+    /// one shard's share of them (SE2242).
     ///
     /// # Errors
     /// As for [`Txn::scan`].
@@ -2271,6 +2290,14 @@ impl Txn {
                 .any(|p| p.end.is_some() && self.remote_of(&p.start).is_some()),
             None => range.end.is_some() && self.remote_of(&range.start).is_some(),
         }
+    }
+
+    /// How many parts a scan of `range` reads (its shards' pieces; 1 for
+    /// a range of one unit): a batch of [`Txn::scan_filtered`] over a
+    /// placed range holds about this many times its `limit` (SE2242).
+    #[must_use]
+    pub fn placed_parts(&self, range: &KeyRange) -> usize {
+        self.path.place_range(range).map_or(1, |p| p.len().max(1))
     }
 
     /// Snapshot reads of several ranges, each up to `limit` live keys in
@@ -2560,7 +2587,12 @@ impl Txn {
                 dir,
                 limit,
             )
-            .with_filter(SCAN_FILTER.with(|f| f.borrow().as_ref().map(|(b, _)| b.clone())))
+            .with_filter(SCAN_FILTER.with(|f| {
+                f.borrow()
+                    .as_ref()
+                    .map(|(b, _)| b.clone())
+                    .filter(|b| !b.is_empty())
+            }))
         });
         let mut pending = if remote_scan.is_some() {
             Vec::new()
@@ -2605,11 +2637,19 @@ impl Txn {
                     VersionScan::new_filling(self.path.store(), range, dir, at, self.fill_cache);
                 &mut local
             };
-            let mut store_head = store.next_visible()?;
-            if cached && store.missed() {
-                return Ok(None);
-            }
+            // The store's next row is read when the merge needs it, not
+            // after the batch's last: a page read on a leader elsewhere
+            // isn't fetched only to look at its first row (SE2242).
+            let mut store_head = None;
+            let mut store_next = true;
             while live < limit {
+                if store_next {
+                    store_head = store.next_visible()?;
+                    if cached && store.missed() {
+                        return Ok(None);
+                    }
+                    store_next = false;
+                }
                 // The first key (in scan order) among the three heads.
                 let mut key: Option<Bytes> = None;
                 for k in [
@@ -2636,10 +2676,7 @@ impl Txn {
                     if let Some((_, v)) = store_head.take() {
                         best = Some((v.ts, v.value));
                     }
-                    store_head = store.next_visible()?;
-                    if cached && store.missed() {
-                        return Ok(None);
-                    }
+                    store_next = true;
                 }
                 if pending.peek().is_some_and(|(k, _)| *k == key)
                     && let Some((_, p)) = pending.next()
@@ -2918,7 +2955,7 @@ impl Txn {
     /// 1213 if the leadership of a unit whose locks the transaction holds
     /// or waited for left this node, or if the deadlock detector across
     /// nodes chose it (SE43): the transaction is rolled back.
-    fn check_doomed(&mut self) -> Result<()> {
+    pub(super) fn check_doomed(&mut self) -> Result<()> {
         match self.shared().locks.doom_of(self.id) {
             None => Ok(()),
             Some(crate::locks::Doom::LeaderChange) => {
@@ -2995,6 +3032,7 @@ impl Txn {
             Acquire::TableFull => {
                 Err(self.abort(AbortReason::LockTableFull, errors::lock_table_full()))
             }
+            Acquire::Closed => Err(self.abort(AbortReason::LeaderChange, errors::leader_lost())),
         }
     }
 
@@ -3067,6 +3105,7 @@ impl Txn {
             Acquire::TableFull => {
                 Err(self.abort(AbortReason::LockTableFull, errors::lock_table_full()))
             }
+            Acquire::Closed => Err(self.abort(AbortReason::LeaderChange, errors::leader_lost())),
             Acquire::Wait(_) | Acquire::WouldWait | Acquire::Deadlock => Ok(None),
         }
     }
@@ -4196,6 +4235,13 @@ impl Txn {
                 let u = path.unit_of(k);
                 if remote.contains_key(&u) && !written.contains(&u) {
                     written.push(u);
+                }
+            }
+            // Units it only locked that join as empty shares, prepared
+            // there like the written ones (`commit_full`, SE2196).
+            for u in remote.keys() {
+                if !written.contains(u) && path.split_building(*u) {
+                    written.push(*u);
                 }
             }
         }

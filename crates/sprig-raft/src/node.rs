@@ -238,6 +238,13 @@ pub struct NodeStats {
     /// Times a group held back its persisted mark because its apply thread
     /// had more than [`RaftConfig::apply_queue_bytes`] to apply (SE1092).
     pub persist_holds: u64,
+    /// How much longer than the election timeout this node's replicas that
+    /// aren't leading wait for their leader now, per mille (1000: no
+    /// longer): stretched while log syncs are slow (SE2321).
+    pub election_stretch_per_mille: u64,
+    /// Ticks the stretch left uncounted, over this node's replicas that
+    /// aren't leading (SE2321).
+    pub stretched_ticks: u64,
     /// Membership changes, snapshot installs and snapshot builds that waited
     /// for a group's apply thread to finish what it had (SE1091).
     pub apply_barrier_waits: u64,
@@ -312,6 +319,8 @@ struct Counters {
     appends_deduplicated: AtomicU64,
     applies_deferred: AtomicU64,
     persist_holds: AtomicU64,
+    election_stretch_per_mille: AtomicU64,
+    stretched_ticks: AtomicU64,
     apply_barrier_waits: AtomicU64,
     stale_snapshots_refused: AtomicU64,
     snapshot_transfers_resumed: AtomicU64,
@@ -396,6 +405,11 @@ struct Pending {
     conf: bool,
     waiter: Box<dyn Waiter>,
 }
+
+/// Which peers' snapshots go at a pace of their own, in bytes a second
+/// (`None`: the node's own pace, on its sender thread):
+/// [`Node::set_snapshot_peer_rate`].
+pub type PeerRate = Arc<dyn Fn(NodeId) -> Option<u64> + Send + Sync>;
 
 /// Where a read's answer arrives ([`Node::read`], [`Node::read_barrier`],
 /// [`Node::leader_barrier`]).
@@ -495,10 +509,24 @@ struct Group {
     /// time that passed before the message was stepped, so they don't count
     /// for this replica (SE1580).
     timer_turn: u64,
+    /// What is left of a tick the election stretch didn't count yet, in
+    /// thousandths of a stretched tick (SE2321).
+    tick_carry: u64,
+    /// The election timer's count when the driver last ticked it: lower
+    /// now, and a message restarted it since (the carry goes).
+    tick_seen: usize,
+    /// When this leader last sent a transfer's `MsgTimeoutNow`, and until
+    /// when, after raft-rs gave the transfer up, it still holds proposals
+    /// back: its target may still be campaigning (SE2321).
+    timeout_now_at: Option<Instant>,
+    transfer_hold: Option<Instant>,
     /// A new group's starting record, not yet in a batch: the driver's
     /// next collect of the group puts it in the batch ahead of anything
     /// the group writes (SE2200).
     start: Option<GroupWrite>,
+    /// How far this replica trails its leader, in time, when it doesn't
+    /// lead ([`crate::lag`], SE2103).
+    marks: crate::lag::LeadMarks,
 }
 
 /// Whether a replica created again after its removal at `removed_at` drops
@@ -569,8 +597,28 @@ impl Group {
     /// of a unit whose transfer target was cut off when it was asked
     /// confirmed leadership with a quorum until the next election, and the
     /// simulator's leaders refused them (`sim_ddl` seed 47,994,375).
-    fn settle_transfers(&mut self) {
-        if !self.lease.transfers_pending() || self.raw.raft.lead_transferee.is_some() {
+    fn settle_transfers(&mut self, now: Instant, hold: Duration) {
+        if self.raw.raft.lead_transferee.is_some() {
+            return;
+        }
+        // raft-rs gives a transfer up after an election timeout of the
+        // leader's. With slow syncs its target may still be campaigning
+        // then (its vote requests wait for its own sync, each vote for its
+        // voter's): an entry appended now (a write, or the empty one below)
+        // makes the voters' logs longer than the target's, they refuse it,
+        // and the group waits an election timeout for another election
+        // (SE2321). So proposals wait until the campaign could have ended:
+        // `hold` after the transfer's `MsgTimeoutNow` (none on fast syncs).
+        if let Some(at) = self.timeout_now_at {
+            let until = at + hold;
+            if now < until {
+                self.transfer_hold = Some(until);
+                return;
+            }
+            self.timeout_now_at = None;
+            self.transfer_hold = None;
+        }
+        if !self.lease.transfers_pending() {
             return;
         }
         let Group {
@@ -688,6 +736,33 @@ struct Peer {
     /// Seqs of the peer's frames processed this turn.
     acks: Vec<u64>,
     last_sent: Option<Instant>,
+    /// This node's last [`SENT_RING`] frames to the peer: (seq, sent at),
+    /// seqs consecutive (SE2103).
+    sent_at: VecDeque<(u64, Instant)>,
+    /// The newest seq of the peer's frames (its epoch `epoch_seen`) this
+    /// node processed in an earlier turn. A frame that carries no Raft
+    /// response and no ack of this turn acknowledges it, so a peer that
+    /// only hears heartbeats or pings from here still learns which of its
+    /// frames this node had processed (SE2103's anchor).
+    processed: Option<u64>,
+    /// When this node last repeated to the peer the quiesce notices of the
+    /// groups it leads quiesced with the peer as a learner (SE2103).
+    repeated_at: Option<Instant>,
+}
+
+/// How many of its last frames to a peer a node remembers the send time of.
+const SENT_RING: usize = 64;
+
+impl Peer {
+    /// The send time of this node's frame `seq` to the peer, if remembered.
+    fn sent_time(&self, seq: u64) -> Option<Instant> {
+        let (first, _) = *self.sent_at.front()?;
+        let i = usize::try_from(seq.checked_sub(first)?).ok()?;
+        self.sent_at
+            .get(i)
+            .filter(|(s, _)| *s == seq)
+            .map(|(_, t)| *t)
+    }
 }
 
 #[derive(Default)]
@@ -794,6 +869,13 @@ struct Inner {
     logger: slog::Logger,
     /// When a slow log sync was last logged ([`Node::note_slow_sync`]).
     slow_sync_logged: Mutex<Option<Instant>>,
+    /// Recent log sync times, for the election stretch (SE2321).
+    sync_times: Mutex<stretch::SyncTimes>,
+    /// When the stretch was last logged.
+    stretch_logged: Mutex<Option<Instant>>,
+    /// Tests: the stretch off (the code before SE2321, for comparisons).
+    #[cfg(test)]
+    stretch_off: AtomicBool,
     epoch: u64,
     started: Instant,
     groups: RwLock<BTreeMap<GroupId, Arc<Cell>>>,
@@ -814,6 +896,9 @@ struct Inner {
     snaps: crate::snapfile::Snaps,
     /// [`RaftConfig::snapshot_bytes_per_second`], as changed since.
     snapshot_rate: AtomicU64,
+    /// Peers whose snapshots have a pace of their own, and that pace
+    /// ([`Node::set_snapshot_peer_rate`], SE2102).
+    snapshot_peer_rate: RwLock<Option<PeerRate>>,
     /// Log bytes a group may read back to send in one turn (SE1532).
     send_reads: Arc<crate::storage::SendReads>,
     /// The log's syncs as snapshot builds see them (SE1522).
@@ -1034,6 +1119,44 @@ fn note_seq(newest: &mut Vec<(u64, u64)>, epoch: u64, seq: u64) -> bool {
     }
 }
 
+/// The lag mark a message of a group's leader brings (SE2103): its term and
+/// the index every write the leader acknowledged before sending it sits at
+/// or below (the leader's applied index, or an append's commit index).
+fn lag_target(m: &Message, sender_applied: u64) -> Option<(u64, u64)> {
+    match m.get_msg_type() {
+        MessageType::MsgAppend => Some((m.term, sender_applied.max(m.commit))),
+        MessageType::MsgHeartbeat | MessageType::MsgSnapshot => Some((m.term, sender_applied)),
+        _ => None,
+    }
+}
+
+/// Notes `target` on a replica that follows `from` as its leader in
+/// `term`, once the message was stepped: the leader built it after
+/// processing this node's frame sent `at` (`None`: no such frame known,
+/// no proof). The leader speaking means its next quiesce notice is a new
+/// one.
+fn note_lead_mark(g: &mut Group, from: NodeId, term: u64, target: u64, at: Option<Instant>) {
+    let r = &g.raw.raft;
+    if r.state == StateRole::Leader || r.leader_id != from || r.term != term {
+        return;
+    }
+    g.marks.spoke();
+    let Some(at) = at else { return };
+    let applied = g.applied;
+    g.marks.note(target, at, applied);
+}
+
+/// Whether `items` hold a Raft response (the frames whose acks feed a
+/// leader's lease, [`crate::lease`]).
+fn carries_response(items: &[Item]) -> bool {
+    items.iter().any(|it| {
+        matches!(it, Item::Raft(_, _, m) if matches!(
+            m.get_msg_type(),
+            MessageType::MsgHeartbeatResponse | MessageType::MsgAppendResponse
+        ))
+    })
+}
+
 fn leader_msg(t: MessageType) -> bool {
     matches!(
         t,
@@ -1081,6 +1204,10 @@ impl Node {
             id: opts.id,
             logger: crate::logger::logger(opts.id),
             slow_sync_logged: Mutex::new(None),
+            sync_times: Mutex::new(stretch::SyncTimes::default()),
+            stretch_logged: Mutex::new(None),
+            #[cfg(test)]
+            stretch_off: AtomicBool::new(false),
             cfg: opts.config,
             store: opts.store,
             transport: opts.transport,
@@ -1103,6 +1230,7 @@ impl Node {
             writer: Writer::default(),
             snaps,
             snapshot_rate: AtomicU64::new(rate),
+            snapshot_peer_rate: RwLock::new(None),
             send_reads: Arc::new(crate::storage::SendReads::new(SEND_READ_BYTES_PER_TURN)),
             log_syncs: Arc::default(),
             next_snapshot: AtomicU64::new(1),
@@ -1505,7 +1633,12 @@ impl Node {
                 draining: false,
                 removed_at: 0,
                 timer_turn: 0,
+                tick_carry: 0,
+                tick_seen: 0,
+                timeout_now_at: None,
+                transfer_hold: None,
                 start: None,
+                marks: crate::lag::LeadMarks::default(),
             }),
             progress: Arc::new(Progress::default()),
             restore_gate: Mutex::new(()),
@@ -2025,6 +2158,13 @@ impl Node {
         }
         if g.raw.raft.lead_transferee.is_some() || g.draining {
             return Err(RaftError::Busy("a leader transfer is running"));
+        }
+        if g.transfer_hold
+            .is_some_and(|until| self.inner.clock.now() < until)
+        {
+            return Err(RaftError::Busy(
+                "a leader transfer's target may still be campaigning",
+            ));
         }
         let index = g.raw.raft.raft_log.last_index() + 1;
         let term = g.raw.raft.term;
@@ -2632,6 +2772,24 @@ impl Node {
         })
     }
 
+    /// How far this replica of `group` trails its leader, in time, by this
+    /// node's clock (SE2103): now minus the last time it held every write
+    /// its leader had acknowledged when it last heard from it. It keeps
+    /// rising while nothing arrives (the leader's DC gone). `None` on the
+    /// leader, on a replica not caught up once yet, and for a group not
+    /// held here.
+    #[must_use]
+    pub fn lead_lag(&self, group: GroupId) -> Option<Duration> {
+        let cell = self.cell(group)?;
+        let mut g = lock(&cell.g);
+        if g.raw.raft.state == StateRole::Leader {
+            return None;
+        }
+        let applied = g.applied;
+        let now = self.inner.clock.now();
+        g.marks.lag(applied, now)
+    }
+
     /// The entries `from..to` of `group` in this node's log store (the
     /// caller asks for committed indexes only). Doesn't take the group's
     /// lock: callers may hold locks the apply path waits for.
@@ -3034,6 +3192,8 @@ impl Node {
             appends_deduplicated: ld(&c.appends_deduplicated),
             applies_deferred: ld(&c.applies_deferred),
             persist_holds: ld(&c.persist_holds),
+            election_stretch_per_mille: ld(&c.election_stretch_per_mille).max(1000),
+            stretched_ticks: ld(&c.stretched_ticks),
             apply_barrier_waits: ld(&c.apply_barrier_waits),
             stale_snapshots_refused: ld(&c.stale_snapshots_refused),
             snapshot_transfers_resumed: ld(&c.snapshot_transfers_resumed),
@@ -3148,8 +3308,9 @@ impl Node {
         // The apply threads finish the batch they hold and exit.
         lock(&self.inner.appliers).clear();
         // The snapshot sender stops at its next chunk; the receive thread
-        // after the chunk it writes.
+        // after the chunk it writes. The far sender too (SE2102).
         self.inner.snaps.cv.notify_all();
+        self.inner.snaps.far_cv.notify_all();
         self.inner.snaps.close_receiving();
         if self.inner.cfg.snapshot_dir.is_none() && self.inner.cfg.snapshot_off_driver {
             let _ = std::fs::remove_dir_all(&self.inner.snaps.dir);
@@ -3203,6 +3364,11 @@ impl Node {
                 }
                 let appliers = std::mem::take(&mut *lock(&node.inner.applier_threads));
                 for t in appliers {
+                    let _ = t.join();
+                }
+                // The far snapshot sender (SE2102) stops at its next chunk.
+                let far = lock(&node.inner.snaps.far_sender).take();
+                if let Some(t) = far {
                     let _ = t.join();
                 }
             })
@@ -3801,6 +3967,7 @@ impl Node {
     /// ten seconds per node): what waits for it (a follower's append and
     /// vote responses, proposals' commits here) waited as long (SE1160).
     fn note_slow_sync(&self, took: Duration) {
+        lock(&self.inner.sync_times).note(self.inner.clock.now(), took);
         if took < SLOW_SYNC {
             return;
         }
@@ -4157,6 +4324,9 @@ impl Node {
         self.flush(&mut out, &mut ctrl, now);
         self.send_close_wants();
         for p in lock(&self.inner.peers).values_mut() {
+            if let Some(&a) = p.acks.iter().max() {
+                p.processed = Some(p.processed.map_or(a, |o| o.max(a)));
+            }
             p.acks.clear();
         }
         if live {
@@ -4216,6 +4386,7 @@ impl Node {
         if batch.is_empty() {
             return Ok(true);
         }
+        let began = self.inner.clock.now();
         if need_sync {
             // A slow disk (simulation): a crash meanwhile loses the batch,
             // and nothing waiting on it was answered.
@@ -4229,6 +4400,10 @@ impl Node {
             bump(&self.inner.counters.syncs, 1);
         }
         self.inner.store.write(batch, need_sync)?;
+        if need_sync {
+            let took = self.inner.clock.now().saturating_duration_since(began);
+            lock(&self.inner.sync_times).note(self.inner.clock.now(), took);
+        }
         bump(&self.inner.counters.writes, 1);
         Ok(true)
     }
@@ -4290,6 +4465,9 @@ impl Node {
         // A later frame of the sender's was stepped before this one: it
         // arrived out of order (or again).
         let mut overtaken = false;
+        // The send time of the newest frame of this node's that the sender
+        // had processed before it sent this one (SE2103).
+        let lead_at: Option<Instant>;
         {
             let mut peers = lock(&self.inner.peers);
             let peer = peers.entry(frame.from).or_default();
@@ -4299,6 +4477,7 @@ impl Node {
             if peer.epoch_seen != frame.epoch {
                 peer.epoch_seen = frame.epoch;
                 peer.acks.clear();
+                peer.processed = None;
             }
             // Frames of the snapshot sender (seq 0) carry nothing a lease
             // waits for.
@@ -4306,6 +4485,16 @@ impl Node {
                 peer.acks.push(frame.seq);
                 overtaken = note_seq(&mut peer.newest_seq, frame.epoch, frame.seq);
             }
+            // The newest frame of ours it processed before sending this one.
+            let acked = if frame.ack_epoch == self.inner.epoch {
+                frame.acks.iter().max().and_then(|a| peer.sent_time(*a))
+            } else {
+                None
+            };
+            // What its Raft messages here reflect, from (SE2103): only what
+            // the frame acknowledges itself. A leader that can't show a
+            // fresh quorum sends its frames without (`flush`).
+            lead_at = acked;
         }
         // A restarted node votes for no one until a leader's lease it may
         // have supported before the crash has run out.
@@ -4509,7 +4698,11 @@ impl Node {
                         self.inner.observer.on_lease_end(gid, term, now);
                     }
                     self.repair_stale(&mut g, gid, &mut m, out);
+                    let mark = lag_target(&m, sender_applied);
                     let _ = g.raw.step(m);
+                    if let Some((term, target)) = mark {
+                        note_lead_mark(&mut g, frame.from, term, target, lead_at);
+                    }
                     self.note_timer_restart(&mut g);
                     self.check_role(&mut g);
                     // A trailing response must not wake a group its leader
@@ -4529,13 +4722,18 @@ impl Node {
                     if let Some(cell) = self.cell(group) {
                         let mut g = lock(&cell.g);
                         let r = &g.raw.raft;
-                        if !g.quiesced
-                            && g.restoring.is_none()
+                        let holds = g.restoring.is_none()
                             && r.state == StateRole::Follower
                             && r.term == term
                             && r.leader_id == frame.from
-                            && r.raft_log.last_index() == index
-                        {
+                            && r.raft_log.last_index() == index;
+                        if holds && g.marks.repeats(index, term) {
+                            // A quiesced leader's repeat to its learners
+                            // (SE2103): a lag mark only, whether or not the
+                            // group woke here on its own since.
+                            let applied = g.applied;
+                            g.marks.quiesced(index, term, lead_at, applied);
+                        } else if !g.quiesced && holds {
                             // The leader quiesces only with every entry through
                             // `index` committed and matched on every follower, so
                             // a follower whose log ends there in the leader's term
@@ -4548,6 +4746,8 @@ impl Node {
                             }
                             g.quiesced = true;
                             g.idle = 0;
+                            let applied = g.applied;
+                            g.marks.quiesced(index, term, lead_at, applied);
                             lock(&self.inner.active).remove(&group);
                         }
                     }
@@ -4768,6 +4968,8 @@ impl Node {
         self.explain_role(g, role);
         let was_leader = g.role.1 == StateRole::Leader;
         if was_leader && role.1 != StateRole::Leader {
+            g.timeout_now_at = None;
+            g.transfer_hold = None;
             self.release_snapshot_file(g);
             // Stepped down in its own term with no successor known: it lost
             // touch with a majority (raft-rs's quorum check). Its proposals
@@ -4823,6 +5025,75 @@ impl Node {
         s
     }
 
+    /// How long a leader holds proposals back after a transfer's
+    /// `MsgTimeoutNow` (SE2321): what an election takes at the recent sync
+    /// time, while the election stretch is on; zero otherwise.
+    fn transfer_hold_for(&self) -> Duration {
+        if self
+            .inner
+            .counters
+            .election_stretch_per_mille
+            .load(Ordering::Relaxed)
+            <= 1000
+        {
+            return Duration::ZERO;
+        }
+        let sync = lock(&self.inner.sync_times).recent(self.inner.clock.now());
+        sync * stretch::SYNCS_PER_ELECTION
+    }
+
+    /// Tests: turns the election stretch off (or on again).
+    #[cfg(test)]
+    pub(crate) fn set_stretch_off(&self, off: bool) {
+        self.inner.stretch_off.store(off, Ordering::Relaxed);
+    }
+
+    /// The election stretch now, per mille (SE2321): published in the
+    /// node's stats, and logged (at most every 10 s) while it is on.
+    fn election_stretch(&self) -> u64 {
+        let now = self.inner.clock.now();
+        let sync = lock(&self.inner.sync_times).recent(now);
+        let timeout =
+            self.inner.cfg.tick * u32::try_from(self.inner.cfg.election_ticks).unwrap_or(u32::MAX);
+        let pm = stretch::per_mille(timeout, sync);
+        #[cfg(test)]
+        let pm = if self.inner.stretch_off.load(Ordering::Relaxed) {
+            1000
+        } else {
+            pm
+        };
+        let was = self
+            .inner
+            .counters
+            .election_stretch_per_mille
+            .swap(pm, Ordering::Relaxed)
+            .max(1000);
+        if pm != was && (pm == 1000 || was == 1000) {
+            let mut last = lock(&self.inner.stretch_logged);
+            if pm == 1000
+                || last.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(10))
+            {
+                *last = Some(now);
+                if pm == 1000 {
+                    tracing::info!(
+                        node = self.inner.id,
+                        "raft: log syncs are fast again: replicas wait the election timeout for their leader"
+                    );
+                } else {
+                    tracing::info!(
+                        node = self.inner.id,
+                        stretch_per_mille = pm,
+                        sync_ms = u64::try_from(sync.as_millis()).unwrap_or(u64::MAX),
+                        election_timeout_ms =
+                            u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+                        "raft: log syncs are slow: replicas that aren't leading wait longer for their leader before standing for election"
+                    );
+                }
+            }
+        }
+        pm
+    }
+
     fn tick_groups(
         &self,
         ticks: u32,
@@ -4831,6 +5102,7 @@ impl Node {
     ) {
         let alive = self.alive_peers();
         let turn = self.inner.counters.turns.load(Ordering::Relaxed);
+        let stretch = self.election_stretch();
         let active: Vec<GroupId> = lock(&self.inner.active).iter().copied().collect();
         bump(
             &self.inner.counters.group_ticks,
@@ -4859,13 +5131,29 @@ impl Node {
             // max_turn_ticks ticks, and it could vote while the lease it
             // supported still held (SE1580).
             let heard_now = g.raw.raft.state != StateRole::Leader && g.timer_turn == turn;
-            let counted = if heard_now { 0 } else { ticks };
+            // A replica that isn't leading waits longer while syncs are
+            // slow (SE2321, `stretch`); from where its timer last restarted.
+            if heard_now || g.raw.raft.election_elapsed < g.tick_seen {
+                g.tick_carry = 0;
+            }
+            let counted = if heard_now {
+                0
+            } else if g.raw.raft.state == StateRole::Leader {
+                ticks
+            } else {
+                let n = stretch::counted(ticks, stretch, &mut g.tick_carry);
+                bump(&self.inner.counters.stretched_ticks, u64::from(ticks - n));
+                n
+            };
             for _ in 0..counted {
                 g.raw.tick();
             }
+            // What the next turn compares (a restart in between lowers it).
+            g.tick_seen = g.raw.raft.election_elapsed;
             self.check_role(&mut g);
             if g.raw.raft.state == StateRole::Leader {
-                g.settle_transfers();
+                let hold = self.transfer_hold_for();
+                g.settle_transfers(self.inner.clock.now(), hold);
                 self.retry_snapshots(&mut g, ticks);
                 if self.can_quiesce(&g, &alive) {
                     g.idle += ticks;
@@ -5240,10 +5528,15 @@ impl Node {
         // the auto-leave entry, and the late `MsgTimeoutNow` elected it
         // inside that lease).
         let last = g.raw.raft.raft_log.last_index();
+        let mut timeout_now = false;
         for m in rd.messages().iter().chain(rd.persisted_messages()) {
             if m.get_msg_type() == MessageType::MsgTimeoutNow {
                 g.lease.transfer_started(m.to, last);
+                timeout_now = true;
             }
+        }
+        if timeout_now {
+            g.timeout_now_at = Some(self.inner.clock.now());
         }
         // A leader's appends and heartbeats may go before its own write is
         // durable (its entries count towards a quorum only once persisted
@@ -5961,18 +6254,47 @@ impl Node {
             );
             return;
         };
+        let t = crate::snapfile::Transfer {
+            to,
+            group: gid,
+            id,
+            applied,
+            msg: m,
+            file,
+        };
+        // A peer with a pace of its own (another DC's, SE2102) gets the far
+        // sender thread, unless the driver sends the files.
+        if !self.files_on_driver() && self.peer_rate(to).is_some() {
+            {
+                let mut q = lock(&self.inner.snaps.queue);
+                q.0.retain(|t| !(t.to == to && t.group == gid));
+                q.1.insert((to, gid));
+                let mut far = lock(&self.inner.snaps.far);
+                far.retain(|t| !(t.to == to && t.group == gid));
+                far.push_back(t);
+            }
+            self.inner.snaps.far_cv.notify_all();
+            let mut s = lock(&self.inner.snaps.far_sender);
+            if s.is_none() {
+                let node = self.clone();
+                match std::thread::Builder::new()
+                    .name(format!("sprig-raft-snap-far-{}", self.inner.id))
+                    .spawn(move || node.far_send_loop())
+                {
+                    Ok(h) => *s = Some(h),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "raft: the far snapshot sender didn't start");
+                    }
+                }
+            }
+            return;
+        }
         {
             let mut q = lock(&self.inner.snaps.queue);
             // A newer message for the same follower replaces one waiting.
             q.0.retain(|t| !(t.to == to && t.group == gid));
-            q.0.push_back(crate::snapfile::Transfer {
-                to,
-                group: gid,
-                id,
-                applied,
-                msg: m,
-                file,
-            });
+            lock(&self.inner.snaps.far).retain(|t| !(t.to == to && t.group == gid));
+            q.0.push_back(t);
             q.1.insert((to, gid));
         }
         self.inner.snaps.cv.notify_all();
@@ -6029,6 +6351,43 @@ impl Node {
             .store(bytes_per_second, Ordering::Relaxed);
     }
 
+    /// Gives snapshots to some peers a pace of their own (SE2102): `f(p)`
+    /// is `Some(bytes a second)` for a peer in another DC (0: no cap but
+    /// the node's), `None` for the rest. Transfers to such peers go on a
+    /// sender thread of their own, one at a time at that pace (and never
+    /// above the node's rate), so a slow transfer to another DC never
+    /// holds up re-replication within the DC. `None` (the default): every
+    /// transfer on the one sender thread, as before.
+    pub fn set_snapshot_peer_rate(&self, f: Option<PeerRate>) {
+        *self
+            .inner
+            .snapshot_peer_rate
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = f;
+    }
+
+    /// Peer `to`'s own snapshot pace, if it has one.
+    fn peer_rate(&self, to: NodeId) -> Option<u64> {
+        self.inner
+            .snapshot_peer_rate
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(|f| f(to))
+    }
+
+    /// Whether a newer transfer for `to`'s copy of `group` waits, on
+    /// either queue (the one being sent then stops).
+    fn newer_transfer_waits(&self, to: NodeId, group: GroupId) -> bool {
+        lock(&self.inner.snaps.queue)
+            .0
+            .iter()
+            .any(|x| x.to == to && x.group == group)
+            || lock(&self.inner.snaps.far)
+                .iter()
+                .any(|x| x.to == to && x.group == group)
+    }
+
     /// The snapshot sender thread: one transfer at a time, paced.
     /// Starts the thread that writes received snapshot chunks, once.
     /// Whether it runs.
@@ -6054,6 +6413,64 @@ impl Node {
                 false
             }
         }
+    }
+
+    /// The far sender thread (SE2102): transfers to peers with a pace of
+    /// their own, one at a time, each at its peer's pace.
+    fn far_send_loop(&self) {
+        loop {
+            let t = {
+                let mut q = lock(&self.inner.snaps.far);
+                loop {
+                    if self.is_closed() {
+                        return;
+                    }
+                    if let Some(t) = q.pop_front() {
+                        break t;
+                    }
+                    q = self
+                        .inner
+                        .snaps
+                        .far_cv
+                        .wait_timeout(q, Duration::from_millis(200))
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0;
+                }
+            };
+            let mut pace = crate::snapfile::Pace::capped(self.peer_rate(t.to).unwrap_or(0));
+            self.send_one(t, &mut pace);
+        }
+    }
+
+    /// Sends transfer `t` to its end (sent, superseded or given up).
+    fn send_one(&self, t: crate::snapfile::Transfer, pace: &mut crate::snapfile::Pace) {
+        let mut s = self.new_sending(t);
+        let sent = loop {
+            match self.step_transfer(&mut s, usize::MAX, pace) {
+                crate::snapfile::Stepped::Done(sent) => break sent,
+                crate::snapfile::Stepped::Waiting => {
+                    let a = lock(&self.inner.snaps.answers);
+                    if !a.contains_key(&(s.t.to, s.t.group, s.t.id)) {
+                        let _ = self
+                            .inner
+                            .snaps
+                            .answers_cv
+                            .wait_timeout(a, Duration::from_millis(20));
+                    }
+                }
+                crate::snapfile::Stepped::Full => {
+                    bump(&self.inner.counters.snapshot_window_waits, 1);
+                    let a = lock(&self.inner.snaps.answers);
+                    let _ = self
+                        .inner
+                        .snaps
+                        .answers_cv
+                        .wait_timeout(a, Duration::from_millis(5));
+                }
+                crate::snapfile::Stepped::Budget => {}
+            }
+        };
+        self.end_sending(&mut s, sent);
     }
 
     fn send_loop(&self) {
@@ -6199,7 +6616,11 @@ impl Node {
         lock(&self.inner.snaps.answers).remove(&(t.to, t.group, t.id));
         lock(&self.inner.snaps.written).remove(&(t.to, t.group, t.id));
         let mut q = lock(&self.inner.snaps.queue);
-        if !q.0.iter().any(|x| x.to == t.to && x.group == t.group) {
+        if !q.0.iter().any(|x| x.to == t.to && x.group == t.group)
+            && !lock(&self.inner.snaps.far)
+                .iter()
+                .any(|x| x.to == t.to && x.group == t.group)
+        {
             q.1.remove(&(t.to, t.group));
         }
     }
@@ -6231,11 +6652,7 @@ impl Node {
             return Stepped::Done(false);
         }
         // A newer message for the same follower waits: this one stops.
-        if lock(&self.inner.snaps.queue)
-            .0
-            .iter()
-            .any(|x| x.to == to && x.group == group)
-        {
+        if self.newer_transfer_waits(to, group) {
             return Stepped::Done(false);
         }
         if s.phase == Phase::New {
@@ -6445,12 +6862,7 @@ impl Node {
             if self.is_closed() {
                 return Stepped::Done(false);
             }
-            if left > 0
-                && lock(&self.inner.snaps.queue)
-                    .0
-                    .iter()
-                    .any(|x| x.to == to && x.group == group)
-            {
+            if left > 0 && self.newer_transfer_waits(to, group) {
                 return Stepped::Done(false);
             }
         }
@@ -6945,6 +7357,9 @@ impl Node {
         for (to, items) in std::mem::take(ctrl) {
             all.entry(to).or_default().extend(items);
         }
+        let heard = self.heard_snapshot();
+        self.repeat_quiesce_notices(&mut all, &heard, now);
+        let stale = self.stale_leads(&all, &heard, now);
         for (to, items) in all {
             if to == self.inner.id || to == raft::INVALID_ID {
                 continue;
@@ -6953,6 +7368,16 @@ impl Node {
             // out empty with this node's acknowledgements. Emptied below (a
             // snapshot handed to the sender thread, repeated appends): none.
             let ping = items.is_empty();
+            // Lag marks (SE2103): a frame with a leader message or quiesce
+            // notice of a group whose voters this node hasn't heard from
+            // lately goes without acks, so it proves nothing to a learner.
+            // A frame with a Raft response keeps them (leases read those).
+            let marks = carries_response(&items)
+                || !items.iter().any(|it| match it {
+                    Item::Raft(g, _, m) => leader_msg(m.get_msg_type()) && stale.contains(g),
+                    Item::Quiesce { group, .. } => stale.contains(group),
+                    _ => false,
+                });
             // A snapshot that is a file goes to the sender thread: its
             // chunks first, then the message.
             let items: Vec<Item> = items
@@ -6976,19 +7401,161 @@ impl Node {
                 continue;
             }
             if ping {
-                self.send_frame(to, items, now);
+                self.send_frame(to, items, now, true);
                 continue;
             }
             for batch in split_items(items, self.inner.cfg.max_frame_bytes) {
-                self.send_frame(to, batch, now);
+                self.send_frame(to, batch, now, marks);
             }
         }
     }
 
+    /// Once per liveness interval per peer, on a frame that goes to it
+    /// anyway (a ping at least): the quiesce notice again of each group
+    /// this node leads quiesced with the peer as a learner. A learner's lag
+    /// is anchored on them while the unit is idle (SE2103). No frame is
+    /// added for them. Only while this node heard from a majority of the
+    /// group's voters' nodes within two liveness intervals (their pings):
+    /// a leader cut off from them may have been replaced without hearing
+    /// of it, and its learner's lag must then rise. A new leader needs
+    /// those voters to have heard nothing from here for the liveness
+    /// timeout first, so the repeats stop before it can acknowledge a
+    /// write.
+    fn repeat_quiesce_notices(
+        &self,
+        all: &mut BTreeMap<NodeId, Vec<Item>>,
+        heard: &BTreeMap<NodeId, Instant>,
+        now: Instant,
+    ) {
+        let every = self.inner.cfg.liveness_interval;
+        let due: Vec<NodeId> = {
+            let mut peers = lock(&self.inner.peers);
+
+            all.keys()
+                .copied()
+                .filter(|id| {
+                    peers.get_mut(id).is_some_and(|p| {
+                        let due = p
+                            .repeated_at
+                            .is_none_or(|t| now.saturating_duration_since(t) >= every);
+                        if due {
+                            p.repeated_at = Some(now);
+                        }
+                        due
+                    })
+                })
+                .collect()
+        };
+        if due.is_empty() {
+            return;
+        }
+        let cells: Vec<Arc<Cell>> = self.read_groups().values().cloned().collect();
+        for c in cells {
+            let g = lock(&c.g);
+            let r = &g.raw.raft;
+            if !g.quiesced || r.state != StateRole::Leader {
+                continue;
+            }
+            if !self.marks_hold(&g, heard, now) {
+                continue;
+            }
+            let (term, index) = (r.term, r.raft_log.last_index());
+            for l in &g.applied_conf.learners {
+                if due.contains(l)
+                    && let Some(items) = all.get_mut(l)
+                {
+                    items.push(Item::Quiesce {
+                        group: g.id,
+                        term,
+                        index,
+                    });
+                }
+            }
+        }
+    }
+
+    /// When each peer's node was last heard from here.
+    fn heard_snapshot(&self) -> BTreeMap<NodeId, Instant> {
+        lock(&self.inner.peers)
+            .iter()
+            .filter_map(|(id, p)| p.last_heard.map(|t| (*id, t)))
+            .collect()
+    }
+
+    /// Whether this node heard from a majority of `voters`' nodes (itself
+    /// counted) within two liveness intervals, as every node pings every
+    /// other at least once per interval (SE2103). A leader that hasn't may
+    /// have been replaced without hearing of it: a new leader needs those
+    /// voters to have heard nothing from here for the liveness timeout.
+    fn quorum_heard(
+        &self,
+        voters: &[NodeId],
+        heard: &BTreeMap<NodeId, Instant>,
+        now: Instant,
+    ) -> bool {
+        let fresh = self.inner.cfg.liveness_interval.saturating_mul(2);
+        let me = self.inner.id;
+        let current = voters
+            .iter()
+            .filter(|v| {
+                **v == me
+                    || heard
+                        .get(v)
+                        .is_some_and(|t| now.saturating_duration_since(*t) < fresh)
+            })
+            .count();
+        current * 2 > voters.len()
+    }
+
+    /// The groups this turn's frames carry leader messages or quiesce
+    /// notices of whose marks would prove nothing ([`Node::marks_hold`]):
+    /// their frames go without lag marks.
+    fn stale_leads(
+        &self,
+        all: &BTreeMap<NodeId, Vec<Item>>,
+        heard: &BTreeMap<NodeId, Instant>,
+        now: Instant,
+    ) -> BTreeSet<GroupId> {
+        let mut led = BTreeSet::new();
+        for items in all.values() {
+            for it in items {
+                match it {
+                    Item::Raft(g, _, m) if leader_msg(m.get_msg_type()) => {
+                        led.insert(*g);
+                    }
+                    Item::Quiesce { group, .. } => {
+                        led.insert(*group);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        led.into_iter()
+            .filter(|gid| {
+                self.cell(*gid)
+                    .is_some_and(|c| !self.marks_hold(&lock(&c.g), heard, now))
+            })
+            .collect()
+    }
+
+    /// Whether this node's messages of group `g` may carry lag marks
+    /// (SE2103): it leads, has heard a quorum lately
+    /// ([`Node::quorum_heard`]), and has applied an entry of its own term.
+    /// Until then its applied index may sit below writes an earlier leader
+    /// acknowledged (a new leader, or a restarted one, still applying its
+    /// log): a mark would read low.
+    fn marks_hold(&self, g: &Group, heard: &BTreeMap<NodeId, Instant>, now: Instant) -> bool {
+        let r = &g.raw.raft;
+        r.state == StateRole::Leader
+            && r.raft_log.term(g.applied).ok() == Some(r.term)
+            && self.quorum_heard(&g.applied_conf.voters, heard, now)
+    }
+
     /// Sends `items` to `to` in one frame (the next of its sequence),
     /// starting the lease clock of every group it carries leader messages
-    /// of.
-    fn send_frame(&self, to: NodeId, items: Vec<Item>, now: Instant) {
+    /// of. Without `marks`, its acks are left out (SE2103: it carries no
+    /// Raft response, and proves no lag mark).
+    fn send_frame(&self, to: NodeId, items: Vec<Item>, now: Instant, marks: bool) {
         {
             let (seq, ack_epoch, acks) = {
                 let mut peers = lock(&self.inner.peers);
@@ -6998,7 +7565,17 @@ impl Node {
                 });
                 p.next_seq += 1;
                 p.last_sent = Some(now);
-                (p.next_seq, p.epoch_seen, p.acks.clone())
+                if p.sent_at.len() >= SENT_RING {
+                    p.sent_at.pop_front();
+                }
+                let seq = p.next_seq;
+                p.sent_at.push_back((seq, now));
+                let acks = match p.processed {
+                    _ if !marks => Vec::new(),
+                    Some(a) if p.acks.is_empty() && !carries_response(&items) => vec![a],
+                    _ => p.acks.clone(),
+                };
+                (p.next_seq, p.epoch_seen, acks)
             };
             let mut led: Vec<GroupId> = items
                 .iter()
@@ -7271,6 +7848,8 @@ fn splitmix(mut x: u64) -> u64 {
 pub fn max_turn_wait(cfg: &RaftConfig) -> Duration {
     cfg.tick.min(cfg.liveness_interval)
 }
+
+mod stretch;
 
 #[cfg(test)]
 mod tests;

@@ -979,7 +979,7 @@ impl EngineDdl<'_> {
             ));
         };
         let old = define::parse_stored(&text)?;
-        let new = define::alter(&old, &stmt.sql, &self.hook.ctx(d0.db))?;
+        let (new, notes) = define::alter_noting(&old, &stmt.sql, &self.hook.ctx(d0.db))?;
         self.hook.fk_column_changes(&a, &old, &new, d0)?;
         let new_text = define::render(&new);
         let d1 = table::parse(d0.object, d0.version.saturating_add(1), d0.db, &new_text).map_err(
@@ -1037,6 +1037,13 @@ impl EngineDdl<'_> {
         if copied.is_some() && s.rows.is_none() {
             s.rows = copied;
         }
+        // The notes of the clauses skipped (`IF [NOT] EXISTS`) come first.
+        let skipped = notes.into_iter().map(|(code, message)| Condition {
+            level: super::assign::Level::Note,
+            code,
+            message,
+        });
+        s.conds.splice(0..0, skipped);
         self.staged(s);
         self.hook.produce(stmt.schema, name, Some(new_text));
         Ok(())

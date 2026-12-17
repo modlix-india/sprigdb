@@ -204,7 +204,7 @@ pub(in crate::exec) fn hints(sql: &[u8], opts: LexOptions) -> Option<Scoped> {
 pub(in crate::exec) struct Saved {
     vars: crate::session::vars::SessionVars,
     lock_wait: Option<u64>,
-    results_set: bool,
+    results_from: crate::engine::meta::ResultsFrom,
     /// What the `SET` changed: the variables (session's, gateway's), and
     /// the other fields.
     changed: Option<Changed>,
@@ -600,7 +600,7 @@ impl PassSession {
         let mut saved = Saved {
             vars: self.sv_init(cx).clone(),
             lock_wait: self.eng.lock_wait,
-            results_set: self.eng.results_set,
+            results_from: self.eng.results_from.clone(),
             changed: None,
         };
         let mut hold = HoldOk {
@@ -634,7 +634,7 @@ impl PassSession {
             collation: b.client_collation != now.client_collation
                 || b.login_charset != now.login_charset,
             lock_wait: saved.lock_wait != self.eng.lock_wait,
-            results_set: saved.results_set != self.eng.results_set,
+            results_set: saved.results_from != self.eng.results_from,
         });
         Ok(Ok(saved))
     }
@@ -646,7 +646,7 @@ impl PassSession {
         let Saved {
             vars: before,
             lock_wait,
-            results_set,
+            results_from,
             changed,
         } = saved;
         let all = changed.is_none();
@@ -655,7 +655,7 @@ impl PassSession {
             self.eng.lock_wait = lock_wait;
         }
         if all || c.results_set {
-            self.eng.results_set = results_set;
+            self.eng.results_from = results_from;
         }
         let now = self.sv_init(cx);
         if all {

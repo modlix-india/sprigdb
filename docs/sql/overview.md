@@ -25,7 +25,7 @@ Both see the same data. Each port follows its server where MySQL and MariaDB dif
 - **Metadata.** `information_schema` with MySQL 8.4's columns, `performance_schema` and `sys` for your tenant, and `EXPLAIN` with each server's columns, and `FORMAT=JSON`. See [information_schema and SHOW](information-schema.md) and [EXPLAIN and workload](explain-and-workload.md).
 - **Errors.** MySQL's error numbers and wording where they differ from MariaDB's, such as a duplicate key naming `table.PRIMARY`.
 
-The plans are SprigDB's own planner's: a cost-based planner with each table's statistics, which `ANALYZE TABLE` refreshes and the node refreshes by itself after 10% of a table's rows change.
+The plans are SprigDB's own planner's: a cost-based planner with each table's statistics, which `ANALYZE TABLE` refreshes and the node refreshes by itself after 10% of a table's rows are updated or deleted, or once the table has doubled in size.
 
 ## What works unchanged
 
@@ -314,7 +314,7 @@ SELECT ... FROM GRAPH_TABLE (graph_name
 ) [AS alias] ...
 ```
 
-Runs a graph pattern and returns its matches as a table you can join, filter and aggregate. In a single `SELECT`, SprigDB plans the graph and the rest of the statement together (and `EXPLAIN FORMAT=SPRIG` shows both); in other statements, the graph read runs first and its rows are inlined. Privileges on the graph's labels and relationship types apply.
+Runs a graph pattern and returns its matches as a table you can join, filter and aggregate. SprigDB runs the graph read first, with the conditions it can push into the pattern, and the rest of the statement reads the matches as a derived table, which `EXPLAIN` shows as `<derivedN>`. Privileges on the graph's labels and relationship types apply.
 
 ```sql test
 SELECT g.follower, g.followed

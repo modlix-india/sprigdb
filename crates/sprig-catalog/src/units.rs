@@ -41,7 +41,7 @@
 //! records are gone): a node told of the deletion
 //! ([`UnitDirectory::on_removed`]) drops its replicas of the tenant's units.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
@@ -1758,6 +1758,262 @@ pub async fn global_nodes(global: &dyn MetaStore) -> Result<Vec<GlobalNode>> {
         .collect())
 }
 
+/// Writes `d`'s copy into each other DC its `standby` and `learner_dcs`
+/// name (newest generation wins, [`put_standby_copy`]), and removes it
+/// from the DCs in `dropped` that no longer hold a replica. Each DC's tier
+/// is reached through `home` ([`sprig_meta::TierView`], single-etcd mode:
+/// one etcd holds every DC's keys). Best effort: a copy not written now
+/// is written at the next change or pass.
+pub async fn copy_standby_to_dcs(
+    home: &Arc<dyn MetaStore>,
+    d: &UnitDescriptor,
+    dropped: &[String],
+) {
+    let here = match home.tier() {
+        sprig_meta::Tier::Dc(dc) => dc.to_string(),
+        sprig_meta::Tier::Global => String::new(),
+    };
+    let mut to: Vec<&str> = d
+        .standby
+        .iter()
+        .chain(&d.learner_dcs)
+        .map(|r| r.dc.as_str())
+        .filter(|x| !x.is_empty() && *x != here)
+        .collect();
+    to.sort_unstable();
+    to.dedup();
+    for x in to {
+        let Ok(id) = sprig_common::ids::DcId::new(x) else {
+            continue;
+        };
+        let tier = sprig_meta::TierView::over(home, sprig_meta::Tier::Dc(id));
+        if let Err(e) = put_standby_copy(tier.as_ref(), d).await {
+            tracing::debug!(unit = d.unit, dc = x, error = %e, "a unit's descriptor copy wasn't written in another DC now");
+        }
+    }
+    for x in dropped {
+        if *x == here || d.standby.iter().chain(&d.learner_dcs).any(|r| r.dc == *x) {
+            continue;
+        }
+        let Ok(id) = sprig_common::ids::DcId::new(x.as_str()) else {
+            continue;
+        };
+        let tier = sprig_meta::TierView::over(home, sprig_meta::Tier::Dc(id));
+        if let Err(e) = remove_standby_copy(tier.as_ref(), d.tenant, d.unit).await {
+            tracing::debug!(unit = d.unit, dc = %x, error = %e, "a unit's descriptor copy wasn't removed from another DC now");
+        }
+    }
+}
+
+/// A node of a standby DC as [`standby_plan`] sees it: an active node and
+/// how loaded it is (free capacity: fewest units, then fewest bytes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StandbyNode {
+    /// Its Raft id.
+    pub id: u64,
+    /// Units it holds in any role.
+    pub units: usize,
+    /// Bytes it holds (0 when unknown).
+    pub bytes: u64,
+}
+
+/// One change [`standby_plan`] asks for, to a unit's descriptor in its home
+/// DC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StandbyChange {
+    /// List `node` of `dc` as the unit's standby (`from`: the standby it
+    /// replaces there, if any).
+    Place {
+        /// The unit's tenant.
+        tenant: u64,
+        /// The unit.
+        unit: u64,
+        /// The standby it replaces in `dc` (its node left, or it's doubled).
+        from: Option<u64>,
+        /// The new standby.
+        node: u64,
+        /// Its DC.
+        dc: String,
+    },
+    /// Drop standby `node` (its DC is no longer a standby DC of the unit,
+    /// or the tenant's residency no longer allows it).
+    Drop {
+        /// The unit's tenant.
+        tenant: u64,
+        /// The unit.
+        unit: u64,
+        /// The standby dropped.
+        node: u64,
+        /// Its DC.
+        dc: String,
+    },
+}
+
+impl StandbyChange {
+    /// The unit changed.
+    #[must_use]
+    pub fn unit(&self) -> (u64, u64) {
+        match self {
+            Self::Place { tenant, unit, .. } | Self::Drop { tenant, unit, .. } => (*tenant, *unit),
+        }
+    }
+
+    /// The descriptor's `standby` after the change.
+    #[must_use]
+    pub fn apply(&self, d: &UnitDescriptor) -> Vec<ReplicaDc> {
+        let mut s = d.standby.clone();
+        match self {
+            Self::Place { from, node, dc, .. } => {
+                s.retain(|r| Some(r.node) != *from && r.node != *node);
+                s.push(ReplicaDc {
+                    node: *node,
+                    dc: dc.clone(),
+                });
+            }
+            Self::Drop { node, .. } => s.retain(|r| r.node != *node),
+        }
+        s
+    }
+}
+
+/// What [`standby_plan`] reads besides the descriptors.
+#[derive(Debug, Clone, Default)]
+pub struct StandbyInputs {
+    /// The standby DCs, per tenant (in order; empty: none). Already
+    /// filtered by residency: a tenant with none allowed is listed in
+    /// `not_allowed` instead.
+    pub dcs: BTreeMap<u64, Vec<String>>,
+    /// Tenants whose residency allows none of their wanted standby DCs.
+    pub not_allowed: BTreeSet<u64>,
+    /// The active nodes of each DC, with their load.
+    pub nodes: BTreeMap<String, Vec<StandbyNode>>,
+    /// Units whose standby changed lately (the churn cooldown): a standby
+    /// there isn't replaced or dropped now; a missing one is still placed.
+    pub cooling: BTreeSet<u64>,
+    /// At most this many changes (the loop's lowest-priority budget).
+    pub max: usize,
+}
+
+/// Whether a unit's membership has settled enough for a split or merge to
+/// cut it over (SE2300): no joint configuration (`outgoing` voters), no move
+/// of the unit under way in its descriptor, and every learner one the unit
+/// keeps on purpose (`wanted`: the descriptor's read copies and standbys,
+/// SE2101/SE2102). A learner outside `wanted` is a replica move's new copy
+/// (added as a learner, then promoted), so the cutover waits for it. With no
+/// descriptor known (`desc` is `None`), any learner waits, as before SE2300.
+///
+/// A wanted learner whose node is also a move's target is covered by the
+/// `moving` check: while the move runs nothing cuts over (no early cutover),
+/// and the move ends by clearing `moving` (no hang).
+#[must_use]
+pub fn membership_settled(
+    learners: &[u64],
+    outgoing: &[u64],
+    desc: Option<&UnitDescriptor>,
+) -> bool {
+    if !outgoing.is_empty() {
+        return false;
+    }
+    let Some(d) = desc else {
+        return learners.is_empty();
+    };
+    d.moving.is_none()
+        && learners
+            .iter()
+            .all(|l| d.learners.contains(l) || d.standby.iter().any(|s| s.node == *l))
+}
+
+/// The standby loop's planner (SE2102), pure over what the loop read:
+/// for each unit descriptor (by tenant, then unit), its standbys made one
+/// per standby DC of its tenant, on the active node of that DC with the
+/// fewest units (then bytes, then id) that holds no replica of the unit;
+/// standbys in DCs that aren't the tenant's standby DCs (or of tenants with
+/// none allowed) are dropped. Load counts as changes are planned, so new
+/// standbys spread. At most `max` changes.
+#[must_use]
+pub fn standby_plan(units: &[UnitDescriptor], inp: &StandbyInputs) -> Vec<StandbyChange> {
+    let mut load: BTreeMap<String, Vec<StandbyNode>> = inp.nodes.clone();
+    let mut out = Vec::new();
+    let mut sorted: Vec<&UnitDescriptor> = units.iter().filter(|d| d.tenant != 0).collect();
+    sorted.sort_by_key(|d| (d.tenant, d.unit));
+    for d in sorted {
+        if out.len() >= inp.max {
+            break;
+        }
+        let wanted: &[String] = if inp.not_allowed.contains(&d.tenant) {
+            &[]
+        } else {
+            inp.dcs.get(&d.tenant).map_or(&[], Vec::as_slice)
+        };
+        let cooling = inp.cooling.contains(&d.unit);
+        // Standbys outside the wanted DCs go (not while cooling, unless the
+        // tenant's residency forbids them: residency wins at once).
+        if let Some(s) = d
+            .standby
+            .iter()
+            .find(|s| !wanted.contains(&s.dc) && (!cooling || inp.not_allowed.contains(&d.tenant)))
+        {
+            out.push(StandbyChange::Drop {
+                tenant: d.tenant,
+                unit: d.unit,
+                node: s.node,
+                dc: s.dc.clone(),
+            });
+            continue;
+        }
+        for dc in wanted {
+            let here: Vec<&ReplicaDc> = d.standby.iter().filter(|s| &s.dc == dc).collect();
+            let active = load.get(dc).map_or(&[][..], Vec::as_slice);
+            let alive = |n: u64| active.iter().any(|a| a.id == n);
+            // One standby per DC, on an active node that holds nothing else
+            // of the unit.
+            let keep = here
+                .iter()
+                .find(|s| {
+                    alive(s.node) && !d.voters.contains(&s.node) && !d.learners.contains(&s.node)
+                })
+                .map(|s| s.node);
+            if here.len() == 1 && keep.is_some() {
+                continue;
+            }
+            if keep.is_some() {
+                // Doubled in this DC: drop the extra ones.
+                let extra = here.iter().map(|s| s.node).find(|n| Some(*n) != keep);
+                if let Some(node) = extra {
+                    out.push(StandbyChange::Drop {
+                        tenant: d.tenant,
+                        unit: d.unit,
+                        node,
+                        dc: dc.clone(),
+                    });
+                }
+                break;
+            }
+            let from = here.first().map(|s| s.node);
+            if from.is_some() && cooling {
+                continue;
+            }
+            let Some(pick) = load.get_mut(dc).and_then(|ns| {
+                ns.iter_mut()
+                    .filter(|n| !d.holds(n.id))
+                    .min_by_key(|n| (n.units, n.bytes, n.id))
+            }) else {
+                continue;
+            };
+            pick.units += 1;
+            out.push(StandbyChange::Place {
+                tenant: d.tenant,
+                unit: d.unit,
+                from,
+                node: pick.id,
+                dc: dc.clone(),
+            });
+            break;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2295,5 +2551,153 @@ mod tests {
         let shard = 0x2000_0002_0000_0001_u64;
         let k = unit_key(s.as_ref(), 28_306_000_001, shard).unwrap();
         assert_eq!(tenant_of(&k), Some((28_306_000_001, shard)));
+    }
+
+    fn sb(node: u64, dc: &str) -> ReplicaDc {
+        ReplicaDc {
+            node,
+            dc: dc.into(),
+        }
+    }
+
+    fn unit(tenant: u64, unit: u64, standby: Vec<ReplicaDc>) -> UnitDescriptor {
+        UnitDescriptor {
+            tenant,
+            unit,
+            voters: vec![1, 2, 3],
+            home: 1,
+            standby,
+            ..Default::default()
+        }
+    }
+
+    fn inputs(tenants: &[u64], b_nodes: &[u64]) -> StandbyInputs {
+        StandbyInputs {
+            dcs: tenants
+                .iter()
+                .map(|t| (*t, vec!["dc-b".to_owned()]))
+                .collect(),
+            nodes: BTreeMap::from([(
+                "dc-b".to_owned(),
+                b_nodes
+                    .iter()
+                    .map(|id| StandbyNode {
+                        id: *id,
+                        units: 0,
+                        bytes: 0,
+                    })
+                    .collect(),
+            )]),
+            max: usize::MAX,
+            ..StandbyInputs::default()
+        }
+    }
+
+    /// SE2102: every unit gets one standby in its tenant's standby DC, on
+    /// the emptiest node (then id), spreading as the plan goes.
+    #[test]
+    fn every_unit_gets_one_standby_on_the_emptiest_node() {
+        let units = vec![unit(7, 7, vec![]), unit(7, 70, vec![]), unit(8, 8, vec![])];
+        let mut inp = inputs(&[7, 8], &[11, 12]);
+        inp.nodes.get_mut("dc-b").unwrap()[0].units = 1;
+        let plan = standby_plan(&units, &inp);
+        let placed: Vec<(u64, u64)> = plan
+            .iter()
+            .map(|c| match c {
+                StandbyChange::Place { unit, node, .. } => (*unit, *node),
+                StandbyChange::Drop { .. } => panic!("nothing to drop: {c:?}"),
+            })
+            .collect();
+        // 12 is emptier; then both hold 1 and 11 wins by id; then 12.
+        assert_eq!(placed, vec![(7, 12), (70, 11), (8, 12)]);
+        // Placed ones stay as they are.
+        let done: Vec<UnitDescriptor> = units
+            .iter()
+            .zip(&plan)
+            .map(|(d, c)| UnitDescriptor {
+                standby: c.apply(d),
+                ..d.clone()
+            })
+            .collect();
+        assert!(standby_plan(&done, &inp).is_empty());
+    }
+
+    /// Never a standby on a node that holds a replica of the unit, nor two
+    /// standbys of one unit in one DC.
+    #[test]
+    fn a_standby_never_shares_a_node_with_another_replica_of_its_unit() {
+        let mut d = unit(7, 7, vec![sb(11, "dc-b"), sb(12, "dc-b")]);
+        let inp = inputs(&[7], &[11, 12, 13]);
+        // Doubled: the second goes.
+        assert_eq!(
+            standby_plan(std::slice::from_ref(&d), &inp),
+            vec![StandbyChange::Drop {
+                tenant: 7,
+                unit: 7,
+                node: 12,
+                dc: "dc-b".into()
+            }]
+        );
+        // A read copy on 11 there: the standby can't be 11.
+        d.standby = vec![sb(11, "dc-b")];
+        d.learners = vec![11];
+        let plan = standby_plan(std::slice::from_ref(&d), &inp);
+        assert!(
+            matches!(&plan[..], [StandbyChange::Place { from: Some(11), node, .. }] if *node != 11),
+            "{plan:?}"
+        );
+        // Only nodes holding the unit: nothing placed.
+        let only = inputs(&[7], &[11]);
+        d.standby.clear();
+        assert!(standby_plan(std::slice::from_ref(&d), &only).is_empty());
+    }
+
+    /// Residency wins: a tenant with no allowed standby DC gets none, and
+    /// loses one it had at once, cooldown or not.
+    #[test]
+    fn a_tenant_whose_residency_allows_no_standby_dc_gets_none() {
+        let mut inp = inputs(&[], &[11]);
+        inp.not_allowed.insert(7);
+        inp.cooling.insert(7);
+        assert!(standby_plan(&[unit(7, 7, vec![])], &inp).is_empty());
+        assert_eq!(
+            standby_plan(&[unit(7, 7, vec![sb(11, "dc-b")])], &inp),
+            vec![StandbyChange::Drop {
+                tenant: 7,
+                unit: 7,
+                node: 11,
+                dc: "dc-b".into()
+            }]
+        );
+    }
+
+    /// A standby whose node left is replaced, but not during the unit's
+    /// cooldown; at most `max` changes per plan; no standby DCs: dropped.
+    #[test]
+    fn a_lost_standby_is_replaced_after_its_cooldown_within_the_budget() {
+        let d = unit(7, 7, vec![sb(19, "dc-b")]);
+        let mut inp = inputs(&[7], &[11]);
+        inp.cooling.insert(7);
+        assert!(standby_plan(std::slice::from_ref(&d), &inp).is_empty());
+        inp.cooling.clear();
+        assert_eq!(
+            standby_plan(std::slice::from_ref(&d), &inp),
+            vec![StandbyChange::Place {
+                tenant: 7,
+                unit: 7,
+                from: Some(19),
+                node: 11,
+                dc: "dc-b".into()
+            }]
+        );
+        let many: Vec<UnitDescriptor> = (1..=5).map(|u| unit(7, u, vec![])).collect();
+        inp.max = 2;
+        assert_eq!(standby_plan(&many, &inp).len(), 2);
+        inp.dcs.clear();
+        inp.max = usize::MAX;
+        assert!(matches!(
+            &standby_plan(std::slice::from_ref(&d), &inp)[..],
+            [StandbyChange::Drop { node: 19, .. }]
+        ));
     }
 }

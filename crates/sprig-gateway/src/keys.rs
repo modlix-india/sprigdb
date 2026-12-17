@@ -949,10 +949,11 @@ mod shred_tests {
 
     /// SE2336: a one-node drop deletes what the dropped tenant's unit keeps
     /// of its XA branches and commits across units beside its applied
-    /// index (`xa:` and `tp:` records hold row values), and the shred
-    /// compacts it out of the store's files. A transaction record naming
-    /// another tenant's unit stays for that unit's resolver.
+    /// index (`xa:`, `xs:` and `tp:` records hold row values), and the
+    /// shred compacts it out of the store's files. A transaction record
+    /// naming another tenant's unit stays for that unit's resolver.
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn a_drop_deletes_the_units_xa_and_cross_unit_records_and_the_shred_compacts_them() {
         use sprig_engine::txn::{CrossFault, CrossStage};
         // Row values no compressor shrinks, so the files' bytes hold them
@@ -972,6 +973,16 @@ mod shred_tests {
         let mut t = n.engine.begin(TxnOptions::default()).unwrap();
         t.put(row(GONE, 2), Bytes::from(xa_value.clone())).unwrap();
         t.xa_prepare(b"shred-xid").unwrap().wait().unwrap();
+        // An XA branch across units whose record is in another tenant's
+        // unit (its first write's): the tenant's unit holds its share
+        // record (`xs:`, SE2290), with the row value written there.
+        let home_unit = Engine::unit_of_tenant(GONE - 1).0;
+        let mut t = n.engine.begin(TxnOptions::default()).unwrap();
+        t.put(row(GONE - 1, 1), Bytes::from_static(b"home"))
+            .unwrap();
+        t.put(row(GONE, 4), Bytes::from_static(b"a share's row"))
+            .unwrap();
+        t.xa_prepare(b"shred-share").unwrap().wait().unwrap();
         // A commit across the two tenants' units whose coordinator stopped
         // after the prepare: the other tenant's unit, with more writes,
         // anchors it, and the tenant's unit holds a `tp:` record.
@@ -997,6 +1008,7 @@ mod shred_tests {
         // the store's files.
         let until = std::time::Instant::now() + Duration::from_secs(10);
         while (bookkeeping(&n.engine, unit, b"xa:").is_empty()
+            || bookkeeping(&n.engine, unit, b"xs:").is_empty()
             || bookkeeping(&n.engine, unit, b"tp:").is_empty())
             && std::time::Instant::now() < until
         {
@@ -1005,6 +1017,7 @@ mod shred_tests {
         n.engine.store().flush_all().unwrap();
         // The control: the records are there, and in the files.
         assert_eq!(bookkeeping(&n.engine, unit, b"xa:").len(), 1);
+        assert_eq!(bookkeeping(&n.engine, unit, b"xs:").len(), 1);
         assert_eq!(bookkeeping(&n.engine, unit, b"tp:").len(), 1);
         let records = bookkeeping(&n.engine, unit, b"tr:").len();
         assert!(records >= 2, "{records}");
@@ -1025,6 +1038,14 @@ mod shred_tests {
             Vec::<Vec<u8>>::new(),
             "the dropped unit's XA prepare records survive the drop"
         );
+        assert_eq!(
+            bookkeeping(&n.engine, unit, b"xs:"),
+            Vec::<Vec<u8>>::new(),
+            "the dropped unit's XA share records survive the drop"
+        );
+        // SE2372's limit: the branch's record in its own (another tenant's)
+        // unit keeps every write of the branch, the share's too.
+        assert_eq!(bookkeeping(&n.engine, home_unit, b"xa:").len(), 1);
         assert_eq!(
             bookkeeping(&n.engine, unit, b"tp:"),
             Vec::<Vec<u8>>::new(),
@@ -1081,7 +1102,12 @@ mod shred_tests {
             shard_unit(GONE, 2).unwrap().0,
             shard_unit(GONE, last).unwrap().0,
         ] {
-            for field in [&b"xa:x"[..], b"tp:0123456789abcdef", b"tr:01234567"] {
+            for field in [
+                &b"xa:x"[..],
+                b"xs:x",
+                b"tp:0123456789abcdef",
+                b"tr:01234567",
+            ] {
                 let k = unit_meta_key(unit, field);
                 assert!(!inside(&tenant_range(GONE), &k), "{unit:x}");
                 assert!(

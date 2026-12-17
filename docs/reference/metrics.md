@@ -9,7 +9,7 @@ source: the metric macros in the source tree, and docs/metrics-help.toml
 
 Every metric SprigDB records, as exported on each process's telemetry port (`/metrics`, Prometheus text) and through OTLP. Counters end in `_total`; durations are histograms in seconds.
 
-475 metrics in 57 groups.
+483 metrics in 58 groups.
 
 ## `sprig_advisor_*`
 
@@ -185,7 +185,12 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_controller_residency_changes_total` | counter | - | sprig-controller | Residency policies applied to tenants. Unit: count. |
 | `sprig_controller_residency_tenants` | gauge | `state` | sprig-controller | Tenants with a residency policy by compliance; `state` is `compliant`, `converging` or `violated`. Unit: count. |
 | `sprig_controller_residency_violations_total` | counter | `point` | sprig-controller | Residency violations the controller acted on; `point` is what was out of place, such as `home` or `standby`. Unit: count. |
+| `sprig_controller_standby_lag_max_seconds` | gauge | - | sprig-controller | On the leading controller of a data centre holding standbys (the cluster across data centres): the worst learner lag of any unit's best standby in this DC, as its node last published it (at most a second old); 0 when none is bounded. Unbounded units are counted in `sprig_controller_standby_units_unbounded`. Unit: seconds. |
+| `sprig_controller_standby_not_allowed` | gauge | - | sprig-controller | Tenants homed in this DC whose residency allows none of their standby DCs (`placement.standby_dc`, `failover.standby_dcs`): their units have no standby copy in another DC (`StandbyNotAllowed` in the controller log, SE2102). 0 unless a tenant is meant to stay in one DC. Unit: tenants. |
+| `sprig_controller_standby_units_unbounded` | gauge | - | sprig-controller | On the leading controller of a data centre holding standbys: units homed elsewhere whose standbys in this DC haven't caught up once, don't report, or stopped reporting for 3 s (the node may be gone). Each makes its tenant count in `sprig_controller_tenants_over_rpo`. Unit: units. |
+| `sprig_controller_standbys_placed_total` | counter | `kind`, `result` | sprig-controller | Changes the standby loop made to the standbys of unit descriptors homed in this DC (one learner per unit in each standby DC, SE2102); `kind` is `place` or `drop`, `result` is `ok`, `unchanged` or `failed` (retried at the next pass). Unit: count. |
 | `sprig_controller_tenant_jobs_per_hour_max` | gauge | - | sprig-controller | The highest number of jobs any one tenant started in the last hour (limit `control.tenant_jobs_per_hour`). Unit: count. |
+| `sprig_controller_tenants_over_rpo` | gauge | - | sprig-controller | On the leading controller of a data centre holding standbys: tenants whose worst unit's learner lag here (as published plus the record's age), or an unbounded unit, is over their failover.rpo_seconds. A DC failover of such a tenant now could lose more than its RPO allows. Unit: tenants. |
 | `sprig_controller_traffic_reports_total` | counter | - | sprig-controller | Per-tenant traffic reports received from gateways for data-centre placement. Unit: count. |
 
 ## `sprig_ddl_*`
@@ -498,6 +503,7 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_node_leader_transfers_total` | counter | `reason` | sprig-gateway | Unit leaderships this node handed to another voter because it is draining, stopping, its clock is out of bounds or a planned replica move takes the unit off it; `reason` is `drain`, `clock` or `move`. Unit: count. |
 | `sprig_node_leaders` | gauge | - | sprig-gateway | Engine units this node leads. Unit: units. |
 | `sprig_node_leadership_requests_declined_total` | counter | - | sprig-gateway | Requests for a unit's leadership this node, leading the unit, declined because the asking replica (its preferred leader, a home after `unit home`) lagged by more than 1024 entries or needed a snapshot: a transfer then could not finish within an election timeout and would refuse every write meanwhile. The replica asks again, at most every 8 s, once caught up (SE826). Rising while a unit stays away from its home: that copy is not catching up. Unit: count. |
+| `sprig_node_learner_lag_seconds` | histogram | - | sprig-gateway | How far each standby learner this node holds trails its leader, sampled every second per standby unit (the cluster across data centres, SPRIGDB_ENGINE_MULTI_DC): now minus the last time the replica held every write its leader had acknowledged when it last heard from it, by this node's own clock, so it keeps rising while the home DC is unreachable. It doesn't read low (but briefly while a deposed leader still sends); it reads high by about a round trip plus the gap between frames (up to about a second on a unit with no writes). Standbys not caught up once are counted in `sprig_node_standbys_unbounded` instead. The RPO measure (failover.rpo_seconds). Unit: seconds. |
 | `sprig_node_lease_drops_total` | counter | `cause` | sprig-gateway | Unit leader leases this node dropped before their end; `cause` is `peer_offset` (another node's message arrived earlier than any delivery explains), `tsc` (the CPU cycle counter kept counting), `boottime` (boot time counted a suspend) or `realtime` (the wall clock stepped forward): this node's clock had stood still, a VM its host stopped and resumed, and every lease went at once, counted once per stop (SE1821, SE1822); or `higher_term` (a message of a newer term arrived for a unit it led, counted per unit; SE1823). Reads confirm leadership with a quorum until new leases start. A healthy cluster shows none: a steady rise turns lease reads into quorum reads. Unit: count. |
 | `sprig_node_lease_renewals_total` | counter | - | sprig-gateway | Times a unit leader on this node found its lease holding again and published it for the lock-free read check. Unit: count. |
 | `sprig_node_locator_corrections_total` | counter | `reason` | sprig-gateway | Forwarded connections this node sent on to another node than the one it tried first: `reason` is `not_leader` when the node tried named the unit's leader (a redirect followed) and `no_leader` when it held a copy of the tenant's unit but knew no leader (cut off, or an election running), so another voter was tried. Unit: count. |
@@ -518,6 +524,7 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_node_snapshots_built_total` | counter | - | sprig-gateway | Unit snapshots this node built into files off its Raft driver thread, for copies that needed one. Unit: count. |
 | `sprig_node_stale_replicas_dropped_total` | counter | - | sprig-gateway | Copies this node dropped because their unit's descriptor no longer lists it (its units were re-replicated while it was dead or removed). Unit: count. |
 | `sprig_node_stale_snapshots_refused_total` | counter | - | sprig-gateway | Unit snapshots this node refused because they were taken before its copy was removed from the unit: a copy added back (a move back, a re-replication) refuses one still on its way from before, whose membership is one it has left, and its leader sends a newer one (SE1104). Rare; each is logged. Unit: count. |
+| `sprig_node_standbys_unbounded` | gauge | - | sprig-gateway | Standby learners this node holds (the cluster across data centres) that haven't caught up with their leader once, or whose replica isn't created yet: a new standby being seeded, or a split's new unit. Their lag is unbounded until they catch up. Unit: count. |
 | `sprig_node_state` | gauge | `state` | sprig-gateway | 1 for this node's registry state (`state`: active, draining, dead, removed). Unit: none. |
 | `sprig_node_units` | gauge | - | sprig-gateway | Engine units this node holds a copy of. Unit: units. |
 | `sprig_node_units_leaderless` | gauge | - | sprig-gateway | Units this node holds a copy of with no leader known. Unit: units. |
@@ -613,7 +620,7 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | Metric | Type | Labels | Recorded by | Description |
 |---|---|---|---|---|
 | `sprig_shard_cutover_seconds` | histogram | - | sprig-gateway | Time a table split's or merge's cutover held writes into its source shard on this node: from the cutover's proposal under the source's fence until it applied. Unit: seconds. |
-| `sprig_shard_jobs_total` | counter | `outcome` | sprig-gateway | Passes of shard split and merge jobs this node carried out as the sources' leader; `outcome` is `done` (every source cut over) or `retry` (a pass failed and runs again). Unit: count. |
+| `sprig_shard_jobs_total` | counter | `outcome` | sprig-gateway | Passes of shard split and merge jobs this node carried out as the sources' leader; `outcome` is `done` (every source cut over), `retry` (a pass failed and runs again), `xa_wait` (a prepared XA transaction holds rows the cutover would move: the job waits for its XA COMMIT or XA ROLLBACK), `xa_gave_up` (it held them past 5 minutes: the job was aborted, logged with 39470 and the XID, and listed under `given_up` by `shards:list`) or `half_aborted` (a merge whose start reached only some of its sources, none cut over, was aborted after 30 seconds). Unit: count. |
 
 ## `sprig_sink_*`
 
@@ -713,6 +720,12 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 |---|---|---|---|---|
 | `sprig_translator_rejected_total` | counter | `feature` | sprig-gateway | Statements refused by SQL translation; `feature` is the feature, such as `only_full_group_by`. Unit: count. |
 | `sprig_translator_rules_applied_total` | counter | `rule` | sprig-gateway | Translation rules applied to statements; `rule` is the rule, such as `lateral_apply`. Unit: count. |
+
+## `sprig_txn_*`
+
+| Metric | Type | Labels | Recorded by | Description |
+|---|---|---|---|---|
+| `sprig_txn_restore_conflicts_total` | counter | - | sprig-gateway | Rows this node restored to a prepared transaction's lock owner (an XA branch or a commit across units, when a leadership moves or the node restarts) that another live transaction held at that moment: that transaction got the row while the prepared one should have held it, so a write may be lost. Each also logs an error naming the transaction and the row. It should stay 0; report any other value as a bug. Unit: rows. |
 
 ## `sprig_types_*`
 

@@ -22,6 +22,8 @@
 //! `id = '12'` reads key 12, `id = 1.5` reads nothing, and `name = 12` (a
 //! string compared as a number) scans with the whole `WHERE`.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use bytes::Bytes;
 use sprig_common::{Result, SprigError};
 
@@ -2439,6 +2441,9 @@ async fn visit(
     let mut pace = Pace::default();
     let def = &*plan.table;
     let (found, filter) = locate(sp, plan, a)?;
+    // Rows that passed the filter (a split range's batches are sized by
+    // the rate rows pass, SE2242).
+    let kept = AtomicU64::new(0);
     let mut pass = |key: Bytes, raw: &Bytes| -> Result<bool> {
         let row = row::decode(def, sp, &key, raw)?;
         if let Some(fl) = filter
@@ -2446,6 +2451,7 @@ async fn visit(
         {
             return Ok(true);
         }
+        kept.fetch_add(1, Ordering::Relaxed);
         f(key, &row)
     };
     match found {
@@ -2513,9 +2519,13 @@ async fn visit(
             let rev = plan.reverse;
             // The filter goes with the pages read on shards led elsewhere
             // (SE2240); every row is filtered here again by `pass`. Boxed:
-            // the statement's future stays as small as it was.
+            // the statement's future stays as small as it was. Without one,
+            // such a range's batches are still cut (an empty filter sends
+            // none): each shard read elsewhere reads about the rows the
+            // batch keeps, not a whole batch of its own (SE2242).
+            let remote = tx.reads_remotely(&lo, &hi);
             let pushed = match filter {
-                Some(fl) if super::pushdown::on() && tx.reads_remotely(&lo, &hi) => {
+                Some(fl) if remote && super::pushdown::on() => {
                     super::pushdown::encode(fl, def, sp, a).map(Box::new)
                 }
                 _ => None,
@@ -2523,19 +2533,51 @@ async fn visit(
             if pushed.is_some() {
                 super::pushdown::note_sent();
             }
+            let pushed = pushed.or_else(|| remote.then(Box::default));
+            // A `SELECT` with a `LIMIT` over such a range needs `need` rows
+            // that pass: each part is asked for about its share of them
+            // ([`part_want`]), since a batch holds about `parts` times its
+            // limit; a page of `LIMIT 1000` over four shards then doesn't
+            // read a second whole batch on every leader for its last few
+            // rows (SE2242).
+            let need = match (&plan.op, plan.limit) {
+                (Op::Select { .. }, Some(l)) if pushed.is_some() => {
+                    Some(l.saturating_add(plan.offset))
+                }
+                _ => None,
+            };
+            let parts = if need.is_some() {
+                u64::try_from(tx.placed_parts(&lo, &hi)).unwrap_or(1)
+            } else {
+                1
+            };
+            let kept_before = kept.load(Ordering::Relaxed);
+            // Rows of this range read: the batches' and those the leaders
+            // left out.
+            let mut read = 0u64;
+            let mut want = 0;
             loop {
+                want = match need {
+                    Some(n) => {
+                        let k = kept.load(Ordering::Relaxed).saturating_sub(kept_before);
+                        part_want(n.saturating_sub(k), parts, read, k, want)
+                    }
+                    None => SCAN_BATCH,
+                };
                 let batch = match &pushed {
                     Some(f) => {
                         // Rows the leaders read and left out were examined.
-                        let (batch, left_out) = tx.scan_pushed(&lo, &hi, rev, SCAN_BATCH, f)?;
+                        let (batch, left_out) = tx.scan_pushed(&lo, &hi, rev, want, f)?;
                         o.examined += left_out;
+                        read = read.saturating_add(left_out);
                         batch
                     }
-                    None => tx.scan(&lo, &hi, rev, SCAN_BATCH)?,
+                    None => tx.scan(&lo, &hi, rev, want)?,
                 };
-                // A pushed batch of a sharded range may hold more (one cut
-                // where a shard reached the batch, SE2240).
-                let full = batch.len() >= SCAN_BATCH;
+                read = read.saturating_add(batch.len() as u64);
+                // A batch of a range read partly elsewhere may hold more (one
+                // cut where a shard reached the batch, SE2240).
+                let full = batch.len() >= want;
                 for (k, raw) in &batch {
                     o.examined += 1;
                     if !pass(k.clone(), raw)? {
@@ -2559,6 +2601,32 @@ async fn visit(
     Ok(())
 }
 
+/// The rows each part of a range read partly on shards led elsewhere is
+/// asked for in the next batch of a `SELECT` with a `LIMIT` (SE2242):
+/// `need` more rows that pass the filter, over the range's `parts` (a batch
+/// holds about `parts` times its limit), at the rate rows passed so far:
+/// `kept` of the `read` rows of the range's batches, the leaders' left-out
+/// ones included. The rate is pooled over the parts: a batch reads about
+/// as many rows of each part (every part is read up to one cut), so the
+/// rows it keeps follow the pooled rate even when one part passes none.
+/// Each part's share has a margin for the rows past the cut, about one
+/// standard deviation of where a part's last row falls (`isqrt(share)`),
+/// three after the first batch, whose shortfall then costs a third round
+/// trip. Until a row has passed, a batch after the first doubles (`last`
+/// is the previous batch's). Always 8 to [`SCAN_BATCH`].
+fn part_want(need: u64, parts: u64, read: u64, kept: u64, last: usize) -> usize {
+    let (rows, margin) = match (read, kept) {
+        (0, _) => (need, 1),
+        (_, 0) => return last.saturating_mul(2).clamp(8, SCAN_BATCH),
+        (r, k) => (need.saturating_mul(r).div_ceil(k), 3),
+    };
+    let share = usize::try_from(rows.div_ceil(parts.max(1))).unwrap_or(SCAN_BATCH);
+    share
+        .saturating_add(margin * share.isqrt())
+        .saturating_add(2)
+        .clamp(8, SCAN_BATCH)
+}
+
 /// What a NULL in a NOT NULL column stores where the servers accept it
 /// with a warning (1048): the type's own default, except that MySQL leaves
 /// an `ENUM` empty (its error value) where MariaDB takes the first member.
@@ -2568,3 +2636,6 @@ fn null_default(c: &Column, mysql: bool) -> Datum {
     }
     c.implicit_default()
 }
+
+#[cfg(test)]
+mod tests;

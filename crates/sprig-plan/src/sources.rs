@@ -53,22 +53,57 @@ fn whole_key<'r>(table: &TableDef, key: KeyId, range: &'r KeyRange) -> Option<&'
     }
 }
 
-/// Point gets of a list of primary keys, one as each row is asked for.
+/// The keys [`Points`] reads first (a page of a search, a short `IN`
+/// list: one read); each later read takes [`POINTS_MOST`]. A read of keys
+/// held on another node is a round trip whatever its size, so few reads
+/// matter more than rows read ahead (SE2405, SE2407).
+const POINTS_FIRST: usize = 32;
+const POINTS_MOST: usize = 256;
+
+/// Point gets of a list of primary keys, in that order, read a batch at a
+/// time as rows are asked for ([`Storage::get_many`]: rows held on another
+/// node come in one request per batch, not one per key; SE2405). The
+/// counters count the keys and rows handed over, as one get per key would:
+/// rows read ahead and never asked for aren't counted.
 struct Points {
     storage: Arc<dyn Storage>,
     table: Arc<TableDef>,
     counters: Arc<Counters>,
     keys: std::vec::IntoIter<Vec<Value>>,
+    /// Each key read and not yet handed over: its row, if it has one.
+    read: std::collections::VecDeque<Option<Row>>,
+    /// Keys the next read takes: one at a time where the storage locks the
+    /// rows it reads (only the rows asked for are locked).
+    batch: usize,
 }
 
 impl RowCursor for Points {
     fn next(&mut self) -> Result<Option<Row>> {
-        for key in self.keys.by_ref() {
-            if let Some(row) = self.storage.get(&self.table, &key, &self.counters)? {
-                return Ok(Some(row));
+        loop {
+            while let Some(got) = self.read.pop_front() {
+                self.counters.add_seek();
+                if let Some(row) = got {
+                    self.counters.add_row();
+                    return Ok(Some(row));
+                }
+            }
+            let keys: Vec<Vec<Value>> = self.keys.by_ref().take(self.batch).collect();
+            if keys.is_empty() {
+                return Ok(None);
+            }
+            if self.batch > 1 {
+                self.batch = POINTS_MOST;
+            }
+            // Counted as handed over (above).
+            let ahead = Counters::new();
+            if keys.len() == 1 {
+                self.read
+                    .push_back(self.storage.get(&self.table, &keys[0], &ahead)?);
+            } else {
+                self.read
+                    .extend(self.storage.get_many(&self.table, &keys, &ahead)?);
             }
         }
-        Ok(None)
     }
 }
 
@@ -104,6 +139,12 @@ impl ScanSource {
                 table: self.table.clone(),
                 counters: self.counters.clone(),
                 keys: keys.into_iter(),
+                read: std::collections::VecDeque::new(),
+                batch: if self.storage.locks_rows(&self.table) {
+                    1
+                } else {
+                    POINTS_FIRST
+                },
             }));
         }
         if self.cursor.is_none() {

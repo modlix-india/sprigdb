@@ -24,7 +24,8 @@
 #                                              with delay files), on top of the DCs' WAN
 #   tools/live/stack.sh delays [gwN]           print the delay files
 #   tools/live/stack.sh ctlat <dc> <args>      sprigctl against DC <dc>'s controller (a, b, ...);
-#                                              e.g. `ctlat b node finalize` in each DC before a test that
+#                                              e.g. `ctlat b node finalize <version>` (the build's,
+#                                              Cargo.toml's workspace version) in each DC before a test that
 #                                              needs the N3 record fields (cluster version, SE2100/SE2101)
 #   tools/live/stack.sh tenant <name> [pw] [parent]  create tenant <name> (a child of parent, if
 #                                              given) and its login <name>.app (password pw,
@@ -285,14 +286,16 @@ start() {
             extra+=("SPRIGDB_CA_KEY_FILE=$S/ca.key")
         fi
         # A DC stack's controllers confirm DC-lease grants when self-fencing
-        # is on (SE2104), as its gateways fence at the unit.
-        dc_stack && extra+=(SPRIGDB_ENGINE_MULTI_DC=true)
+        # is on (SE2104), as its gateways fence at the unit; they run the N3
+        # loops (the standby loop, SE2102) and stand for the global leader,
+        # whose dc_registry marks a joining DC active.
+        dc_stack && extra+=(SPRIGDB_ENGINE_MULTI_DC=true SPRIGDB_CONTROLLER_GLOBAL_CANDIDATE=true)
         ;;
     # Another DC's controller (a DC stack).
     controller-*)
         role=controller cfg=$S/$name.toml
         extra=("SPRIGDB_CONTROLLER_ADMIN_ADDR=127.0.0.1:$(dc_admin_port "$(dc_index "${name#controller-}")")"
-            SPRIGDB_ENGINE_MULTI_DC=true)
+            SPRIGDB_ENGINE_MULTI_DC=true SPRIGDB_CONTROLLER_GLOBAL_CANDIDATE=true)
         ;;
     # The worker reads the controller's file under its own node id.
     worker) role=worker cfg=$S/controller.toml extra=(SPRIGDB_NODE_ID=live-wkr-1

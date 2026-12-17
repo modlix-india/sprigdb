@@ -262,6 +262,15 @@ struct Cross {
     prepared_at: Ts,
 }
 
+impl Cross {
+    /// Its lock owners here: `txn` and `also`.
+    fn owners(&self) -> Vec<TxnId> {
+        std::iter::once(self.txn)
+            .chain(self.also.iter().copied())
+            .collect()
+    }
+}
+
 /// The participant units led elsewhere of a commit across units (S2):
 /// each with the participant that reaches its leader and the transaction's
 /// part there.
@@ -288,6 +297,10 @@ enum Note {
 enum Call {
     Resolve(ResolveReq),
     Ask(OutcomeReq),
+    /// Holders an XA part's rows met when they passed to their own owners,
+    /// besides the commit's own: checked once the table is unlocked
+    /// (SE2334).
+    Restored(Vec<(TxnId, Bytes)>),
 }
 
 /// The node's commits across units in progress, and the test switches.
@@ -412,9 +425,10 @@ pub fn finish_prepared(
 
 /// Adds to `p` the deletes of what a dropped tenant's `unit` keeps of its
 /// XA branches and commits across units, outside the tenant's key range
-/// (SE2336): its XA prepare records (`xa:`), its prepare records (`tp:`),
-/// and its transaction records (`tr:`) whose units are all of its tenant.
-/// The first two hold row values. A transaction record naming a unit of
+/// (SE2336): its XA prepare records (`xa:`), its XA share records (`xs:`,
+/// SE2290: a branch's part in this unit, whatever its record's unit), its
+/// prepare records (`tp:`), and its transaction records (`tr:`) whose
+/// units are all of its tenant. The first three hold row values. A transaction record naming a unit of
 /// another tenant stays: that unit's resolver still reads the outcome
 /// there, and deletes the record once every unit is resolved; it holds the
 /// outcome and the units only. Returns how many records it kept so.
@@ -426,7 +440,11 @@ pub fn delete_dropped_records(
     unit: u64,
     p: &mut Payload,
 ) -> Result<usize> {
-    for field in [super::super::xa::FIELD, PREPARE] {
+    for field in [
+        super::super::xa::FIELD,
+        super::super::xa::SHARE_FIELD,
+        PREPARE,
+    ] {
         let r = KeyRange::prefix(&keys::unit_meta_key(unit, field));
         p.delete_range(Cf::Data, &r.start, r.end.as_deref().unwrap_or_default());
     }
@@ -567,6 +585,9 @@ pub fn transaction_records(
 /// prefix. A prepare record (`tp:anchor txid`) gets its anchor through
 /// `unit`, and its value's keys through `key` and its notes' units through
 /// `unit`; a transaction record (`tr:txid`) gets its units through `unit`.
+/// An XA prepare record (`xa:xid`) or share record (`xs:xid`) gets its
+/// value's keys through `key`, and a share's record unit through `unit`
+/// (SE2290).
 /// `None`: not such an entry (or it doesn't decode: left as it is).
 #[must_use]
 pub fn renumber_cross(
@@ -575,6 +596,9 @@ pub fn renumber_cross(
     key: &dyn Fn(&[u8]) -> Vec<u8>,
     unit: &dyn Fn(u64) -> u64,
 ) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+    if let Some(r) = crate::txn::xa::renumber_xa(field, value, key, unit) {
+        return Some(r);
+    }
     if let Some(id) = field.strip_prefix(PREPARE) {
         if id.len() != 16 {
             return None;
@@ -811,6 +835,27 @@ pub(crate) fn prepared_write_keys(raw: &[u8]) -> Vec<Bytes> {
         |_| Vec::new(),
         |s| s.writes.into_iter().map(|(k, _)| k).collect(),
     )
+}
+
+/// The XIDs of the XA prepare records (`xa:`) that `unit`'s prepare
+/// records in `path`'s store put once their commits are finished: branches
+/// prepared, or being prepared, whose records aren't in the store yet
+/// (SE2332).
+pub(crate) fn xa_records_in_prepares(path: &dyn CommitPath, unit: u64) -> Result<Vec<Vec<u8>>> {
+    let prefix = keys::unit_meta_key(unit, PREPARE);
+    let mut it = path
+        .store()
+        .iter(Cf::Data, IterOpts::range(&KeyRange::prefix(&prefix)));
+    it.seek_to_first();
+    let mut out = Vec::new();
+    while it.valid() {
+        if let Ok(s) = decode_prepare(it.value()) {
+            out.extend(TxnShared::xa_part_records(unit, &s.extras));
+        }
+        it.next();
+    }
+    it.status().and_then(crate::store::Read::expect_ready)?;
+    Ok(out)
 }
 
 fn decode_prepare(raw: &[u8]) -> Result<Share> {
@@ -1074,11 +1119,22 @@ impl TxnShared {
                 .any(|c| (c.txn == txn || c.also.contains(&txn)) && !c.released)
     }
 
-    /// Releases every lock owner of `c` now.
+    /// Releases every lock owner of `c` now. An aborted commit across
+    /// units keeps the locks of an owner that is a prepared XA branch
+    /// listed here (SE2357): it was the branch's own `XA COMMIT` or `XA
+    /// ROLLBACK`, refused part way (a unit's leadership moved), and the
+    /// branch stays prepared, so its rows stay held. Before, the abort
+    /// released them, a writer took a row, and the branch's next `XA
+    /// COMMIT` wrote its older value over that writer's.
     fn release_cross(&self, c: &Cross) {
-        self.locks.release_all(c.txn);
+        let keep = |t: TxnId| c.outcome == Outcome::Aborted && self.xa_listed_owner(t);
+        if !keep(c.txn) {
+            self.locks.release_all(c.txn);
+        }
         for t in &c.also {
-            self.locks.release_all(*t);
+            if !keep(*t) {
+                self.locks.release_all(*t);
+            }
         }
     }
 
@@ -1121,7 +1177,15 @@ impl TxnShared {
             // (or the tenant's unit that anchored it) is served through its
             // participant on the retry. Asking for it here had every node
             // pull the tenant's unit back and forth.
-            if away.len() < shares.len() && !path.sessions_anywhere() {
+            //
+            // `XA COMMIT` and `XA ROLLBACK` of a branch across units (it
+            // deletes a reserved key) run only on the leader of the
+            // branch's record unit, and no participant can carry its
+            // share records' deletions: they do ask, also with sessions
+            // on any node, or the branch could never finish while its
+            // units stay led by different nodes (SE2291).
+            let xa = shares.values().any(|s| s.delete.is_some());
+            if away.len() < shares.len() && (xa || !path.sessions_anywhere()) {
                 for u in &away {
                     path.request_lead(*u);
                 }
@@ -1552,7 +1616,21 @@ impl TxnShared {
             // In the term the prepare record was written under: a leader
             // in between may have finished the unit already.
             let epoch = epochs.iter().find(|(x, _)| x == u).map(|(_, e)| *e);
-            if let Ok(t) = self.resolve_share(path, key, cts, point, *u, s, durability, epoch) {
+            let mut met = Vec::new();
+            let r = self.resolve_share(
+                path,
+                key,
+                cts,
+                point,
+                *u,
+                s,
+                durability,
+                epoch,
+                &[],
+                &mut met,
+            );
+            self.check_restored("an XA record finished here", met);
+            if let Ok(t) = r {
                 if let Some(c) = lock_or_recover(&self.cross.map).get_mut(&key) {
                     c.unresolved.remove(u);
                     c.finished.push(t.clone());
@@ -1585,6 +1663,8 @@ impl TxnShared {
         share: &Share,
         durability: Option<Durability>,
         epoch: Option<u64>,
+        own: &[TxnId],
+        met: &mut Vec<(TxnId, Bytes)>,
     ) -> Result<DurableTicket> {
         let mut p = share.payload(cts);
         p.delete(Cf::Data, &prepare_key(unit, key.0, key.1));
@@ -1592,6 +1672,22 @@ impl TxnShared {
             Some(e) => propose_led(path, unit, e, p.into_bytes(), durability)?,
             None => propose_one(path, unit, p.into_bytes(), durability)?,
         };
+        // An XA prepare's records put by this entry: their rows pass to
+        // their own owners here before this commit's owner lets go of them
+        // (SE2331). Other holders it meets are checked by the caller once
+        // no lock of this table is held (SE2334).
+        met.extend(self.hold_xa_part(path, unit, &share.extras, own));
+        // An XA branch's share record goes with this entry (SE2290): its
+        // own lock owner here goes once the entry is applied here (on a
+        // replicated log a ticket is durable once its entry is applied;
+        // SE2331: never only once it is queued).
+        for e in &share.extras {
+            if let Extra::Delete(_, k) = e
+                && let Some(xid) = crate::txn::xa::share_xid(unit, k)
+            {
+                self.release_xa_share_at(unit, xid, &t);
+            }
+        }
         if !share.writes.is_empty() {
             let moved = self
                 .overlay
@@ -1763,6 +1859,8 @@ impl TxnShared {
             Outcome::Pending => return,
             Outcome::Committed(cts) => {
                 if !c.unresolved.is_empty() && (ordered || c.point.is_durable()) {
+                    let own = c.owners();
+                    let mut met = Vec::new();
                     for (u, s) in std::mem::take(&mut c.unresolved) {
                         if c.remote.contains(&u) {
                             push_remote(c, key, u, Outcome::Committed(cts), now_ms, calls);
@@ -1778,12 +1876,17 @@ impl TxnShared {
                             &s,
                             c.durability,
                             None,
+                            &own,
+                            &mut met,
                         ) {
                             Ok(t) => c.finished.push(t),
                             Err(_) => {
                                 c.unresolved.insert(u, s);
                             }
                         }
+                    }
+                    if !met.is_empty() {
+                        calls.push(Call::Restored(met));
                     }
                 }
             }
@@ -2037,6 +2140,7 @@ impl TxnShared {
                 let Some(share) = c.unresolved.get(&u).cloned() else {
                     continue;
                 };
+                let mut met = Vec::new();
                 let proposed = match c.outcome {
                     Outcome::Committed(cts) => self.resolve_share(
                         path,
@@ -2047,6 +2151,8 @@ impl TxnShared {
                         &share,
                         c.durability,
                         Some(epoch),
+                        &c.owners(),
+                        &mut met,
                     ),
                     Outcome::Aborted => propose_led(
                         path,
@@ -2057,6 +2163,9 @@ impl TxnShared {
                     ),
                     Outcome::Pending => continue,
                 };
+                if !met.is_empty() {
+                    calls.push(Call::Restored(met));
+                }
                 if let Ok(t) = proposed {
                     c.unresolved.remove(&u);
                     c.finished.push(t.clone());
@@ -2238,6 +2347,7 @@ impl TxnShared {
             part: false,
             prepared_at: Ts(0),
         };
+        let mut met = Vec::new();
         {
             let mut m = lock_or_recover(&self.cross.map);
             let mut added = 0;
@@ -2253,10 +2363,18 @@ impl TxnShared {
                     fresh(self, Vec::new(), false)
                 });
                 if !c.resolving.contains_key(&unit) {
-                    // Its keys stay blocked until it is finished.
+                    // Its keys stay blocked until it is finished, and so do
+                    // the rows of the XA records it puts: an XA prepare's
+                    // share record, or its branch record, not yet in the
+                    // store (SE2331; before, nothing held them until the
+                    // part was finished, and nothing after).
                     let weight = Arc::new(AtomicUsize::new(share.writes.len()));
+                    let xa = TxnShared::xa_part_rows(unit, &share.extras);
                     for key in share.writes.iter().map(|(k, _)| k).chain(&share.locks) {
-                        self.locks.restore_exclusive(c.txn, &weight, key);
+                        self.restore_row(c.txn, &weight, key, &mut met);
+                    }
+                    for key in &xa {
+                        self.restore_row(c.txn, &weight, key, &mut met);
                     }
                     c.released = false;
                     c.done.remove(&unit);
@@ -2265,6 +2383,15 @@ impl TxnShared {
             }
             self.cross.open.fetch_add(added, Ordering::AcqRel);
         }
+        self.check_restored("a commit across units taken over", met);
+    }
+
+    /// Whether `t` owns the locks of a commit across units here.
+    pub(super) fn cross_owner(&self, t: TxnId) -> bool {
+        self.cross.open.load(Ordering::Acquire) > 0
+            && lock_or_recover(&self.cross.map)
+                .values()
+                .any(|c| c.txn == t || c.also.contains(&t))
     }
 
     /// Whether a transaction this node did not coordinate is prepared on
@@ -2333,6 +2460,7 @@ impl TxnShared {
     fn run_calls(&self, path: &dyn CommitPath, calls: Vec<Call>) {
         for call in calls {
             match call {
+                Call::Restored(met) => self.check_restored("an XA record finished here", met),
                 Call::Resolve(req) => {
                     let Some(h) = path.unit_participant(req.unit) else {
                         continue;
@@ -2680,10 +2808,20 @@ impl TxnShared {
                     continue;
                 };
                 let epoch = has_leaders(path, u).then(|| path.leader_epoch_of(u));
+                let mut met = Vec::new();
                 let proposed = match c.outcome {
-                    Outcome::Committed(cts) => {
-                        self.resolve_share(path, key, cts, &c.point, u, &share, c.durability, epoch)
-                    }
+                    Outcome::Committed(cts) => self.resolve_share(
+                        path,
+                        key,
+                        cts,
+                        &c.point,
+                        u,
+                        &share,
+                        c.durability,
+                        epoch,
+                        &c.owners(),
+                        &mut met,
+                    ),
                     Outcome::Aborted => {
                         let p = delete_entry(&prepare_key(u, anchor, txid));
                         match epoch {
@@ -2693,6 +2831,9 @@ impl TxnShared {
                     }
                     Outcome::Pending => continue,
                 };
+                if !met.is_empty() {
+                    calls.push(Call::Restored(met));
+                }
                 if let Ok(t) = proposed {
                     c.unresolved.remove(&u);
                     c.finished.push(t.clone());
@@ -2960,6 +3101,7 @@ impl TxnShared {
             }
         }
         let mut keys = Vec::new();
+        let mut met = Vec::new();
         {
             let mut m = lock_or_recover(&self.cross.map);
             for (k, c) in found {
@@ -2967,11 +3109,16 @@ impl TxnShared {
                     continue;
                 }
                 if let std::collections::btree_map::Entry::Vacant(v) = m.entry(k) {
-                    // Its participants hold their keys until resolved.
-                    for share in c.unresolved.values() {
+                    // Its participants hold their keys until resolved, and
+                    // the rows of the XA records they put (SE2331).
+                    for (u, share) in &c.unresolved {
+                        let xa = TxnShared::xa_part_rows(*u, &share.extras);
                         let weight = Arc::new(AtomicUsize::new(share.writes.len()));
                         for key in share.writes.iter().map(|(k, _)| k).chain(&share.locks) {
-                            self.locks.restore_exclusive(c.txn, &weight, key);
+                            self.restore_row(c.txn, &weight, key, &mut met);
+                        }
+                        for key in &xa {
+                            self.restore_row(c.txn, &weight, key, &mut met);
                         }
                     }
                     v.insert(c);
@@ -2980,6 +3127,7 @@ impl TxnShared {
             }
             self.cross.open.fetch_add(keys.len(), Ordering::AcqRel);
         }
+        self.check_restored("a commit across units read back", met);
         for k in keys {
             self.drive_entry(path, k);
         }

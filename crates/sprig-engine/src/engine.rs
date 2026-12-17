@@ -1791,6 +1791,21 @@ impl Engine {
         }
     }
 
+    /// Tells every apply observer that this node's replica of `unit` left
+    /// ([`crate::observe::ApplyObserver::forgotten`]).
+    pub(crate) fn note_forgotten(&self, unit: UnitId) {
+        let observers: Vec<Arc<dyn crate::observe::ApplyObserver>> = self
+            .inner
+            .sm
+            .observers
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        for o in &observers {
+            o.forgotten(unit);
+        }
+    }
+
     /// The data directory.
     #[must_use]
     pub fn data_dir(&self) -> &Path {

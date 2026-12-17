@@ -7,12 +7,12 @@ sidebar:
 
 # EXPLAIN and workload
 
-This page covers how to see what SprigDB does with a statement and how it learns from your workload: `EXPLAIN` in each persona's format, `EXPLAIN FORMAT=SPRIG` for plans across shards, the workload fingerprints SprigDB records for every statement, and the recommendations it makes from them. For tuning, see [Query plans](../performance/query-plans.md) and [Workload](../performance/workload.md).
+This page covers how to see what SprigDB does with a statement and how it learns from your workload: `EXPLAIN` in each persona's format, the workload fingerprints SprigDB records for every statement, and the recommendations it makes from them. For tuning, see [Query plans](../performance/query-plans.md) and [Workload](../performance/workload.md).
 
 ## EXPLAIN
 
 ```sql
-{EXPLAIN | DESCRIBE | DESC} [FORMAT = {TRADITIONAL | JSON | TREE | SPRIG}] statement
+{EXPLAIN | DESCRIBE | DESC} [FORMAT = {TRADITIONAL | JSON | TREE}] statement
 EXPLAIN ANALYZE [FORMAT = TREE] statement
 ANALYZE [FORMAT = JSON] statement            -- MariaDB persona
 EXPLAIN table_name                           -- same as DESCRIBE table_name
@@ -26,6 +26,7 @@ The plans are SprigDB's own planner's. SprigDB shapes them like the persona's se
 | `EXPLAIN FORMAT=JSON` | The plan as MySQL's JSON document | The plan as MariaDB's JSON document |
 | `EXPLAIN ANALYZE` | Runs the statement and shows the plan with what it measured | Use `ANALYZE` |
 | `EXPLAIN FORMAT=TREE` | Not on the storage engine yet: 39960 `ER_SPRIG_NOT_ON_ENGINE` | Not available, as in MariaDB |
+| Any other `FORMAT` name, such as `SPRIG` | 1791, `Unknown EXPLAIN format name` | 1791, `Unknown EXPLAIN/ANALYZE format name` |
 | `EXPLAIN UPDATE`, `DELETE`, `INSERT`, `REPLACE` of one table | The plan of what the statement reads, its row labelled as MySQL labels it (`UPDATE`, `DELETE`) | The same plan, labelled as MariaDB labels it (`SIMPLE`) |
 
 ```sql test
@@ -180,8 +181,7 @@ Each statement answers OK with one row affected. `sprigctl recommendations list 
 | Code | Name | When |
 |---|---|---|
 | 1064 | (`42000`) | Syntax error |
-| 39420 | `ER_SPRIG_STATEMENT_NOT_DISTRIBUTABLE` | `EXPLAIN FORMAT=SPRIG` of a statement the router can't run exactly |
-| 39421 | `ER_SPRIG_PLAN_LIMIT_EXCEEDED` | The plan exceeds a router limit |
+| 1791 | (`HY000`) | A `FORMAT` name the port's server doesn't have |
 | 39972 | `ER_SPRIG_RECOMMENDATION_NOT_FOUND` | No such recommendation, or one you may not see |
 | 39973 | `ER_SPRIG_RECOMMENDATION_STATE` | The item's state doesn't allow the action, such as approving an applied item |
 | 39974 | `ER_SPRIG_APPROVAL_DENIED` | You may not act at the item's level |

@@ -943,3 +943,303 @@ async fn ss_1_fulltext_tables_split_and_answer_as_whole_tables() {
     }
     println!("ss: done");
 }
+
+// ---------------------------------------------------------------------------
+// SE2256: how long `MATCH` takes on a split table and on a gateway that
+// follows the tenant's unit, against the home's whole table.
+
+const BENCH_DB: &str = "ss_bench";
+
+/// The sum of every series of `name` on gateway `n`'s metrics listener.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+async fn metric(n: u64, name: &str) -> u64 {
+    let base: u64 = std::env::var("SPRIG_LIVE_PORT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(45_000);
+    let addr = format!("127.0.0.1:{}", base + 90 + n);
+    let Ok(mut s) = tokio::net::TcpStream::connect(&addr).await else {
+        return 0;
+    };
+    let req = format!("GET /metrics HTTP/1.0\r\nHost: {addr}\r\n\r\n");
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut out = Vec::new();
+    let _ = s.read_to_end(&mut out).await;
+    String::from_utf8_lossy(&out)
+        .lines()
+        .filter(|l| {
+            l.strip_prefix(name)
+                .is_some_and(|r| r.starts_with(' ') || r.starts_with('{'))
+        })
+        .filter_map(|l| l.rsplit(' ').next()?.parse::<f64>().ok())
+        .map(|v| v as u64)
+        .sum()
+}
+
+/// The counters each run's statements are measured by.
+const BENCH_METRICS: [&str; 3] = [
+    "sprig_unit_peer_reads_total",
+    "sprig_unit_follower_reads_total",
+    "sprig_fulltext_remote_shard_searches_total",
+];
+
+async fn bench_metrics() -> Vec<Vec<u64>> {
+    let mut v = Vec::new();
+    for n in 1..=nodes() {
+        v.push(metric_vec(n).await);
+    }
+    v
+}
+
+/// One run: the 30 queries in both forms (every row with its score; the
+/// best 10) on `t`. Returns the rows found.
+async fn bench_run(c: &mut Conn, t: &str) -> usize {
+    let mut found = 0;
+    for (boolean, q) in QUERIES {
+        let m = against(boolean, q);
+        found += rows(
+            c,
+            &format!("SELECT id, CAST({m} AS CHAR) FROM {t} WHERE {m}"),
+            "bench",
+        )
+        .await
+        .len();
+        found += rows(
+            c,
+            &format!("SELECT id, CAST({m} AS CHAR) FROM {t} WHERE {m} ORDER BY {m} DESC LIMIT 10"),
+            "bench",
+        )
+        .await
+        .len();
+    }
+    found
+}
+
+/// `threads` runs at once on `t`, one per connection of `conns`; the wall
+/// time in ms and the rows found.
+async fn bench_timed(conns: &mut Vec<Conn>, t: &str) -> (f64, usize) {
+    let t0 = Instant::now();
+    let mut tasks = Vec::new();
+    for mut c in conns.drain(..) {
+        let t = t.to_owned();
+        tasks.push(tokio::spawn(async move {
+            let f = bench_run(&mut c, &t).await;
+            (c, f)
+        }));
+    }
+    let mut found = 0;
+    for task in tasks {
+        let (c, f) = task.await.unwrap();
+        conns.push(c);
+        found += f;
+    }
+    (t0.elapsed().as_secs_f64() * 1000.0, found)
+}
+
+fn median(v: &[f64]) -> f64 {
+    let mut s = v.to_vec();
+    s.sort_by(f64::total_cmp);
+    let n = s.len();
+    if n == 0 {
+        return f64::NAN;
+    }
+    if n % 2 == 1 {
+        s[n / 2]
+    } else {
+        f64::midpoint(s[n / 2 - 1], s[n / 2])
+    }
+}
+
+fn spread(v: &[f64]) -> String {
+    let lo = v.iter().copied().fold(f64::INFINITY, f64::min);
+    let hi = v.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    format!(
+        "median {:.3} min {lo:.3} max {hi:.3} n {}",
+        median(v),
+        v.len()
+    )
+}
+
+/// SE2256's measure: `fw` and `fw2` hold the corpus whole, `fs` split three
+/// ways (with `SS_MOVE=1`, every shard moved off one tenant voter). In each
+/// of `SS_ROUNDS` rounds (default 12) every gateway runs the 60 statements
+/// on the three tables, in an order rotated per round, with `SS_THREADS`
+/// connections at once (a comma list; default 1). Prints each cell's time
+/// over the home's `fw` (`cell`), `fw2` over `fw` on each gateway (the
+/// control), and unit peer reads, follower reads and remote shard searches
+/// per statement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "live: tools/live/stack.sh up 3 with placement on, and a tenant"]
+#[allow(clippy::cast_precision_loss)]
+async fn ss_2_match_latency() {
+    let env = env().await;
+    let tenant = env.tenant_id().await;
+    let rounds: usize = std::env::var("SS_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(12);
+    let threads: Vec<usize> = std::env::var("SS_THREADS")
+        .unwrap_or_else(|_| "1".into())
+        .split(',')
+        .filter_map(|x| x.trim().parse().ok())
+        .collect();
+    println!(
+        "ssb: {} gateways; shard leaders {:?}, placement {:?}, sessions anywhere {:?}; rounds {rounds}, threads {threads:?}",
+        nodes(),
+        std::env::var("SPRIGDB_ENGINE_SHARD_LEADERS").ok(),
+        std::env::var("SPRIGDB_ENGINE_SHARD_PLACEMENT").ok(),
+        std::env::var("SPRIGDB_ENGINE_SESSIONS_ANYWHERE").ok(),
+    );
+    env.set_tenant("placement.presplit", 0).await;
+    let mut c = env.conn(1, None).await;
+    c.query_drop(format!("DROP DATABASE IF EXISTS {BENCH_DB}"))
+        .await
+        .unwrap();
+    c.query_drop(format!("CREATE DATABASE {BENCH_DB}"))
+        .await
+        .unwrap();
+    c.query_drop(format!("USE {BENCH_DB}")).await.unwrap();
+    let rows_all = corpus();
+    for t in ["fw", "fw2"] {
+        c.query_drop(format!("CREATE TABLE {t} {FT_TABLE}"))
+            .await
+            .unwrap();
+        insert(&mut c, t, &rows_all).await;
+    }
+    let before = env.objects(tenant).await;
+    c.query_drop(format!("CREATE TABLE fs {FT_TABLE}"))
+        .await
+        .unwrap();
+    insert(&mut c, "fs", &rows_all[..2000]).await;
+    let t0 = Instant::now();
+    let fs = loop {
+        let new: Vec<u64> = env
+            .objects(tenant)
+            .await
+            .difference(&before)
+            .copied()
+            .collect();
+        if new.len() == 1 {
+            break new[0];
+        }
+        assert!(t0.elapsed() < Duration::from_secs(30), "fs: {new:?}");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    };
+    // Every gateway indexes fs whole first, so its shards' indexes are
+    // made as they are born.
+    for n in 1..=nodes() {
+        let mut g = env.conn(n, Some(BENCH_DB)).await;
+        bench_run(&mut g, "fs").await;
+    }
+    run_job(
+        &env,
+        tenant,
+        "split",
+        &json!({"tenant": tenant, "object": fs, "ways": 3}),
+    )
+    .await;
+    insert(&mut c, "fs", &rows_all[2000..]).await;
+    let shards = shards_of(&env, tenant, fs).await;
+    println!("ssb: fs (object {fs}) split: shards {shards:?}");
+    if std::env::var("SS_MOVE").is_ok_and(|v| v == "1") {
+        let from = move_off(tenant, &shards).await;
+        println!("ssb: node {from} holds no copy of any shard of fs");
+    }
+    drop(c);
+    let tables = ["fw", "fs", "fw2"];
+    for &th in &threads {
+        let mut conns: BTreeMap<u64, Vec<Conn>> = BTreeMap::new();
+        for n in 1..=nodes() {
+            let mut v = Vec::new();
+            for _ in 0..th {
+                v.push(env.conn(n, Some(BENCH_DB)).await);
+            }
+            conns.insert(n, v);
+        }
+        // A warm-up round (indexes, plans, connections), not counted; the
+        // rows found must be the same in every table.
+        for n in 1..=nodes() {
+            let mut found = Vec::new();
+            for t in tables {
+                found.push(bench_timed(conns.get_mut(&n).unwrap(), t).await.1);
+            }
+            assert!(
+                found.iter().all(|f| *f == found[0]),
+                "gw{n}: rows found differ: {found:?}"
+            );
+        }
+        // ms per (gateway, table), per round.
+        let mut ms: BTreeMap<(u64, &str), Vec<f64>> = BTreeMap::new();
+        let m0 = bench_metrics().await;
+        let mut per: BTreeMap<(u64, &str), Vec<u64>> = BTreeMap::new();
+        for r in 0..rounds {
+            let mut line = format!("ssb: t{th} round {r}:");
+            for n in 1..=nodes() {
+                for slot in 0..tables.len() {
+                    let t = tables[(slot + r) % tables.len()];
+                    let pre = metric_vec(n).await;
+                    let (took, _) = bench_timed(conns.get_mut(&n).unwrap(), t).await;
+                    let post = metric_vec(n).await;
+                    let sum = per
+                        .entry((n, t))
+                        .or_insert_with(|| vec![0; BENCH_METRICS.len()]);
+                    for (acc, (p1, p0)) in sum.iter_mut().zip(post.iter().zip(&pre)) {
+                        *acc += p1.saturating_sub(*p0);
+                    }
+                    ms.entry((n, t)).or_default().push(took);
+                    let _ = write!(line, " gw{n}/{t} {took:.0}");
+                }
+            }
+            println!("{line}");
+        }
+        let m1 = bench_metrics().await;
+        println!("ssb: t{th} metrics before {m0:?} after {m1:?} ({BENCH_METRICS:?})");
+        let statements = (rounds * th * QUERIES.len() * 2) as f64;
+        let home = ms[&(1, "fw")].clone();
+        let mut worst = 0.0f64;
+        for n in 1..=nodes() {
+            for t in tables {
+                let v = &ms[&(n, t)];
+                let cell: Vec<f64> = v.iter().zip(&home).map(|(a, b)| a / b).collect();
+                if t != "fw2" {
+                    worst = worst.max(median(&cell));
+                }
+                let d = &per[&(n, t)];
+                println!(
+                    "ssb: t{th} gw{n} {t}: ms {}; cell (over gw1 fw) {}; per statement: peer reads {:.2}, follower reads {:.2}, remote searches {:.2}",
+                    spread(v),
+                    spread(&cell),
+                    d[0] as f64 / statements,
+                    d[1] as f64 / statements,
+                    d[2] as f64 / statements,
+                );
+            }
+            let ctl: Vec<f64> = ms[&(n, "fw2")]
+                .iter()
+                .zip(&ms[&(n, "fw")])
+                .map(|(a, b)| a / b)
+                .collect();
+            let split: Vec<f64> = ms[&(n, "fs")]
+                .iter()
+                .zip(&ms[&(n, "fw")])
+                .map(|(a, b)| a / b)
+                .collect();
+            println!(
+                "ssb: t{th} gw{n} split/whole {}; control fw2/fw {}",
+                spread(&split),
+                spread(&ctl)
+            );
+        }
+        println!("ssb: t{th} WORST cell median {worst:.3} (target <= 1.5)");
+    }
+    println!("ssb: done");
+}
+
+/// [`BENCH_METRICS`] of gateway `n`.
+async fn metric_vec(n: u64) -> Vec<u64> {
+    let mut g = Vec::new();
+    for m in BENCH_METRICS {
+        g.push(metric(n, m).await);
+    }
+    g
+}

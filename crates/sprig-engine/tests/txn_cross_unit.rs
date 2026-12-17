@@ -60,6 +60,24 @@ fn lockable(e: &Engine, tenant: u64, k: &str) -> bool {
     .is_ok()
 }
 
+/// Waits (up to 1 s) until every row in `rows` takes a lock without
+/// waiting, and prints how long that took. A commit across units finished
+/// by the resolver lets its rows go once the entry that applies its last
+/// share is durable: an XA branch's share owner only then (SE2331), so a
+/// `NoWait` look right after the resolution can still meet it for a few
+/// milliseconds (SE2374; measured: 0 to 51 ms).
+fn until_lockable(e: &Engine, rows: &[(u64, &str)], what: &str) {
+    let t0 = Instant::now();
+    while !rows.iter().all(|(tn, k)| lockable(e, *tn, k)) {
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "rows still locked after 1 s: {what}"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    println!("SE2374: rows lockable after {:?} ({what})", t0.elapsed());
+}
+
 fn put_across(e: &Engine, rows: &[(u64, &str)], val: &str) -> sprig_common::Result<()> {
     let mut t = e.begin(TxnOptions::mariadb()).unwrap();
     for (tn, k) in rows {
@@ -422,7 +440,23 @@ fn an_xa_commit_across_units_is_not_prepared_again_after_a_crash() {
         assert!(Txn::xa_recover(&path).is_empty(), "wait={wait}");
         assert_eq!(get(&e, 4, "c").as_deref(), Some(&b"1"[..]));
         assert_eq!(get(&e, 3, "a").as_deref(), Some(&b"1"[..]));
-        assert!(lockable(&e, 4, "b") && lockable(&e, 3, "a"));
+        // While the share owner is still held (SE2374), a lock request that
+        // waits is granted once it goes: never refused.
+        let busy = !lockable(&e, 4, "b");
+        let t0 = Instant::now();
+        let mut w = e.begin(TxnOptions::mariadb()).unwrap();
+        for (tn, k) in [(4, "b"), (3, "a")] {
+            assert!(
+                w.lock_blocking(&key(tn, k), LockRequest::write()).unwrap(),
+                "a waiting lock on {k} was refused (wait={wait})"
+            );
+        }
+        println!(
+            "SE2374: busy at first look={busy}, waiting lock granted after {:?}",
+            t0.elapsed()
+        );
+        drop(w);
+        until_lockable(&e, &[(4, "b"), (3, "a")], &format!("wait={wait}"));
         drop(path);
         settle(&e);
     }

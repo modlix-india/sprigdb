@@ -180,11 +180,26 @@ pub(crate) fn xa_taken(e: &Engine, key: &[u8]) -> bool {
 /// # Errors
 /// 1397 when there is no such branch, or a session still holds it; the
 /// log's.
-pub(crate) async fn xa_finish(e: &Engine, key: &[u8], commit: bool) -> Result<()> {
+pub(crate) async fn xa_finish(e: &Engine, tenant: u64, key: &[u8], commit: bool) -> Result<()> {
     if xa_held(|h| h.contains(key)) {
         return Err(xa_nota());
     }
-    finish_prepared(e, key, commit).await
+    match finish_prepared(e, key, commit).await {
+        // Unknown here: on a copy that has caught up with every unit of
+        // the tenant, is it still prepared? Then it is being moved, and the
+        // client retries; 1397 only for a branch that is gone (SE2332).
+        Err(err) if sprig_engine::txn::errors::errno(&err) == Some(1397) => {
+            match Txn::xa_recover_of(&xa_path(e), tenant) {
+                Err(moving) => Err(moving),
+                Ok(list) if list.iter().any(|k| k == key) => Err(SprigError::new(
+                    sprig_common::SprigCode::ShardMoved,
+                    "the prepared XA transaction's unit is changing leaders; retry",
+                )),
+                Ok(_) => Err(err),
+            }
+        }
+        r => r,
+    }
 }
 
 async fn finish_prepared(e: &Engine, key: &[u8], commit: bool) -> Result<()> {
@@ -196,12 +211,17 @@ async fn finish_prepared(e: &Engine, key: &[u8], commit: bool) -> Result<()> {
     }
 }
 
-/// The prepared branches of `tenant`, in key order (`XA RECOVER`).
-pub(crate) fn xa_recover(e: &Engine, tenant: u64) -> Vec<Xid> {
-    Txn::xa_recover(&xa_path(e))
+/// The prepared branches of `tenant`, in key order (`XA RECOVER`): every
+/// one, wherever its record's unit is led (SE2332).
+///
+/// # Errors
+/// Retryable while a branch could be missing (a unit's leadership is
+/// moving).
+pub(crate) fn xa_recover(e: &Engine, tenant: u64) -> Result<Vec<Xid>> {
+    Ok(Txn::xa_recover_of(&xa_path(e), tenant)?
         .iter()
         .filter_map(|k| Xid::from_engine_key(tenant, k))
-        .collect()
+        .collect())
 }
 
 /// How a transaction starts.

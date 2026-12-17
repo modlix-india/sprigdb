@@ -1,0 +1,6 @@
+suite = "standby_under_faults"
+seed = 880000
+failure = "a split of unit 7000 could never cut over: its learners [4] are its standbys"
+
+[plan]
+faults = []

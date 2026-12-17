@@ -451,6 +451,100 @@ fn tick() {
     }
 }
 
+/// Whether source `unit`'s membership lets it cut over (SE2300): its
+/// learners are the read copies and standbys its descriptor keeps (or it has
+/// none), no joint configuration and no move under way. Before SE2300 any
+/// learner held the cutover, so a unit with a read copy (SE2101) or a
+/// standby (SE2102) could never split.
+fn cutover_settled(unit: u64, learners: &[u64], outgoing: &[u64]) -> bool {
+    let dir = crate::node_engine::unit_directory();
+    let desc = dir
+        .as_deref()
+        .and_then(|d| crate::node_engine::descriptor_of(d, unit));
+    sprig_catalog::units::membership_settled(learners, outgoing, desc.as_ref())
+}
+
+/// Since when each job has been half started here (see [`half_started`];
+/// SE2330).
+static HALF: Mutex<Option<HashMap<u64, Instant>>> = Mutex::new(None);
+
+fn half() -> std::sync::MutexGuard<'static, Option<HashMap<u64, Instant>>> {
+    HALF.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// How long a job stays half started before its runner aborts it: past
+/// any leader's catch-up on the sources' logs.
+const HALF_WAIT: Duration = Duration::from_secs(30);
+
+/// Whether a job is half started: a source builds it while another
+/// source has no state of it, and no source cut over. A start whose
+/// `Build` reached only some sources leaves this (a leadership that moved
+/// between the start's check and its proposal), and no pass can finish
+/// it: the source without the job answers 39471 at every copy, and the
+/// sources that build it refuse every other job (39470) for good.
+fn half_started(job: u64, states: &[Option<(u64, Phase)>]) -> bool {
+    let of_job = |s: &Option<(u64, Phase)>, p: Option<Phase>| {
+        s.is_some_and(|(j, ph)| j == job && p.is_none_or(|p| p == ph))
+    };
+    states.iter().any(|s| of_job(s, Some(Phase::Building)))
+        && states.iter().any(|s| !of_job(s, None))
+        && !states.iter().any(|s| of_job(s, Some(Phase::Retired)))
+}
+
+/// Puts the job's `Build` into every source in turn. If one fails (its
+/// leadership moved since the start's check), the job is aborted again on
+/// every source it reached, that one included (its `Build` may be in
+/// although the wait failed), so no source is left half started.
+fn build_sources(
+    spec: &SplitSpec,
+    mut propose: impl FnMut(UnitId, &SplitCmd) -> Result<()>,
+) -> Result<()> {
+    let sources = spec.source_units();
+    for (i, &u) in sources.iter().enumerate() {
+        if let Err(err) = propose(u, &SplitCmd::Build(spec.clone())) {
+            for &v in &sources[..=i] {
+                if let Err(e2) = propose(v, &SplitCmd::Abort { job: spec.job }) {
+                    tracing::warn!(job = spec.job, unit = v.0, error = %e2, "split: a job whose start failed wasn't aborted on this source; its runner aborts it");
+                }
+            }
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+/// A half-started job's pass: aborts it on its sources once it has been
+/// half started for [`HALF_WAIT`]. `Ok(true)` while it is half started.
+fn abort_if_half(e: &Engine, spec: &SplitSpec, sources: &[UnitId]) -> Result<bool> {
+    let states: Vec<Option<(u64, Phase)>> = sources
+        .iter()
+        .map(|u| e.split_state(*u).map(|s| (s.spec.job, s.phase)))
+        .collect();
+    if !half_started(spec.job, &states) {
+        if let Some(h) = half().as_mut() {
+            h.remove(&spec.job);
+        }
+        return Ok(false);
+    }
+    let since = *half()
+        .get_or_insert_with(HashMap::new)
+        .entry(spec.job)
+        .or_insert_with(Instant::now);
+    if since.elapsed() < HALF_WAIT {
+        return Ok(true);
+    }
+    for &u in sources {
+        e.propose_split(u, &SplitCmd::Abort { job: spec.job }, Durability::Strict)?
+            .wait_applied()?;
+    }
+    metrics::counter!("sprig_shard_jobs_total", "outcome" => "half_aborted").increment(1);
+    tracing::warn!(job = spec.job, tenant = spec.tenant, sources = ?spec.sources, waited_s = since.elapsed().as_secs(), "split: a job only some of its sources started was aborted (SE2330)");
+    if let Some(h) = half().as_mut() {
+        h.remove(&spec.job);
+    }
+    Ok(true)
+}
+
 /// One pass of a job: copies, then cutovers once every source is copied.
 /// `Ok(true)` once every source cut over here.
 #[allow(clippy::too_many_lines)]
@@ -459,6 +553,9 @@ fn drive(e: &Engine, spec: &SplitSpec) -> Result<bool> {
     // Every source of the job must be led here (a tenant's units are led
     // on its home); else the node that leads them carries it out.
     if sources.iter().any(|u| e.leader_epoch(*u) == 0) {
+        return Ok(false);
+    }
+    if abort_if_half(e, spec, &sources)? {
         return Ok(false);
     }
     let started = Instant::now();
@@ -525,6 +622,17 @@ fn drive(e: &Engine, spec: &SplitSpec) -> Result<bool> {
         }
     }
     let led_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    // A prepared XA branch holding rows of a source's span holds the job's
+    // cutovers back (SE2195): look at every source before the first one
+    // cuts over, so a merge is never left half done waiting for one.
+    for &u in &sources {
+        if let Some(xid) = e.xa_holds_cutover(u, spec.job) {
+            let waited = e
+                .cutover_xa_hold(u, spec.job)
+                .map_or(Duration::ZERO, |(_, w)| w);
+            return xa_wait(e, spec, u, &xid, waited);
+        }
+    }
     // Cut every source over, back to back (a merge's second source closes
     // the gap where the first is retired and its target not yet born).
     // An operator's abort of the job under way here: the pass ends (SE2363).
@@ -542,7 +650,7 @@ fn drive(e: &Engine, spec: &SplitSpec) -> Result<bool> {
             .node()
             .status(u.0)
             .ok_or_else(|| SprigError::internal("split: the source's group isn't here"))?;
-        if !st.is_leader || !st.voters_outgoing.is_empty() || !st.learners.is_empty() {
+        if !st.is_leader || !cutover_settled(u.0, &st.learners, &st.voters_outgoing) {
             // A membership change is under way: wait for it.
             return Ok(false);
         }
@@ -557,13 +665,22 @@ fn drive(e: &Engine, spec: &SplitSpec) -> Result<bool> {
         let mut held = Duration::ZERO;
         for _ in 0..100 {
             let t0 = Instant::now();
-            let ticket = e.propose_cutover(
+            let ticket = match e.propose_cutover(
                 u,
                 spec.job,
                 voters.clone(),
                 sprig_raft::INIT_INDEX,
                 Durability::Strict,
-            )?;
+            ) {
+                Ok(t) => t,
+                Err(err) => {
+                    // A branch prepared after the look above.
+                    if let Some((xid, waited)) = e.cutover_xa_hold(u, spec.job) {
+                        return xa_wait(e, spec, u, &xid, waited);
+                    }
+                    return Err(err);
+                }
+            };
             if let Err(err) = ticket.wait_applied() {
                 e.lift_cutover_fence(u);
                 return Err(err);
@@ -595,6 +712,100 @@ fn drive(e: &Engine, spec: &SplitSpec) -> Result<bool> {
     Ok(true)
 }
 
+/// How long a job's cutover waits for prepared XA branches holding rows of
+/// a source's span before the job is given up (SE2195):
+/// [`shards::XA_CUTOVER_WAIT`], or on a test cluster
+/// (`SPRIGDB_ENGINE_INSECURE_CLUSTER=true`) `SPRIGDB_TEST_XA_CUTOVER_WAIT_MS`.
+fn xa_cutover_wait() -> Duration {
+    let test = std::env::var(node_engine::INSECURE_CLUSTER_VAR)
+        .is_ok_and(|v| v.trim().eq_ignore_ascii_case("true"));
+    test.then(|| std::env::var(XA_WAIT_VAR).ok())
+        .flatten()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(shards::XA_CUTOVER_WAIT, Duration::from_millis)
+}
+
+/// The test override of [`xa_cutover_wait`].
+pub const XA_WAIT_VAR: &str = "SPRIGDB_TEST_XA_CUTOVER_WAIT_MS";
+
+/// Jobs given up here because a prepared XA branch held their cutover past
+/// [`xa_cutover_wait`] (SE2195): job -> what `shards:list` reports.
+static GIVEN_UP: Mutex<Option<HashMap<u64, Value>>> = Mutex::new(None);
+
+/// Jobs whose XA wait was logged, this process.
+static XA_LOGGED: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
+
+/// A pass of `spec` whose cutover of `unit` a prepared XA branch (`xid`)
+/// holds back, `waited` so far (SE2195). Inside [`xa_cutover_wait`] the
+/// pass ends and the job is tried again at the next tick; past it the job
+/// is given up while no source has cut over: aborted on its sources
+/// (targets dropped, the sources serve on), counted as `xa_gave_up`, and
+/// logged and listed with 39470 naming the XID. It never cuts over under
+/// the branch. A merge one of whose sources already cut over keeps
+/// waiting (aborting it would leave that source retired with no target).
+fn xa_wait(
+    e: &Engine,
+    spec: &SplitSpec,
+    unit: UnitId,
+    xid: &[u8],
+    waited: Duration,
+) -> Result<bool> {
+    let xid_s = shards::xid_text(xid);
+    let limit = xa_cutover_wait();
+    if XA_LOGGED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_or_insert_with(HashSet::new)
+        .insert(spec.job)
+    {
+        tracing::info!(
+            job = spec.job,
+            unit = unit.0,
+            xid = %xid_s,
+            limit_s = limit.as_secs(),
+            "split: a prepared XA transaction holds rows the cutover would move; the job waits for its XA COMMIT or XA ROLLBACK"
+        );
+    }
+    let sources = spec.source_units();
+    let any_cut = sources.iter().any(|u| {
+        e.split_state(*u)
+            .is_some_and(|s| s.spec.job == spec.job && s.phase == Phase::Retired)
+    });
+    if waited < limit || any_cut {
+        metrics::counter!("sprig_shard_jobs_total", "outcome" => "xa_wait").increment(1);
+        return Ok(false);
+    }
+    for &u in &sources {
+        if e.split_state(u)
+            .is_some_and(|s| s.spec.job == spec.job && s.phase == Phase::Building)
+        {
+            e.propose_split(u, &SplitCmd::Abort { job: spec.job }, Durability::Strict)?
+                .wait_applied()?;
+        }
+    }
+    metrics::counter!("sprig_shard_jobs_total", "outcome" => "xa_gave_up").increment(1);
+    let err = SprigError::new(
+        SprigCode::ShardBusy,
+        format!(
+            "split job {} of tenant {} was given up after {} s: a prepared XA transaction (XID {xid_s}) \
+             holds rows its cutover would move; XA COMMIT or XA ROLLBACK it, then split again",
+            spec.job,
+            spec.tenant,
+            waited.as_secs()
+        ),
+    );
+    tracing::error!(job = spec.job, tenant = spec.tenant, code = 39470, error = %err, "split: a job given up");
+    GIVEN_UP
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_or_insert_with(HashMap::new)
+        .insert(
+            spec.job,
+            json!({"job": spec.job, "tenant": spec.tenant, "code": 39470, "xid": xid_s, "message": err.to_string()}),
+        );
+    Ok(false)
+}
+
 /// Jobs whose new shards have their own descriptors (S1b), this process.
 static ADOPTED: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
 
@@ -602,12 +813,21 @@ fn adopted() -> std::sync::MutexGuard<'static, Option<HashSet<u64>>> {
     ADOPTED.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Whether job `spec`'s new shards hold the tenant's queues: the job
-/// moves the queues object, or (a re-split or merge of shards, whose job
-/// names no object) the queues' map here names one of its shards.
-fn holds_queues(spec: &SplitSpec) -> bool {
+/// Whether job `spec`'s new shards hold objects whose leader serves
+/// clients through the tenant's catalog and the tenant unit's maps: the
+/// job moves the queues object or a Redis database (SE2392: a Redis
+/// Cluster client sent to a node that can't read them was answered
+/// `MOVED` to that node forever), or (a re-split or merge of shards,
+/// whose job names no object) the queues' map here names one of its
+/// shards. A re-split of a Redis database's shard follows its source's
+/// mark.
+fn holds_tenant_served(spec: &SplitSpec) -> bool {
     const QUEUES: u32 = sprig_engine::keys::QUEUES_OBJECT;
-    if spec.objects.contains(&QUEUES) {
+    if spec
+        .objects
+        .iter()
+        .any(|o| *o == QUEUES || sprig_engine::keys::REDIS_OBJECTS.contains(o))
+    {
         return true;
     }
     node_engine::engine()
@@ -624,9 +844,10 @@ fn holds_queues(spec: &SplitSpec) -> bool {
 /// started with), written once (an existing one wins); each retired source
 /// that is a shard unit with a descriptor of its own loses it. Run by the
 /// sources' leader; reruns write nothing new. A shard of the tenant's
-/// queues is marked `with_tenant` (led where a copy of the tenant's unit
-/// is, SE2390), also when its descriptor was written before the mark
-/// existed (each process reruns this once per retired job).
+/// queues or of a Redis database is marked `with_tenant` (led where a
+/// copy of the tenant's unit is, SE2390, SE2392), also when its
+/// descriptor was written before the mark existed (each process reruns
+/// this once per retired job).
 async fn adopt(spec: &SplitSpec) {
     let (Some(dc), Some(dir)) = (super::dc(), node_engine::unit_directory()) else {
         return;
@@ -638,7 +859,7 @@ async fn adopt(spec: &SplitSpec) {
         return;
     };
     let mut ok = true;
-    let with_tenant = from.with_tenant || holds_queues(spec);
+    let with_tenant = from.with_tenant || holds_tenant_served(spec);
     for t in spec.target_units() {
         if let Some(have) = dir.get(t.0).filter(|d| d.unit == t.0) {
             if with_tenant && !have.with_tenant {
@@ -1060,7 +1281,24 @@ pub fn handle(path: &str, body: &[u8], cat: Option<&SplitCatalog>) -> Result<Val
     }
 }
 
+/// `tenant`'s jobs given up because a prepared XA branch held them past
+/// [`xa_cutover_wait`] (SE2195).
+fn given_up(tenant: u64) -> Vec<Value> {
+    GIVEN_UP
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .map(|m| {
+            m.values()
+                .filter(|v| v["tenant"].as_u64() == Some(tenant))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn list(e: &Engine, tenant: u64) -> Value {
+    let given_up = given_up(tenant);
     let jobs: Vec<Value> = e
         .split_sources()
         .into_iter()
@@ -1074,6 +1312,8 @@ fn list(e: &Engine, tenant: u64) -> Value {
                 "objects": s.spec.objects,
                 "targets": s.spec.targets.iter().map(|t| json!({"shard": t.shard, "lo": format!("{:#018x}", t.lo)})).collect::<Vec<_>>(),
                 "cut_ts": s.cut_ts,
+                // A prepared XA branch holding the cutover back (SE2195).
+                "xa_hold": e.cutover_xa_hold(u, s.spec.job).map(|(x, w)| json!({"xid": shards::xid_text(&x), "waited_s": w.as_secs()})),
             })
         })
         .collect();
@@ -1161,7 +1401,7 @@ fn list(e: &Engine, tenant: u64) -> Value {
             }),
         }));
     }
-    json!({"tenant": tenant, "jobs": jobs, "objects": maps})
+    json!({"tenant": tenant, "jobs": jobs, "objects": maps, "given_up": given_up})
 }
 
 /// `placement.presplit`: the shards each SQL table (and graph, SE1651) of
@@ -1705,10 +1945,9 @@ fn start_job(e: &Engine, spec: &SplitSpec, tables: &[u32]) -> Result<Value> {
             ));
         }
     }
-    for u in spec.source_units() {
-        e.propose_split(u, &SplitCmd::Build(spec.clone()), Durability::Strict)?
-            .wait_applied()?;
-    }
+    build_sources(spec, |u, cmd| {
+        e.propose_split(u, cmd, Durability::Strict)?.wait_applied()
+    })?;
     // A change that started between the check and the build: it records
     // its job before it looks for splits, so one of the two sees the
     // other. The split gives way.
@@ -1748,6 +1987,112 @@ mod tests {
             last_move: None,
             ..Default::default()
         }
+    }
+
+    /// SE2300: a split's source cuts over with the learners its descriptor
+    /// keeps (a standby, a read copy); a replica move's new learner, a move
+    /// under way, or a joint configuration still hold it.
+    #[test]
+    fn a_source_with_a_standby_or_a_read_copy_cuts_over_but_a_moving_learner_waits() {
+        use sprig_catalog::units::{ReplicaDc, UnitMove, membership_settled};
+        let mut sb = d(5, &[1, 2, 3], 1);
+        sb.standby = vec![ReplicaDc {
+            node: 4,
+            dc: "dc-b".into(),
+        }];
+        // A standby learner (SE2102): before SE2300 this waited for ever.
+        assert!(membership_settled(&[4], &[], Some(&sb)));
+        // A read copy learner (placement.read_copies, SE2101): the same.
+        let mut rc = d(6, &[1, 2, 3], 1);
+        rc.learners = vec![7];
+        assert!(membership_settled(&[7], &[], Some(&rc)));
+        // A learner the descriptor doesn't keep is a move's new copy: wait.
+        assert!(!membership_settled(&[8], &[], Some(&rc)));
+        assert!(!membership_settled(&[7, 8], &[], Some(&rc)));
+        // A joint configuration (the move's promotion) waits.
+        assert!(!membership_settled(&[7], &[3], Some(&rc)));
+        // A move whose target is the read copy's own node: the learner is
+        // wanted, but the move under way holds the cutover until it ends.
+        let mut mv = rc.clone();
+        mv.moving = Some(UnitMove {
+            from: 3,
+            to: 7,
+            since_ms: 0,
+            home_was: 1,
+            reason: "balancer: test".into(),
+        });
+        assert!(!membership_settled(&[7], &[], Some(&mv)));
+        mv.moving = None;
+        mv.voters = vec![1, 2, 7];
+        mv.learners.clear();
+        assert!(membership_settled(&[], &[], Some(&mv)));
+        // No descriptor known: any learner waits, as before.
+        assert!(!membership_settled(&[4], &[], None));
+        assert!(membership_settled(&[], &[], None));
+    }
+
+    #[test]
+    fn a_start_that_fails_on_a_later_source_aborts_the_job_where_it_reached() {
+        let spec = SplitSpec {
+            job: 77,
+            tenant: 9,
+            sources: vec![2, 3],
+            objects: Vec::new(),
+            targets: vec![Target { lo: 0, shard: 6 }],
+            dist: Vec::new(),
+        };
+        let units = spec.source_units();
+        let mut sent: Vec<(UnitId, &'static str)> = Vec::new();
+        let r = build_sources(&spec, |u, cmd| {
+            let kind = match cmd {
+                SplitCmd::Build(_) => "build",
+                SplitCmd::Abort { job } => {
+                    assert_eq!(*job, 77);
+                    "abort"
+                }
+                _ => "other",
+            };
+            sent.push((u, kind));
+            if u == units[1] && kind == "build" {
+                return Err(SprigError::new(SprigCode::ShardMoved, "not the leader"));
+            }
+            Ok(())
+        });
+        assert!(r.is_err());
+        assert_eq!(
+            sent,
+            vec![
+                (units[0], "build"),
+                (units[1], "build"),
+                (units[0], "abort"),
+                (units[1], "abort"),
+            ]
+        );
+        // All in: no abort.
+        let mut n = 0;
+        build_sources(&spec, |_, cmd| {
+            assert!(matches!(cmd, SplitCmd::Build(_)));
+            n += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(n, 2);
+    }
+
+    #[test]
+    fn a_job_is_half_started_only_while_a_source_lacks_it_and_none_cut_over() {
+        let b = Some((5, Phase::Building));
+        let r = Some((5, Phase::Retired));
+        let other = Some((4, Phase::Building));
+        assert!(half_started(5, &[b, None]));
+        assert!(half_started(5, &[None, b]));
+        assert!(half_started(5, &[b, other]));
+        assert!(!half_started(5, &[b, b]), "both build it");
+        assert!(!half_started(5, &[r, None]), "one cut over: never aborted");
+        assert!(!half_started(5, &[b, r]));
+        assert!(!half_started(5, &[None, None]), "nothing to abort");
+        assert!(!half_started(5, &[b]), "a split");
+        assert!(!half_started(5, &[other, None]));
     }
 
     #[test]

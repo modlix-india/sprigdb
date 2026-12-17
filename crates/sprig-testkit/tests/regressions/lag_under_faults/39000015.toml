@@ -1,0 +1,20 @@
+suite = "lag_under_faults"
+seed = 39000015
+failure = """
+1 lag failures {"under": 1}
+  [under] t=21100ms n5 unit 7001: measured 122 ms under true 2540 ms by more than 100 ms"""
+
+[[plan.faults]]
+at_ms = 18573
+kind = "kill"
+node = "n1"
+
+[[plan.faults]]
+at_ms = 18573
+kind = "kill"
+node = "n2"
+
+[[plan.faults]]
+at_ms = 18573
+kind = "kill"
+node = "n3"

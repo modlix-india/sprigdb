@@ -671,6 +671,14 @@ pub(crate) struct Snaps {
     pub(crate) cv: Condvar,
     /// The sender thread runs.
     pub(crate) sender: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// Transfers to peers with a pace of their own (another DC's:
+    /// [`crate::Node::set_snapshot_peer_rate`], SE2102), for the far sender
+    /// thread: a slow, paced transfer there never holds up the ones queued
+    /// for the sender thread. Their pairs are in `queue`'s set too.
+    pub(crate) far: Mutex<VecDeque<Transfer>>,
+    pub(crate) far_cv: Condvar,
+    /// The far sender thread runs.
+    pub(crate) far_sender: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// Received chunks for the receive thread, and its wake-ups (both
     /// ways: chunks queued, chunks written).
     pub(crate) chunks: Mutex<Chunks>,
@@ -1291,20 +1299,41 @@ pub(crate) struct Pace {
     start: std::time::Instant,
     sent: u64,
     rate: u64,
+    /// A cap of its own (0: none), below the node's rate: a far peer's.
+    cap: u64,
 }
 
 impl Pace {
     pub(crate) fn new() -> Self {
+        Self::capped(0)
+    }
+
+    /// A pace that never goes above `cap` bytes a second (0: no cap of its
+    /// own), whatever the node's rate.
+    pub(crate) fn capped(cap: u64) -> Self {
         Self {
             start: std::time::Instant::now(),
             sent: 0,
             rate: 0,
+            cap,
+        }
+    }
+
+    /// The rate in force for a node rate of `rate` (0: no limit): the
+    /// lower of it and the cap.
+    pub(crate) fn effective(&self, rate: u64) -> u64 {
+        match (rate, self.cap) {
+            (r, 0) => r,
+            (0, c) => c,
+            (r, c) => r.min(c),
         }
     }
 
     /// Waits until `n` more bytes may go at `rate` bytes a second (0: no
-    /// limit); a change of rate starts a new window.
+    /// limit; the cap, if any, also holds); a change of rate starts a new
+    /// window.
     pub(crate) fn wait(&mut self, n: usize, rate: u64) {
+        let rate = self.effective(rate);
         if rate != self.rate || self.start.elapsed() > std::time::Duration::from_secs(10) {
             // A new window: idle time isn't saved up for a burst.
             self.start = std::time::Instant::now();
@@ -1356,6 +1385,29 @@ pub(crate) fn remove(path: &Path) {
 
 #[cfg(test)]
 mod tests {
+
+    /// SE2102: a far peer's pace caps the node's rate (or applies alone),
+    /// and holds the bytes sent to it.
+    #[test]
+    fn a_capped_pace_holds_its_cap_under_the_nodes_rate() {
+        let p = Pace::capped(8 << 20);
+        assert_eq!(p.effective(0), 8 << 20);
+        assert_eq!(p.effective(100 << 20), 8 << 20);
+        assert_eq!(p.effective(4 << 20), 4 << 20);
+        assert_eq!(Pace::new().effective(0), 0);
+        assert_eq!(Pace::new().effective(5), 5);
+        let mut p = Pace::capped(1 << 20);
+        let t = std::time::Instant::now();
+        for _ in 0..4 {
+            p.wait(128 << 10, 0);
+        }
+        // 512 KiB at 1 MiB/s: half a second.
+        assert!(
+            t.elapsed() >= std::time::Duration::from_millis(450),
+            "{:?}",
+            t.elapsed()
+        );
+    }
     use super::*;
 
     #[test]

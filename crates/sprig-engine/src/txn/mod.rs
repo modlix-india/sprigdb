@@ -77,7 +77,10 @@ pub use shared::cross::{
     CrossEntry, CrossFault, CrossFaults, CrossStage, cross_entry, delete_dropped_records,
     finish_prepared, has_prepare_records, is_cross_part, renumber_cross, transaction_records,
 };
-pub use shared::{COMMIT_BATCHING_DEFAULT, TxnShared, TxnStats, commit_batching_override};
+pub use shared::{
+    COMMIT_BATCHING_DEFAULT, TxnShared, TxnStats, commit_batching_override,
+    count_restore_conflict_for_test, restore_conflicts_total,
+};
 pub use transaction::{
     AbortReason, CommitTicket, InsertLock, InsertProbe, InterruptHandle, LockRequest, Locked,
     Savepoint, Txn, TxnState,
@@ -425,6 +428,25 @@ pub trait CommitPath: Send + Sync {
     ) -> Option<Box<dyn Send>> {
         Some(Box::new(()))
     }
+    /// Holds back, until the returned value drops, the cutover of every
+    /// split or merge building here whose span one of `keys` (physical) is
+    /// in: an `XA PREPARE` holds them until its branch is listed as
+    /// prepared (SE2195).
+    ///
+    /// # Errors
+    /// Retryable: such a cutover is on its way, a key's span was retired
+    /// (39424), or a cutover of its span waits for prepared XA branches
+    /// to finish (39470, SE2293).
+    fn hold_spans(&self, _keys: &mut dyn Iterator<Item = &[u8]>) -> Result<Box<dyn Send>> {
+        Ok(Box::new(()))
+    }
+    /// Whether `unit` is the source of a split or merge building, as this
+    /// node's copy of its log has it: a commit then prepares a share of it
+    /// that only locked rows through a participant elsewhere, so that
+    /// node's cutover waits for the commit (SE2196).
+    fn split_building(&self, _unit: u64) -> bool {
+        false
+    }
     /// The highest commit timestamp recovered from the log, if this path
     /// leaves raising the clock to the transaction layer.
     fn recovered_max_ts(&self) -> Option<Ts> {
@@ -511,6 +533,20 @@ impl CommitPath for Engine {
                     Box::new(h) as Box<dyn Send>
                 }
             })
+    }
+
+    fn split_building(&self, unit: u64) -> bool {
+        self.shards().building(UnitId(unit)).is_some()
+    }
+
+    fn hold_spans(&self, keys: &mut dyn Iterator<Item = &[u8]>) -> Result<Box<dyn Send>> {
+        self.shards().hold_spans(keys).map(|h| {
+            if h.is_empty() {
+                Box::new(()) as Box<dyn Send>
+            } else {
+                Box::new(h) as Box<dyn Send>
+            }
+        })
     }
 
     fn shared(&self) -> &TxnShared {

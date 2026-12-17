@@ -110,10 +110,24 @@ async fn call(
             body.to_string()
         })))
         .unwrap();
+    // Each phase is timed, also when the caller gives up on it: a slow
+    // one is named (SE2333: a feed reader's admin call once went
+    // unanswered for over 120 s, with no trace of which phase it was in).
+    let what = format!("{method} {url}");
+    let head = SlowPhase::new(&what, "the answer's head");
     match tokio::time::timeout(Duration::from_secs(600), h.request(req)).await {
         Ok(Ok(r)) => {
+            drop(head);
             let st = r.status().as_u16();
-            let b = r.into_body().collect().await.unwrap().to_bytes();
+            let body = SlowPhase::new(&what, "the answer's body");
+            let b = match tokio::time::timeout(Duration::from_secs(600), r.into_body().collect())
+                .await
+            {
+                Ok(Ok(b)) => b.to_bytes(),
+                Ok(Err(e)) => return (0, Value::String(format!("body: {e}"))),
+                Err(_) => return (0, Value::String("timed out in the body".into())),
+            };
+            drop(body);
             (
                 st,
                 serde_json::from_slice(&b)
@@ -122,6 +136,38 @@ async fn call(
         }
         Ok(Err(e)) => (0, Value::String(e.to_string())),
         Err(_) => (0, Value::String("timed out".into())),
+    }
+}
+
+/// Prints a phase of a [`call`] that took over 10 s when it ends (or is
+/// given up).
+struct SlowPhase<'a> {
+    what: &'a str,
+    phase: &'static str,
+    t0: Instant,
+}
+
+impl<'a> SlowPhase<'a> {
+    fn new(what: &'a str, phase: &'static str) -> Self {
+        Self {
+            what,
+            phase,
+            t0: Instant::now(),
+        }
+    }
+}
+
+impl Drop for SlowPhase<'_> {
+    fn drop(&mut self) {
+        if self.t0.elapsed() > Duration::from_secs(10) {
+            println!(
+                "call: {}: {} took {:?} (ended at {})",
+                self.what,
+                self.phase,
+                self.t0.elapsed(),
+                now_ms()
+            );
+        }
     }
 }
 
@@ -1053,7 +1099,14 @@ async fn bank_stream(
     );
     let mut last = String::new();
     while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-        let lead = leader_of(&h, tenant).await;
+        // Bounded: an admin call to a gateway just restarted after the
+        // kill once never answered, and this reader stalled for the rest
+        // of the run (a9 run 6).
+        let Ok(lead) = tokio::time::timeout(Duration::from_secs(15), leader_of(&h, tenant)).await
+        else {
+            println!("stream: the tenant's leader wasn't answered in 15 s; asking again");
+            continue;
+        };
         let n = if on_follower && gateways() > 1 {
             lead % gateways() + 1
         } else {
@@ -1349,13 +1402,386 @@ fn check_ledger(fin: &BTreeMap<i64, i64>, ledger: &[(i64, i64, i64, Sent)]) -> V
     }
 }
 
+/// A MySQL session on gateway `n` as `user` in `nbk_db` (`None`: it
+/// didn't open within 10 s).
+async fn bank_conn(n: u64, user: &str) -> Option<mysql_async::Conn> {
+    let o = mysql_async::OptsBuilder::default()
+        .ip_or_hostname("127.0.0.1")
+        .tcp_port(u16::try_from(base() + 100 * n + 6).unwrap())
+        .user(Some(user.to_owned()))
+        .pass(Some(var("SPRIG_LIVE_PASSWORD")))
+        .db_name(Some("nbk_db"))
+        .ssl_opts(Some(
+            mysql_async::SslOpts::default().with_danger_accept_invalid_certs(true),
+        ))
+        .prefer_socket(false);
+    tokio::time::timeout(Duration::from_secs(10), mysql_async::Conn::new(o))
+        .await
+        .ok()?
+        .ok()
+}
+
+/// The server's error code (0: the connection, not the server, failed).
+fn server_code(e: &mysql_async::Error) -> u16 {
+    match e {
+        mysql_async::Error::Server(s) => s.code,
+        _ => 0,
+    }
+}
+
+/// Runs `q` on `c` within 60 s.
+async fn run(c: &mut mysql_async::Conn, q: &str) -> Result<(), mysql_async::Error> {
+    use mysql_async::prelude::Queryable as _;
+    match tokio::time::timeout(Duration::from_secs(60), c.query_drop(q)).await {
+        Ok(r) => r,
+        Err(_) => Err(mysql_async::Error::Other("timed out".into())),
+    }
+}
+
+/// Whether `xid` is listed by `XA RECOVER` on the tenant's leader
+/// (`None`: no answer within 30 s).
+async fn xa_listed(h: &Http, tenant: u64, user: &str, xid: &str) -> Option<bool> {
+    use mysql_async::prelude::Queryable as _;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    // Each gateway lists the branches whose record's unit it leads
+    // (SE2198): ask the tenant's leader first, then every gateway.
+    while Instant::now() < deadline {
+        let first = leader_of(h, tenant).await;
+        let mut answered = false;
+        for n in std::iter::once(first).chain((1..=gateways()).filter(|g| *g != first)) {
+            if let Some(mut c) = bank_conn(n, user).await
+                && let Ok(Ok(rows)) = tokio::time::timeout(
+                    Duration::from_secs(20),
+                    c.query::<(i64, i64, i64, Vec<u8>), _>("XA RECOVER"),
+                )
+                .await
+            {
+                answered = true;
+                if rows.iter().any(|r| r.3 == xid.as_bytes()) {
+                    return Some(true);
+                }
+            }
+        }
+        if answered {
+            return Some(false);
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    None
+}
+
+/// How long an XA writer retries `XA COMMIT` of a prepared branch
+/// (SE2292).
+const XA_COMMIT_CAP: Duration = Duration::from_secs(120);
+
+/// `XA ROLLBACK` of `xid` past the commit cap, on every gateway in turn,
+/// retried for up to 60 s: what happened.
+async fn xa_finish_bounded(user: &str, xid: &str) -> String {
+    let t0 = Instant::now();
+    let mut last = String::new();
+    let mut tries = 0u64;
+    while t0.elapsed() < Duration::from_secs(60) {
+        tries += 1;
+        if let Some(mut c) = bank_conn(tries % gateways() + 1, user).await {
+            match run(&mut c, &format!("XA ROLLBACK '{xid}'")).await {
+                Ok(()) => return format!("rolled back at try {tries}"),
+                Err(e) if server_code(&e) == 1397 => {
+                    return format!("1397 at try {tries} (not prepared any more): {e}");
+                }
+                Err(e) => last = e.to_string(),
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    format!("not rolled back in 60 s ({tries} tries): {last}")
+}
+
+/// `XA ROLLBACK` of a branch whose `XA PREPARE` answer was lost (its
+/// session died): on every gateway in turn, for up to 60 s, until one rolls
+/// it back, or every gateway has answered 1397 for 5 s (it never got
+/// prepared). While the unit holding its record changes leader, XA RECOVER
+/// lists it on no gateway (each lists the units it leads, SE2198), so the
+/// writer can't ask XA RECOVER whether it was prepared (s9 run 19).
+async fn xa_rollback_unknown(user: &str, xid: &str) -> String {
+    let t0 = Instant::now();
+    let (mut tries, mut nota_since): (u64, Option<Instant>) = (0, None);
+    let mut last = String::new();
+    while t0.elapsed() < Duration::from_secs(60) {
+        tries += 1;
+        if let Some(mut c) = bank_conn(tries % gateways() + 1, user).await {
+            match run(&mut c, &format!("XA ROLLBACK '{xid}'")).await {
+                Ok(()) => return format!("lost prepare: rolled back at try {tries}"),
+                Err(e) if server_code(&e) == 1397 => {
+                    let since = *nota_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= Duration::from_secs(5) {
+                        return format!(
+                            "lost prepare: 1397 for 5 s ({tries} tries): never prepared"
+                        );
+                    }
+                }
+                Err(e) => {
+                    nota_since = None;
+                    last = e.to_string();
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    format!("lost prepare: not rolled back in 60 s ({tries} tries): {last}")
+}
+
+/// What the XA writers saw.
+#[derive(Debug, Default)]
+struct XaStats {
+    committed: u64,
+    /// Committed after a retry of XA COMMIT (it was refused, or its session
+    /// died, at first).
+    retried: u64,
+    /// Found prepared by XA RECOVER after their session died, then
+    /// committed.
+    recovered: u64,
+    /// Refused before or at XA PREPARE (never prepared), by code.
+    refused: BTreeMap<u16, u64>,
+    /// XA COMMIT refusals, by code.
+    commit_refusals: BTreeMap<u16, u64>,
+    /// The first few XA COMMIT refusals' messages.
+    commit_refusal_msgs: Vec<String>,
+    /// Answered 1397 by the tenant's leader, committed through another
+    /// gateway (SE2198).
+    committed_elsewhere: u64,
+    /// What happened to each branch that didn't simply commit (printed for
+    /// a branch left prepared).
+    notes: BTreeMap<String, String>,
+}
+
+/// A bank writer through XA branches (SE2195): each transfer runs as
+/// `XA START` .. `UPDATE` .. `XA END` .. `XA PREPARE` on the tenant's
+/// leader, stays prepared for up to 1.5 s (so the split's and the merge's
+/// cutovers meet prepared branches), then `XA COMMIT`, retried on a new
+/// session for up to 90 s: across the kill of the leader the branch must
+/// still be there (`XA RECOVER`). A branch that stays uncommittable, or
+/// vanishes, is a failure. Returns the ledger and the failures.
+async fn xa_bank_writer(
+    h: Http,
+    tenant: u64,
+    user: String,
+    w: u64,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    stats: std::sync::Arc<std::sync::Mutex<XaStats>>,
+) -> (Vec<(i64, i64, i64, Sent)>, Vec<String>) {
+    use std::fmt::Write as _;
+    use std::sync::atomic::Ordering;
+    let mut ledger = Vec::new();
+    let mut failures = Vec::new();
+    let mut x = w * 104_729 + 3;
+    let pid = std::process::id() % 100_000;
+    let mut seq = 0u64;
+    while !stop.load(Ordering::Relaxed) {
+        seq += 1;
+        x = x
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let a = (x >> 33) % 64;
+        let b = (a + 1 + (x >> 40) % 63) % 64;
+        let amt = 1 + (x >> 50) % 50;
+        let hold_ms = (x >> 20) % 1500;
+        let xid = format!("af4b{pid}w{w}n{seq}");
+        let began = Instant::now();
+        let entry = |s| (a.cast_signed(), b.cast_signed(), amt.cast_signed(), s);
+        let n = leader_of(&h, tenant).await;
+        let Some(mut c) = bank_conn(n, &user).await else {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            continue;
+        };
+        let q = format!(
+            "UPDATE acct SET bal = bal + CASE WHEN id = {a} THEN -{amt} ELSE {amt} END WHERE id IN ({a}, {b})"
+        );
+        let mut done_steps = 0;
+        let mut r = Ok(());
+        for s in [
+            format!("XA START '{xid}'"),
+            q,
+            format!("XA END '{xid}'"),
+            format!("XA PREPARE '{xid}'"),
+        ] {
+            r = run(&mut c, &s).await;
+            if r.is_err() {
+                break;
+            }
+            done_steps += 1;
+        }
+        if let Err(e) = r {
+            // Not prepared, or the session died around the prepare: the
+            // branch counts only if XA RECOVER lists it.
+            let code = server_code(&e);
+            let mut note = format!("step {done_steps} failed at {:?}: {e}", began.elapsed());
+            if code != 0 {
+                let end = run(&mut c, &format!("XA END '{xid}'")).await;
+                let rb = run(&mut c, &format!("XA ROLLBACK '{xid}'")).await;
+                let _ = write!(
+                    note,
+                    "; XA END {:?}; XA ROLLBACK {:?}",
+                    end.err().map(|e| e.to_string()),
+                    rb.err().map(|e| e.to_string())
+                );
+            }
+            drop(c);
+            if code == 0 && done_steps == 3 {
+                let rb = xa_rollback_unknown(&user, &xid).await;
+                let _ = write!(note, "; {rb}");
+            }
+            stats.lock().unwrap().notes.insert(xid.clone(), note);
+            match xa_listed(&h, tenant, &user, &xid).await {
+                Some(false) => {
+                    *stats.lock().unwrap().refused.entry(code).or_default() += 1;
+                    ledger.push(entry(Sent::Refused));
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+                Some(true) => stats.lock().unwrap().recovered += 1,
+                None => {
+                    failures.push(format!(
+                        "XA: {xid}: no XA RECOVER answer after step {done_steps} failed: {e}"
+                    ));
+                    ledger.push(entry(Sent::Unknown));
+                    continue;
+                }
+            }
+            let Some(fresh) = bank_conn(leader_of(&h, tenant).await, &user).await else {
+                failures.push(format!(
+                    "XA: {xid}: no session to commit it after the prepare"
+                ));
+                ledger.push(entry(Sent::Unknown));
+                continue;
+            };
+            c = fresh;
+        } else {
+            tokio::time::sleep(Duration::from_millis(hold_ms)).await;
+        }
+        // Prepared: commit it, whatever happens to the session. Each
+        // refused try waits longer (300 ms growing to 3 s), for up to
+        // XA_COMMIT_CAP in all (SE2292).
+        let t0 = Instant::now();
+        let (mut tries, mut sent) = (0u32, false);
+        let mut pause = Duration::from_millis(300);
+        let mut seen: BTreeMap<u16, u32> = BTreeMap::new();
+        let outcome = loop {
+            tries += 1;
+            match run(&mut c, &format!("XA COMMIT '{xid}'")).await {
+                Ok(()) => break Sent::Done,
+                Err(e) => {
+                    let code = server_code(&e);
+                    let last = format!("{e}");
+                    if code == 1397 {
+                        // Unknown XID here. A gateway lists a branch only
+                        // while it leads the unit of the branch's record
+                        // (SE2198): after a kill that unit may be led by
+                        // another gateway than the tenant's unit. Try them.
+                        let mut elsewhere = None;
+                        for g in 1..=gateways() {
+                            if let Some(mut o) = bank_conn(g, &user).await
+                                && run(&mut o, &format!("XA COMMIT '{xid}'")).await.is_ok()
+                            {
+                                elsewhere = Some(g);
+                                break;
+                            }
+                        }
+                        if let Some(g) = elsewhere {
+                            let mut s = stats.lock().unwrap();
+                            s.committed_elsewhere += 1;
+                            if s.commit_refusal_msgs.len() < 5 {
+                                s.commit_refusal_msgs.push(format!(
+                                    "{xid}: 1397 on the tenant's leader, committed on gw{g}"
+                                ));
+                            }
+                            break Sent::Done;
+                        }
+                        stats.lock().unwrap().notes.insert(
+                            xid.clone(),
+                            format!("XA COMMIT try {tries}: 1397 (sent before: {sent}): {e}"),
+                        );
+                        // Committed by a try whose answer was lost, else the
+                        // branch vanished.
+                        if !sent {
+                            failures.push(format!("XA: prepared branch {xid} vanished: {e}"));
+                        }
+                        break Sent::Unknown;
+                    }
+                    *seen.entry(code).or_default() += 1;
+                    if code == 0 {
+                        sent = true;
+                    } else {
+                        let mut s = stats.lock().unwrap();
+                        *s.commit_refusals.entry(code).or_default() += 1;
+                        if s.commit_refusal_msgs.len() < 5 {
+                            s.commit_refusal_msgs
+                                .push(format!("{xid} try {tries}: {last}"));
+                        }
+                    }
+                    if t0.elapsed() > XA_COMMIT_CAP {
+                        // What the client sees past the cap: a retryable
+                        // refusal, the branch still prepared (XA RECOVER
+                        // lists it), never half of it applied. It is
+                        // rolled back so no row stays locked; its outcome
+                        // counts as unknown in the ledger.
+                        let listed = xa_listed(&h, tenant, &user, &xid).await;
+                        let rolled = xa_finish_bounded(&user, &xid).await;
+                        failures.push(format!(
+                            "XA: prepared branch {xid} could not be committed in {XA_COMMIT_CAP:?} ({tries} tries, codes {seen:?}): {last}; listed by XA RECOVER after the cap: {listed:?}; rollback: {rolled}"
+                        ));
+                        stats.lock().unwrap().notes.insert(
+                            xid.clone(),
+                            format!("cap: {tries} tries, codes {seen:?}, listed {listed:?}, rollback {rolled}"),
+                        );
+                        break Sent::Unknown;
+                    }
+                    tokio::time::sleep(pause).await;
+                    pause = (pause * 3 / 2).min(Duration::from_secs(3));
+                    if code == 0
+                        && let Some(n) = bank_conn(leader_of(&h, tenant).await, &user).await
+                    {
+                        c = n;
+                    } else if last.contains("is in unit ")
+                        && let Some(n) = bank_conn(u64::from(tries) % gateways() + 1, &user).await
+                    {
+                        // This gateway doesn't lead the branch's unit
+                        // (SE2198): try the next one.
+                        c = n;
+                    }
+                }
+            }
+        };
+        if outcome == Sent::Done {
+            let mut s = stats.lock().unwrap();
+            s.committed += 1;
+            if tries > 1 {
+                s.retried += 1;
+                // Per-retry record (SE2292): what each branch met before
+                // it committed.
+                s.notes.insert(
+                    xid.clone(),
+                    format!(
+                        "committed at try {tries} after {:?}, codes {seen:?}",
+                        t0.elapsed()
+                    ),
+                );
+            }
+        }
+        ledger.push(entry(outcome));
+    }
+    (ledger, failures)
+}
+
 /// N2 M17's live gate (step 8, SE1946): a bank over a table split four
 /// ways while transfers run, two of its shards merged back, then the
 /// gateway leading the tenant killed and started again. The change stream,
 /// read from before the first transfer and resumed across the kill, holds
 /// every transfer whole and in commit order (applied in order, the total is
 /// 64,000 at every commit), ending at the table's final state; restores to
-/// 20 moments across the run each hold the same total.
+/// 20 moments across the run each hold the same total. Two more writers
+/// transfer through XA branches that stay prepared for a while, so the
+/// cutovers meet prepared branches (SE2195): each branch commits, also
+/// after the kill, and the ledger holds them too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "live: needs `stack.sh up 1|3` with SPRIG_LIVE_BACKUP_DIR, and SPRIG_LIVE_PORT, SPRIG_LIVE_TENANT, SPRIG_LIVE_USER, SPRIG_LIVE_PASSWORD, SPRIG_LIVE_ADMIN, SPRIG_LIVE_BIN, SPRIG_LIVE_STACK; tools/live/README.md"]
 async fn the_m17_gate_a_bank_stays_whole_in_its_feed_and_restores() {
@@ -1455,6 +1881,44 @@ async fn the_m17_gate_a_bank_stays_whole_in_its_feed_and_restores() {
             (ok, failed, ledger)
         }));
     }
+    // Transfers through XA branches (SE2195), on the tenant's leader.
+    let xa_stats = Arc::new(Mutex::new(XaStats::default()));
+    let xa_writers: Vec<_> = (0..2u64)
+        .map(|w| {
+            tokio::spawn(xa_bank_writer(
+                h.clone(),
+                tenant,
+                user.clone(),
+                w,
+                stop.clone(),
+                xa_stats.clone(),
+            ))
+        })
+        .collect();
+    // Cutovers seen waiting for a prepared branch (`shards:list`'s
+    // `xa_hold`), all along.
+    let xa_holds = Arc::new(Mutex::new(BTreeSet::<String>::new()));
+    let hold_watch = {
+        let (h, stop, seen) = (h.clone(), stop.clone(), xa_holds.clone());
+        tokio::spawn(async move {
+            while !stop.load(Ordering::Relaxed) {
+                let n = leader_of(&h, tenant).await;
+                let (_, v) = admin(
+                    &h,
+                    n,
+                    "/admin/v1/engine/shards:list",
+                    &json!({"tenant": tenant}),
+                )
+                .await;
+                for j in v["jobs"].as_array().cloned().unwrap_or_default() {
+                    if let Some(x) = j["xa_hold"]["xid"].as_str() {
+                        seen.lock().unwrap().insert(format!("job {} {x}", j["job"]));
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+    };
     // A reader of the table's total all along (each read one snapshot):
     // a total other than 64,000 is a half commit readers saw.
     let sums = Arc::new(Mutex::new((0u64, Vec::<String>::new())));
@@ -1588,10 +2052,21 @@ async fn the_m17_gate_a_bank_stays_whole_in_its_feed_and_restores() {
         failed += f;
         ledger.extend(l);
     }
+    let mut failures: Vec<String> = Vec::new();
+    for w in xa_writers {
+        let (l, f) = w.await.unwrap();
+        ledger.extend(l);
+        failures.extend(f);
+    }
+    hold_watch.await.unwrap();
+    println!(
+        "xa writers: {:?}; cutovers seen waiting for a prepared branch: {:?}",
+        xa_stats.lock().unwrap(),
+        xa_holds.lock().unwrap()
+    );
     checker.await.unwrap();
     stop_moments.store(true, Ordering::Relaxed);
     clock.await.unwrap();
-    let mut failures: Vec<String> = Vec::new();
     {
         let g = sums.lock().unwrap();
         println!("sum checker: {} reads, {} not 64,000", g.0, g.1.len());
@@ -1622,6 +2097,45 @@ async fn the_m17_gate_a_bank_stays_whole_in_its_feed_and_restores() {
         "the source after the bank"
     );
     failures.extend(check_ledger(&fin, &ledger));
+    // Nothing of the XA writers is left prepared.
+    {
+        use mysql_async::prelude::Queryable as _;
+        let pre = format!("af4b{}w", std::process::id() % 100_000);
+        // Every gateway: each lists the branches whose record's unit it
+        // leads (SE2198).
+        let mut left: Vec<String> = Vec::new();
+        for n in std::iter::once(home).chain((1..=gateways()).filter(|g| *g != home)) {
+            if let Some(mut c) = bank_conn(n, &user).await
+                && let Ok(rows) = c.query::<(i64, i64, i64, Vec<u8>), _>("XA RECOVER").await
+            {
+                left.extend(
+                    rows.iter()
+                        .map(|r| String::from_utf8_lossy(&r.3).into_owned())
+                        .filter(|x| x.starts_with(&pre)),
+                );
+            } else {
+                failures.push(format!("XA: XA RECOVER on gw{n} failed at the end"));
+            }
+        }
+        left.sort();
+        left.dedup();
+        if !left.is_empty() {
+            let st = xa_stats.lock().unwrap();
+            let notes = &st.notes;
+            let why: Vec<String> = left
+                .iter()
+                .map(|x| {
+                    format!(
+                        "{x}: {}",
+                        notes
+                            .get(x)
+                            .map_or("committed, per the writer", String::as_str)
+                    )
+                })
+                .collect();
+            failures.push(format!("XA: branches left prepared: {why:?}"));
+        }
+    }
     // The streams: every transfer whole, in commit order, up to the final
     // state.
     let mut halves = Vec::new();

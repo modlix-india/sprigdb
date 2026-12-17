@@ -248,7 +248,7 @@ The form is `GRAPH_TABLE ([db.]graph MATCH pattern [WHERE condition] COLUMNS (ex
 - A join between a graph column and a sharded table's distribution key reads only the shards that hold those keys.
 - Prepared statements may use `?` placeholders inside and outside the call.
 - One statement's graph rows are limited to 16 MB of SQL text. Past that it fails with `ER_SPRIG_GRAPH_BUDGET_EXCEEDED` (39903), unless the statement reads no distributed table, in which case the rows go through session temporary tables instead.
-- `EXPLAIN FORMAT=SPRIG` shows each call's Cypher, its pushed filters, the graph's shards and the key joins. See [Query plans](../performance/query-plans.md).
+- The graph read runs before the rest of the statement, so `EXPLAIN` shows a call as a derived table (`<derivedN>`) built from the rows the pattern matched, not its Cypher. See [Query plans](../performance/query-plans.md).
 
 Dropping the graphs leaves the mapped graph's tables in place:
 

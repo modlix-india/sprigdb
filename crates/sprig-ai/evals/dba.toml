@@ -762,20 +762,22 @@ id = "dba-36"
 tags = ["docs", "plans"]
 message = "How do I read EXPLAIN FORMAT=SPRIG output?"
 world = [
-  { tool = "search_docs", json = { hits = [{ page = "performance/query-plans", heading = "Read EXPLAIN FORMAT=SPRIG", text = "EXPLAIN FORMAT=SPRIG shows the distributed plan: whether the statement is single-shard or scatters, which shards it touches, and the operators (gather, merge sort, partial aggregate) the gateway runs on top of each shard's plan." }] }, sources = [{ kind = "docs", title = "Read EXPLAIN FORMAT=SPRIG", reference = "performance/query-plans#read-explain-formatsprig" }] },
+  { tool = "search_docs", json = { hits = [{ page = "performance/query-plans", heading = "EXPLAIN", text = "EXPLAIN <statement> shows the plan in the port's server's tabular shape: one row per table access, in the order the tables are read, with the access type, the index used (key), the rows it expects to read (rows) and Extra. EXPLAIN FORMAT=JSON shows the same plan as the server's JSON document. ANALYZE (3307) or EXPLAIN ANALYZE (3306) runs the statement and shows the plan with what it measured." }, { page = "sql/explain-and-workload", heading = "EXPLAIN", text = "Any other FORMAT name, such as SPRIG: 1791, Unknown EXPLAIN format name (3306), Unknown EXPLAIN/ANALYZE format name (3307)." }] }, sources = [{ kind = "docs", title = "Query plans: EXPLAIN", reference = "performance/query-plans#explain" }, { kind = "docs", title = "EXPLAIN and workload", reference = "sql/explain-and-workload#explain" }] },
 ]
 calls = [
   { tool = "search_docs", args = { query = "EXPLAIN FORMAT=SPRIG", audience = "dba" }, has = { query = ["explain"] } },
 ]
 answer = """
-`EXPLAIN FORMAT=SPRIG` shows the distributed plan on top of each shard's own plan:
-- whether the statement is single-shard or scatters, and which shards it touches;
-- the gateway's operators, such as gather, merge sort and partial aggregate.
-Use plain `EXPLAIN` for what MariaDB does on one shard. See: Read EXPLAIN FORMAT=SPRIG (performance/query-plans#read-explain-formatsprig).
+There is no `EXPLAIN FORMAT=SPRIG`: both ports answer 1791 (`Unknown EXPLAIN format name`), as MySQL and MariaDB do for a format they don't have. Use the server's own forms:
+- `EXPLAIN <statement>`: one row per table access, in the order the tables are read, with the access `type`, the index used (`key`), the rows it expects to read and `Extra`;
+- `EXPLAIN FORMAT=JSON <statement>`: the same plan as the server's JSON document;
+- `EXPLAIN ANALYZE` on 3306, `ANALYZE` on 3307: runs the statement and shows the plan with what it measured.
+See: EXPLAIN (performance/query-plans#explain).
 """
-must = ["single-shard", "scatter", "gather"]
+must = ["1791", "FORMAT=JSON", "ANALYZE"]
+must_not = ["scatter", "gather"]
 cite = true
-rubric = "Explains FORMAT=SPRIG from the docs (single-shard vs scatter, shards touched, gateway operators), contrasts with plain EXPLAIN, cites the page."
+rubric = "Says FORMAT=SPRIG doesn't exist (1791) and points to EXPLAIN, EXPLAIN FORMAT=JSON and EXPLAIN ANALYZE (3306) / ANALYZE (3307) from the docs, citing the page."
 
 [[case]]
 id = "dba-37"

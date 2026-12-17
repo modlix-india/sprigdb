@@ -76,11 +76,21 @@ const BORN: &[u8] = b"born";
 /// The bookkeeping field a split command is written under (the apply step
 /// reads it instead of storing it).
 const SPLIT_CMD: &[u8] = b"split-cmd";
+/// The bookkeeping field marking a job aborted on a unit (SE2330): a
+/// `Build` of it applied after the abort (a start's proposal still in
+/// flight when the start gave up) is skipped, so no unit is left building
+/// a job its start and its runner gave up.
+const SPLIT_ABORTED: &[u8] = b"split-aborted/";
 /// How long a proposal waits on a fenced span before it gives up.
 const FENCE_WAIT: Duration = Duration::from_secs(10);
 /// The longest a cutover keeps its fence closed while commits across units
 /// prepared on the source finish.
 const FENCE_HOLD: Duration = Duration::from_secs(2);
+/// How long a job's cutover waits for prepared XA branches holding rows of
+/// its source's span (written or exclusively locked) to be committed or
+/// rolled back, before its runner gives the job up (SE2195): a branch its
+/// transaction manager forgot must not hold a split forever.
+pub const XA_CUTOVER_WAIT: Duration = Duration::from_secs(300);
 
 /// The unit of shard `shard` of `tenant`: `None` for the shards that stay
 /// in the tenant's unit, and for tenants or shards too large to number.
@@ -1184,6 +1194,12 @@ fn split_key(unit: UnitId, job: u64) -> Vec<u8> {
     keys::unit_meta_key(unit.0, &f)
 }
 
+fn aborted_key(unit: UnitId, job: u64) -> Vec<u8> {
+    let mut f = SPLIT_ABORTED.to_vec();
+    f.extend_from_slice(&job.to_be_bytes());
+    keys::unit_meta_key(unit.0, &f)
+}
+
 /// A sharded object's map: which shard each range of the routing hash is
 /// in, derived from the jobs that cut over on this node.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1314,6 +1330,9 @@ struct GateState {
     /// When the fence closed: a fence held this long with no cutover on its
     /// way (its job runner gone) no longer holds writes back.
     fenced_at: Option<Instant>,
+    /// The job whose cutover a prepared XA branch holds back, since when,
+    /// and the first such branch's XID (SE2195).
+    xa_held: Option<(u64, Instant, Vec<u8>)>,
 }
 
 /// What a proposal holds while it is queued (counted in its source's gate).
@@ -1555,7 +1574,7 @@ impl Shards {
             None => {
                 write(&self.half_born).clear();
                 for (t, rec) in births {
-                    self.note_birth(t, Some(&rec));
+                    self.note_birth(store, t, Some(&rec))?;
                 }
             }
             // The unit itself (a target ingested from a snapshot), and the
@@ -1577,7 +1596,7 @@ impl Shards {
                         Some(b) => Some(BornRecord::decode(&b)?),
                         None => None,
                     };
-                    self.note_birth(t, rec.as_ref());
+                    self.note_birth(store, t, rec.as_ref())?;
                 }
             }
         }
@@ -1592,9 +1611,20 @@ impl Shards {
 
     /// Records target `t`'s birth record as read back from the store: half
     /// born while it names only some of the sources of its job (known
-    /// here from a source's state); born, or no birth here, otherwise.
-    fn note_birth(&self, t: UnitId, rec: Option<&BornRecord>) {
-        let partial = rec.and_then(|rec| {
+    /// here from a source's state); born, or no birth here, otherwise. A
+    /// job aborted on a source that never cut over here leaves no half
+    /// birth (SE2330's abort mark, read back): that source's cutover never
+    /// comes, and the job's targets are born nowhere.
+    ///
+    /// # Errors
+    /// The store failed.
+    fn note_birth(
+        &self,
+        store: &dyn SortedStore,
+        t: UnitId,
+        rec: Option<&BornRecord>,
+    ) -> Result<()> {
+        let spec = rec.and_then(|rec| {
             let m = read(&self.sources);
             let spec = m
                 .values()
@@ -1603,8 +1633,26 @@ impl Shards {
                 .map(|s| s.spec.clone());
             drop(m);
             spec.filter(|sp| !sp.sources.iter().all(|x| rec.cut.contains(x)))
-                .map(|_| rec.job)
         });
+        let mut partial = None;
+        if let (Some(sp), Some(rec)) = (spec, rec) {
+            partial = Some(rec.job);
+            for (x, u) in sp.sources.iter().zip(sp.source_units()) {
+                if !rec.cut.contains(x)
+                    && store
+                        .get(
+                            Cf::Data,
+                            &aborted_key(u, rec.job),
+                            crate::store::ReadTier::All,
+                        )?
+                        .expect_ready()?
+                        .is_some()
+                {
+                    partial = None;
+                    break;
+                }
+            }
+        }
         let mut h = write(&self.half_born);
         match partial {
             Some(job) => {
@@ -1614,6 +1662,7 @@ impl Shards {
                 h.remove(&t);
             }
         }
+        Ok(())
     }
 
     /// The sharded object `(tenant, object)`'s map: `None` when it isn't
@@ -2118,6 +2167,22 @@ impl Shards {
                     );
                     return Ok(Vec::new());
                 }
+                if store
+                    .get(
+                        Cf::Data,
+                        &aborted_key(unit, spec.job),
+                        crate::store::ReadTier::All,
+                    )?
+                    .expect_ready()?
+                    .is_some()
+                {
+                    tracing::warn!(
+                        unit = unit.0,
+                        job = spec.job,
+                        "shards: a build of a job aborted on this unit; skipped"
+                    );
+                    return Ok(Vec::new());
+                }
                 if let Some(cur) = self.building(unit) {
                     if cur.spec.job != spec.job {
                         tracing::warn!(
@@ -2342,6 +2407,9 @@ impl Shards {
                 Ok(born)
             }
             SplitCmd::Abort { job } => {
+                // Marked first, built here or not: a late build of the job
+                // is skipped (SE2330).
+                batch.put(Cf::Data, aborted_key(unit, *job), Vec::new());
                 // A given-up job's targets are born nowhere: none stays half
                 // born, built here or not (SE2360).
                 write(&self.half_born).retain(|_, j| *j != *job);
@@ -2569,6 +2637,118 @@ impl Shards {
         Some(out)
     }
 
+    /// For an `XA PREPARE` whose branch wrote or exclusively locked `keys`
+    /// (physical): holds back the cutover of every source building here
+    /// whose span one of them is in, until the returned holds drop (after
+    /// the branch is listed as prepared, where a cutover looks for it), so
+    /// no such cutover lands between the branch's check of its shard maps
+    /// and its listing (SE2195). Refused (39424, retryable) while one of
+    /// the fences is closed (a cutover is on its way), or when a key is in
+    /// a span retired already (a key placed by a map older than this
+    /// node's: its XA COMMIT could never apply it).
+    ///
+    /// Also refused while the cutover of a key's span waits for prepared XA
+    /// branches already there (SE2293): those drain, and the cutover goes.
+    /// Before, a stream of new branches kept the span held, and the job was
+    /// given up after `XA_CUTOVER_WAIT` though no branch stayed prepared
+    /// for long.
+    pub(crate) fn hold_spans(
+        &self,
+        keys: &mut dyn Iterator<Item = &[u8]>,
+    ) -> Result<Vec<Admitted>> {
+        if !self.any() {
+            return Ok(Vec::new());
+        }
+        let changed = crate::txn::errors::map_changed;
+        let mut gates: Vec<(Arc<Gate>, u64)> = Vec::new();
+        for k in keys {
+            let unit = crate::engine::unit_of_key(k);
+            for s in self.states(unit) {
+                if !s.spec.in_span(s.shard, k) {
+                    continue;
+                }
+                if s.phase == Phase::Retired {
+                    return Err(changed());
+                }
+                // A merge one of whose sources cut over already: its other
+                // sources follow at once, so a branch prepared now would
+                // hold the merge half done.
+                if s.spec.source_units().iter().any(|u| {
+                    *u != unit
+                        && self
+                            .states(*u)
+                            .iter()
+                            .any(|x| x.spec.job == s.spec.job && x.phase == Phase::Retired)
+                }) {
+                    return Err(changed());
+                }
+                if let Some(g) = self.gate(unit)
+                    && !gates.iter().any(|(x, _)| Arc::ptr_eq(x, &g))
+                {
+                    gates.push((g, s.spec.job));
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(gates.len());
+        for (g, job) in gates {
+            let mut st = lock(&g.st);
+            if st.fenced && st.fenced_at.is_some_and(|t| t.elapsed() > FENCE_HOLD * 3) {
+                // Nobody carried this cutover through (as in `admit`).
+                st.fenced = false;
+                st.fenced_at = None;
+            }
+            if st.fenced {
+                return Err(changed());
+            }
+            if let Some((j, _, xid)) = &st.xa_held
+                && *j == job
+            {
+                return Err(SprigError::new(
+                    SprigCode::ShardBusy,
+                    format!(
+                        "a split's or merge's cutover of a span this transaction wrote or locked \
+                         waits for a prepared XA transaction (XID {}) there; new ones wait for \
+                         the cutover: retry",
+                        xid_text(xid)
+                    ),
+                ));
+            }
+            st.inflight += 1;
+            drop(st);
+            out.push(Admitted(Some(g)));
+        }
+        Ok(out)
+    }
+
+    /// Notes what the last look for prepared XA branches in `unit`'s span
+    /// found for `job`'s cutover: `Some(xid)` keeps (or starts) the time it
+    /// has been held back since; `None` clears it.
+    fn note_xa(&self, unit: UnitId, job: u64, xid: Option<&[u8]>) {
+        let Some(g) = self.gate(unit) else {
+            return;
+        };
+        let mut st = lock(&g.st);
+        match xid {
+            None => st.xa_held = None,
+            Some(x) => match &mut st.xa_held {
+                Some((j, _, held)) if *j == job => x.clone_into(held),
+                other => *other = Some((job, Instant::now(), x.to_vec())),
+            },
+        }
+    }
+
+    /// The prepared XA branch holding back `unit`'s cutover of `job`, if
+    /// the last look found one: its XID and how long the cutover has
+    /// waited for such branches.
+    fn xa_hold(&self, unit: UnitId, job: u64) -> Option<(Vec<u8>, Duration)> {
+        let g = self.gate(unit)?;
+        let st = lock(&g.st);
+        match &st.xa_held {
+            Some((j, since, xid)) if *j == job => Some((xid.clone(), since.elapsed())),
+            _ => None,
+        }
+    }
+
     /// Before a commit takes its latches and timestamp: waits while a
     /// cutover is on its way for a source whose span one of `keys` is in
     /// (up to a bound; never on a stepped engine).
@@ -2616,6 +2796,7 @@ impl Shards {
         unit: UnitId,
         job: u64,
         prepared: &dyn Fn() -> bool,
+        xa_held: &dyn Fn() -> Option<Vec<u8>>,
         propose: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
         let s = self.building(unit).ok_or_else(|| not_building(unit))?;
@@ -2643,6 +2824,23 @@ impl Shards {
                 g.cv.wait_timeout(st, left)
                     .unwrap_or_else(PoisonError::into_inner)
                     .0;
+        }
+        // An XA branch that was preparing when the fence closed is listed
+        // now (its hold kept `inflight` up until then): if one holds rows
+        // of the span, the fence opens again and the cutover waits for its
+        // XA COMMIT or XA ROLLBACK (SE2195). The latch is let go for the
+        // look, which takes the prepared list's (an XA PREPARE takes that
+        // one first, then a gate's); the closed fence keeps others out.
+        drop(st);
+        let branch = xa_held();
+        st = lock(&g.st);
+        if let Some(xid) = branch {
+            st.fenced = false;
+            st.fenced_at = None;
+            drop(st);
+            g.cv.notify_all();
+            self.note_xa(unit, job, Some(&xid));
+            return Err(xa_holds(unit, &xid));
         }
         // Commits across units prepared on the source finish first (their
         // finishing entries pass the fence; new ones are refused).
@@ -2915,18 +3113,29 @@ impl crate::Engine {
             it.seek(&pr.start);
             it.valid()
         };
-        self.shards().fenced_propose(unit, job, &prepared, || {
-            // Every write into the span was given its timestamp before the
-            // fence closed: a timestamp from the clock now is above them all.
-            let cmd = SplitCmd::Cutover {
-                job,
-                voters,
-                init_index,
-                cut_ts: self.txn_shared().now().0,
-            };
-            self.consensus()
-                .propose(unit, cmd.payload(unit), durability)
-        })
+        // A prepared XA branch holding rows of the span would be left with
+        // writes its XA COMMIT can't apply, and locks that no longer keep
+        // writers of those rows out: the cutover waits for it, without
+        // closing the fence while it does (SE2195).
+        let xa_held = || self.xa_in_span(unit, job);
+        if let Some(xid) = xa_held() {
+            self.shards().note_xa(unit, job, Some(&xid));
+            return Err(xa_holds(unit, &xid));
+        }
+        self.shards().note_xa(unit, job, None);
+        self.shards()
+            .fenced_propose(unit, job, &prepared, &xa_held, || {
+                // Every write into the span was given its timestamp before the
+                // fence closed: a timestamp from the clock now is above them all.
+                let cmd = SplitCmd::Cutover {
+                    job,
+                    voters,
+                    init_index,
+                    cut_ts: self.txn_shared().now().0,
+                };
+                self.consensus()
+                    .propose(unit, cmd.payload(unit), durability)
+            })
     }
 
     /// Whether this replica holds all of `unit`'s keys: true for any unit
@@ -2972,6 +3181,39 @@ impl crate::Engine {
                 .and_then(|r| r.expect_ready().ok()),
             Some(Some(_))
         )
+    }
+
+    /// Whether a prepared XA branch holds back `job`'s cutover of `unit`
+    /// now (SE2195): its XID, noted as [`Self::cutover_xa_hold`] reports
+    /// it. A job's runner looks at every source of a merge before it cuts
+    /// the first one over.
+    #[must_use]
+    pub fn xa_holds_cutover(&self, unit: UnitId, job: u64) -> Option<Vec<u8>> {
+        let xid = self.xa_in_span(unit, job);
+        self.shards().note_xa(unit, job, xid.as_deref());
+        xid
+    }
+
+    /// The XID of a prepared XA branch that wrote or exclusively locked a
+    /// row of the span `unit` is moving for `job`, if one is listed here
+    /// or recorded in this node's store (SE2195).
+    fn xa_in_span(&self, unit: UnitId, job: u64) -> Option<Vec<u8>> {
+        let s = self.shards().building(unit)?;
+        if s.spec.job != job || s.phase != Phase::Building {
+            return None;
+        }
+        self.txn_shared()
+            .xa_holding(self, &|k| s.spec.in_span(s.shard, k))
+    }
+
+    /// When `job`'s cutover of `unit` was last refused because a prepared
+    /// XA branch holds rows of the span (SE2195): that branch's XID and
+    /// how long the cutover has been held back. `None` once a look found
+    /// no such branch. The job's runner gives the job up past
+    /// [`XA_CUTOVER_WAIT`].
+    #[must_use]
+    pub fn cutover_xa_hold(&self, unit: UnitId, job: u64) -> Option<(Vec<u8>, Duration)> {
+        self.shards().xa_hold(unit, job)
     }
 
     /// Whether `unit`'s cutover was proposed here and hasn't applied.
@@ -3041,6 +3283,34 @@ impl crate::Engine {
             return Ok(Some((from, end)));
         }
         Ok(None)
+    }
+}
+
+/// 39470: a prepared XA branch holds rows of the span (SE2195).
+fn xa_holds(unit: UnitId, xid: &[u8]) -> SprigError {
+    SprigError::new(
+        SprigCode::ShardBusy,
+        format!(
+            "unit {}: a prepared XA transaction (XID {}) holds rows the cutover would move; it \
+             waits for its XA COMMIT or XA ROLLBACK",
+            unit.0,
+            xid_text(xid)
+        ),
+    )
+}
+
+/// An XID for a message: as text when it is printable, else in hex.
+#[must_use]
+pub fn xid_text(xid: &[u8]) -> String {
+    if !xid.is_empty() && xid.iter().all(|b| b.is_ascii_graphic() || *b == b' ') {
+        format!("'{}'", String::from_utf8_lossy(xid))
+    } else {
+        let mut s = String::from("0x");
+        for b in xid {
+            use std::fmt::Write as _;
+            let _ = write!(s, "{b:02x}");
+        }
+        s
     }
 }
 

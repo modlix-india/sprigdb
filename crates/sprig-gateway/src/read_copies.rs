@@ -428,9 +428,16 @@ fn reconcile(dir: &UnitDirectory) -> usize {
         };
         // A tenant's own unit gets a new read copy once the units that
         // follow it here have it (SE2189): its node then holds them all
-        // when its copy of the tenant (catalog, logins) can serve.
-        let add = d
+        // when its copy of the tenant (catalog, logins) can serve. Its
+        // standbys (another DC's copies, placed by the controller's standby
+        // loop: SE2102) join the same way, after the read copies.
+        let wanted: Vec<u64> = d
             .learners
+            .iter()
+            .copied()
+            .chain(d.standby.iter().map(|s| s.node))
+            .collect();
+        let add = wanted
             .iter()
             .find(|l| !st.learners.contains(l) && !st.voters.contains(l))
             .filter(|l| {

@@ -166,8 +166,6 @@ sprigctl settings set --scope tenant:acme limits.tenant_connections 500 --reason
 | 39003 | `ER_SPRIG_MEMORY_LIMIT` | yes | A memory budget is full |
 | 39011 | `ER_SPRIG_LONG_DATA_LIMIT` | no | Too much long data for one prepared statement |
 | 39031 | `ER_SPRIG_BACKEND_POOL_TIMEOUT` | yes | No backend connection within `backend.acquire_timeout_ms` |
-| 39421 | `ER_SPRIG_PLAN_LIMIT_EXCEEDED` | no | A gathered or analytic read passed its row limit |
-| 39422 | `ER_SPRIG_ROUTER_MEMORY_LIMIT` | no | One statement's merge passed `router.max_statement_memory_mb` |
 | 39531 | `ER_SPRIG_ADMISSION_BACKOFF` | yes | The data centre is recovering; reconnect after the delay |
 | 39780 | `ER_SPRIG_RATE_LIMITED` | yes | A per-tenant rate or concurrency limit |
 | 39782 | `ER_SPRIG_TXN_HANDLE_EXPIRED` | no | A REST transaction handle passed its lifetime or idle limit |

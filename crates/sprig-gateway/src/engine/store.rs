@@ -447,7 +447,9 @@ impl Tx {
     /// [`Tx::scan`], whose pages read on a shard's leader elsewhere carry
     /// `filter` ([`super::pushdown`], SE2240): such a leader may leave out
     /// rows the filter refuses. The caller filters every row again. Besides
-    /// the rows: how many the leaders read and left out.
+    /// the rows: how many the leaders read and left out. An empty `filter`
+    /// sends none; a batch of a range read partly elsewhere is cut as a
+    /// filtered one is, and may hold more than `limit` rows (SE2242).
     ///
     /// # Errors
     /// The store's.
@@ -466,6 +468,12 @@ impl Tx {
             rows.into_iter().map(|(k, v)| (Bytes::from(k), v)).collect(),
             left_out,
         ))
+    }
+
+    /// How many parts (shards' pieces) a plain read of `[lo, hi)` reads.
+    pub(crate) fn placed_parts(&self, lo: &[u8], hi: &[u8]) -> usize {
+        self.t
+            .placed_parts(&KeyRange::new(lo.to_vec(), hi.to_vec()))
     }
 
     /// Whether a plain read of `[lo, hi)` reads some of it on a shard's

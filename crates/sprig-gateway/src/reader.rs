@@ -631,10 +631,26 @@ pub fn replica_ready(tenant: u64) -> bool {
         u == tenant
             || u >= sprig_engine::NODE_UNIT.0
             || crate::node_engine::tenant_of_unit(u) != tenant
-            || !crate::node_engine::descriptor_of(&dir, u)
+            || !(crate::node_engine::descriptor_of(&dir, u)
                 .is_some_and(|d| d.voters.contains(&me) || d.learners.contains(&me))
+                || standby_here(u))
             || ready(u)
     })
+}
+
+/// Whether this node holds `unit` as one of its standby learners: the copy
+/// this DC keeps of the descriptor of a unit homed in another DC names it
+/// (SE2101). A standby serves reader sessions in its DC as a read copy
+/// does (SE2103).
+#[must_use]
+pub fn standby_here(unit: u64) -> bool {
+    let (Some(node), Some(dir)) = (
+        crate::node_engine::raft_node(),
+        crate::node_engine::standby_directory(),
+    ) else {
+        return false;
+    };
+    crate::node_engine::descriptor_of(&dir, unit).is_some_and(|d| d.is_standby(node.id()))
 }
 
 /// Whether `node`'s replica of `unit` knows its group's configuration and
@@ -662,10 +678,10 @@ pub fn copy_ready(unit: u64) -> bool {
     };
     let me = node.id();
     caught_up(&node, unit)
-        && crate::node_engine::unit_directory().is_none_or(|dir| {
+        && (crate::node_engine::unit_directory().is_none_or(|dir| {
             crate::node_engine::descriptor_of(&dir, unit)
                 .is_some_and(|d| d.voters.contains(&me) || d.learners.contains(&me))
-        })
+        }) || standby_here(unit))
 }
 
 /// The token a session on this node can hand to a reader elsewhere: every

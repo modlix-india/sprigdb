@@ -193,21 +193,23 @@ struct Bench {
     p99_ms: f64,
 }
 
-/// Each second's 99th percentile latency (ms) from sysbench's interim
-/// reports (`[ 5s ] thds: 16 tps: ... lat (ms,99%): 123.45 ...`), with
-/// `SPRIG_DDL_LIVE_REPORT=1` (to tell a short stall from a slow run).
-fn per_second_p99(out: &str) -> Vec<f64> {
+/// Each second's 99th percentile latency (ms) and transactions per second
+/// from sysbench's interim reports (`[ 5s ] thds: 16 tps: 81.00 ... lat
+/// (ms,99%): 123.45 ...`), with `SPRIG_DDL_LIVE_REPORT=1` (to tell a short
+/// stall from a slow run, and a second in which nothing committed).
+fn per_second(out: &str) -> (Vec<f64>, Vec<f64>) {
+    let num_after = |l: &str, label: &str| -> Option<f64> {
+        l.split_once(label)?
+            .1
+            .split_whitespace()
+            .next()?
+            .parse()
+            .ok()
+    };
     out.lines()
         .filter(|l| l.trim_start().starts_with('['))
-        .filter_map(|l| {
-            l.split_once("lat (ms,99%):")?
-                .1
-                .split_whitespace()
-                .next()?
-                .parse()
-                .ok()
-        })
-        .collect()
+        .filter_map(|l| Some((num_after(l, "lat (ms,99%):")?, num_after(l, " tps:")?)))
+        .unzip()
 }
 
 /// The number after `label` on its line of sysbench's report.
@@ -236,9 +238,15 @@ fn sysbench(addr: &str, cmd: &str, rows: u64, threads: u64, secs: u64) -> Bench 
     sysbench_report(addr, cmd, rows, threads, secs).0
 }
 
-/// [`sysbench`], with each second's p99 when `SPRIG_DDL_LIVE_REPORT=1`
-/// (else none).
-fn sysbench_report(addr: &str, cmd: &str, rows: u64, threads: u64, secs: u64) -> (Bench, Vec<f64>) {
+/// [`sysbench`], with each second's p99 and transactions when
+/// `SPRIG_DDL_LIVE_REPORT=1` (else none).
+fn sysbench_report(
+    addr: &str,
+    cmd: &str,
+    rows: u64,
+    threads: u64,
+    secs: u64,
+) -> (Bench, (Vec<f64>, Vec<f64>)) {
     let (host, port) = addr.rsplit_once(':').unwrap();
     let report = opt("SPRIG_DDL_LIVE_REPORT").as_deref() == Some("1") && cmd == "run";
     let out = Command::new("sysbench")
@@ -285,7 +293,7 @@ fn sysbench_report(addr: &str, cmd: &str, rows: u64, threads: u64, secs: u64) ->
             errors: after(&text, "ignored errors:").unwrap_or(0.0) as u64,
             p99_ms: after(&text, "99th percentile:").unwrap_or(0.0),
         },
-        per_second_p99(&text),
+        per_second(&text),
     )
 }
 
@@ -301,14 +309,22 @@ async fn digest(c: &mut Conn, ix: Option<&str>, cond: &str) -> (u64, u64) {
          FROM sbtest1 {hint} WHERE {cond}"
     );
     // A read meeting a leader change (with spread leaders) answers a
-    // retryable 1213 or 39110: it reads again.
+    // retryable 1213 or 39110: it reads again. One read of the whole table
+    // can take a minute itself, so the window is 10 minutes, not one read
+    // (SE2321: a single move at 65 s failed the read past a 60 s window).
     let t0 = Instant::now();
     let r: Row = loop {
+        let t1 = Instant::now();
         match c.query_first(&q).await {
             Ok(r) => break r.unwrap(),
             Err(mysql_async::Error::Server(e))
-                if matches!(e.code, 1213 | 39110) && t0.elapsed() < Duration::from_secs(60) =>
+                if matches!(e.code, 1213 | 39110) && t0.elapsed() < Duration::from_secs(600) =>
             {
+                println!(
+                    "digest read answered {} after {:?}; again",
+                    e.code,
+                    t1.elapsed()
+                );
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
             Err(e) => panic!("{q}: {e}"),
@@ -473,15 +489,22 @@ async fn four_changes_of_a_split_table_under_sysbench() {
             let mut runs = Vec::new();
             while !stop.load(Ordering::Relaxed) {
                 let at = t_load.elapsed().as_secs();
-                let (b, each) = sysbench_report(&g, "run", rows, threads, 20);
+                let (b, (each, tps)) = sysbench_report(&g, "run", rows, threads, 20);
                 // Each run's place in time, to tell which change a slow one
                 // overlapped.
                 if each.is_empty() {
                     println!("run at {at} s through {g}: {b:?}");
                 } else {
-                    println!("run at {at} s through {g}: {b:?}; each second's p99 {each:?}");
+                    println!(
+                        "run at {at} s through {g}: {b:?}; each second's p99 {each:?}; each second's tps {tps:?}"
+                    );
                 }
-                runs.push(b);
+                // A second in which no transaction committed (SE2321). A
+                // run's first second is left out: it holds its 16 sessions'
+                // connects and first statements (SE2322), and on a busy VM
+                // it can end before any of them commits.
+                let idle = tps.iter().skip(1).filter(|&&t| t == 0.0).count();
+                runs.push((b, idle));
             }
             runs
         }));
@@ -537,6 +560,11 @@ async fn four_changes_of_a_split_table_under_sysbench() {
     for l in loaders {
         during.extend(l.await.unwrap());
     }
+    // Seconds in which nothing committed through a load gateway (with
+    // `SPRIG_DDL_LIVE_REPORT=1`): the changes must never stop the writers
+    // (SE2321).
+    let idle: usize = during.iter().map(|(_, i)| i).sum();
+    let during: Vec<Bench> = during.into_iter().map(|(b, _)| b).collect();
     let errors: u64 = during.iter().map(|b| b.errors).sum();
     let txns: u64 = during.iter().map(|b| b.txns).sum();
     let p99 = during.iter().map(|b| b.p99_ms).fold(0.0, f64::max);
@@ -544,6 +572,11 @@ async fn four_changes_of_a_split_table_under_sysbench() {
         "during the changes: {} runs, {txns} transactions, {errors} failed statements, worst run p99 {p99} ms (baseline {base_p99} ms, {:.2}x)",
         during.len(),
         p99 / base_p99.max(0.001)
+    );
+    println!("seconds with no transaction during the changes: {idle}");
+    assert_eq!(
+        idle, 0,
+        "{idle} seconds with no transaction during the changes (writers stopped)"
     );
     // No statement failed (sysbench stops at anything but a conflict),
     // and conflicts stay near the baseline's rate.

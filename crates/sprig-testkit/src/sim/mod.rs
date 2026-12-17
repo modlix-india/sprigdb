@@ -444,6 +444,22 @@ impl<F: Future<Output = ()>> Future for Gated<F> {
     }
 }
 
+/// SE2331's guard in a release build (no `debug_assert`): a seed fails if
+/// an engine of this process counted a restore conflict while it ran
+/// (SE2334). The count is process-wide, so with several test threads a
+/// conflict may be charged to a neighbouring seed; the error line in the
+/// log names the transaction and row.
+fn restore_guard(before: u64) -> std::result::Result<(), String> {
+    let n = sprig_engine::txn::restore_conflicts_total().saturating_sub(before);
+    if n == 0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "SE2331 guard: {n} restore conflict(s): a prepared transaction's row was held by another transaction (a write may be lost)"
+        ))
+    }
+}
+
 fn panic_message(p: &(dyn std::any::Any + Send)) -> String {
     if let Some(s) = p.downcast_ref::<&str>() {
         (*s).to_owned()
@@ -835,6 +851,7 @@ impl Sim {
     {
         let rt = runtime(seed);
         let max = self.max_time;
+        let conflicts = sprig_engine::txn::restore_conflicts_total();
         let caught = std::panic::catch_unwind(AssertUnwindSafe(|| {
             rt.block_on(async {
                 let world = World::new(seed);
@@ -847,7 +864,7 @@ impl Sim {
                     Ok(Err(e)) => Err(e.to_string()),
                     Ok(Ok(())) => match world.failures().first() {
                         Some(f) => Err(f.clone()),
-                        None => Ok(()),
+                        None => restore_guard(conflicts),
                     },
                 };
                 (

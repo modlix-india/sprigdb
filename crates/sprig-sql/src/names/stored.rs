@@ -142,7 +142,7 @@ fn lookup(call: Call, func: &str) -> String {
 const ACCOUNT_CONTEXT: &[&[u8]] = &[b"FOR", b"TO", b"FROM", b"USER", b"DEFINER"];
 
 /// Words that end a select item.
-const ITEM_END: &[&[u8]] = &[
+pub(super) const ITEM_END: &[&[u8]] = &[
     b"FROM",
     b"INTO",
     b"UNION",
@@ -159,7 +159,7 @@ const ITEM_END: &[&[u8]] = &[
 ];
 
 /// Words that start a select list item list (after `SELECT`).
-const SELECT_MODIFIERS: &[&[u8]] = &[
+pub(super) const SELECT_MODIFIERS: &[&[u8]] = &[
     b"SELECT",
     b"DISTINCT",
     b"ALL",

@@ -74,6 +74,21 @@ thread_local! {
     /// Range probes this thread ran (tests).
     pub(crate) static RANGE_PROBES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
+#[cfg(test)]
+thread_local! {
+    /// Store reads (a scan's page, or one batch of point reads) this
+    /// thread's cursors ran (tests).
+    pub(crate) static STORE_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_store_read() {
+    STORE_READS.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(not(test))]
+fn note_store_read() {}
+
 /// Rows counted for a table's size; beyond it the table is "large".
 const COUNT_CAP: usize = 20_000;
 /// What a table past the cap is taken to hold.
@@ -921,6 +936,7 @@ impl Storage for TxStorage {
                 .map_err(|_| internal("a key value of the wrong type"))?;
         }
         let lock = b.lock;
+        note_store_read();
         let got = self.inner.with(|tx| match lock {
             Some((mode, wait)) => Ok(tx
                 .lock_read_blocking(&Bytes::from(k.clone()), mode, wait)
@@ -938,6 +954,59 @@ impl Storage for TxStorage {
         b.mask(&mut r);
         counters.add_row();
         Ok(Some(r))
+    }
+
+    /// Rows without locks of a plain table in one read: the keys of a unit
+    /// led on another node in one request (a full-text search's rows,
+    /// `id IN (...)`), not a round trip per row (SE2405).
+    fn get_many(
+        &self,
+        table: &PlanTable,
+        keys: &[Vec<Datum>],
+        counters: &Counters,
+    ) -> Result<Vec<Option<Row>>, SqlError> {
+        let b = self.inner.bound(table)?;
+        if keys.len() < 2
+            || b.redis.is_some()
+            || b.stream.is_some()
+            || b.coll.is_some()
+            || b.lock.is_some()
+        {
+            return keys.iter().map(|k| self.get(table, k, counters)).collect();
+        }
+        let parts = b.def.pk_key(b.sp.first_format);
+        self.inner.check_time()?;
+        let mut enc = Vec::with_capacity(keys.len());
+        for key in keys {
+            if key.len() != parts.len() {
+                return Err(internal("a point lookup needs every primary-key part"));
+            }
+            counters.add_seek();
+            let mut k = b.sp.rows();
+            for (v, kc) in key.iter().zip(parts) {
+                typed::encode_column(&mut k, kc, v)
+                    .map_err(|_| internal("a key value of the wrong type"))?;
+            }
+            enc.push(k);
+        }
+        let refs: Vec<&[u8]> = enc.iter().map(Vec::as_slice).collect();
+        note_store_read();
+        let Some(got) = self.inner.with(|tx| tx.get_many(&refs))? else {
+            return Ok(vec![None; keys.len()]);
+        };
+        let mut out = Vec::with_capacity(keys.len());
+        for (k, raw) in enc.iter().zip(got) {
+            let Some(raw) = raw else {
+                out.push(None);
+                continue;
+            };
+            let mut r = row::decode(&b.def, &b.sp, k, &raw).map_err(|e| self.inner.fail(e))?;
+            r.truncate(b.def.columns.len() + usize::from(b.def.hidden));
+            b.mask(&mut r);
+            counters.add_row();
+            out.push(Some(r));
+        }
+        Ok(out)
     }
 
     fn scan(
@@ -1057,16 +1126,24 @@ impl Cursor {
             let lock = self.inner.tables[self.table].lock;
             let rows = self.key == KeyId::Primary;
             let name = &self.inner.tables[self.table].def.name;
+            note_store_read();
             let Some(batch) = self.inner.with(|tx| match lock {
                 Some((mode, how)) => tx
                     .scan_lock_blocking(lo, hi, rev, want, mode, how, rows)
                     .map_err(|e| crate::engine::exec::named_1020(e, name)),
+                // A range read partly on shards led elsewhere is read in
+                // cut batches (an empty filter sends none): each shard there
+                // reads about the rows the batch keeps, not a batch of its
+                // own; such a batch may hold more than `want` (SE2242).
+                None if tx.reads_remotely(lo, hi) => tx
+                    .scan_pushed(lo, hi, rev, want, &Bytes::new())
+                    .map(|(rows, _)| rows),
                 None => tx.scan(lo, hi, rev, want),
             })?
             else {
                 return Ok(false);
             };
-            self.more = batch.len() == want;
+            self.more = batch.len() >= want;
             self.batch = (self.batch * 4).min(SCAN_BATCH);
             if let Some((k, _)) = batch.last() {
                 if self.reverse {

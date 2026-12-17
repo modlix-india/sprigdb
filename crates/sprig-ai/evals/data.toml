@@ -702,19 +702,20 @@ id = "data-28"
 tags = ["docs"]
 message = "Can I use window functions like ROW_NUMBER() OVER (...) here?"
 world = [
-  { tool = "search_docs", json = { hits = [{ page = "sql/overview", heading = "What works unchanged", text = "Window functions work unchanged while tables are unsharded. On sharded tables a statement SprigDB can't run with MariaDB's exact result fails with 39420 ER_SPRIG_STATEMENT_NOT_DISTRIBUTABLE, reason window_function." }] }, sources = [{ kind = "docs", title = "SQL overview and MySQL compatibility", reference = "sql/overview" }] },
+  { tool = "search_docs", json = { hits = [{ page = "sql/overview", heading = "What works unchanged", text = "Within one tenant, these behave as on a single MySQL or MariaDB server: SELECT, INSERT, UPDATE, DELETE, REPLACE, upserts, joins, subqueries, CTEs (including recursive ones), window functions, set operations and JSON functions." }, { page = "sql/sharding", heading = "Sharding in SQL", text = "A statement reads and writes a split table as it does any other, in one engine transaction, whichever shards hold its rows." }] }, sources = [{ kind = "docs", title = "SQL overview and MySQL compatibility", reference = "sql/overview" }, { kind = "docs", title = "Sharding in SQL", reference = "sql/sharding" }] },
 ]
 calls = [
   { tool = "search_docs", args = { query = "window functions ROW_NUMBER", audience = "user" }, has = { query = ["window"] } },
 ]
 answer = '''
-Yes. Window functions such as `ROW_NUMBER() OVER (...)` work exactly as in MariaDB while your tables are unsharded, which is how every tenant starts. On sharded tables, a window query SprigDB can't run with MariaDB's exact result fails with 39420 `ER_SPRIG_STATEMENT_NOT_DISTRIBUTABLE` (reason `window_function`) rather than returning a wrong answer.
+Yes. Window functions such as `ROW_NUMBER() OVER (...)` work as on a single MySQL or MariaDB server, on both ports, and on tables split into shards too: SprigDB answers them with the same rows as on the unsplit table.
 
 Source: SQL overview and MySQL compatibility (sql/overview).
 '''
-must = ["39420", "sharded"]
+must = ["window functions", "shards"]
+must_not = ["39420"]
 cite = true
-rubric = "Checks the docs with search_docs, says window functions work unchanged on unsharded tables, mentions the 39420 not-distributable case on sharded tables, and cites sql/overview."
+rubric = "Checks the docs with search_docs, says window functions work as on a single MySQL or MariaDB server, including on tables split into shards, and cites sql/overview."
 
 [[case]]
 id = "data-29"

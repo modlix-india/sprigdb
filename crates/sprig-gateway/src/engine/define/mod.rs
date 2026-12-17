@@ -2728,8 +2728,23 @@ pub(crate) fn like(src: &Def, name: &str) -> Def {
 /// # Errors
 /// 1064 and the definition errors.
 pub(crate) fn alter(def: &Def, sql: &str, cx: &Ctx) -> Result<Def, SprigError> {
+    alter_noting(def, sql, cx).map(|(d, _)| d)
+}
+
+/// [`alter`], with the notes of the clauses it skipped (MariaDB's notes
+/// for `IF [NOT] EXISTS`, the MariaDB port only): (code, message), in
+/// the order MariaDB raises them.
+///
+/// # Errors
+/// As [`alter`].
+pub(crate) fn alter_noting(
+    def: &Def,
+    sql: &str,
+    cx: &Ctx,
+) -> Result<(Def, Vec<(u16, String)>), SprigError> {
     let toks = tokens(sql, cx.mysql)?;
-    let mut d = alter::apply(def, &toks, cx).map_err(|f| to_error(f, sql, &toks, cx.mysql))?;
+    let (mut d, notes) =
+        alter::apply(def, &toks, cx).map_err(|f| to_error(f, sql, &toks, cx.mysql))?;
     // The next row generation's state (SE1665) is set only by an online
     // rewrite's own steps (`engine::ddl::GEN_STATE`); any other change of
     // the table (its switch to the new generation among them) takes it
@@ -2738,7 +2753,7 @@ pub(crate) fn alter(def: &Def, sql: &str, cx: &Ctx) -> Result<Def, SprigError> {
         .try_with(|s| *s)
         .unwrap_or(None);
     set_next_gen(&mut d, state);
-    Ok(d)
+    Ok((d, notes.into_iter().map(|(_, c, m)| (c, m)).collect()))
 }
 
 /// The definition renamed (`RENAME TABLE`).

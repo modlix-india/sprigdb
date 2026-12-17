@@ -30,6 +30,7 @@ use super::{
 use crate::lex::{Token, TokenKind, ident_value, string_value};
 use crate::names::ddl::{AlterOp, DdlKind, DdlName, DdlTarget};
 use crate::names::map::Purpose;
+use crate::names::stored::{ITEM_END, SELECT_MODIFIERS};
 use crate::names::{NameError, ObjectKind};
 
 type R<T = ()> = Result<T, NameError>;
@@ -67,6 +68,10 @@ pub(super) fn walk(src: &[u8], tokens: &[Token], ctx: &RewriteCtx<'_>, depth: u8
         current: ctx.current_db.map(str::to_owned),
         nest: 0,
         currents: Vec::new(),
+        select_list: false,
+        expr_level: 0,
+        list_level: 0,
+        item_top: false,
     };
     w.run()?;
     w.check_all_classified()?;
@@ -277,6 +282,7 @@ const DB_OPTIONS: &[&[u8]] = &[
 /// Ends of a statement list inside a compound statement.
 const LIST_ENDS: &[&[u8]] = &[b"END", b"ELSE", b"ELSEIF", b"WHEN", b"UNTIL"];
 
+#[allow(clippy::struct_excessive_bools)] // independent states of one walk
 struct Walker<'a, 'c> {
     src: &'a [u8],
     /// Significant tokens only.
@@ -304,6 +310,16 @@ struct Walker<'a, 'c> {
     nest: u32,
     /// The current database each statement started with.
     currents: Vec<Option<String>>,
+    /// In a query's select list (its own, not a subquery's other clauses):
+    /// `DATABASE()` there is typed as the servers type it (SE2399).
+    select_list: bool,
+    /// How many `expr` calls are open.
+    expr_level: u32,
+    /// The `expr` level of the select list's items.
+    list_level: u32,
+    /// The word `expr` hands to `expr_word` is at the start of a select
+    /// list's item depth (no open parenthesis or `CASE`).
+    item_top: bool,
 }
 
 /// Deepest nesting of subqueries, joins and compound statements accepted.
@@ -812,6 +828,13 @@ impl Walker<'_, '_> {
     }
 
     fn expr(&mut self, stop: Stop) -> R {
+        self.expr_level += 1;
+        let r = self.expr_in(stop);
+        self.expr_level -= 1;
+        r
+    }
+
+    fn expr_in(&mut self, stop: Stop) -> R {
         let mut depth = 0u32;
         let mut case_depth = 0u32;
         while self.i < self.n() {
@@ -848,6 +871,8 @@ impl Walker<'_, '_> {
                     } else if depth == 0 && case_depth == 0 && self.is_stop(self.i, stop) {
                         return Ok(());
                     } else {
+                        self.item_top =
+                            depth == 0 && case_depth == 0 && self.expr_level == self.list_level;
                         self.expr_word()?;
                     }
                 }
@@ -974,6 +999,19 @@ impl Walker<'_, '_> {
         Ok(())
     }
 
+    /// Tokens `first..=last` are a whole select item without an alias.
+    fn whole_item(&self, first: usize, last: usize) -> bool {
+        let n = last + 1;
+        self.item_top
+            && first > 0
+            && (self.punct(first - 1, b',') || self.kw_any(first - 1, SELECT_MODIFIERS))
+            && (n >= self.n()
+                || self.punct(n, b',')
+                || self.punct(n, b';')
+                || self.punct(n, b')')
+                || self.kw_any(n, ITEM_END))
+    }
+
     /// At a built-in's name, with `(` next.
     fn builtin(&mut self, b: Builtin) -> R {
         let j = self.i;
@@ -984,10 +1022,25 @@ impl Walker<'_, '_> {
         match b {
             Builtin::Database if empty_args => {
                 if !self.no_subst() {
-                    let lit = match self.current.as_deref() {
+                    let mut lit = match self.current.as_deref() {
                         Some(db) => sql_string(db, self.ctx.lex.no_backslash_escapes),
                         None => "NULL".to_owned(),
                     };
+                    // In a select list the value keeps the function's type:
+                    // both servers report a `VARCHAR(64)` (length 256 in
+                    // utf8mb4; decimals 31 on MySQL, 39 on MariaDB), with
+                    // a database or without. Elsewhere (`WHERE`, ...) the
+                    // plain literal, which the planners read as a constant.
+                    // A whole item without an alias keeps the call's text as
+                    // its name, as the servers name it (and as views do).
+                    if self.select_list {
+                        lit = format!("CONCAT(CAST({lit} AS CHAR(64)))");
+                        if self.whole_item(j, j + 2) {
+                            let (a, b) = (self.t[j].start as usize, self.t[j + 2].end as usize);
+                            let text = String::from_utf8_lossy(&self.src[a..b]).replace('`', "``");
+                            lit = format!("{lit} AS `{text}`");
+                        }
+                    }
                     self.substitute(j, j + 2, EditKind::Database, lit);
                 }
                 self.i = j + 3;
@@ -1071,7 +1124,11 @@ impl Walker<'_, '_> {
 
     fn query(&mut self) -> R {
         self.enter()?;
+        let outer = std::mem::replace(&mut self.select_list, false);
+        let outer_level = self.list_level;
         let r = self.query_inner();
+        self.select_list = outer;
+        self.list_level = outer_level;
         self.nest -= 1;
         r
     }
@@ -1105,8 +1162,12 @@ impl Walker<'_, '_> {
                 self.query()?;
                 self.eat_punct(b')');
             } else if self.kw_any(self.i, QUERY_WORDS) {
+                self.select_list = self.at(b"SELECT");
+                self.list_level = self.expr_level + 1;
                 self.i += 1;
-                self.expr(Stop::QUERY)?;
+                let r = self.expr(Stop::QUERY);
+                self.select_list = false;
+                r?;
             } else {
                 self.expr(Stop::QUERY)?;
             }

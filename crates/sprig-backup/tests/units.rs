@@ -1324,6 +1324,174 @@ fn moments_after_a_split_and_after_a_merge_of_its_targets_restore_each_job() {
     }
 }
 
+/// Whether rebuilt or restored unit `u` holds a record under bookkeeping
+/// field `field` (`tp:`, `tr:`, `xa:`, `xs:`).
+fn holds_field(e: &sprig_engine::Engine, u: u64, field: &[u8]) -> bool {
+    use sprig_engine::store::IterOpts;
+    let r = sprig_engine::keys::KeyRange::prefix(&sprig_engine::keys::unit_meta_key(u, field));
+    let mut it = e.store().iter(sprig_engine::Cf::Data, IterOpts::range(&r));
+    it.seek(&r.start);
+    it.valid()
+}
+
+/// Moments around a merge whose two sources an XA branch spanned (SE2430).
+/// The branch's `XA PREPARE` writes its records through a commit across
+/// units (SE2331): its share in the other source has no versioned write,
+/// so its finishing entry (the share record's put and the prepare record's
+/// delete) carries no timestamp, and the replay left it to the finish.
+/// - A moment after the merge (the branch committed before the merge, as
+///   a cutover waits for a prepared branch holding rows of its span,
+///   SE2195): the prepare record was still in the replayed source when the
+///   merge's cutover applied there, and the cutover waited, as live it
+///   waits while a prepare record is there, for a re-proposal no replay
+///   makes. The restored merge never cut over, its target was never born,
+///   and the sources kept their rows as of the merge (the live XA bank's
+///   wrong moments, about 28 of 64 accounts off). It must come back merged
+///   with the branch committed.
+/// - A moment while the branch is prepared (its `XA COMMIT` comes after):
+///   the branch comes back rolled back (SE2354), and no XA record is left.
+///   The finish applied the prepare's share (its anchor committed at or
+///   below the moment) after it had listed the XA records to delete, so
+///   the share record it put stayed in the restored tenant.
+#[test]
+fn moments_around_a_merge_past_an_xa_branch_across_its_sources_restore_the_branch_and_the_merge() {
+    use sprig_engine::shards::shard_unit;
+    use sprig_engine::txn::{CommitPath, Txn, TxnOptions};
+    let d = Dir::new("units-merge-xa");
+    let e = open_engine(&d.0.join("engine"), StoreKind::Rocks);
+    for i in 0..50u32 {
+        commit(&e, &[(key(T, i), Some(format!("v{i}")))]);
+    }
+    settle(&e, T);
+    let svc = BackupService::open(e.clone(), backup_cfg(&d), Arc::new(TestKeys)).unwrap();
+    svc.backup_now(T).unwrap();
+    let settle_all = |e: &sprig_engine::Engine| {
+        for u in merge_xa_units(T) {
+            settle(e, u);
+        }
+    };
+    split_and_cut(&e);
+    settle_all(&e);
+    let path: Arc<dyn CommitPath> = Arc::new(e.clone());
+    // A row the split moved to shard `s` (its stored key names the shard).
+    let in_shard = |s: u32| {
+        (5..20u32)
+            .find(|i| {
+                common::get(&e, &shard_key(T, s, *i)).as_deref() == Some(format!("v{i}").as_bytes())
+            })
+            .unwrap()
+    };
+    let (row2, row3) = (in_shard(2), in_shard(3));
+    // An XA branch across the merge's two sources.
+    let mut branch = e.begin(TxnOptions::mariadb()).unwrap();
+    branch
+        .put(key(T, row2), bytes::Bytes::from_static(b"xa"))
+        .unwrap();
+    branch
+        .put(key(T, row3), bytes::Bytes::from_static(b"xa"))
+        .unwrap();
+    branch.xa_prepare(b"m1").unwrap().wait().unwrap();
+    drop(branch);
+    settle_all(&e);
+    let open = tick();
+    Txn::xa_commit(&path, b"m1").unwrap().wait().unwrap();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while [2, 3].into_iter().any(|s| {
+        let u = shard_unit(T, s).unwrap().0;
+        [&b"tp:"[..], b"xa:", b"xs:"]
+            .into_iter()
+            .any(|f| holds_field(&e, u, f))
+    }) {
+        assert!(
+            std::time::Instant::now() < until,
+            "the XA branch never finished"
+        );
+        settle_all(&e);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    merge_and_cut(&e);
+    for i in 0..5u32 {
+        commit(&e, &[(key(T, i), Some(format!("w{i}")))]);
+    }
+    settle_all(&e);
+    let after = tick();
+    for i in 20..30u32 {
+        commit(&e, &[(key(T, i), Some(format!("x{i}")))]);
+    }
+    settle_all(&e);
+    svc.archive_pass(true).unwrap();
+    for (into, at, merged) in [(10, after, true), (9, open, false)] {
+        let rep = svc.restore(T, Some(at), into, false).unwrap();
+        merge_xa_restored(&e, &rep, into, merged, [row2, row3]);
+    }
+}
+
+/// Tenant `t`'s unit and its shard units 2, 3 and 6.
+fn merge_xa_units(t: u64) -> Vec<u64> {
+    std::iter::once(t)
+        .chain(
+            [2, 3, 6]
+                .into_iter()
+                .filter_map(|s| sprig_engine::shards::shard_unit(t, s))
+                .map(|u| u.0),
+        )
+        .collect()
+}
+
+/// Checks restored tenant `into` of the merge-past-an-XA-branch test
+/// (SE2430): the merge came back at its moment (`merged`), every row is
+/// as at the moment (the branch's rows `xa_rows` committed once merged,
+/// rolled back before), and no commit across units or XA branch is under
+/// way.
+fn merge_xa_restored(
+    e: &sprig_engine::Engine,
+    rep: &sprig_backup::RestoreReport,
+    into: u64,
+    merged: bool,
+    xa_rows: [u32; 2],
+) {
+    use sprig_engine::shards::{Phase, shard_unit};
+    let want_merge = merged.then_some(Phase::Retired);
+    for s in [2, 3] {
+        assert_eq!(
+            e.split_state(shard_unit(into, s).unwrap())
+                .map(|st| st.phase),
+            want_merge,
+            "tenant {into}, shard {s}: the merge came back wrong: {rep:?}"
+        );
+    }
+    // (A unit archived after the backup is restored at a moment before
+    // its birth too, empty: only its birth is checked.)
+    let six = shard_unit(into, 6).unwrap();
+    assert!(
+        !merged || e.units().iter().any(|(u, _)| *u == six),
+        "tenant {into}: the merge's target wasn't born: {rep:?}"
+    );
+    for i in 0..50u32 {
+        let want = match i {
+            0..5 if merged => format!("w{i}"),
+            _ if merged && xa_rows.contains(&i) => "xa".to_string(),
+            _ => format!("v{i}"),
+        };
+        assert_eq!(
+            common::get(e, &key(into, i)).as_deref(),
+            Some(want.as_bytes()),
+            "tenant {into}, row {i}: {rep:?}"
+        );
+    }
+    // The restored tenant starts with no commit across units or XA
+    // branch under way.
+    for u in merge_xa_units(into) {
+        for field in [&b"tp:"[..], b"tr:", b"xa:", b"xs:"] {
+            assert!(
+                !holds_field(e, u, field),
+                "tenant {into}, unit {u} holds a {} record: {rep:?}",
+                String::from_utf8_lossy(field)
+            );
+        }
+    }
+}
+
 /// An entry of object 3's secondary index 1 of `tenant` (a logical key: a
 /// split's map places it on a shard).
 fn index_key(tenant: u64, id: u32) -> Vec<u8> {

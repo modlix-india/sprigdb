@@ -1873,3 +1873,133 @@ async fn a_disk_forms_changes_past_the_budget_on_a_roomy_node_only_lag() {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .retain(|x| x.0 != T11);
 }
+
+/// Every file under `root` with its bytes, but those under `u<unit>` for a
+/// unit of `skip`; once two reads 300 ms apart agree (saves in flight end).
+fn settled_files(
+    root: &std::path::Path,
+    skip: &[u64],
+) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    fn walk(d: &std::path::Path, out: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>) {
+        for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(&p, out);
+            } else if let Ok(b) = std::fs::read(&p) {
+                out.insert(p, b);
+            }
+        }
+    }
+    let read = || {
+        let mut out = std::collections::BTreeMap::new();
+        for u in std::fs::read_dir(root).into_iter().flatten().flatten() {
+            let name = u.file_name().to_string_lossy().to_string();
+            let unit = name.strip_prefix('u').and_then(|n| n.parse::<u64>().ok());
+            if unit.is_some_and(|n| skip.contains(&n)) {
+                continue;
+            }
+            walk(&u.path(), &mut out);
+        }
+        out
+    };
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    let mut last = read();
+    loop {
+        std::thread::sleep(Duration::from_millis(300));
+        let now = read();
+        if now == last || std::time::Instant::now() >= until {
+            return now;
+        }
+        last = now;
+    }
+}
+
+/// SE2420: a unit's replica that leaves this node (what
+/// `UnitMachine::removed` does once the removal is durable:
+/// `EngineSnapshots::drop_unit`) takes its vector graphs with it (files,
+/// workers, floors); another tenant's stay as they were; a replica that
+/// comes back builds them again from its rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replica_that_leaves_takes_its_vector_files_and_one_that_returns_builds_them() {
+    use sprig_raft::UnitSnapshots as _;
+    const OTHER: u64 = TENANT + 1;
+    let _one = pressure().lock().await;
+    ROOMY.store(true, std::sync::atomic::Ordering::Relaxed);
+    let dir = TempDir::new();
+    let eng = open(&dir.0);
+    let m = Manager::open_alone(&eng).unwrap_or_else(|e| panic!("{e}"));
+    let def = def();
+    let rows: Vec<(i64, i64, Option<Vec<f32>>)> = (0..1_500)
+        .map(|id| (id, id % 10, Some(vec_of(id, 0))))
+        .collect();
+    let mut model = Model::new();
+    for (id, c, v) in &rows {
+        model.insert(*id, (*c, v.clone()));
+    }
+    let sp = Space::plain(TENANT, 41, Vec::new(), false, &def);
+    let sp2 = Space::plain(OTHER, 41, Vec::new(), false, &def);
+    put(&eng, &def, &sp, &rows).await;
+    put(&eng, &def, &sp2, &rows).await;
+    wait_ready(&m, &def, &sp);
+    m.ensure_column(OTHER, &def, &sp2, 2, Metric::Euclidean)
+        .unwrap_or_else(|e| panic!("{e}"))
+        .unwrap_or_else(|| panic!("no index"))
+        .handle
+        .wait_built(Duration::from_secs(60))
+        .unwrap_or_else(|e| panic!("{e}"));
+    check(&m, &def, &sp, &model, "before");
+
+    let root = eng.data_dir().join(ROOT);
+    let unit = sprig_engine::Engine::unit_of_tenant(TENANT);
+    let other = sprig_engine::Engine::unit_of_tenant(OTHER);
+    let unit_dir = root.join(format!("u{}", unit.0));
+    assert!(unit_dir.is_dir(), "the tenant's graph is here");
+    let floors = |u: sprig_engine::UnitId| -> Vec<String> {
+        eng.log_floor_names("ai/vec/")
+            .into_iter()
+            .filter(|n| eng.log_floor_of(u, n).is_some())
+            .collect()
+    };
+    assert!(!floors(unit).is_empty(), "the tenant's graph holds a floor");
+    let others = settled_files(&root, &[unit.0]);
+    assert!(
+        others
+            .keys()
+            .any(|p| p.starts_with(root.join(format!("u{}", other.0)))),
+        "the other tenant's graph is here"
+    );
+    let snaps = sprig_raft::EngineSnapshots::new(eng.clone());
+    let at = eng.last_applied_of(unit);
+    let snapshot = snaps.export(unit).unwrap_or_else(|e| panic!("{e}"));
+
+    // The replica leaves.
+    snaps.drop_unit(unit).unwrap_or_else(|e| panic!("{e}"));
+    let t0 = std::time::Instant::now();
+    while unit_dir.exists() && t0.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !unit_dir.exists(),
+        "the tenant's vector files stay after its replica left"
+    );
+    println!("vecgone: the tenant's files went in {:?}", t0.elapsed());
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(
+        !unit_dir.exists(),
+        "the tenant's vector directory came back"
+    );
+    assert_eq!(floors(unit), Vec::<String>::new(), "the tenant's floors");
+    assert!(
+        settled_files(&root, &[unit.0]) == others,
+        "the other tenant's vector files changed"
+    );
+
+    // It comes back: built again from its rows.
+    snaps
+        .ingest(unit, at, &snapshot)
+        .unwrap_or_else(|e| panic!("{e}"));
+    wait_ready(&m, &def, &sp);
+    check(&m, &def, &sp, &model, "back");
+    assert!(unit_dir.is_dir(), "the tenant's graph is built again");
+    m.shutdown();
+}

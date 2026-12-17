@@ -31,7 +31,7 @@ What to look for:
 
 ## Statistics
 
-The planner costs each plan with the table's statistics: row counts, distinct values per index prefix, and histograms. `ANALYZE TABLE` in each port's forms refreshes them now, histograms included, and the node refreshes a table's statistics by itself after 10% of its rows change. The statistics are kept with the table, so they survive a restart.
+The planner costs each plan with the table's statistics: row counts, distinct values per index prefix, and histograms. `ANALYZE TABLE` in each port's forms refreshes them now, histograms included, and the node refreshes a table's statistics by itself after 10% of its rows are updated or deleted, or once the table has doubled in size. Between refreshes the planner adds the rows inserted since to the table's count. The statistics are kept with the table, so they survive a restart.
 
 ## What the planner runs
 

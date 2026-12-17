@@ -44,6 +44,24 @@ pub(crate) struct Leaders {
     listeners: RwLock<Vec<Arc<dyn LeaderListener>>>,
     /// Closed timestamps proposed for units led here (SE2006).
     pub(crate) closings: crate::closed::Closings,
+    /// Tests: told of each step of [`Engine::lead_at`]'s closed window.
+    take_probe: RwLock<Option<TakeProbe>>,
+}
+
+/// A test's probe of [`Engine::lead_at`]'s closed window (SE2356).
+pub type TakeProbe = Arc<dyn Fn(UnitId, TakePhase) + Send + Sync>;
+
+/// A step of [`Engine::lead_at`]'s closed window (SE2356), for
+/// [`Engine::set_take_probe`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TakePhase {
+    /// Before the unit's lock holders are doomed and its range closed.
+    Closing,
+    /// The range is closed: no record lock is granted in it, and the
+    /// unit's prepared transactions' locks aren't restored yet.
+    Closed,
+    /// The restore is done and the range open again.
+    Reopened,
 }
 
 impl Leaders {
@@ -55,6 +73,18 @@ impl Leaders {
             next: AtomicU64::new(base + 1),
             listeners: RwLock::default(),
             closings: crate::closed::Closings::default(),
+            take_probe: RwLock::default(),
+        }
+    }
+
+    fn probe(&self, unit: UnitId, phase: TakePhase) {
+        let p = self
+            .take_probe
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(p) = p {
+            p(unit, phase);
         }
     }
 
@@ -125,8 +155,15 @@ impl Engine {
         // Nothing from before counts: transactions that locked the unit's
         // rows while another node led it roll back, and versions an older
         // leadership of this node left pending are gone (each is applied
-        // already, or was replaced in the log).
-        self.forget_unit_state(unit, "took");
+        // already, or was replaced in the log). From that doom until the
+        // prepared transactions below hold their rows again, no record
+        // lock is granted in the unit (SE2356): a writer that came in
+        // between would hold a row beside a prepared branch, commit once
+        // the unit counts as led, and the branch's commit would write its
+        // older value over it. Row locks don't check leadership, so the
+        // lock table refuses them (1213, retryable) while the range is
+        // closed.
+        let closed = self.forget_unit_state(unit, "took", true);
         // A split's fence was this node's, for a cutover it proposed as an
         // earlier leader: that entry is applied by now or was replaced.
         self.shards().lift(unit);
@@ -137,6 +174,20 @@ impl Engine {
             // unit counts as led, so nothing reads or writes past them.
             self.txn_shared().cross_taking(unit.0, true);
             self.txn_shared().load_cross_led(self, unit.0);
+            // Prepared XA branches recorded in the unit, and the shares of
+            // branches recorded in other units: listed and their rows
+            // locked again before the unit counts as led, so no writer
+            // changes a row a prepared branch holds (SE2290; before, they
+            // were read back after, and a writer could take a row first).
+            self.txn_shared().load_xa_of(self, Some(unit.0), true);
+            self.txn_shared()
+                .load_xa_shares_of(self, Some(unit.0), true);
+        }
+        // Every lock a prepared transaction holds in the unit is back:
+        // writers from now on wait behind them.
+        if closed.is_some() {
+            drop(closed);
+            self.leaders().probe(unit, TakePhase::Reopened);
         }
         let l = self.leaders();
         l.next.fetch_max(epoch.saturating_add(1), Ordering::AcqRel);
@@ -144,7 +195,6 @@ impl Engine {
         self.txn_shared().count_leader_change();
         if replicated {
             self.txn_shared().cross_taking(unit.0, false);
-            self.txn_shared().load_xa_of(self, Some(unit.0));
             // The resolver finishes them from the anchors' records (not
             // from here: this may run inside the log's own turn).
         }
@@ -163,23 +213,43 @@ impl Engine {
         // count move after any read that could miss them, and ends
         // (`Txn::check_led`, SE1611).
         self.txn_shared().count_leader_change();
-        self.forget_unit_state(unit, "lost");
+        let _ = self.forget_unit_state(unit, "lost", false);
         self.shards().lift(unit);
         // Commits across units this node was finishing for the unit are
         // its next leader's: the resolver drops what is kept of them here.
     }
 
-    /// Dooms the unit's lock holders and drops its pending versions.
-    fn forget_unit_state(&self, unit: UnitId, what: &str) {
+    /// Dooms the unit's lock holders and drops its pending versions. With
+    /// `close`, no record lock is granted in the unit's range from the
+    /// doom until the returned guard drops (SE2356).
+    fn forget_unit_state(&self, unit: UnitId, what: &str, close: bool) -> Option<Reopen<'_>> {
         if unit == crate::NODE_UNIT || unit.0 == crate::keys::META_TENANT || !self.is_replicated() {
-            return;
+            return None;
         }
         let range = crate::shards::unit_data_range(unit);
         let shared = self.txn_shared();
         // Prepared XA transactions of the unit are listed again from its
         // store by whichever node leads it.
-        shared.forget_xa_of(unit.0);
-        let doomed = shared.locks.doom_range(&range);
+        let (others, owners) = shared.forget_xa_of(unit.0);
+        // Their shares in units still led here keep their rows locked
+        // (SE2290); the shares in this unit are its next leader's. The
+        // shares' own owners hold those rows before the branches' owners
+        // let go, so no waiting writer is granted one in between (SE2331).
+        shared.forget_xa_shares_of(unit.0);
+        for u in others {
+            if u != unit.0 && self.leader_epoch(UnitId(u)) > 0 {
+                shared.load_xa_shares_of(self, Some(u), false);
+            }
+        }
+        shared.release_xa_owners(&owners);
+        let doomed = if close {
+            self.leaders().probe(unit, TakePhase::Closing);
+            let d = shared.locks.doom_and_close(&range);
+            self.leaders().probe(unit, TakePhase::Closed);
+            d
+        } else {
+            shared.locks.doom_range(&range)
+        };
         let dropped = shared.overlay.remove_range(&range);
         if !doomed.is_empty() || dropped > 0 {
             tracing::info!(
@@ -189,6 +259,22 @@ impl Engine {
                 "this node {what} the unit's leadership: its lock holders roll back"
             );
         }
+        close.then(|| Reopen {
+            locks: &shared.locks,
+            range,
+        })
+    }
+
+    /// Tests only: `probe` is called at each step of [`Engine::lead_at`]'s
+    /// closed window ([`TakePhase`]), on the thread that takes the unit;
+    /// `None` removes it. Costs one read lock per unit taken.
+    #[doc(hidden)]
+    pub fn set_take_probe(&self, probe: Option<TakeProbe>) {
+        *self
+            .leaders()
+            .take_probe
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = probe;
     }
 
     /// Registers a listener for leadership changes.
@@ -198,6 +284,21 @@ impl Engine {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .push(l);
+    }
+}
+
+/// A unit's range closed to new record locks while this node takes the
+/// unit's leadership ([`crate::locks::LockTable::doom_and_close`],
+/// SE2356); reopened when dropped, at the end of [`Engine::lead_at`]'s
+/// restore of the unit's prepared transactions, or on a panic in it.
+struct Reopen<'a> {
+    locks: &'a crate::locks::LockTable,
+    range: crate::keys::KeyRange,
+}
+
+impl Drop for Reopen<'_> {
+    fn drop(&mut self) {
+        self.locks.reopen(&self.range);
     }
 }
 
@@ -329,6 +430,86 @@ mod tests {
         fn leader_changed(&self, _: UnitId, _: u64) {
             self.0.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// SE2356's lock table side: closing a range dooms its holders and
+    /// refuses every record lock in it (plain, run, insert probe) until it
+    /// is reopened as often as it was closed; keys outside it and the
+    /// restore of a prepared transaction's lock are not refused.
+    #[test]
+    #[allow(clippy::many_single_char_names)]
+    fn a_closed_range_grants_no_record_lock_until_it_reopens() {
+        use crate::keys::KeyRange;
+        use crate::locks::{Acquire, LockMode, LockTable};
+        let t = Arc::new(LockTable::default());
+        let w = Arc::new(AtomicUsize::new(0));
+        let range = KeyRange {
+            start: b"b".to_vec(),
+            end: Some(b"d".to_vec()),
+        };
+        let (a, c, z) = (
+            Bytes::from_static(b"a"),
+            Bytes::from_static(b"c"),
+            Bytes::from_static(b"z"),
+        );
+        let granted = |g: &Acquire| matches!(g, Acquire::Granted { .. });
+        assert!(granted(&t.acquire(
+            1,
+            &w,
+            &c,
+            LockMode::Exclusive,
+            true,
+            true
+        )));
+        assert_eq!(t.doom_and_close(&range), vec![1]);
+        assert!(t.is_doomed(1));
+        assert_eq!(t.doom_and_close(&range), vec![1], "closed twice");
+        for mode in [LockMode::Shared, LockMode::Exclusive] {
+            assert!(matches!(
+                t.acquire(2, &w, &c, mode, true, true),
+                Acquire::Closed
+            ));
+        }
+        assert!(matches!(
+            t.acquire_insert_probe(2, &w, &c, LockMode::Shared, true, true)
+                .0,
+            Acquire::Closed
+        ));
+        let mut new = Vec::new();
+        assert_eq!(
+            t.acquire_run(2, &w, [&a, &c, &z], LockMode::Exclusive, &mut new),
+            1,
+            "a run stops at the closed key"
+        );
+        assert!(granted(&t.acquire(
+            2,
+            &w,
+            &z,
+            LockMode::Exclusive,
+            true,
+            true
+        )));
+        // A prepared transaction's lock is restored; the doomed holder isn't
+        // counted as a conflict.
+        assert!(t.restore_exclusive(3, &w, &c).is_empty());
+        t.reopen(&range);
+        assert!(t.is_closed(&c), "closed twice, reopened once");
+        t.reopen(&range);
+        assert!(!t.is_closed(&c));
+        assert!(matches!(
+            t.acquire(2, &w, &c, LockMode::Exclusive, false, true),
+            Acquire::WouldWait
+        ));
+        t.release_all(3);
+        t.release_all(1);
+        assert!(granted(&t.acquire(
+            2,
+            &w,
+            &c,
+            LockMode::Exclusive,
+            false,
+            true
+        )));
     }
 
     /// Ids are unique across a leadership change and a restart: a block

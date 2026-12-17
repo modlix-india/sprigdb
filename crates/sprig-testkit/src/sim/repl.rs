@@ -82,6 +82,20 @@ pub struct ReplSimConfig {
     /// Each node's clock has a cycle counter that keeps counting while the
     /// node is frozen (an x86 TSC on a plain KVM stop: SE1821).
     pub counting_clock: bool,
+    /// Per unit, the learners its leader adds (a standby planner's choice,
+    /// SE2102), asked again as the run goes; `None`: [`Self::learners`] for
+    /// every unit.
+    pub unit_learners: Option<UnitLearners>,
+}
+
+/// [`ReplSimConfig::unit_learners`]: the learners a unit should have now.
+#[derive(Clone)]
+pub struct UnitLearners(pub Arc<dyn Fn(UnitId) -> Vec<NodeId> + Send + Sync>);
+
+impl std::fmt::Debug for UnitLearners {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UnitLearners")
+    }
 }
 
 /// A node's DC and the permit sources its holder renews from.
@@ -123,6 +137,7 @@ impl Default for ReplSimConfig {
             learners: Vec::new(),
             permits: None,
             counting_clock: false,
+            unit_learners: None,
         }
     }
 }
@@ -398,6 +413,25 @@ impl ReplCluster {
         lock(&m.current).as_ref().map(|(e, _)| e.clone())
     }
 
+    /// Node `id`'s Raft node while its current incarnation is open, in
+    /// whatever network state (read-only probes: learner lag, SE2103).
+    #[must_use]
+    pub fn raft_node(&self, id: NodeId) -> Option<sprig_raft::Node> {
+        let m = self
+            .members
+            .get(usize::try_from(id).ok()?.checked_sub(1)?)?;
+        lock(&m.current).as_ref().map(|(_, n)| n.node().clone())
+    }
+
+    /// Node `id`'s clock, which maps each of its readings to true time.
+    #[must_use]
+    pub fn true_clock(&self, id: NodeId) -> Option<Arc<TrueClock>> {
+        let m = self
+            .members
+            .get(usize::try_from(id).ok()?.checked_sub(1)?)?;
+        Some(Arc::clone(&m.clock))
+    }
+
     /// A running node that leads `unit` for its engine, highest epoch
     /// (term) first.
     fn leader(&self, unit: UnitId) -> Option<Engine> {
@@ -437,10 +471,37 @@ impl ReplCluster {
             .map(|(_, n)| n)
     }
 
+    /// `unit`'s voters, learners and committed index, as its leader (the
+    /// running member with the highest epoch) has them; `None` with no
+    /// leader now.
+    #[must_use]
+    pub fn unit_members(&self, unit: UnitId) -> Option<(Vec<NodeId>, Vec<NodeId>, u64)> {
+        let node = self.leader_node(unit)?;
+        let st = node.status(unit.0)?;
+        Some((st.voters, st.learners, node.committed(unit.0)))
+    }
+
+    /// The index `unit`'s replica on node `id` applied, if it runs and
+    /// holds one.
+    #[must_use]
+    pub fn applied_on(&self, id: NodeId, unit: UnitId) -> Option<u64> {
+        if self.world.net().state(&name(id)) != super::NodeState::Running {
+            return None;
+        }
+        let m = self.members.iter().find(|m| m.id == id)?;
+        lock(&m.current)
+            .as_ref()
+            .and_then(|(_, n)| n.node().status(unit.0).map(|st| st.applied))
+    }
+
     /// Asks `unit`'s leader to add the first configured learner it lacks
     /// (one change at a time, as the gateway's read-copy loop does).
     fn add_learners(&self, unit: UnitId) {
-        if self.cfg.learners.is_empty() {
+        let wanted = match &self.cfg.unit_learners {
+            Some(f) => (f.0)(unit),
+            None => self.cfg.learners.clone(),
+        };
+        if wanted.is_empty() {
             return;
         }
         let Some(node) = self.leader_node(unit) else {
@@ -452,9 +513,7 @@ impl ReplCluster {
         if !st.voters_outgoing.is_empty() {
             return;
         }
-        let Some(add) = self
-            .cfg
-            .learners
+        let Some(add) = wanted
             .iter()
             .copied()
             .find(|l| !st.learners.contains(l) && !st.voters.contains(l))
@@ -548,7 +607,7 @@ impl ReplCluster {
             self.world
                 .spawn("repl reader", async move { me.reader(deadline).await }),
         );
-        if !self.cfg.learners.is_empty() {
+        if !self.cfg.learners.is_empty() || self.cfg.unit_learners.is_some() {
             let me = Arc::clone(self);
             tasks.push(self.world.spawn("repl learners", async move {
                 me.keep_learners(deadline).await;
@@ -690,13 +749,27 @@ impl ReplCluster {
             // A commit on the current leader brings every replica to the
             // same applied index.
             self.init(tenant).await;
+            // The nodes that hold the unit: every node, or with per-unit
+            // learners its voters and those learners.
+            let holders: Vec<NodeId> = match &self.cfg.unit_learners {
+                None => (1..=self.cfg.nodes).collect(),
+                Some(f) => {
+                    let mut h: Vec<NodeId> = (1..=self.cfg.nodes)
+                        .filter(|id| !self.cfg.learners.contains(id))
+                        .collect();
+                    h.extend((f.0)(unit));
+                    h.sort_unstable();
+                    h.dedup();
+                    h
+                }
+            };
             let mut sums = BTreeMap::new();
             let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
             loop {
                 // Learners a fault kept the leader from adding.
                 self.add_learners(unit);
                 sums.clear();
-                for id in 1..=self.cfg.nodes {
+                for id in holders.iter().copied() {
                     if let Some(e) = self.engine(id)
                         && let Ok(c) = e.unit_checksum(unit)
                     {
@@ -704,9 +777,7 @@ impl ReplCluster {
                     }
                 }
                 let first = sums.values().next().copied();
-                if sums.len() as u64 == self.cfg.nodes
-                    && sums.values().all(|c| Some(c) == first.as_ref())
-                {
+                if sums.len() == holders.len() && sums.values().all(|c| Some(c) == first.as_ref()) {
                     break;
                 }
                 if tokio::time::Instant::now() > deadline {
@@ -718,7 +789,7 @@ impl ReplCluster {
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            for id in 1..=self.cfg.nodes {
+            for id in holders.iter().copied() {
                 let Some(e) = self.engine(id) else { continue };
                 // A replica that led before the heal may still believe it
                 // leads: its reads fail retryably (39110) until it hears of

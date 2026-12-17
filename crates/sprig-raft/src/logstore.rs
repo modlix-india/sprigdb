@@ -1287,12 +1287,77 @@ fn take_out<'a>(
     Ok(out.map_or(Cow::Borrowed(entries), Cow::Owned))
 }
 
+/// Test clusters only (`SPRIGDB_ENGINE_INSECURE_CLUSTER=true`): with
+/// `SPRIGDB_TEST_RAFT_SYNC_DELAY_FILE` naming a file that holds `<min ms>
+/// [<max ms>]`, every log sync first waits a delay in that range, as a slow
+/// or shared disk's syncs do. The file is read again every 100 ms; a
+/// missing or empty file delays nothing. Unset (always outside tests): no
+/// delay and no file reads.
+fn test_sync_delay() -> Duration {
+    use std::sync::atomic::AtomicU64;
+    use std::time::Instant;
+    struct Hook {
+        path: PathBuf,
+        range: Mutex<(Option<Instant>, u64, u64)>,
+        n: AtomicU64,
+    }
+    static HOOK: OnceLock<Option<Hook>> = OnceLock::new();
+    let hook = HOOK.get_or_init(|| {
+        let path = std::env::var("SPRIGDB_TEST_RAFT_SYNC_DELAY_FILE").ok().filter(|v| !v.trim().is_empty())?;
+        let test = std::env::var("SPRIGDB_ENGINE_INSECURE_CLUSTER").is_ok_and(|v| v.eq_ignore_ascii_case("true"));
+        if !test {
+            tracing::warn!("SPRIGDB_TEST_RAFT_SYNC_DELAY_FILE is ignored: it is honoured only on test clusters (SPRIGDB_ENGINE_INSECURE_CLUSTER=true)");
+            return None;
+        }
+        tracing::warn!(path, "test cluster: raft log syncs wait the delay in the sync delay file");
+        Some(Hook {
+            path: PathBuf::from(path),
+            range: Mutex::new((None, 0, 0)),
+            n: AtomicU64::new(0),
+        })
+    });
+    let Some(h) = hook else {
+        return Duration::ZERO;
+    };
+    let (lo, hi) = {
+        let mut r = h.range.lock().unwrap_or_else(PoisonError::into_inner);
+        if r.0
+            .is_none_or(|t| t.elapsed() >= Duration::from_millis(100))
+        {
+            let text = std::fs::read_to_string(&h.path).unwrap_or_default();
+            let v: Vec<u64> = text
+                .split_whitespace()
+                .filter_map(|x| x.parse().ok())
+                .collect();
+            let lo = v.first().copied().unwrap_or(0);
+            let hi = v.get(1).copied().unwrap_or(lo).max(lo);
+            *r = (Some(Instant::now()), lo, hi);
+        }
+        (r.1, r.2)
+    };
+    if hi == 0 {
+        return Duration::ZERO;
+    }
+    // A spread over the range from a counter (no RNG dependency).
+    let k =
+        h.n.fetch_add(1, Ordering::Relaxed)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            >> 33;
+    Duration::from_millis(lo + k % (hi - lo + 1))
+}
+
 impl LogStore for EngineLogStore {
     fn write(&self, batch: &WriteBatch, sync: bool) -> Result<(), RaftError> {
         self.write_all(&[batch], sync).map_err(|(_, e)| e)
     }
 
     fn write_all(&self, batches: &[&WriteBatch], sync: bool) -> Result<(), (usize, RaftError)> {
+        if sync {
+            let d = test_sync_delay();
+            if !d.is_zero() {
+                std::thread::sleep(d);
+            }
+        }
         // Notes leave only synced writes. Their blobs are written before
         // the log and synced alongside its write and sync; the write counts
         // as persisted only once both are done (a crash between them cuts
@@ -1355,6 +1420,10 @@ impl LogStore for EngineLogStore {
     }
 
     fn sync_written(&self) -> Result<(), RaftError> {
+        let d = test_sync_delay();
+        if !d.is_zero() {
+            std::thread::sleep(d);
+        }
         let log = || {
             self.fs
                 .sync_written()

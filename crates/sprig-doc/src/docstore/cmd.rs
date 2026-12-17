@@ -1597,9 +1597,8 @@ impl DocStore {
                 }
                 if !colls.is_empty() {
                     // The change log's `dropDatabase` event.
-                    let mut t = self.begin(false);
-                    t.delete(super::layout::db_drop_marker(tenant, db))?;
-                    t.commit().await?;
+                    self.delete_entry(super::layout::db_drop_marker(tenant, db))
+                        .await?;
                 }
                 Ok(Reply::Doc(doc! {"dropped": db, "ok": 1.0}))
             }

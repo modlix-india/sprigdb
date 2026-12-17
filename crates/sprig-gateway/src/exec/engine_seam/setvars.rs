@@ -449,6 +449,9 @@ pub(super) enum Assign {
     /// A value whose behaviour the engine doesn't have: refused (39960)
     /// rather than kept and ignored (SE1563).
     Unsupported(String),
+    /// A collation MySQL 8.4 doesn't have, on the MySQL port (MariaDB's
+    /// `uca1400` and `nopad` collations): its 1273, as written (SE2397).
+    UnknownCollation(String),
     /// A value out of the variable's range, kept as the nearest one it
     /// takes, with the server's 1292 warning when it gives one (SE1561).
     Truncated {
@@ -1122,6 +1125,9 @@ fn names(t: &[Token], sql: &[u8], opts: LexOptions) -> Option<Assign> {
             let Some((name, of)) = crate::engine::define::collation(&written) else {
                 return missing();
             };
+            if mysql_lacks(&name, opts) {
+                return Some(Assign::UnknownCollation(written));
+            }
             if of != charset {
                 return None;
             }
@@ -1130,6 +1136,13 @@ fn names(t: &[Token], sql: &[u8], opts: LexOptions) -> Option<Assign> {
         _ => return None,
     };
     Some(Assign::Names { charset, collation })
+}
+
+/// A collation of MariaDB's that MySQL 8.4 lacks (its `uca1400` and
+/// `nopad` ones), on the MySQL port (SE2397).
+fn mysql_lacks(name: &str, opts: LexOptions) -> bool {
+    opts.persona == sprig_proto_mysql::Persona::MySql84
+        && (name.contains("uca1400") || name.contains("nopad"))
 }
 
 /// `SET character_set_* = cs` or `collation_connection = c` (SE1015): a
@@ -1150,6 +1163,9 @@ fn charset_var(var: &'static str, value: &Token, sql: &[u8], opts: LexOptions) -
     };
     if var == "collation_connection" {
         let (name, of) = crate::engine::define::collation(&text)?;
+        if mysql_lacks(&name, opts) {
+            return Some(Assign::UnknownCollation(text));
+        }
         if !client_set(of) {
             return None;
         }
@@ -1558,6 +1574,18 @@ impl PassSession {
             );
             return self.fail(out, &e).await.map(Some);
         }
+        // A collation the MySQL port's server lacks: 1273, nothing set.
+        if let Some(c) = assigns.iter().find_map(|a| match a {
+            Assign::UnknownCollation(c) => Some(c),
+            _ => None,
+        }) {
+            let e = sprig_common::SprigError::standard(
+                1273,
+                *b"HY000",
+                format!("Unknown collation: '{c}'"),
+            );
+            return self.fail(out, &e).await.map(Some);
+        }
         // A value the engine can't honour: refused, nothing set (SE1563).
         if let Some(why) = assigns.iter().find_map(|a| match a {
             Assign::Unsupported(why) => Some(why.as_str()),
@@ -1864,17 +1892,35 @@ impl PassSession {
                     | Assign::LockWait(_)
                     | Assign::Bad { .. }
                     | Assign::BadType(_)
-                    | Assign::Unsupported(_) => {}
+                    | Assign::Unsupported(_)
+                    | Assign::UnknownCollation(_) => {}
                 }
             }
         }
-        // From here on MySQL reports the results character set's
-        // collation, not the handshake's.
-        if assigns.iter().any(|a| {
-            matches!(a, Assign::Names { .. } | Assign::CharacterSet(_))
-                || matches!(a, Assign::Charset { var, .. } if *var == "character_set_results")
-        }) {
-            self.eng.results_set = true;
+        // From here on the results report the collation the last of these
+        // gave them, not the handshake's (SE2396).
+        let mapping = self
+            .sv_init(cx)
+            .vars
+            .get("character_set_collations")
+            .cloned();
+        for a in &assigns {
+            match a {
+                Assign::Names { charset, collation } => {
+                    self.eng.results_from = crate::engine::meta::ResultsFrom::Names(
+                        collation
+                            .clone()
+                            .unwrap_or_else(|| names_collation(charset, mapping.as_deref())),
+                    );
+                }
+                Assign::CharacterSet(_) => {
+                    self.eng.results_from = crate::engine::meta::ResultsFrom::Charset;
+                }
+                Assign::Charset { var, .. } if *var == "character_set_results" => {
+                    self.eng.results_from = crate::engine::meta::ResultsFrom::Charset;
+                }
+                _ => {}
+            }
         }
         // The login's character set is settled: the session named its own
         // (with no MariaDB, nothing else settles it; SE1015).
@@ -2358,6 +2404,44 @@ mod tests {
         assert_eq!(
             p("SET sql_auto_is_null = 0"),
             Some(vec![var(&["sql_auto_is_null"], "OFF")])
+        );
+    }
+
+    /// SE2397: MariaDB's `uca1400` and `nopad` collations are 1273 on the
+    /// MySQL port (mysql:8.4.11), taken on MariaDB's.
+    #[test]
+    fn the_mysql_port_lacks_mariadbs_collations() {
+        let my = |sql: &str| parse(sql.as_bytes(), LexOptions::mysql84());
+        for (sql, c) in [
+            (
+                "SET NAMES utf8mb4 COLLATE utf8mb4_uca1400_ai_ci",
+                "utf8mb4_uca1400_ai_ci",
+            ),
+            (
+                "SET NAMES utf8mb4 COLLATE 'utf8mb4_uca1400_as_cs'",
+                "utf8mb4_uca1400_as_cs",
+            ),
+            (
+                "SET collation_connection = utf8mb4_uca1400_ai_ci",
+                "utf8mb4_uca1400_ai_ci",
+            ),
+        ] {
+            assert_eq!(
+                my(sql),
+                Some(vec![Assign::UnknownCollation(c.into())]),
+                "{sql}"
+            );
+            assert!(
+                p(sql).is_some_and(|v| !matches!(v[..], [Assign::UnknownCollation(_)])),
+                "{sql}"
+            );
+        }
+        assert_eq!(
+            my("SET NAMES utf8mb4 COLLATE utf8mb4_bin"),
+            Some(vec![Assign::Names {
+                charset: "utf8mb4",
+                collation: Some("utf8mb4_bin".into())
+            }])
         );
     }
 

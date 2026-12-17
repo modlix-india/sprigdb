@@ -128,34 +128,41 @@ fn mysql_reported(name: &str) -> Option<u16> {
     id_of(name)
 }
 
-/// The session's results collation: from `character_set_results` and
-/// `collation_connection` (as the backend session state tracks them), or
-/// from the handshake id when they aren't known. `results_set`: the
-/// session set its results character set since login (`SET NAMES`, `SET
-/// CHARACTER SET`, `SET character_set_results`).
+/// What last set the session's results character set (SE2396).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum ResultsFrom {
+    /// Nothing since login: the handshake's collation.
+    #[default]
+    Login,
+    /// `SET NAMES cs [COLLATE c]`: the collation it gave the connection
+    /// (as the server names it).
+    Names(String),
+    /// `SET CHARACTER SET cs` or `SET character_set_results = cs`: `cs`'s
+    /// default, as the port's server takes it.
+    Charset,
+    /// A statement the gateway didn't read: from the variables as kept.
+    Vars,
+}
+
+/// The session's results collation: from what last set it (`from`) and
+/// the variables as kept, or from the handshake id.
 ///
-/// What each server reports for a string column (checked against both as
-/// black boxes, handshake collation 45):
+/// What each server reports for a string column (both as black boxes,
+/// handshake collations 45 and 255; sqlcompat3/ref/meta45-*):
 ///
 /// | Session | MariaDB 11.8 | MySQL 8.4 |
 /// |---|---|---|
-/// | the handshake alone | its collation, a compiled default mapped (224) | the handshake's id (45) |
-/// | `SET NAMES cs` | `cs`'s default (224 for `utf8mb4`) | `cs`'s default (255 for `utf8mb4`, 33, 8) |
-/// | `SET NAMES cs COLLATE c` | `c` | `c` |
-/// | `SET character_set_results = cs` | by the connection's collation | `cs`'s default (255 for `utf8mb4`) |
-/// | `SET collation_connection = c` | `c` | no change |
-///
-/// On the MySQL port the tracked state after a login with 45 and after
-/// `SET NAMES utf8mb4` is the same (the pool maps both to MySQL's utf8mb4
-/// default, `utf8mb4_uca1400_ai_ci` in the backend's names), so the
-/// handshake's id stands until the session sets its results character
-/// set (`results_set`).
+/// | the handshake alone | its collation, a compiled default mapped (45: 224; 255 as it came) | the handshake's id |
+/// | `SET NAMES cs` | `cs`'s collation by `character_set_collations` (224 for `utf8mb4`) | `cs`'s default (255 for `utf8mb4`, 33, 8) |
+/// | `SET NAMES cs COLLATE c` | `c` (its id even past 255: `utf8mb4_0900_as_cs` 278) | `c` |
+/// | `SET CHARACTER SET cs`, `SET character_set_results = cs` | `cs`'s compiled default (45 for `utf8mb4`) | `cs`'s default (255 for `utf8mb4`) |
+/// | `SET collation_connection`, `character_set_connection`, `character_set_client` | no change | no change |
 pub(crate) fn session_results(
     persona: Persona,
     handshake: u16,
     results_cs: Option<&str>,
     collation_connection: Option<&str>,
-    results_set: bool,
+    from: &ResultsFrom,
     login_unsettled: bool,
 ) -> Results {
     Results {
@@ -164,10 +171,19 @@ pub(crate) fn session_results(
             handshake,
             results_cs,
             collation_connection,
-            results_set,
+            from,
             login_unsettled,
         ),
         mysql: persona == Persona::MySql84,
+    }
+}
+
+/// A collation's id as the port's server reports it, ids past one byte
+/// included.
+fn reported_id(persona: Persona, name: &str) -> Option<u16> {
+    match persona {
+        Persona::MySql84 => mysql_reported(name).or_else(|| static_id(name)),
+        Persona::MariaDb => mariadb_reported(name, id_of(name).or_else(|| static_id(name))),
     }
 }
 
@@ -176,7 +192,7 @@ fn results_collation(
     handshake: u16,
     results_cs: Option<&str>,
     collation_connection: Option<&str>,
-    results_set: bool,
+    from: &ResultsFrom,
     login_unsettled: bool,
 ) -> Option<ResultsCs> {
     if results_cs.is_some_and(|r| r.is_empty() || r.eq_ignore_ascii_case("NULL")) {
@@ -199,17 +215,45 @@ fn results_collation(
             mbmax: mbmax_of(cs),
         })
     };
+    match from {
+        ResultsFrom::Login => return from_handshake(),
+        ResultsFrom::Names(c) => {
+            return match reported_id(persona, c) {
+                Some(id) => Some(ResultsCs {
+                    id,
+                    mbmax: mbmax_of(charset::charset_of(c)),
+                }),
+                None => from_handshake(),
+            };
+        }
+        ResultsFrom::Charset => {
+            let Some(rcs) = results_cs else {
+                return from_handshake();
+            };
+            let id = if persona == Persona::MySql84 && rcs.eq_ignore_ascii_case("utf8mb4") {
+                // MySQL 8.4's default collation of utf8mb4.
+                Some(255)
+            } else {
+                charset::compiled_default(rcs).and_then(id_of)
+            };
+            return match id {
+                Some(id) => Some(ResultsCs {
+                    id,
+                    mbmax: mbmax_of(rcs),
+                }),
+                None => from_handshake(),
+            };
+        }
+        ResultsFrom::Vars => {}
+    }
     let (Some(rcs), Some(cc)) = (results_cs, collation_connection) else {
         return from_handshake();
     };
     if login_unsettled {
         return from_handshake();
     }
+    // (`Vars`: as kept, the earlier model.)
     if persona == Persona::MySql84 {
-        if !results_set {
-            // Nothing set the results character set since login.
-            return from_handshake();
-        }
         let id = if charset::charset_of(cc).eq_ignore_ascii_case(rcs) {
             mysql_reported(cc)
         } else if rcs.eq_ignore_ascii_case("utf8mb4") {
@@ -245,8 +289,9 @@ fn results_collation(
 }
 
 /// What a column reports with `character_set_results = NULL`: its own
-/// collation.
-fn own_cs(c: &Column) -> ResultsCs {
+/// collation, by the port's server's id for it (MySQL's
+/// `utf8mb4_0900_ai_ci`, 255, where MariaDB reports 224; SE2396).
+fn own_cs(c: &Column, mysql: bool) -> ResultsCs {
     let Some(coll) = c.collation else {
         return ResultsCs { id: 63, mbmax: 1 };
     };
@@ -261,8 +306,12 @@ fn own_cs(c: &Column) -> ResultsCs {
         name.to_owned()
     };
     // (SE1860) A collation no client can name (utf16's) by its own id.
-    let id = mariadb_reported(&name, id_of(&name).or_else(|| static_id(&name)))
-        .unwrap_or(if mbmax == 1 { 8 } else { 224 });
+    let id = if mysql {
+        mysql_reported(&name).or_else(|| static_id(&name))
+    } else {
+        mariadb_reported(&name, id_of(&name).or_else(|| static_id(&name)))
+    }
+    .unwrap_or(if mbmax == 1 { 8 } else { 224 });
     ResultsCs { id, mbmax }
 }
 
@@ -307,7 +356,7 @@ pub(crate) fn column_def(
     let c = &def.columns[ci];
     // A string's character set as reported, and how many bytes one of its
     // characters may take there.
-    let string = || results.cs.unwrap_or_else(|| own_cs(c));
+    let string = || results.cs.unwrap_or_else(|| own_cs(c, results.mysql));
     let chars = |n: u64| -> (u16, u32) {
         let r = string();
         (
@@ -829,80 +878,105 @@ mod tests {
     fn handshake_ids_report_as_each_server_does() {
         // MariaDB 11.8: 45 is utf8mb4's compiled default, mapped to
         // uca1400_ai_ci, reported as 224.
-        let sr = |p, h, rcs, cc, set, unsettled| session_results(p, h, rcs, cc, set, unsettled).cs;
-        let m = sr(Persona::MariaDb, 45, None, None, false, true).unwrap();
+        let login = ResultsFrom::Login;
+        let sr = |p, h, rcs, cc, from: &ResultsFrom, unsettled| {
+            session_results(p, h, rcs, cc, from, unsettled).cs
+        };
+        let m = sr(Persona::MariaDb, 45, None, None, &login, true).unwrap();
         assert_eq!((m.id, m.mbmax), (224, 4));
         // MySQL 8.4 reports the handshake's id.
-        let y = sr(Persona::MySql84, 45, None, None, false, true).unwrap();
+        let y = sr(Persona::MySql84, 45, None, None, &login, true).unwrap();
         assert_eq!((y.id, y.mbmax), (45, 4));
-        let y = sr(Persona::MySql84, 255, None, None, false, true).unwrap();
+        let y = sr(Persona::MySql84, 255, None, None, &login, true).unwrap();
         assert_eq!(y.id, 255);
-        let y = sr(Persona::MySql84, 33, None, None, false, true).unwrap();
+        let y = sr(Persona::MySql84, 33, None, None, &login, true).unwrap();
         assert_eq!((y.id, y.mbmax), (33, 3));
         // SET NAMES utf8mb4 COLLATE utf8mb4_bin: 46 on both.
         let bin = "utf8mb4_bin";
+        let names = |c: &str| ResultsFrom::Names(c.to_owned());
         for p in [Persona::MariaDb, Persona::MySql84] {
-            let r = sr(p, 45, Some("utf8mb4"), Some(bin), true, false).unwrap();
+            let r = sr(p, 45, Some("utf8mb4"), Some(bin), &names(bin), false).unwrap();
             assert_eq!(r.id, 46);
         }
         // SET NAMES latin1.
         let l1 = "latin1_swedish_ci";
         for p in [Persona::MariaDb, Persona::MySql84] {
-            let l = sr(p, 45, Some("latin1"), Some(l1), true, false).unwrap();
+            let l = sr(p, 45, Some("latin1"), Some(l1), &names(l1), false).unwrap();
             assert_eq!((l.id, l.mbmax), (8, 1));
         }
         // character_set_results = NULL.
-        assert!(sr(Persona::MariaDb, 45, Some(""), Some("x"), true, false).is_none());
+        assert!(
+            sr(
+                Persona::MariaDb,
+                45,
+                Some(""),
+                Some("x"),
+                &names(bin),
+                false
+            )
+            .is_none()
+        );
     }
 
+    /// SE2396: each SET case of sqlcompat3/ref/meta45-* (a MySQL 8 client,
+    /// handshake 255, on both servers; a MariaDB client, 45, on MariaDB).
     #[test]
-    fn mysql_reports_the_results_character_sets_own_collation() {
-        let my = |handshake: u16, rcs: &str, cc: &str, results_set: bool| {
-            session_results(
-                Persona::MySql84,
-                handshake,
-                Some(rcs),
-                Some(cc),
-                results_set,
-                false,
-            )
-            .cs
-            .unwrap()
-            .id
-        };
-        // The backend's connection collation after a login on this port
-        // is the pool's (MySQL's utf8mb4 default under MariaDB's name).
+    fn each_port_reports_the_results_collation_its_server_does() {
         let uca = "utf8mb4_uca1400_ai_ci";
-        let general = "utf8mb4_general_ci";
-        // The handshake alone: its id, whatever the pool mapped it to;
-        // SET collation_connection alone changes nothing.
-        assert_eq!(my(45, "utf8mb4", uca, false), 45);
-        assert_eq!(my(255, "utf8mb4", uca, false), 255);
-        assert_eq!(my(46, "utf8mb4", uca, false), 46);
-        assert_eq!(my(45, "utf8mb4", "utf8mb4_bin", false), 45);
-        // SET NAMES utf8mb4 (or SET character_set_results = utf8mb4)
-        // after a handshake with 45: MySQL's default collation of
-        // utf8mb4, not the handshake's.
-        assert_eq!(my(45, "utf8mb4", uca, true), 255);
-        // SET NAMES utf8mb4 COLLATE utf8mb4_general_ci: that collation.
-        assert_eq!(my(255, "utf8mb4", general, true), 45);
-        // SET NAMES utf8mb3: 33.
-        assert_eq!(my(45, "utf8mb3", "utf8mb3_general_ci", true), 33);
-        // SET character_set_results to another character set than the
-        // connection's: its default.
-        assert_eq!(my(8, "utf8mb4", "latin1_swedish_ci", true), 255);
-        assert_eq!(my(45, "latin1", uca, true), 8);
-        // MariaDB's port goes by the connection's collation: 224.
-        let m = session_results(
-            Persona::MariaDb,
-            45,
-            Some("utf8mb4"),
-            Some(uca),
-            true,
-            false,
-        )
-        .cs
-        .unwrap();
-        assert_eq!(m.id, 224);
+        let id = |p: Persona, h: u16, rcs: &str, cc: &str, from: ResultsFrom| {
+            session_results(p, h, Some(rcs), Some(cc), &from, false)
+                .cs
+                .unwrap()
+                .id
+        };
+        let names = |c: &str| ResultsFrom::Names(c.to_owned());
+        let (my, md) = (Persona::MySql84, Persona::MariaDb);
+        // The handshake alone, and after SET collation_connection,
+        // character_set_connection or character_set_client alone.
+        for (p, h, want) in [(my, 255, 255), (my, 45, 45), (md, 255, 255), (md, 45, 224)] {
+            assert_eq!(id(p, h, "utf8mb4", "utf8mb4_bin", ResultsFrom::Login), want);
+            assert_eq!(
+                id(p, h, "utf8mb4", "latin1_swedish_ci", ResultsFrom::Login),
+                want
+            );
+        }
+        // SET NAMES utf8mb4 (the server's collation for it), then SET
+        // collation_connection = utf8mb4_bin: no change.
+        assert_eq!(id(my, 255, "utf8mb4", "utf8mb4_bin", names(uca)), 255);
+        assert_eq!(id(md, 255, "utf8mb4", "utf8mb4_bin", names(uca)), 224);
+        // SET character_set_results = utf8mb4 / SET CHARACTER SET utf8mb4
+        // (after SET NAMES .. COLLATE utf8mb4_bin, or SET NAMES latin1).
+        for cc in ["utf8mb4_bin", "latin1_swedish_ci", uca] {
+            assert_eq!(id(my, 255, "utf8mb4", cc, ResultsFrom::Charset), 255);
+            assert_eq!(id(md, 255, "utf8mb4", cc, ResultsFrom::Charset), 45);
+            assert_eq!(id(md, 45, "utf8mb4", cc, ResultsFrom::Charset), 45);
+        }
+        for p in [my, md] {
+            assert_eq!(id(p, 255, "latin1", uca, ResultsFrom::Charset), 8);
+        }
+        // Ids past one byte, and MariaDB's own collations.
+        for p in [my, md] {
+            let as_cs = "utf8mb4_0900_as_cs";
+            assert_eq!(id(p, 255, "utf8mb4", as_cs, names(as_cs)), 278);
+        }
+        assert_eq!(id(md, 255, "utf8mb4", uca, names(uca)), 224);
+        assert_eq!(
+            id(
+                md,
+                255,
+                "utf8mb4",
+                "utf8mb4_unicode_ci",
+                names("utf8mb4_unicode_ci")
+            ),
+            224
+        );
+        // A statement the gateway didn't read: the variables as kept.
+        assert_eq!(id(my, 45, "utf8mb4", uca, ResultsFrom::Vars), 255);
+        assert_eq!(
+            id(my, 255, "utf8mb4", "utf8mb4_general_ci", ResultsFrom::Vars),
+            45
+        );
+        assert_eq!(id(my, 45, "latin1", uca, ResultsFrom::Vars), 8);
+        assert_eq!(id(md, 45, "utf8mb4", uca, ResultsFrom::Vars), 224);
     }
 }

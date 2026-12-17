@@ -366,8 +366,9 @@ sprig_codes! {
     /// whose tables are in table groups is refused, since it would move the
     /// catalog map but not the groups' shard maps.
     ShardedTenantMove = 39472, "ER_SPRIG_SHARDED_TENANT_MOVE", "SprigShardedTenantMove", SQLSTATE_GENERAL, false;
-    /// The router has no exact plan for the statement across shards; the
-    /// message names a reason code.
+    /// A statement on a split table that the shards can't answer as the
+    /// unsplit table would (`MATCH ... WITH QUERY EXPANSION`); the message
+    /// names the table.
     StatementNotDistributable = 39420, "ER_SPRIG_STATEMENT_NOT_DISTRIBUTABLE", "SprigStatementNotDistributable", SQLSTATE_GENERAL, false;
     /// A shard a transaction's statement reached moved (a split, merge or
     /// move fenced it) while the transaction was open: the transaction

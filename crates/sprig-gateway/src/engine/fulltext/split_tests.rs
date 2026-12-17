@@ -490,11 +490,7 @@ async fn a_split_table_keeps_an_index_per_shard_and_answers_through_the_call() {
     compare(&m, &tables, "re-split and merge");
     assert_eq!(dirs(&eng), units_of(&[3, 6, 7, 8]));
     // Every shard through the call.
-    let lb = Arc::new(crate::fulltext_peer::LoopBack {
-        m: Arc::downgrade(&m),
-        calls: AtomicU64::new(0),
-        serving: std::sync::atomic::AtomicBool::new(false),
-    });
+    let lb = Arc::new(crate::fulltext_peer::LoopBack::new(&m, Duration::ZERO));
     m.set_remote(Arc::clone(&lb) as Arc<dyn RemoteShards>);
     compare(&m, &tables, "remote");
     let calls = lb.calls.load(Ordering::Relaxed);
@@ -506,6 +502,41 @@ async fn a_split_table_keeps_an_index_per_shard_and_answers_through_the_call() {
         dirs(&eng),
         units_of(&[3, 6, 7, 8]),
         "the spare indexes stay"
+    );
+    m.shutdown();
+}
+
+/// SE2406: a split table's shards held on other nodes are asked at once,
+/// not one after another: with each call taking 150 ms, a search over four
+/// such shards (two phases) has calls in flight side by side; its answers
+/// stay the whole table's. (The time is printed, not bounded: a loaded
+/// machine stretches it.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn far_shards_are_asked_at_once() {
+    let dir = TempDir::new();
+    let eng = open(&dir.0);
+    let (m, tables, _) = setup(&eng).await;
+    let pause = Duration::from_millis(150);
+    let lb = Arc::new(crate::fulltext_peer::LoopBack::new(&m, pause));
+    m.set_remote(Arc::clone(&lb) as Arc<dyn RemoteShards>);
+    let (boolean, q) = QUERIES[0];
+    let w = run(&m, &tables[0].0, &tables[0].1, boolean, q, Some(10))
+        .unwrap_or_else(|e| panic!("whole: {e:?}"));
+    let calls = lb.calls.load(Ordering::SeqCst);
+    let t0 = std::time::Instant::now();
+    let g = run(&m, &tables[1].0, &tables[1].1, boolean, q, Some(10))
+        .unwrap_or_else(|e| panic!("split: {e:?}"));
+    let took = t0.elapsed();
+    same(&w, &g, true, "far shards at once");
+    let asked = lb.calls.load(Ordering::SeqCst) - calls;
+    assert_eq!(asked, 8, "four shards, two phases each");
+    assert!(
+        lb.most.load(Ordering::SeqCst) >= 2,
+        "the shards were asked one after another"
+    );
+    println!(
+        "{took:?} for {asked} calls of {pause:?}, at most {} at once",
+        lb.most.load(Ordering::SeqCst)
     );
     m.shutdown();
 }

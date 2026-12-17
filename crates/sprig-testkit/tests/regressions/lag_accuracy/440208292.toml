@@ -1,0 +1,67 @@
+suite = "lag_accuracy"
+seed = 440208292
+failure = """
+50 lag failures {"heal": 2, "over": 48}
+  [over] t=32600ms n4 unit 7000 (quiet): measured 1069 ms over true 0 ms by more than 1000 ms
+  [over] t=32600ms n5 unit 7000 (quiet): measured 1068 ms over true 0 ms by more than 1000 ms
+  [over] t=32700ms n4 unit 7000 (quiet): measured 1169 ms over true 0 ms by more than 1000 ms
+  [over] t=32700ms n5 unit 7000 (quiet): measured 1168 ms over true 0 ms by more than 1000 ms
+  [over] t=32800ms n4 unit 7000 (quiet): measured 1269 ms over true 0 ms by more than 1000 ms
+  [over] t=32800ms n5 unit 7000 (quiet): measured 1268 ms over true 0 ms by more than 1000 ms
+  [over] t=32900ms n4 unit 7000 (quiet): measured 1369 ms over true 0 ms by more than 1000 ms
+  [over] t=32900ms n5 unit 7000 (quiet): measured 1368 ms over true 0 ms by more than 1000 ms
+  [over] t=33000ms n4 unit 7000 (quiet): measured 1469 ms over true 0 ms by more than 1000 ms
+  [over] t=33000ms n5 unit 7000 (quiet): measured 1468 ms over true 0 ms by more than 1000 ms
+  [over] t=33100ms n4 unit 7000 (quiet): measured 1569 ms over true 0 ms by more than 1000 ms
+  [over] t=33100ms n5 unit 7000 (quiet): measured 1568 ms over true 0 ms by more than 1000 ms
+  [over] t=33200ms n4 unit 7000 (quiet): measured 1669 ms over true 0 ms by more than 1000 ms
+  [over] t=33200ms n5 unit 7000 (quiet): measured 1668 ms over true 0 ms by more than 1000 ms
+  [over] t=33300ms n4 unit 7000 (quiet): measured 1769 ms over true 0 ms by more than 1000 ms
+  [over] t=33300ms n5 unit 7000 (quiet): measured 1768 ms over true 0 ms by more than 1000 ms
+  [over] t=33400ms n4 unit 7000 (quiet): measured 1869 ms over true 0 ms by more than 1000 ms
+  [over] t=33400ms n5 unit 7000 (quiet): measured 1868 ms over true 0 ms by more than 1000 ms
+  [over] t=33500ms n4 unit 7000 (quiet): measured 1969 ms over true 0 ms by more than 1000 ms
+  [over] t=33500ms n5 unit 7000 (quiet): measured 1968 ms over true 0 ms by more than 1000 ms
+  [over] t=33600ms n4 unit 7000 (quiet): measured 2069 ms over true 0 ms by more than 1000 ms
+  [over] t=33600ms n5 unit 7000 (quiet): measured 2068 ms over true 0 ms by more than 1000 ms
+  [over] t=33700ms n4 unit 7000 (quiet): measured 2169 ms over true 0 ms by more than 1000 ms
+  [over] t=33700ms n5 unit 7000 (quiet): measured 2168 ms over true 0 ms by more than 1000 ms
+  [over] t=33800ms n4 unit 7000 (quiet): measured 2269 ms over true 0 ms by more than 1000 ms
+  [over] t=33800ms n5 unit 7000 (quiet): measured 2268 ms over true 0 ms by more than 1000 ms
+  [over] t=33900ms n4 unit 7000 (quiet): measured 2369 ms over true 0 ms by more than 1000 ms
+  [over] t=33900ms n5 unit 7000 (quiet): measured 2368 ms over true 0 ms by more than 1000 ms
+  [over] t=34000ms n4 unit 7000 (quiet): measured 2469 ms over true 0 ms by more than 1000 ms
+  [over] t=34000ms n5 unit 7000 (quiet): measured 2468 ms over true 0 ms by more than 1000 ms
+  [over] t=34100ms n4 unit 7000 (quiet): measured 2569 ms over true 0 ms by more than 1000 ms
+  [over] t=34100ms n5 unit 7000 (quiet): measured 2568 ms over true 0 ms by more than 1000 ms
+  [over] t=34200ms n4 unit 7000 (quiet): measured 2669 ms over true 0 ms by more than 1000 ms
+  [over] t=34200ms n5 unit 7000 (quiet): measured 2668 ms over true 0 ms by more than 1000 ms
+  [over] t=34300ms n4 unit 7000 (quiet): measured 2769 ms over true 0 ms by more than 1000 ms
+  [over] t=34300ms n5 unit 7000 (quiet): measured 2768 ms over true 0 ms by more than 1000 ms
+  [over] t=34400ms n4 unit 7000 (quiet): measured 2869 ms over true 0 ms by more than 1000 ms
+  [over] t=34400ms n5 unit 7000 (quiet): measured 2868 ms over true 0 ms by more than 1000 ms
+  [over] t=34500ms n4 unit 7000 (quiet): measured 2969 ms over true 0 ms by more than 1000 ms
+  [over] t=34500ms n5 unit 7000 (quiet): measured 2968 ms over true 0 ms by more than 1000 ms
+  [over] t=34600ms n4 unit 7000 (quiet): measured 3069 ms over true 0 ms by more than 1000 ms
+  [over] t=34600ms n5 unit 7000 (quiet): measured 3068 ms over true 0 ms by more than 1000 ms
+  [over] t=34700ms n4 unit 7000 (quiet): measured 3169 ms over true 0 ms by more than 1000 ms
+  [over] t=34700ms n5 unit 7000 (quiet): measured 3168 ms over true 0 ms by more than 1000 ms
+  [over] t=34800ms n4 unit 7000 (quiet): measured 3269 ms over true 0 ms by more than 1000 ms
+  [over] t=34800ms n5 unit 7000 (quiet): measured 3268 ms over true 0 ms by more than 1000 ms
+  [over] t=34900ms n4 unit 7000 (quiet): measured 3369 ms over true 0 ms by more than 1000 ms
+  [over] t=34900ms n5 unit 7000 (quiet): measured 3368 ms over true 0 ms by more than 1000 ms
+  [heal] n4 unit 7000: last sample Some((34900, 3369)), not under 1000 ms 5 s after the heal at 19048 ms
+  [heal] n5 unit 7000: last sample Some((34900, 3368)), not under 1000 ms 5 s after the heal at 19048 ms"""
+
+[[plan.faults]]
+at_ms = 7076
+kind = "pause"
+node = "n4"
+for_ms = 2000
+
+[[plan.faults]]
+at_ms = 13048
+kind = "partition"
+a = ["n1", "n2", "n3", "ctl-a", "etcd-a"]
+b = ["n4", "n5", "ctl-b", "etcd-b", "ctl-w", "etcd-w", "etcd"]
+for_ms = 6000

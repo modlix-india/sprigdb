@@ -99,6 +99,19 @@ pub async fn claim(
     Ok(())
 }
 
+/// `replication.standby_mb_per_second` (SE2102).
+pub static STANDBY_MB_PER_SECOND: sprig_settings::Setting<u64> = sprig_settings::Setting {
+    key: "replication.standby_mb_per_second",
+    default: 40,
+    scopes: sprig_settings::Scopes::PROCESS,
+    hard: sprig_settings::HardBounds::range(0, 100_000),
+    apply: sprig_settings::Apply::Live,
+    operator_only: true,
+    owner: 61,
+    doc: "MB per second a node sends a unit snapshot to a node in another DC at (seeding standbys and read copies there), set per sending DC; such transfers go one at a time on a sender of their own, so re-replication within the DC never waits behind them, and never above replication.snapshot_mb_per_second (0: that rate only). Needs SPRIGDB_ENGINE_MULTI_DC",
+};
+sprig_settings::register!(STANDBY_MB_PER_SECOND);
+
 /// Every DC's nodes as last read from the global tier.
 static GLOBAL: RwLock<Vec<GlobalNode>> = RwLock::new(Vec::new());
 /// The global tier and this node's DC, once [`start`] ran.
@@ -318,6 +331,8 @@ pub fn start(
     if let Some(sdir) = node_engine::standby_directory() {
         tokio::spawn(sdir.follow_standby(Arc::clone(dc), stop.clone()));
     }
+    // Their lag, for this DC's controller (SE2103).
+    crate::standby_lag::start(Arc::clone(dc), stop.clone());
     let (dc, global) = (Arc::clone(dc), Arc::clone(global));
     tokio::spawn(async move {
         loop {
@@ -358,7 +373,26 @@ async fn pass(
     *GLOBAL
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = all;
+    apply_peer_rate(&dc_of(dc));
     Ok(())
+}
+
+/// Gives snapshots to other DCs' nodes their own sender and pace
+/// (`replication.standby_mb_per_second`, SE2102).
+fn apply_peer_rate(here: &str) {
+    let Some(raft) = node_engine::engine_raft() else {
+        return;
+    };
+    let far: std::collections::BTreeSet<u64> = GLOBAL
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter(|n| !n.dc.is_empty() && n.dc != here)
+        .map(|n| n.id)
+        .collect();
+    let bytes = super::setting(&STANDBY_MB_PER_SECOND).saturating_mul(1 << 20);
+    let f: sprig_raft::node::PeerRate = Arc::new(move |p| far.contains(&p).then_some(bytes));
+    raft.node().set_snapshot_peer_rate(Some(f));
 }
 
 /// This node's HTTP listener (`host:port`) from its gateway registration

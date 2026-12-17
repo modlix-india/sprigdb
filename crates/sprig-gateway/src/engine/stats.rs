@@ -22,10 +22,15 @@
 //!          collected); a collection here replaces it at once.
 //! refresh  automatic, in the background, one collection at a time per
 //!          process: a table without statistics once it holds AUTO_MIN_ROWS
-//!          rows, a table whose changes since its collection reach
-//!          REFRESH_SHARE of its rows (at least REFRESH_MIN), and a table
-//!          whose statistics count rows its
-//!          first entries don't have (emptied by TRUNCATE). Asked by a
+//!          rows, a table whose changes since its collection that added
+//!          no row (updates, deletes) reach REFRESH_SHARE of its rows, or
+//!          whose rows added since reach GROWTH_SHARE of them (both at
+//!          least REFRESH_MIN), and a table whose statistics count rows its
+//!          first entries don't have (emptied by TRUNCATE). A collection
+//!          reads the whole table, and the planner adds the rows added
+//!          since to its count, so a growing table is collected again only
+//!          once it doubled: a load of N rows reads about 2N rows in all,
+//!          not about 9N (SE2386). Asked by a
 //!          planner read on the node leading the tenant's unit and, every
 //!          CHECK_EVERY changes, by the commit that wrote the table, on the
 //!          node that ran it. Not asked again for RETRY after one started,
@@ -61,8 +66,13 @@ use super::table::TableDef;
 /// The environment switch: `off` stops plans reading the statistics and
 /// automatic collection.
 pub(crate) const SWITCH: &str = "SPRIGDB_ENGINE_STATS";
-/// Share of a table's rows whose changes make its statistics stale.
+/// Share of a table's rows whose changes that added no row (updates,
+/// deletes) make its statistics stale.
 pub(crate) const REFRESH_SHARE: f64 = 0.10;
+/// Share of a table's rows whose addition since its statistics makes them
+/// stale: the planner already adds the rows added to their count, and each
+/// collection reads the whole table (SE2386).
+pub(crate) const GROWTH_SHARE: f64 = 1.0;
 /// The fewest changes that make statistics stale.
 pub(crate) const REFRESH_MIN: u64 = 200;
 /// Rows a table without statistics reaches before they are collected.
@@ -350,8 +360,9 @@ pub(crate) fn wrote(tenant: u64, def: &Arc<TableDef>) {
             .map(|e| (e.stats.clone(), e.base))
     };
     if let Some((Some(st), base)) = held {
-        let (writes, _) = counters(tenant, object);
-        if st.version != def.version || stale(st.rows, writes.saturating_sub(base.0)) {
+        let (writes, net) = counters(tenant, object);
+        if st.version != def.version || stale(st.rows, writes.saturating_sub(base.0), net - base.1)
+        {
             ask_as(tenant, def, true);
         }
     } else {
@@ -368,7 +379,8 @@ pub(crate) fn wrote(tenant: u64, def: &Arc<TableDef>) {
                 None => net >= AUTO_MIN_ROWS as i64,
                 Some(st) => {
                     let base = base_for(tenant, object, Some(st));
-                    st.version != def.version || stale(st.rows, writes.saturating_sub(base.0))
+                    st.version != def.version
+                        || stale(st.rows, writes.saturating_sub(base.0), net - base.1)
                 }
             };
             if ask_now {
@@ -467,16 +479,22 @@ pub(crate) fn known(
         None => (stats.rows as i64 + (added - base.1)).max(0) as u64,
     };
     let since = writes.saturating_sub(base.0);
-    if emptied.is_some() || stats.version != def.version || stale(stats.rows, since) {
+    if emptied.is_some() || stats.version != def.version || stale(stats.rows, since, added - base.1)
+    {
         ask(tenant, def);
     }
     Some(Known { stats, rows })
 }
 
 /// Whether statistics taken over `rows` rows are stale after `changed`
-/// row changes.
-pub(crate) fn stale(rows: u64, changed: u64) -> bool {
-    changed as f64 >= (rows as f64 * REFRESH_SHARE).max(REFRESH_MIN as f64)
+/// row changes since, of which `added` (net) rows were added: the changes
+/// that added no row reach [`REFRESH_SHARE`] of the rows, or the rows
+/// added reach [`GROWTH_SHARE`] of them (each at least [`REFRESH_MIN`]).
+pub(crate) fn stale(rows: u64, changed: u64, added: i64) -> bool {
+    let grown = added.max(0) as u64;
+    let floor = REFRESH_MIN as f64;
+    changed.saturating_sub(grown) as f64 >= (rows as f64 * REFRESH_SHARE).max(floor)
+        || grown as f64 >= (rows as f64 * GROWTH_SHARE).max(floor)
 }
 
 /// Rows counted to check that a table still holds what its statistics say.
@@ -737,13 +755,67 @@ mod tests {
         assert_eq!(decode_note(&notes[0].1), Some((t, vec![(o, 4, 1)])));
         assert_eq!(decode_note(&notes[1].1), Some((t + 1, vec![(o, 1, 1)])));
         assert_eq!(decode_note(b"EVT1xyz"), None);
-        assert!(!stale(30_000, 2_999));
-        assert!(stale(30_000, 3_000));
-        assert!(!stale(100, 199));
-        assert!(stale(100, 200));
+        assert!(!stale(30_000, 2_999, 0));
+        assert!(stale(30_000, 3_000, 0));
+        assert!(stale(30_000, 3_000, -3_000), "deletes");
+        assert!(!stale(100, 199, 0));
+        assert!(stale(100, 200, 0));
         let k = record_key(t, o);
         assert_eq!(k[16], kind::META);
         assert!(k.ends_with(b"stats"));
+    }
+
+    const DUE: fn(u64, u64, i64) -> bool = stale;
+
+    /// Rows read by automatic collections over a load of `total` rows in
+    /// statements of `per` rows, asked as `wrote` asks (every
+    /// [`CHECK_EVERY`] changes): a collection reads the whole table and
+    /// finishes before the next statement.
+    fn load_reads(total: u64, per: u64, due: impl Fn(u64, u64, i64) -> bool) -> u64 {
+        let (mut rows, mut read, mut checked) = (0u64, 0u64, 0u64);
+        let mut st: Option<(u64, u64)> = None;
+        while rows < total {
+            rows = (rows + per).min(total);
+            if rows - checked < CHECK_EVERY {
+                continue;
+            }
+            checked = rows;
+            let ask = match st {
+                None => rows >= AUTO_MIN_ROWS,
+                Some((at, base)) => due(at, rows - base, (rows - base) as i64),
+            };
+            if ask {
+                read += rows;
+                st = Some((rows, rows));
+            }
+        }
+        read
+    }
+
+    /// SE2386: a load of 100,000 rows in statements of 1,000 read about
+    /// 1.1M rows in automatic collections (one every 10% of growth), the
+    /// shards led elsewhere through `UnitPeer` scans after the load.
+    #[test]
+    fn a_growing_load_is_collected_again_only_once_it_doubled() {
+        let reads = load_reads(100_000, 1_000, DUE);
+        assert!(reads <= 2 * 100_000 + AUTO_MIN_ROWS, "rows read {reads}");
+        for per in [1, 64, 100, 5_000] {
+            let r = load_reads(100_000, per, DUE);
+            assert!(r <= 2 * 100_000 + AUTO_MIN_ROWS, "rows read {r} at {per}");
+        }
+    }
+
+    /// Changes that add no row still refresh at `REFRESH_SHARE`; growth
+    /// once the rows doubled.
+    #[test]
+    fn updates_and_deletes_still_refresh_at_a_tenth() {
+        assert!(stale(100_000, 10_000, 0));
+        assert!(!stale(100_000, 9_999, 0));
+        assert!(stale(100_000, 10_000, -10_000));
+        assert!(!stale(100_000, 99_999, 99_999));
+        assert!(stale(100_000, 100_000, 100_000));
+        assert!(!stale(100_000, 55_000, 50_000));
+        assert!(stale(100_000, 60_000, 50_000));
     }
 
     async fn put(tx: &mut super::super::store::Tx, t: u64, o: u32, n: u32) -> bool {

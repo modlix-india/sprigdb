@@ -26,6 +26,7 @@ use bson::{Bson, Document, doc};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use sprig_common::Result;
+use sprig_engine::UnitId;
 use sprig_engine::row::record::RowSchema;
 use sprig_search::innodb::{Analyzer, COLUMN_GAP, Fold, Parser, Rules, Tok};
 use sprig_search::mongo_score::MongoTextScore;
@@ -279,6 +280,29 @@ pub(crate) fn retain(m: &Manager, tenant: u64, object: u32, keep: &[(String, Doc
     for x in go {
         m.drop_index(&x);
     }
+}
+
+/// Takes every collection index of `unit` out of the registry (this node's
+/// replica of the unit left it; the caller drops them).
+pub(crate) fn take_unit(unit: UnitId) -> Vec<Arc<FtIndex>> {
+    let mut r = lock(registry());
+    let mut out = Vec::new();
+    for list in r.values_mut() {
+        let (gone, stay): (Vec<_>, Vec<_>) = std::mem::take(list)
+            .into_iter()
+            .partition(|x| x.def.unit() == unit);
+        *list = stay;
+        out.extend(gone);
+    }
+    r.retain(|_, list| !list.is_empty());
+    out
+}
+
+/// Whether the registry holds a collection index of `unit`.
+pub(crate) fn holds_unit(unit: UnitId) -> bool {
+    lock(registry())
+        .values()
+        .any(|list| list.iter().any(|x| x.def.unit() == unit))
 }
 
 /// Drops every collection index of `tenant` (the tenant left the node).

@@ -648,9 +648,13 @@ impl crate::Engine {
             CommitPath::settle(self, ticket.durable_ticket()).map_err(PartError::ends)?;
             return Ok(cts);
         }
+        // No cutover here of rows the proxy locked may land between the
+        // check of its maps and its prepare record, which the cutover then
+        // waits for (SE2196): held until the record is queued.
+        let held = t.hold_own_cutovers(&mut req.writes.iter().map(|(k, _)| k.as_ref()));
         // A cutover here moved rows the proxy locked: its locks no longer
         // keep writers of those rows out (SE2140).
-        if !t.maps_held() {
+        if held.is_none() || !t.maps_held() {
             t.rollback();
             self.drop_proxy(at);
             return Err(PartError::ends(super::errors::map_changed()));

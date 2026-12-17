@@ -121,6 +121,8 @@ pub mod session;
 // Reads a session on the leader sends to a copy.
 pub mod ship;
 pub mod sink_peer;
+// Learner lag of this node's standby replicas, for its DC's controller (SE2103).
+pub mod standby_lag;
 // Online index builds' backfill across shards and nodes (N2 M16 step 4).
 pub mod backfill_peer;
 /// Full-text searches of shards held elsewhere (SE2251).

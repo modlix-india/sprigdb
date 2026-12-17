@@ -1321,14 +1321,22 @@ fn kind_of(
 
 impl Manager {
     fn new(d: &Arc<Dispatcher>) -> Arc<Self> {
-        Arc::new(Self {
+        let m = Arc::new(Self {
             d: Arc::clone(d),
             // Not under `idx/`: full text reopens every directory there as
             // one of its own and removes what it can't read.
             root: d.engine().data_dir().join(ROOT),
             tables: Mutex::new(HashMap::new()),
             parked: Mutex::new(HashMap::new()),
-        })
+        });
+        // A replica that leaves this node takes its graphs (SE2420).
+        let weak = Arc::downgrade(&m);
+        d.on_unit_gone(Arc::new(move |unit| {
+            if let Some(m) = weak.upgrade() {
+                m.forget_unit(unit);
+            }
+        }));
+        m
     }
 
     /// A manager of `eng`'s vector indexes on a dispatcher of its own
@@ -1935,6 +1943,62 @@ impl Manager {
     pub(crate) fn forget_tenant(&self, tenant: u64) {
         self.retain_tables(tenant, &|_| false);
         remove_dir(&self.root.join(format!("u{tenant}")));
+    }
+
+    /// Drops every graph of `unit` (and its parked files) with files and
+    /// floors, then whatever else is left under the unit's directory: this
+    /// node's replica of the unit left it (SE2420). The workers are waited
+    /// for, so nothing writes there afterwards. Returns how many indexes it
+    /// dropped.
+    pub(crate) fn forget_unit(&self, unit: UnitId) -> usize {
+        {
+            let mut parked = lock(&self.parked);
+            parked.retain(|_, files| {
+                files.retain(|(def, d)| {
+                    let gone = def.unit() == unit;
+                    if gone {
+                        remove_dir(d);
+                    }
+                    !gone
+                });
+                !files.is_empty()
+            });
+        }
+        let mut gone: Vec<Arc<VecIndex>> = Vec::new();
+        {
+            let mut tables = lock(&self.tables);
+            for t in tables.values_mut() {
+                let (out, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut t.indexes)
+                    .into_iter()
+                    .partition(|x| x.def.unit() == unit);
+                t.indexes = keep;
+                gone.extend(out);
+            }
+            tables.retain(|_, t| !t.indexes.is_empty());
+        }
+        for x in &gone {
+            self.d
+                .drop_index_and_wait(&x.handle, super::applyidx::GONE_WAIT);
+            remove_dir(&x.dir);
+        }
+        let tables = lock(&self.tables);
+        let made = tables
+            .values()
+            .any(|t| t.indexes.iter().any(|x| x.def.unit() == unit));
+        let dir = self.root.join(format!("u{}", unit.0));
+        let left = dir.exists();
+        if !made {
+            remove_dir(&dir);
+        }
+        drop(tables);
+        if !gone.is_empty() || left {
+            tracing::info!(
+                unit = unit.0,
+                indexes = gone.len(),
+                "vector: this node's replica of the unit left; its index files were dropped"
+            );
+        }
+        gone.len()
     }
 
     /// Drops every index of tables of `tenant` that `keep` doesn't name.

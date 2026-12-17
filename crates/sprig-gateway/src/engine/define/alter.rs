@@ -13,6 +13,10 @@
 //! check, go once no key uses it, right after the drops, as MySQL's
 //! hidden column goes with its index; on the MySQL port a column such a
 //! hidden column reads can't be renamed (3837), as on MySQL 8.4.
+//!
+//! On the MySQL port a column that something else in the table uses
+//! can't be renamed or dropped, as on MySQL 8.4 (`mysql_dependents`); the
+//! MariaDB port renames the column inside those expressions instead.
 
 use super::expr::{self, E};
 use super::lex::{T, Tok};
@@ -34,13 +38,19 @@ enum Clause {
         col: RawCol,
         if_exists: bool,
     },
-    RenameColumn(String, String),
-    SetDefault(String, Default),
-    DropDefault(String),
-    SetVisible(String, bool),
+    /// `RENAME COLUMN [IF EXISTS] a TO b`.
+    RenameColumn(String, String, bool),
+    /// `ALTER COLUMN [IF EXISTS] c ...`: the column and `IF EXISTS`.
+    SetDefault(String, Default, bool),
+    DropDefault(String, bool),
+    SetVisible(String, bool, bool),
     AddColumns(Vec<RawCol>, bool),
-    RenameKey(String, String),
+    /// `RENAME INDEX [IF EXISTS] a TO b`.
+    RenameKey(String, String, bool),
     Add(Raw),
+    /// MariaDB's `ADD .. KEY IF NOT EXISTS`: keys and foreign keys whose
+    /// name is taken are skipped (Note 1061).
+    AddIfNew(Raw),
     /// MariaDB's `ADD CONSTRAINT IF NOT EXISTS name CHECK (..)`.
     AddCheckIfNew(String, E),
     KeyIgnored(String, bool),
@@ -51,8 +61,14 @@ enum Clause {
     Nothing,
 }
 
-/// Applies the statement in `t` to `def`.
-pub(super) fn apply(def: &Def, t: &[Tok], cx: &Ctx) -> Result<Def, Fail> {
+/// A note the statement raised: (MariaDB's order group, code, message).
+pub(super) type Note = (u8, u16, String);
+
+/// Applies the statement in `t` to `def`, with the notes of the clauses
+/// it skipped (`IF [NOT] EXISTS`), in MariaDB's order; the MySQL port
+/// raises none (its server takes none of these forms; the port's own
+/// rewrites write some).
+pub(super) fn apply(def: &Def, t: &[Tok], cx: &Ctx) -> Result<(Def, Vec<Note>), Fail> {
     let mut p = P {
         t,
         i: 0,
@@ -66,8 +82,13 @@ pub(super) fn apply(def: &Def, t: &[Tok], cx: &Ctx) -> Result<Def, Fail> {
         read_alter(&mut p, &def.cs.0)?
     };
     let mut d = def.clone();
-    run(&mut d, clauses, cx)?;
-    Ok(d)
+    let mut notes = Vec::new();
+    run(&mut d, clauses, cx, &mut notes)?;
+    if cx.mysql {
+        notes.clear();
+    }
+    notes.sort_by_key(|n| n.0);
+    Ok((d, notes))
 }
 
 fn skip_algorithm_lock(p: &mut P<'_>) -> Result<bool, Fail> {
@@ -102,10 +123,7 @@ fn create_index(p: &mut P<'_>, cs: &str) -> Result<Vec<Clause>, Fail> {
         KeyKind::Plain
     };
     p.want("INDEX")?;
-    if p.eat("IF") {
-        p.want("NOT")?;
-        p.want("EXISTS")?;
-    }
+    let ine = if_not_exists(p)?;
     let name = p.ident()?;
     let using = if p.eat("USING") || p.eat("TYPE") {
         Some(p.ident()?.to_ascii_uppercase())
@@ -122,10 +140,15 @@ fn create_index(p: &mut P<'_>, cs: &str) -> Result<Vec<Clause>, Fail> {
     while skip_algorithm_lock(p)? {}
     super::end(p)?;
     let _ = cs;
-    Ok(vec![Clause::Add(Raw {
+    let raw = Raw {
         keys: vec![k],
         ..Raw::default()
-    })])
+    };
+    Ok(vec![if ine {
+        Clause::AddIfNew(raw)
+    } else {
+        Clause::Add(raw)
+    }])
 }
 
 fn drop_index(p: &mut P<'_>) -> Result<Vec<Clause>, Fail> {
@@ -166,6 +189,40 @@ fn if_not_exists(p: &mut P<'_>) -> Result<bool, Fail> {
     } else {
         Ok(false)
     }
+}
+
+/// Where MariaDB's `IF NOT EXISTS` stands after the kind of key in an
+/// `ADD` (`[CONSTRAINT [n]] PRIMARY KEY | UNIQUE [KEY|INDEX] | FOREIGN KEY |
+/// FULLTEXT|SPATIAL [KEY|INDEX] IF NOT EXISTS ..`), on the MariaDB port.
+fn key_if_not_exists(p: &P<'_>) -> Option<usize> {
+    if p.mysql {
+        return None;
+    }
+    let mut j = 0;
+    if p.is_at(j, "CONSTRAINT") {
+        j += 1;
+        if !["PRIMARY", "UNIQUE", "FOREIGN", "CHECK"]
+            .iter()
+            .any(|w| p.is_at(j, w))
+        {
+            j += 1;
+        }
+    }
+    if p.is_at(j, "PRIMARY") || p.is_at(j, "FOREIGN") {
+        j += 1;
+        if !p.is_at(j, "KEY") {
+            return None;
+        }
+        j += 1;
+    } else if p.is_at(j, "UNIQUE") || p.is_at(j, "FULLTEXT") || p.is_at(j, "SPATIAL") {
+        j += 1;
+        if p.is_at(j, "KEY") || p.is_at(j, "INDEX") {
+            j += 1;
+        }
+    } else {
+        return None;
+    }
+    (p.is_at(j, "IF") && p.is_at(j + 1, "NOT") && p.is_at(j + 2, "EXISTS")).then_some(p.i + j)
 }
 
 /// `FIRST` / `AFTER x` after a column definition.
@@ -254,7 +311,25 @@ fn read_alter(p: &mut P<'_>, cs: &str) -> Result<Vec<Clause>, Fail> {
                     if_not_exists(p)?;
                     let mut raw = Raw::default();
                     raw.keys.push(key_body(p, KeyKind::Plain, true)?);
-                    out.push(Clause::Add(raw));
+                    out.push(Clause::AddIfNew(raw));
+                } else if let Some(at) = key_if_not_exists(p) {
+                    // MariaDB's `IF NOT EXISTS` after the kind of key:
+                    // read without it.
+                    let mut raw = Raw::default();
+                    let mut sub: Vec<Tok> = p.t[p.i..at].to_vec();
+                    sub.extend_from_slice(&p.t[at + 3..]);
+                    let mut q = P {
+                        t: &sub,
+                        i: 0,
+                        mysql: p.mysql,
+                    };
+                    let back = |i: usize| if p.i + i >= at { i + 3 } else { i };
+                    element(&mut q, &mut raw, cs).map_err(|f| match f {
+                        Fail::Syntax(i) => Fail::Syntax(p.i + back(i)),
+                        f => f,
+                    })?;
+                    p.i += back(q.i);
+                    out.push(Clause::AddIfNew(raw));
                 } else {
                     p.i = save;
                     let mut raw = Raw::default();
@@ -340,13 +415,15 @@ fn read_alter(p: &mut P<'_>, cs: &str) -> Result<Vec<Clause>, Fail> {
             });
         } else if p.eat("RENAME") {
             if p.eat("COLUMN") {
+                let ie = !p.mysql && if_exists(p)?;
                 let a = p.ident()?;
                 p.want("TO")?;
-                out.push(Clause::RenameColumn(a, p.ident()?));
+                out.push(Clause::RenameColumn(a, p.ident()?, ie));
             } else if p.eat("INDEX") || p.eat("KEY") {
+                let ie = !p.mysql && if_exists(p)?;
                 let a = p.ident()?;
                 p.want("TO")?;
-                out.push(Clause::RenameKey(a, p.ident()?));
+                out.push(Clause::RenameKey(a, p.ident()?, ie));
             } else {
                 return Err(refuse(
                     "ALTER TABLE that renames the table among other changes (rename it in a statement of its own)",
@@ -366,7 +443,7 @@ fn read_alter(p: &mut P<'_>, cs: &str) -> Result<Vec<Clause>, Fail> {
                 }
             } else {
                 p.eat("COLUMN");
-                p.eat("IF");
+                let ie = p.eat("IF");
                 if p.is("EXISTS") {
                     p.i += 1;
                 }
@@ -374,17 +451,17 @@ fn read_alter(p: &mut P<'_>, cs: &str) -> Result<Vec<Clause>, Fail> {
                 if p.eat("SET") {
                     if p.eat("DEFAULT") {
                         let d = super::default_value(p, cs)?;
-                        out.push(Clause::SetDefault(n, d));
+                        out.push(Clause::SetDefault(n, d, ie));
                     } else if p.eat("VISIBLE") {
-                        out.push(Clause::SetVisible(n, true));
+                        out.push(Clause::SetVisible(n, true, ie));
                     } else {
                         p.want("INVISIBLE")?;
-                        out.push(Clause::SetVisible(n, false));
+                        out.push(Clause::SetVisible(n, false, ie));
                     }
                 } else {
                     p.want("DROP")?;
                     p.want("DEFAULT")?;
-                    out.push(Clause::DropDefault(n));
+                    out.push(Clause::DropDefault(n, ie));
                 }
             }
         } else if p.eat("CONVERT") {
@@ -454,7 +531,11 @@ fn reads(e: &E, c: &str) -> bool {
 }
 
 #[allow(clippy::too_many_lines)] // the phases in order
-fn run(d: &mut Def, clauses: Vec<Clause>, cx: &Ctx) -> Result<(), Fail> {
+fn run(d: &mut Def, clauses: Vec<Clause>, cx: &Ctx, notes: &mut Vec<Note>) -> Result<(), Fail> {
+    // MariaDB's notes for skipped clauses come in this order: columns
+    // added, columns changed, columns altered or renamed, drops, index
+    // renames, keys added, checks added; each in statement order.
+    let unknown = |n: &str, t: &str| (1054, format!("Unknown column '{n}' in '{t}'"));
     let part_changes: Vec<super::partition::Change> = clauses
         .iter()
         .filter_map(|c| match c {
@@ -462,6 +543,9 @@ fn run(d: &mut Def, clauses: Vec<Clause>, cx: &Ctx) -> Result<(), Fail> {
             _ => None,
         })
         .collect();
+    if cx.mysql {
+        mysql_dependents(d, &clauses)?;
+    }
     // Phase 1: drops.
     let mut dropped_cols: Vec<String> = Vec::new();
     for c in &clauses {
@@ -471,7 +555,11 @@ fn run(d: &mut Def, clauses: Vec<Clause>, cx: &Ctx) -> Result<(), Fail> {
                     dropped_cols.push(d.cols[i].name.clone());
                     d.cols.remove(i);
                 }
-                None if *ie => {}
+                None if *ie => notes.push((
+                    4,
+                    1091,
+                    format!("Can't DROP COLUMN `{n}`; check that it exists"),
+                )),
                 None => {
                     return Err(err(
                         1091,
@@ -484,7 +572,11 @@ fn run(d: &mut Def, clauses: Vec<Clause>, cx: &Ctx) -> Result<(), Fail> {
                 Some(i) => {
                     d.keys.remove(i);
                 }
-                None if *ie => {}
+                None if *ie => notes.push((
+                    4,
+                    1091,
+                    format!("Can't DROP INDEX `{n}`; check that it exists"),
+                )),
                 None => {
                     return Err(err(
                         1091,
@@ -510,7 +602,11 @@ fn run(d: &mut Def, clauses: Vec<Clause>, cx: &Ctx) -> Result<(), Fail> {
                     Some(i) => {
                         d.fks.remove(i);
                     }
-                    None if *ie => {}
+                    None if *ie => notes.push((
+                        4,
+                        1091,
+                        format!("Can't DROP FOREIGN KEY `{n}`; check that it exists"),
+                    )),
                     None => {
                         return Err(err(
                             1091,
@@ -531,7 +627,13 @@ fn run(d: &mut Def, clauses: Vec<Clause>, cx: &Ctx) -> Result<(), Fail> {
                     .position(|k| k.kind == KeyKind::Unique && k.name.eq_ignore_ascii_case(n))
                 {
                     d.keys.remove(i);
-                } else if !*ie {
+                } else if *ie {
+                    notes.push((
+                        4,
+                        1091,
+                        format!("Can't DROP CONSTRAINT `{n}`; check that it exists"),
+                    ));
+                } else {
                     return Err(err(
                         1091,
                         "42000",
@@ -627,6 +729,8 @@ fn run(d: &mut Def, clauses: Vec<Clause>, cx: &Ctx) -> Result<(), Fail> {
             } => {
                 let Some(i) = d.col(old) else {
                     if *if_exists {
+                        let (c, m) = unknown(old, &d.name);
+                        notes.push((2, c, m));
                         continue;
                     }
                     return Err(err(
@@ -637,9 +741,6 @@ fn run(d: &mut Def, clauses: Vec<Clause>, cx: &Ctx) -> Result<(), Fail> {
                 };
                 let mut rc = col.clone();
                 let newname = rc.col.name.clone();
-                if !newname.eq_ignore_ascii_case(&d.cols[i].name) {
-                    fx_rename(d, i, cx)?;
-                }
                 if !newname.eq_ignore_ascii_case(&d.cols[i].name) && d.col(&newname).is_some() {
                     return Err(err(
                         1060,
@@ -672,16 +773,19 @@ fn run(d: &mut Def, clauses: Vec<Clause>, cx: &Ctx) -> Result<(), Fail> {
                     moves.push((ci, d.cols[i].name.clone(), pl.clone()));
                 }
             }
-            Clause::RenameColumn(a, b) => {
+            Clause::RenameColumn(a, b, ie) => {
                 let Some(i) = d.col(a) else {
+                    if *ie {
+                        let (c, m) = unknown(a, &d.name);
+                        notes.push((3, c, m));
+                        continue;
+                    }
                     return Err(err(
                         1054,
                         "42S22",
                         format!("Unknown column '{a}' in '{}'", d.name),
                     ));
                 };
-                // MySQL refuses even a rename to the same name here.
-                fx_rename(d, i, cx)?;
                 if !a.eq_ignore_ascii_case(b) && d.col(b).is_some() {
                     return Err(err(1060, "42S21", format!("Duplicate column name '{b}'")));
                 }
@@ -689,8 +793,13 @@ fn run(d: &mut Def, clauses: Vec<Clause>, cx: &Ctx) -> Result<(), Fail> {
                 rename_everywhere(d, &old, b);
                 d.cols[i].name.clone_from(b);
             }
-            Clause::SetDefault(n, dv) => {
+            Clause::SetDefault(n, dv, ie) => {
                 let Some(i) = d.col(n) else {
+                    if *ie {
+                        let (c, m) = unknown(n, &d.name);
+                        notes.push((3, c, m));
+                        continue;
+                    }
                     return Err(err(
                         1054,
                         "42S22",
@@ -714,8 +823,13 @@ fn run(d: &mut Def, clauses: Vec<Clause>, cx: &Ctx) -> Result<(), Fail> {
                 }
                 d.cols[i].default = Some(dv.clone());
             }
-            Clause::DropDefault(n) => {
+            Clause::DropDefault(n, ie) => {
                 let Some(i) = d.col(n) else {
+                    if *ie {
+                        let (c, m) = unknown(n, &d.name);
+                        notes.push((3, c, m));
+                        continue;
+                    }
                     return Err(err(
                         1054,
                         "42S22",
@@ -724,8 +838,13 @@ fn run(d: &mut Def, clauses: Vec<Clause>, cx: &Ctx) -> Result<(), Fail> {
                 };
                 d.cols[i].default = None;
             }
-            Clause::SetVisible(n, v) => {
+            Clause::SetVisible(n, v, ie) => {
                 let Some(i) = d.col(n) else {
+                    if *ie {
+                        let (c, m) = unknown(n, &d.name);
+                        notes.push((3, c, m));
+                        continue;
+                    }
                     return Err(err(
                         1054,
                         "42S22",
@@ -742,6 +861,7 @@ fn run(d: &mut Def, clauses: Vec<Clause>, cx: &Ctx) -> Result<(), Fail> {
         if let Clause::AddColumns(cols, ine) = c {
             for rc in cols {
                 if *ine && d.col(&rc.col.name).is_some() {
+                    notes.push((1, 1060, format!("Duplicate column name '{}'", rc.col.name)));
                     continue;
                 }
                 let name = rc.col.name.clone();
@@ -779,8 +899,16 @@ fn run(d: &mut Def, clauses: Vec<Clause>, cx: &Ctx) -> Result<(), Fail> {
     }
     for c in clauses {
         match c {
-            Clause::RenameKey(a, b) => {
+            Clause::RenameKey(a, b, ie) => {
                 let Some(i) = d.key(&a) else {
+                    if ie {
+                        notes.push((
+                            5,
+                            1176,
+                            format!("Key '{a}' doesn't exist in table '{}'", d.name),
+                        ));
+                        continue;
+                    }
                     return Err(err(
                         1176,
                         "42000",
@@ -820,44 +948,53 @@ fn run(d: &mut Def, clauses: Vec<Clause>, cx: &Ctx) -> Result<(), Fail> {
                 }
                 d.keys[i].ignored = ig;
             }
-            Clause::Add(raw) => {
-                for mut k in raw.keys {
-                    // A plain or unique index a user's statement builds
-                    // online (`engine::ddl::USER_ONLINE`): published
-                    // ignored, made public once its entries are written. A
-                    // unique key of a table without a primary key may become
-                    // the table's key, so it takes the usual path.
-                    let keyed = d.keys.iter().any(|x| x.kind == KeyKind::Primary);
-                    let online = (k.kind == KeyKind::Plain || (k.kind == KeyKind::Unique && keyed))
-                        && !k.ignored
-                        && crate::engine::ddl::USER_ONLINE.try_with(|_| ()).is_ok();
-                    if online {
-                        // Published in `delete_only` first; the build moves
-                        // it to `write_only` behind the barrier (SE1661).
-                        k.ignored = true;
-                        super::set_delete_only(&mut k, true);
+            Clause::AddIfNew(mut raw) => {
+                let taken = |d: &Def, k: &Key| {
+                    if k.kind == KeyKind::Primary {
+                        d.keys.iter().any(|x| x.kind == KeyKind::Primary)
+                    } else {
+                        !k.name.is_empty() && d.key(&k.name).is_some()
                     }
-                    add_key(d, k)?;
-                    if online && let Some(name) = d.keys.last().map(|k| k.name.clone()) {
-                        let _ = crate::engine::ddl::USER_ONLINE.try_with(|v| {
-                            v.lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .push(name);
-                        });
+                };
+                let mut keys = Vec::new();
+                for k in std::mem::take(&mut raw.keys) {
+                    if taken(d, &k) {
+                        notes.push((
+                            6,
+                            1061,
+                            if k.kind == KeyKind::Primary {
+                                "Multiple primary key defined".to_owned()
+                            } else {
+                                format!("Duplicate key name '{}'", k.name)
+                            },
+                        ));
+                    } else {
+                        keys.push(k);
                     }
                 }
-                for f in raw.fks {
-                    add_fk(d, f, cx.mysql)?;
+                let mut fks = Vec::new();
+                for f in std::mem::take(&mut raw.fks) {
+                    let named = !f.name.is_empty()
+                        && (d.fks.iter().any(|x| x.name.eq_ignore_ascii_case(&f.name))
+                            || d.key(&f.name).is_some());
+                    if named {
+                        notes.push((6, 1061, format!("Duplicate key name '{}'", f.name)));
+                    } else {
+                        fks.push(f);
+                    }
                 }
-                for (n, e) in raw.checks {
-                    add_check(d, n, e)?;
-                }
+                raw.keys = keys;
+                raw.fks = fks;
+                add_raw(d, raw, cx)?;
             }
+            Clause::Add(raw) => add_raw(d, raw, cx)?,
             // A check of that name already there stays as it is (MariaDB
             // notes 1826; a functional key part over an expression another
             // index has keeps its column's check).
             Clause::AddCheckIfNew(n, e) => {
-                if !d.checks.iter().any(|c| c.name.eq_ignore_ascii_case(&n)) {
+                if d.checks.iter().any(|c| c.name.eq_ignore_ascii_case(&n)) {
+                    notes.push((7, 1826, format!("Duplicate CHECK constraint name '{n}'")));
+                } else {
                     add_check(d, Some(n), e)?;
                 }
             }
@@ -928,6 +1065,42 @@ fn run(d: &mut Def, clauses: Vec<Clause>, cx: &Ctx) -> Result<(), Fail> {
     Ok(())
 }
 
+/// Adds a clause's keys, foreign keys and checks.
+fn add_raw(d: &mut Def, raw: Raw, cx: &Ctx) -> Result<(), Fail> {
+    for mut k in raw.keys {
+        // A plain or unique index a user's statement builds
+        // online (`engine::ddl::USER_ONLINE`): published
+        // ignored, made public once its entries are written. A
+        // unique key of a table without a primary key may become
+        // the table's key, so it takes the usual path.
+        let keyed = d.keys.iter().any(|x| x.kind == KeyKind::Primary);
+        let online = (k.kind == KeyKind::Plain || (k.kind == KeyKind::Unique && keyed))
+            && !k.ignored
+            && crate::engine::ddl::USER_ONLINE.try_with(|_| ()).is_ok();
+        if online {
+            // Published in `delete_only` first; the build moves
+            // it to `write_only` behind the barrier (SE1661).
+            k.ignored = true;
+            super::set_delete_only(&mut k, true);
+        }
+        add_key(d, k)?;
+        if online && let Some(name) = d.keys.last().map(|k| k.name.clone()) {
+            let _ = crate::engine::ddl::USER_ONLINE.try_with(|v| {
+                v.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(name);
+            });
+        }
+    }
+    for f in raw.fks {
+        add_fk(d, f, cx.mysql)?;
+    }
+    for (n, e) in raw.checks {
+        add_check(d, n, e)?;
+    }
+    Ok(())
+}
+
 /// Drops each functional key part's hidden column that no key uses any
 /// more, with its hidden check (see the module docs).
 fn drop_unkeyed_fx(d: &mut Def) {
@@ -954,23 +1127,180 @@ fn drop_unkeyed_fx(d: &mut Def) {
     });
 }
 
-/// MySQL 8.4's 3837 on the MySQL port for renaming column `i`, which a
-/// functional key part's hidden column reads (named as defined).
-fn fx_rename(d: &Def, i: usize, cx: &Ctx) -> Result<(), Fail> {
-    let name = &d.cols[i].name;
-    let used = cx.mysql
-        && d.cols.iter().any(|c| {
-            sprig_sql::compat::fxindex::is_fx_column(&c.name)
-                && c.generated.as_ref().is_some_and(|(g, _)| reads(g, name))
-        });
-    if used {
-        return Err(err(
-            3837,
-            "HY000",
-            format!(
-                "Column '{name}' has a functional index dependency and cannot be dropped or renamed."
-            ),
-        ));
+/// A column the statement renames or drops, in statement order.
+struct Touched {
+    /// Its place in the table before the statement.
+    i: usize,
+    dropped: bool,
+    /// Renamed to another name (case aside), or dropped: what a check
+    /// minds.
+    other_name: bool,
+    /// The name as the statement writes it (3959 names it so).
+    written: String,
+}
+
+/// MySQL 8.4's refusal, on the MySQL port, to rename or drop a column that
+/// something the statement leaves in the table uses (observed on
+/// mysql:8.4.11):
+/// - first the table's checks, by name (lower case): 3959 for the first
+///   that uses a column renamed to another name or dropped, naming that
+///   column (the first such in the statement). A check of one column goes
+///   with that column when it is dropped.
+/// - then the columns renamed (`RENAME COLUMN`, even to the same name, or
+///   `CHANGE` to another name) or dropped, in table order, each against
+///   the other columns in table order: 3108 when a generated column uses
+///   it, 3837 when a functional key part's hidden column does (one a key
+///   still uses), 3766 when a default expression does.
+///
+/// A dependent the statement drops or defines again (`CHANGE`, `MODIFY`,
+/// `ALTER COLUMN .. DEFAULT`, `DROP CONSTRAINT`, `DROP INDEX`) no longer
+/// counts. 3959 names the column as the statement writes it; the others
+/// name it as defined.
+#[allow(clippy::too_many_lines)] // the clauses read, then the two passes in order
+fn mysql_dependents(d: &Def, clauses: &[Clause]) -> Result<(), Fail> {
+    use sprig_sql::compat::fxindex::{fx_column_of_check, is_fx_column};
+    let mut touched: Vec<Touched> = Vec::new();
+    let mut gone_checks: Vec<&str> = Vec::new();
+    let mut gone_keys: Vec<&str> = Vec::new();
+    let mut gone_primary = false;
+    let mut redefined: Vec<usize> = Vec::new();
+    let mut new_default: Vec<usize> = Vec::new();
+    for c in clauses {
+        match c {
+            Clause::DropColumn(n, _) => {
+                if let Some(i) = d.col(n) {
+                    touched.push(Touched {
+                        i,
+                        dropped: true,
+                        other_name: true,
+                        written: n.clone(),
+                    });
+                }
+            }
+            Clause::RenameColumn(a, b, _) => {
+                if let Some(i) = d.col(a) {
+                    touched.push(Touched {
+                        i,
+                        dropped: false,
+                        other_name: !b.eq_ignore_ascii_case(&d.cols[i].name),
+                        written: a.clone(),
+                    });
+                }
+            }
+            Clause::Change { old, col, .. } => {
+                if let Some(i) = d.col(old) {
+                    redefined.push(i);
+                    if !col.col.name.eq_ignore_ascii_case(&d.cols[i].name) {
+                        touched.push(Touched {
+                            i,
+                            dropped: false,
+                            other_name: true,
+                            written: old.clone(),
+                        });
+                    }
+                }
+            }
+            Clause::SetDefault(n, _, _) | Clause::DropDefault(n, _) => {
+                if let Some(i) = d.col(n) {
+                    new_default.push(i);
+                }
+            }
+            Clause::DropConstraint(n, _) => gone_checks.push(n),
+            Clause::DropKey(n, _) => gone_keys.push(n),
+            Clause::DropPrimary => gone_primary = true,
+            _ => {}
+        }
+    }
+    if touched.is_empty() {
+        return Ok(());
+    }
+    let dropped = |j: usize| touched.iter().any(|t| t.dropped && t.i == j);
+    // Checks first, by name.
+    let mut checks: Vec<&super::Check> = d
+        .checks
+        .iter()
+        .filter(|ch| {
+            fx_column_of_check(&ch.name).is_none()
+                && !gone_checks.iter().any(|g| g.eq_ignore_ascii_case(&ch.name))
+        })
+        .collect();
+    checks.sort_by_key(|ch| ch.name.to_lowercase());
+    for ch in checks {
+        let mut used = Vec::new();
+        expr::columns(&ch.expr, &mut used);
+        let names_col = |i: usize| used.iter().any(|u| u.eq_ignore_ascii_case(&d.cols[i].name));
+        let one_column = used.iter().all(|u| u.eq_ignore_ascii_case(&used[0]));
+        if let Some(t) = touched
+            .iter()
+            .find(|t| t.other_name && names_col(t.i) && !(t.dropped && one_column))
+        {
+            return Err(err(
+                3959,
+                "HY000",
+                format!(
+                    "Check constraint '{}' uses column '{}', hence column cannot be dropped or renamed.",
+                    ch.name, t.written
+                ),
+            ));
+        }
+    }
+    // Then generated columns, functional key parts and default
+    // expressions, column by column in table order.
+    let keyed = |n: &str| {
+        d.keys.iter().any(|k| {
+            let gone = if k.kind == KeyKind::Primary {
+                gone_primary
+            } else {
+                gone_keys.iter().any(|g| g.eq_ignore_ascii_case(&k.name))
+            };
+            !gone && k.parts.iter().any(|p| p.col.eq_ignore_ascii_case(n))
+        })
+    };
+    let mut order: Vec<usize> = touched.iter().map(|t| t.i).collect();
+    order.sort_unstable();
+    order.dedup();
+    for i in order {
+        let name = &d.cols[i].name;
+        for (j, c) in d.cols.iter().enumerate() {
+            if j == i || dropped(j) {
+                continue;
+            }
+            let fx = is_fx_column(&c.name);
+            if let Some((g, _)) = &c.generated
+                && (fx || !redefined.contains(&j))
+                && reads(g, name)
+            {
+                if !fx {
+                    return Err(err(
+                        3108,
+                        "HY000",
+                        format!("Column '{name}' has a generated column dependency."),
+                    ));
+                }
+                if keyed(&c.name) {
+                    return Err(err(
+                        3837,
+                        "HY000",
+                        format!(
+                            "Column '{name}' has a functional index dependency and cannot be dropped or renamed."
+                        ),
+                    ));
+                }
+            }
+            if !redefined.contains(&j)
+                && !new_default.contains(&j)
+                && matches!(&c.default, Some(Default::Expr(e)) if reads(e, name))
+            {
+                return Err(err(
+                    3766,
+                    "HY000",
+                    format!(
+                        "Column '{name}' of table '{}' has a default value expression dependency and cannot be dropped or renamed.",
+                        d.name
+                    ),
+                ));
+            }
+        }
     }
     Ok(())
 }

@@ -41,7 +41,7 @@ EXPLAIN SELECT o.id, o.total FROM orders o WHERE o.customer_id = 42 ORDER BY o.c
 ### Fix
 
 - When the plan reads the whole table (`type` `ALL`, or `index` with `rows` near the table's size) for a selective condition, add an index, or let [automatic indexing](#automatic-indexing-doesnt-act) add one.
-- Keep the table's statistics fresh: the node refreshes them after 10% of a table's rows change, and `ANALYZE TABLE` refreshes them now.
+- Keep the table's statistics fresh: the node refreshes them after 10% of a table's rows are updated or deleted, or once the table has doubled in size, and `ANALYZE TABLE` refreshes them now.
 - When the time is in admission, see [Timeouts and caps](#timeouts-and-caps).
 
 ## Missing indexes

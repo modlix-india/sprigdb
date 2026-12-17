@@ -71,6 +71,7 @@ pub mod records;
 pub mod rows;
 pub mod settings;
 mod sql;
+pub mod standby_lag;
 pub mod store;
 pub mod units;
 pub mod version;

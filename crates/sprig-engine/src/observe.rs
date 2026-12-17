@@ -36,6 +36,15 @@ pub trait ApplyObserver: Send + Sync {
     fn ingested(&self, unit: UnitId, index: u64) {
         let _ = (unit, index);
     }
+
+    /// This node's replica of `unit` left it (a move, a removal; its keys
+    /// were dropped): whatever the observer keeps of the unit goes too, files
+    /// included. Called once per departure, from
+    /// [`crate::Engine::forget_unit_parts`], before the unit's log floors go
+    /// and before a new replica of it can start here.
+    fn forgotten(&self, unit: UnitId) {
+        let _ = unit;
+    }
 }
 
 /// Event notes: payload notes that are change records of their own, not

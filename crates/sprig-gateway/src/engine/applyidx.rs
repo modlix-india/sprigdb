@@ -498,11 +498,39 @@ struct UnitState {
     handles: Vec<Arc<Handle>>,
 }
 
+/// What an index manager does when this node's replica of a unit leaves it
+/// ([`Dispatcher::on_unit_gone`]).
+pub(crate) type GoneListener = Arc<dyn Fn(UnitId) + Send + Sync>;
+
+/// How long a departed unit's index worker is waited for before its files
+/// are removed anyway.
+pub(crate) const GONE_WAIT: Duration = Duration::from_secs(10);
+
+/// The units with a directory `u<unit>` under `root` (an index manager's).
+#[cfg(test)]
+pub(crate) fn units_under(root: &std::path::Path) -> Vec<u64> {
+    let mut out: Vec<u64> = std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            e.file_name()
+                .to_str()
+                .and_then(|n| n.strip_prefix('u'))
+                .and_then(|n| n.parse().ok())
+        })
+        .collect();
+    out.sort_unstable();
+    out
+}
+
 /// The node's apply observer for every apply-time index.
 pub(crate) struct Dispatcher {
     eng: sprig_engine::Engine,
     units: Mutex<HashMap<UnitId, UnitState>>,
     progress: Condvar,
+    /// The index managers' listeners for replicas that left (SE2420).
+    gone: Mutex<Vec<GoneListener>>,
 }
 
 impl std::fmt::Debug for Dispatcher {
@@ -588,6 +616,32 @@ impl Dispatcher {
             eng,
             units: Mutex::new(HashMap::new()),
             progress: Condvar::new(),
+            gone: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Registers what an index manager does when this node's replica of a
+    /// unit leaves it: drop its indexes of the unit, files included.
+    pub(crate) fn on_unit_gone(&self, f: GoneListener) {
+        lock(&self.gone).push(f);
+    }
+
+    /// This node's replica of `unit` left it (the engine's
+    /// [`ApplyObserver::forgotten`]): every manager drops its indexes of the
+    /// unit, then any index of it still registered stops. Runs on the
+    /// replica's drop, before a new replica of the unit can start here.
+    fn unit_gone(&self, unit: UnitId) {
+        let listeners = lock(&self.gone).clone();
+        for f in &listeners {
+            f(unit);
+        }
+        let left: Vec<Arc<Handle>> = lock(&self.units)
+            .get_mut(&unit)
+            .map(|us| std::mem::take(&mut us.handles))
+            .unwrap_or_default();
+        for h in &left {
+            tracing::info!(index = %h.name, unit = unit.0, "apply-time index: its unit's replica left this node; stopped");
+            self.drop_index_and_wait(h, GONE_WAIT);
         }
     }
 
@@ -815,6 +869,29 @@ impl Dispatcher {
         }
     }
 
+    /// [`Dispatcher::drop_index`], then waits up to `wait` for the worker to
+    /// end, so that it writes no file and raises no floor after this returns
+    /// (its unit left this node; the caller removes the files next). The
+    /// floor is cleared again once the worker ended.
+    pub(crate) fn drop_index_and_wait(&self, h: &Arc<Handle>, wait: Duration) {
+        self.drop_index(h);
+        let worker = lock(&h.worker).take();
+        if let Some(j) = worker {
+            let until = Instant::now() + wait;
+            while !j.is_finished() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if j.is_finished() {
+                let _ = j.join();
+            } else {
+                tracing::warn!(index = %h.name, "apply-time index: a departed unit's worker didn't stop in time; its files go anyway");
+            }
+        }
+        if let Err(e) = self.eng.clear_log_floor(&h.name) {
+            tracing::warn!(index = %h.name, error = %e, "apply-time index: its log floor wasn't cleared");
+        }
+    }
+
     /// Stops `h`'s worker and waits for it, keeping its floor and files
     /// (tests; a process that stops simply exits).
     #[cfg(test)]
@@ -876,6 +953,12 @@ impl ApplyObserver for Observer {
     fn ingested(&self, unit: UnitId, index: u64) {
         if let Some(d) = self.0.upgrade() {
             d.reset_unit(unit, index);
+        }
+    }
+
+    fn forgotten(&self, unit: UnitId) {
+        if let Some(d) = self.0.upgrade() {
+            d.unit_gone(unit);
         }
     }
 }

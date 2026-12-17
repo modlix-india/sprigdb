@@ -80,6 +80,35 @@ struct Cluster {
     config: fn(u64) -> RaftConfig,
 }
 
+/// How long one XA test may run (the bank: its own length on top), so a
+/// deadlock fails fast with a message instead of hanging the run (SE2355:
+/// one hung for over 25 minutes).
+const XA_TEST_LIMIT: Duration = Duration::from_secs(120);
+
+/// Runs `body` on its own thread and fails if it hasn't finished within
+/// `limit` (a deadlock or a hung wait); its panic is the test's.
+fn within(limit: Duration, what: &str, body: impl FnOnce() + Send + 'static) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let h = std::thread::Builder::new()
+        .name(what.to_owned())
+        .spawn(move || {
+            body();
+            let _ = tx.send(());
+        })
+        .unwrap();
+    match rx.recv_timeout(limit) {
+        Ok(()) => h.join().unwrap(),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            if let Err(p) = h.join() {
+                std::panic::resume_unwind(p);
+            }
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            panic!("{what} did not finish within {limit:?}: a deadlock or a hung wait");
+        }
+    }
+}
+
 fn until<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
     let deadline = Instant::now() + WAIT;
     loop {
@@ -560,6 +589,333 @@ fn a_prepared_xa_transaction_survives_a_failover() {
     for id in c.replicas.keys() {
         assert_eq!(c.get(*id, &k).as_deref(), Some(&b"xa"[..]));
     }
+}
+
+/// Moves `unit`'s leadership to replica `to`.
+fn move_lead(c: &Cluster, unit: UnitId, to: u64) {
+    until("the unit's leadership to move", || {
+        if c.replicas[&to].engine.leader_epoch(unit) > 0 {
+            return Some(());
+        }
+        let from = c.leader(unit);
+        let _ = c.replicas[&from].node.node().transfer_leader(unit.0, to);
+        std::thread::sleep(Duration::from_millis(20));
+        None
+    });
+}
+
+/// Puts `k -> v` once on replica `id`, with a short lock wait.
+fn try_put(c: &Cluster, id: u64, k: &[u8], v: &[u8]) -> sprig_common::Result<()> {
+    let opts = TxnOptions {
+        lock_wait_timeout: Some(Duration::from_millis(300)),
+        ..TxnOptions::default()
+    };
+    let mut t = c.replicas[&id].engine.begin(opts)?;
+    t.put(k.to_vec(), Bytes::copy_from_slice(v))?;
+    t.commit()?.wait()
+}
+
+/// The value of `k`, once every replica reads the same one.
+fn agreed(c: &Cluster, k: &[u8]) -> Option<Bytes> {
+    until("every replica to read the same value", || {
+        for r in c.replicas.values() {
+            r.engine.resolve_cross_unit();
+        }
+        let vs: Vec<Option<Bytes>> = c
+            .replicas
+            .keys()
+            .map(|id| c.try_get(*id, k).ok())
+            .collect::<Option<_>>()?;
+        vs.windows(2).all(|w| w[0] == w[1]).then(|| vs[0].clone())
+    })
+}
+
+/// Prepares a transfer of 10 from `ka` to `kb` (both at 100) on replica
+/// `l` as XA branch `xid`; its record is in `ka`'s unit (its first write).
+fn prepare_transfer(c: &Cluster, l: u64, (ka, kb): (&[u8], &[u8]), xid: &[u8]) {
+    let e = &c.replicas[&l].engine;
+    let mut t = e.begin(TxnOptions::default()).unwrap();
+    t.put(ka.to_vec(), Bytes::from_static(b"90")).unwrap();
+    t.put(kb.to_vec(), Bytes::from_static(b"110")).unwrap();
+    t.xa_prepare(xid).unwrap().wait().unwrap();
+}
+
+/// `XA COMMIT` of `xid` on replica `id`, retried while it is refused as
+/// retryable; panics on any other refusal.
+fn xa_commit_on(c: &Cluster, id: u64, xid: &[u8]) {
+    use sprig_engine::txn::{CommitPath, Txn};
+    let path: Arc<dyn CommitPath> = Arc::new(c.replicas[&id].engine.clone());
+    until("XA COMMIT", || {
+        match Txn::xa_commit(&path, xid).and_then(|t| t.wait()) {
+            Ok(()) => Some(()),
+            Err(e) => {
+                assert!(e.retryable, "XA COMMIT refused: {e}");
+                std::thread::sleep(Duration::from_millis(20));
+                None
+            }
+        }
+    });
+}
+
+/// SE2290: a prepared XA branch that wrote rows of two units keeps its
+/// exclusive locks on both, also on the unit that doesn't hold its record
+/// once that unit's leadership moves to another node. Before, only the
+/// record's unit's leader knew the branch: on the other unit's new leader
+/// a writer changed the branch's row, and the branch's `XA COMMIT` later
+/// put back the value it had computed before (money created in the M17
+/// bank under spread: 64,002).
+#[test]
+fn a_prepared_xa_branch_keeps_its_locks_on_every_unit_after_a_leader_move() {
+    within(
+        XA_TEST_LIMIT,
+        "a_prepared_xa_branch_keeps_its_locks_on_every_unit_after_a_leader_move",
+        || {
+            use sprig_engine::txn::{CommitPath, Txn};
+            let c = Cluster::new("xa-locks-move");
+            let (ua, ub) = (
+                Engine::unit_of_tenant(TENANT + 40),
+                Engine::unit_of_tenant(TENANT + 41),
+            );
+            let (ka, kb) = (key(TENANT + 40, 1), key(TENANT + 41, 1));
+            let l = lead_both(&c, ua, ub);
+            c.put(ua, &ka, b"100");
+            c.put(ub, &kb, b"100");
+            prepare_transfer(&c, l, (&ka, &kb), b"xm1");
+            let to = VOTERS.into_iter().find(|id| *id != l).unwrap();
+            move_lead(&c, ub, to);
+            // A writer of b on its new leader waits for the branch and is refused.
+            let w = try_put(&c, to, &kb, b"77");
+            assert!(
+                w.is_err(),
+                "a row a prepared XA branch wrote was changed on its unit's new leader"
+            );
+            // The record's unit's leader still lists it, and commits it.
+            let path: Arc<dyn CommitPath> = Arc::new(c.replicas[&l].engine.clone());
+            assert_eq!(Txn::xa_recover(&path), vec![b"xm1".to_vec()]);
+            xa_commit_on(&c, l, b"xm1");
+            assert_eq!(agreed(&c, &ka).as_deref(), Some(&b"90"[..]));
+            assert_eq!(agreed(&c, &kb).as_deref(), Some(&b"110"[..]));
+            // Then b is free on whichever node leads it.
+            until("a write of b after the commit", || {
+                try_put(&c, c.leader(ub), &kb, b"111").ok()
+            });
+            assert_eq!(agreed(&c, &kb).as_deref(), Some(&b"111"[..]));
+        },
+    );
+}
+
+/// SE2290: the same across a kill of the node that prepared the branch,
+/// with the two units then led by the two other nodes: each unit's next
+/// leader holds the branch's rows of its unit, from that unit's own log.
+#[test]
+fn a_prepared_xa_branch_keeps_its_locks_on_every_unit_across_a_kill() {
+    within(
+        XA_TEST_LIMIT,
+        "a_prepared_xa_branch_keeps_its_locks_on_every_unit_across_a_kill",
+        || {
+            let mut c = Cluster::new("xa-locks-kill");
+            let (ua, ub) = (
+                Engine::unit_of_tenant(TENANT + 42),
+                Engine::unit_of_tenant(TENANT + 43),
+            );
+            let (ka, kb) = (key(TENANT + 42, 1), key(TENANT + 43, 1));
+            let l = lead_both(&c, ua, ub);
+            c.put(ua, &ka, b"100");
+            c.put(ub, &kb, b"100");
+            prepare_transfer(&c, l, (&ka, &kb), b"xk1");
+            c.converged(ua);
+            c.converged(ub);
+            c.kill(l);
+            // The two units on two different nodes now.
+            let na = c.leader(ua);
+            let nb = *c.replicas.keys().find(|id| **id != na).unwrap();
+            move_lead(&c, ub, nb);
+            for (n, k) in [(na, &ka), (nb, &kb)] {
+                let w = try_put(&c, n, k, b"77");
+                assert!(
+                    w.is_err(),
+                    "a row a prepared XA branch wrote was changed on n{n} after the kill"
+                );
+            }
+            xa_commit_on(&c, na, b"xk1");
+            assert_eq!(agreed(&c, &ka).as_deref(), Some(&b"90"[..]));
+            assert_eq!(agreed(&c, &kb).as_deref(), Some(&b"110"[..]));
+        },
+    );
+}
+
+/// SE2291: with sessions on any node (spread leaders), `XA COMMIT` of a
+/// branch whose units are now led by different nodes commits. Before, it
+/// was refused with 39110 ("units led by different nodes; leadership
+/// moving") on every try, as nothing moved a leadership (305 tries in the
+/// M17 bank under spread), and the branch stayed prepared.
+#[test]
+fn an_xa_commit_across_units_led_by_different_nodes_commits_with_sessions_anywhere() {
+    within(
+        XA_TEST_LIMIT,
+        "an_xa_commit_across_units_led_by_different_nodes_commits_with_sessions_anywhere",
+        || {
+            let c = Cluster::new("xa-anywhere");
+            for r in c.replicas.values() {
+                r.engine.set_remote_participant(true);
+                r.engine.set_sessions_anywhere(true);
+            }
+            let (ua, ub) = (
+                Engine::unit_of_tenant(TENANT + 44),
+                Engine::unit_of_tenant(TENANT + 45),
+            );
+            let (ka, kb) = (key(TENANT + 44, 1), key(TENANT + 45, 1));
+            let l = lead_both(&c, ua, ub);
+            c.put(ua, &ka, b"100");
+            c.put(ub, &kb, b"100");
+            prepare_transfer(&c, l, (&ka, &kb), b"xs1");
+            let to = VOTERS.into_iter().find(|id| *id != l).unwrap();
+            move_lead(&c, ub, to);
+            xa_commit_on(&c, l, b"xs1");
+            assert_eq!(agreed(&c, &ka).as_deref(), Some(&b"90"[..]));
+            assert_eq!(agreed(&c, &kb).as_deref(), Some(&b"110"[..]));
+        },
+    );
+}
+
+/// SE2290: a branch's share is applied once per unit. `XA COMMIT` is
+/// acknowledged at its commit point while the other unit's resolution is
+/// lost, that unit's leadership moves, and its new leader finishes it.
+/// A retried `XA COMMIT` on any node then applies nothing (1397), an
+/// `XA ROLLBACK` is refused (1397), and a later write of the row stays.
+#[test]
+fn a_retried_xa_commit_applies_no_share_twice() {
+    within(
+        XA_TEST_LIMIT,
+        "a_retried_xa_commit_applies_no_share_twice",
+        || {
+            use sprig_engine::txn::{CommitPath, Txn};
+            let c = Cluster::new("xa-once");
+            let (ua, ub) = (
+                Engine::unit_of_tenant(TENANT + 46),
+                Engine::unit_of_tenant(TENANT + 47),
+            );
+            let (ka, kb) = (key(TENANT + 46, 1), key(TENANT + 47, 1));
+            let l = lead_both(&c, ua, ub);
+            c.put(ua, &ka, b"100");
+            c.put(ub, &kb, b"100");
+            prepare_transfer(&c, l, (&ka, &kb), b"xo1");
+            drop_resolutions(&c.replicas[&l].engine);
+            xa_commit_on(&c, l, b"xo1");
+            let to = VOTERS.into_iter().find(|id| *id != l).unwrap();
+            move_lead(&c, ub, to);
+            assert_eq!(agreed(&c, &kb).as_deref(), Some(&b"110"[..]));
+            until("a write of b on its new leader", || {
+                try_put(&c, c.leader(ub), &kb, b"111").ok()
+            });
+            c.replicas[&l]
+                .engine
+                .txn_shared()
+                .set_cross_unit_faults(None);
+            for id in VOTERS {
+                let path: Arc<dyn CommitPath> = Arc::new(c.replicas[&id].engine.clone());
+                for commit in [true, false] {
+                    let r = until("a final answer", || {
+                        let r = if commit {
+                            Txn::xa_commit(&path, b"xo1").map(|_| ())
+                        } else {
+                            Txn::xa_rollback(&path, b"xo1").map(|_| ())
+                        };
+                        match r {
+                            Err(e) if e.retryable => {
+                                std::thread::sleep(Duration::from_millis(20));
+                                None
+                            }
+                            r => Some(r),
+                        }
+                    });
+                    let e = r.expect_err("a finished branch was finished again");
+                    assert!(e.to_string().contains("1397"), "n{id}: {e}");
+                }
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            assert_eq!(agreed(&c, &ka).as_deref(), Some(&b"90"[..]));
+            assert_eq!(agreed(&c, &kb).as_deref(), Some(&b"111"[..]));
+        },
+    );
+}
+
+/// Records, each time `unit` becomes led here, whether `xid` is already
+/// listed as prepared (its rows locked) at that moment.
+struct ListedAtLead {
+    engine: sprig_engine::WeakEngine,
+    unit: UnitId,
+    xid: &'static [u8],
+    seen: std::sync::Mutex<Vec<bool>>,
+}
+
+impl sprig_engine::leader::LeaderListener for ListedAtLead {
+    fn leader_changed(&self, unit: UnitId, epoch: u64) {
+        use sprig_engine::txn::{CommitPath, Txn};
+        if unit != self.unit || epoch == 0 {
+            return;
+        }
+        if let Some(e) = self.engine.upgrade() {
+            let path: Arc<dyn CommitPath> = Arc::new(e);
+            let listed = Txn::xa_recover(&path).iter().any(|x| x == self.xid);
+            self.seen.lock().unwrap().push(listed);
+        }
+    }
+}
+
+/// SE2290: a prepared XA branch is listed (and its rows locked) by a
+/// node taking its record's unit before the unit counts as led there.
+/// Before, the node set the unit's leader epoch first and read the
+/// branches back after, so a writer could take a branch's row in between
+/// (spread run s6/9: the total read 64,022 after a kill).
+#[test]
+fn a_prepared_xa_branch_is_held_before_its_unit_counts_as_led() {
+    within(
+        XA_TEST_LIMIT,
+        "a_prepared_xa_branch_is_held_before_its_unit_counts_as_led",
+        || {
+            let mut c = Cluster::new("xa-held-at-lead");
+            let ua = Engine::unit_of_tenant(TENANT + 48);
+            c.replicas[&1].node.start_unit(ua, &VOTERS).unwrap();
+            let ka = key(TENANT + 48, 1);
+            c.put(ua, &ka, b"100");
+            let l = c.leader(ua);
+            {
+                let e = &c.replicas[&l].engine;
+                let mut t = e.begin(TxnOptions::default()).unwrap();
+                t.put(ka.clone(), Bytes::from_static(b"90")).unwrap();
+                t.xa_prepare(b"xh1").unwrap().wait().unwrap();
+            }
+            c.converged(ua);
+            let mut probes = Vec::new();
+            for (id, r) in &c.replicas {
+                if *id != l {
+                    let p = Arc::new(ListedAtLead {
+                        engine: r.engine.downgrade(),
+                        unit: ua,
+                        xid: b"xh1",
+                        seen: std::sync::Mutex::new(Vec::new()),
+                    });
+                    r.engine.on_leader_change(p.clone());
+                    probes.push(p);
+                }
+            }
+            c.kill(l);
+            let n = c.leader(ua);
+            assert_ne!(n, l);
+            let seen: Vec<bool> = until("the new leader seen taking the unit", || {
+                let seen: Vec<bool> = probes
+                    .iter()
+                    .flat_map(|p| p.seen.lock().unwrap().clone())
+                    .collect();
+                (!seen.is_empty()).then_some(seen)
+            });
+            assert!(
+                seen.iter().all(|listed| *listed),
+                "the unit counted as led before the prepared branch was listed: {seen:?}"
+            );
+        },
+    );
 }
 
 /// A transaction across two tenants' units commits through the protocol
@@ -2624,4 +2980,1227 @@ fn a_replica_reports_its_log_and_the_floor_holding_it() {
     let after = node.log_held(unit.0).unwrap();
     assert!(after.trimmed_to >= applied, "{after:?} applied {applied}");
     assert!(after.bytes < 1 << 20, "{after:?}");
+}
+
+/// Trims `unit`'s log on every voter, so a new replica needs a snapshot.
+fn trim_voters(c: &Cluster, unit: UnitId, leader: u64) {
+    let last = c.replicas[&leader].node.node().committed(unit.0);
+    for id in VOTERS {
+        until("the log trimmed", || {
+            let r = &c.replicas[&id];
+            let _ = r.engine.checkpoint();
+            r.node
+                .node()
+                .log_first_index(unit.0)
+                .is_none_or(|f| f > last.saturating_sub(2))
+                .then_some(())
+        });
+    }
+}
+
+/// Waits until node `id`'s copy of `unit` equals the leader's.
+fn caught_up(c: &Cluster, unit: UnitId, leader: u64, id: u64, limit: Duration) -> Duration {
+    let started = Instant::now();
+    let want = c.replicas[&leader].engine.unit_checksum(unit).unwrap();
+    loop {
+        if c.replicas[&id].engine.unit_checksum(unit).unwrap() == want {
+            return started.elapsed();
+        }
+        assert!(started.elapsed() < limit, "n{id} never caught up");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// What one copy run measured.
+struct FarRun {
+    /// The local copy (node 5): from asking until caught up.
+    local: Duration,
+    /// The far copy (node 4), when there was one: its time and bytes.
+    far: Option<(Duration, u64)>,
+    /// The slowest commit of the leader's other unit meanwhile.
+    worst_append: Duration,
+}
+
+/// The far peer's own pace in [`a_far_peers_seed_is_paced_and_never_holds_up_a_local_copy`].
+const FAR_RATE: u64 = 8 << 20;
+
+/// Fills a unit with `mb` MB and trims its log; then copies it to node 5 of
+/// this DC (no pace of its own), and, with `far`, first starts copying it
+/// to node 4 of another DC at [`FAR_RATE`]. Commits to the leader's other
+/// unit go on meanwhile.
+fn copy_far_and_local(name: &str, mb: u64, far: bool) -> FarRun {
+    let mut c = Cluster::new(name);
+    let (ua, ub) = (
+        Engine::unit_of_tenant(TENANT + 30),
+        Engine::unit_of_tenant(TENANT + 31),
+    );
+    let l = lead_both(&c, ua, ub);
+    fill(&c, ua, TENANT + 30, mb);
+    trim_voters(&c, ua, l);
+    c.start(4);
+    c.start(5);
+    if far {
+        for id in VOTERS {
+            let f: sprig_raft::node::PeerRate = Arc::new(|p| (p == 4).then_some(FAR_RATE));
+            c.replicas[&id].node.node().set_snapshot_peer_rate(Some(f));
+        }
+    }
+    let far_started = Instant::now();
+    if far {
+        add_learner(&c, ua, 4);
+        // The far transfer is under way before the local one is asked.
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worst = std::thread::scope(|s| {
+        let writer = s.spawn(|| {
+            let mut worst = Duration::ZERO;
+            let mut i = 0u64;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let t0 = Instant::now();
+                c.put(ub, &key(TENANT + 31, i), b"w");
+                worst = worst.max(t0.elapsed());
+                i += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            worst
+        });
+        let t0 = Instant::now();
+        add_learner(&c, ua, 5);
+        let added = t0.elapsed();
+        until("the local copy's first snapshot bytes", || {
+            (c.replicas[&5].node.node().stats().snapshot_bytes_received > 0).then_some(())
+        });
+        let first_byte = t0.elapsed();
+        caught_up(&c, ua, l, 5, Duration::from_secs(120));
+        let local = t0.elapsed();
+        eprintln!(
+            "{name}: local copy: learner added {added:?}, first snapshot byte {first_byte:?}, caught up {local:?}"
+        );
+        let far = far.then(|| {
+            caught_up(&c, ua, l, 4, Duration::from_secs(600));
+            let took = far_started.elapsed();
+            let got = c.replicas[&4].node.node().stats().snapshot_bytes_received;
+            (took, got)
+        });
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let worst_append = writer.join().unwrap();
+        FarRun {
+            local,
+            far,
+            worst_append,
+        }
+    });
+    eprintln!(
+        "{name}: {mb} MB: local copy {:?}, far copy {:?}, slowest other-unit commit {:?}",
+        worst.local, worst.far, worst.worst_append
+    );
+    worst
+}
+
+/// SE2102: a copy to another DC's node goes at that peer's own pace
+/// (within 10%) on a sender thread of its own: a copy to a node of this
+/// DC asked meanwhile is done within 1 s of the same copy with no far copy
+/// running, and the leader's commits never wait on either.
+#[test]
+#[ignore = "timing: run alone (`cargo test -p sprig-raft --test engine_repl -- --ignored a_far_peers_seed`), as the step-3 gate does"]
+fn a_far_peers_seed_is_paced_and_never_holds_up_a_local_copy() {
+    let mb = 40;
+    let alone = copy_far_and_local("far-pace-alone", mb, false);
+    let with = copy_far_and_local("far-pace-with", mb, true);
+    // The control: the same copy alone once more, so the gap above can be
+    // read against how much one alone run differs from the next.
+    let again = copy_far_and_local("far-pace-alone-again", mb, false);
+    eprintln!(
+        "far-pace control: local copy alone {:?}, alone again {:?} (spread {:?}); with the far seed {:?} (gap {:?})",
+        alone.local,
+        again.local,
+        alone.local.abs_diff(again.local),
+        with.local,
+        with.local.saturating_sub(alone.local.min(again.local))
+    );
+    let (took, bytes) = with.far.unwrap();
+    #[allow(clippy::cast_precision_loss)]
+    let rate = bytes as f64 / took.as_secs_f64();
+    #[allow(clippy::cast_precision_loss)]
+    let cap = FAR_RATE as f64 * 1.1;
+    eprintln!(
+        "far seed: {bytes} bytes in {took:?} = {:.2} MB/s (cap {:.2}); local copy alone {:?}, with the far seed {:?}",
+        rate / f64::from(1 << 20),
+        cap / f64::from(1 << 20),
+        alone.local,
+        with.local
+    );
+    assert!(
+        bytes >= mb << 20,
+        "the far copy came as a snapshot: {bytes}"
+    );
+    assert!(rate <= cap, "far seed at {rate} B/s over {cap}");
+    assert!(
+        with.local <= alone.local + Duration::from_secs(1),
+        "the local copy waited behind the far one: {:?} vs {:?} alone",
+        with.local,
+        alone.local
+    );
+    assert!(
+        with.worst_append < Duration::from_secs(1),
+        "a commit waited {:?}",
+        with.worst_append
+    );
+}
+
+/// SE2102: closing a node whose far sender is mid-transfer (at 1 MB/s, a
+/// 20 MB unit: 20 s) returns at once; the far sender thread ends with it.
+#[test]
+fn closing_a_node_stops_its_far_sender_mid_transfer() {
+    let mut c = Cluster::new("far-close");
+    let (ua, ub) = (
+        Engine::unit_of_tenant(TENANT + 32),
+        Engine::unit_of_tenant(TENANT + 33),
+    );
+    let l = lead_both(&c, ua, ub);
+    fill(&c, ua, TENANT + 32, 20);
+    trim_voters(&c, ua, l);
+    c.start(4);
+    for id in VOTERS {
+        let f: sprig_raft::node::PeerRate = Arc::new(|p| (p == 4).then_some(1 << 20));
+        c.replicas[&id].node.node().set_snapshot_peer_rate(Some(f));
+    }
+    add_learner(&c, ua, 4);
+    until("the far transfer under way", || {
+        (c.replicas[&4].node.node().stats().snapshot_bytes_received > 0).then_some(())
+    });
+    let t0 = Instant::now();
+    c.kill(l);
+    let took = t0.elapsed();
+    eprintln!("closed the leader mid far transfer in {took:?}");
+    assert!(took < Duration::from_secs(5), "closing took {took:?}");
+}
+
+/// A small LCG for the XA bank below (no randomness crate here).
+struct Lcg(u64);
+
+impl Lcg {
+    fn next(&mut self) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        self.0 >> 33
+    }
+}
+
+/// The XA bank's accounts: four in each of two units, 100 each.
+fn bank_keys(t: u64) -> Vec<Vec<u8>> {
+    (0..8).map(|i| key(t + i / 4, i % 4)).collect()
+}
+
+/// An account's balance: the number before an optional `:tag` (the
+/// transfer that wrote it, for the bank's log).
+fn val(v: Option<&Bytes>) -> i64 {
+    v.map_or(0, |b| {
+        let s = std::str::from_utf8(b).unwrap();
+        s.split(':').next().unwrap().parse().unwrap()
+    })
+}
+
+/// The tag of the transfer that wrote an account (`init` for the first
+/// value).
+fn val_tag(v: Option<&Bytes>) -> String {
+    v.map_or_else(
+        || "none".to_owned(),
+        |b| {
+            let s = std::str::from_utf8(b).unwrap();
+            s.split_once(':').map_or("init", |(_, t)| t).to_owned()
+        },
+    )
+}
+
+/// Whether the XA bank logs each transfer (`SPRIG_XA_BANK_LOG=1`): its
+/// tag, the tags it read, and the answer its client got. Values carry
+/// their writer's tag, so each account's chain of writes can be walked
+/// back from its final value and checked against the answers.
+fn bank_log() -> bool {
+    std::env::var("SPRIG_XA_BANK_LOG").is_ok_and(|v| v == "1")
+}
+
+/// One transfer of `amt` from `ka` to `kb` on replica `n`: locked reads
+/// (FOR UPDATE), the new values written (tagged `tag`); XA-prepared as
+/// `xid` when given, else committed. `read` gets the tags of the values
+/// read.
+fn bank_transfer(
+    c: &Cluster,
+    n: u64,
+    (ka, kb): (&[u8], &[u8]),
+    amt: i64,
+    xid: Option<&[u8]>,
+    (tag, read): (&str, &mut Vec<String>),
+) -> sprig_common::Result<()> {
+    let opts = TxnOptions {
+        lock_wait_timeout: Some(Duration::from_millis(200)),
+        ..TxnOptions::default()
+    };
+    let mut t = c.replicas[&n].engine.begin(opts)?;
+    let mut vals = Vec::new();
+    for k in [ka, kb] {
+        match t.lock_get_blocking(
+            &Bytes::copy_from_slice(k),
+            sprig_engine::txn::LockRequest::for_update(),
+        )? {
+            sprig_engine::txn::Locked::Row(v) => {
+                vals.push(val(v.as_ref()));
+                read.push(val_tag(v.as_ref()));
+            }
+            sprig_engine::txn::Locked::Skipped => unreachable!(),
+        }
+    }
+    t.put(ka.to_vec(), Bytes::from(format!("{}:{tag}", vals[0] - amt)))?;
+    t.put(kb.to_vec(), Bytes::from(format!("{}:{tag}", vals[1] + amt)))?;
+    match xid {
+        Some(x) => t.xa_prepare(x)?.wait(),
+        None => t.commit()?.wait(),
+    }
+}
+
+/// `XA COMMIT` of `xid` on any replica, for up to `limit`; true once one
+/// answered (or every replica says 1397 after a try whose answer was lost).
+fn bank_xa_commit(c: &Cluster, xid: &[u8], limit: Duration) -> bool {
+    use sprig_engine::txn::{CommitPath, Txn};
+    let t0 = Instant::now();
+    let mut lost = false;
+    let mut refusals = Vec::new();
+    while t0.elapsed() < limit {
+        let mut unknown = 0;
+        refusals.clear();
+        for (id, r) in &c.replicas {
+            let path: Arc<dyn CommitPath> = Arc::new(r.engine.clone());
+            match Txn::xa_commit(&path, xid).and_then(|t| t.wait()) {
+                Ok(()) => return true,
+                Err(e) if e.to_string().contains("1397") => unknown += 1,
+                Err(e) => {
+                    lost |= !e.retryable || e.to_string().contains("outcome");
+                    refusals.push(format!("n{id}: {e}"));
+                }
+            }
+        }
+        if unknown == c.replicas.len() && lost {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if bank_log() {
+        println!("BANKXAERR {} {refusals:?}", String::from_utf8_lossy(xid));
+    }
+    false
+}
+
+/// One writer of the XA bank below.
+struct Bank {
+    c: Arc<Cluster>,
+    ks: Vec<Vec<u8>>,
+    units: (UnitId, UnitId),
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    stuck: Arc<std::sync::Mutex<Vec<String>>>,
+    done: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Bank {
+    /// Transfers until stopped: as XA branches (`xa`; prepared, held a
+    /// moment, committed on any node), or plain commits.
+    fn write(&self, w: u64, seed: u64, xa: bool) {
+        use sprig_engine::txn::{CommitPath, Txn};
+        use std::sync::atomic::Ordering;
+        let (c, ks) = (&*self.c, &self.ks);
+        let mut r = Lcg(seed * 1000 + w);
+        let mut seq = 0;
+        while !self.stop.load(Ordering::Relaxed) {
+            let a = usize::try_from(r.next() % 8).unwrap();
+            let b = (a + 1 + usize::try_from(r.next() % 7).unwrap()) % 8;
+            let amt = i64::try_from(1 + r.next() % 9).unwrap();
+            let n = c.leader(if a < 4 { self.units.0 } else { self.units.1 });
+            seq += 1;
+            let tag = format!("w{w}s{seq}");
+            let mut read = Vec::new();
+            let log = |what: &str, read: &[String]| {
+                if bank_log() {
+                    println!(
+                        "BANKLOG {tag} a={a} b={b} amt={amt} read={} {what}",
+                        read.join(",")
+                    );
+                }
+            };
+            if !xa {
+                let got = bank_transfer(c, n, (&ks[a], &ks[b]), amt, None, (&tag, &mut read));
+                log(
+                    &format!(
+                        "plain {}",
+                        got.as_ref()
+                            .map_or_else(|e| format!("err {e}"), |()| "ok".to_owned())
+                    ),
+                    &read,
+                );
+                if got.is_ok() {
+                    self.done.fetch_add(1, Ordering::Relaxed);
+                }
+                continue;
+            }
+            let xid = format!("xb{w}n{seq}").into_bytes();
+            let got = bank_transfer(c, n, (&ks[a], &ks[b]), amt, Some(&xid), (&tag, &mut read));
+            log(
+                &format!(
+                    "xa-prepare {}",
+                    got.as_ref()
+                        .map_or_else(|e| format!("err {e}"), |()| "ok".to_owned())
+                ),
+                &read,
+            );
+            if got.is_err() {
+                // Maybe prepared with its answer lost: roll it back
+                // wherever it is listed.
+                for r in c.replicas.values() {
+                    let path: Arc<dyn CommitPath> = Arc::new(r.engine.clone());
+                    let _ = Txn::xa_rollback(&path, &xid);
+                }
+                continue;
+            }
+            std::thread::sleep(Duration::from_millis(r.next() % 40));
+            let ok = bank_xa_commit(c, &xid, Duration::from_secs(10));
+            log(&format!("xa-commit {ok}"), &read);
+            if ok {
+                self.done.fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.stuck
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&xid).into_owned());
+            }
+        }
+    }
+}
+
+/// The XA bank's length in seconds: `SPRIG_XA_BANK_SECS`, default 8.
+fn bank_secs() -> u64 {
+    std::env::var("SPRIG_XA_BANK_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(8)
+}
+
+/// How many of the XA bank's 4 writers write XA branches:
+/// `SPRIG_XA_BANK_XA`, default 2 (the rest commit plain transfers).
+fn bank_xa_writers() -> u64 {
+    std::env::var("SPRIG_XA_BANK_XA")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(2)
+}
+
+/// SE2331: the M17 bank's XA shape on three Raft engines: transfers as XA
+/// branches across two units (prepared on the node leading both, held a
+/// moment, committed on any node), plain transfers beside them, and the
+/// two units' leaderships moving all along. Money is neither made nor
+/// lost, and no branch is left prepared. `SPRIG_XA_BANK_SECS` (default
+/// 8) and `SPRIG_XA_BANK_SEED` set the run.
+#[test]
+fn an_xa_bank_across_two_units_stays_whole_while_leaderships_move() {
+    within(
+        XA_TEST_LIMIT + Duration::from_secs(bank_secs()),
+        "an_xa_bank_across_two_units_stays_whole_while_leaderships_move",
+        || {
+            use sprig_engine::txn::{CommitPath, Txn};
+            use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+            let secs = bank_secs();
+            let seed: u64 = std::env::var("SPRIG_XA_BANK_SEED")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(7);
+            let c = Arc::new(Cluster::new("xa-bank"));
+            // As in a gateway: each node's resolver finishes commits across units.
+            for r in c.replicas.values() {
+                r.engine.start_cross_resolver().unwrap();
+            }
+            let t = TENANT + 60;
+            let (ua, ub) = (Engine::unit_of_tenant(t), Engine::unit_of_tenant(t + 1));
+            lead_both(&c, ua, ub);
+            let ks = bank_keys(t);
+            for (i, k) in ks.iter().enumerate() {
+                c.put(if i < 4 { ua } else { ub }, k, b"100");
+            }
+            let stop = Arc::new(AtomicBool::new(false));
+            let nxa = bank_xa_writers();
+            let stuck = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let (xa_done, plain_done) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+            let mut hs = Vec::new();
+            for w in 0..4u64 {
+                let b = Bank {
+                    c: c.clone(),
+                    ks: ks.clone(),
+                    units: (ua, ub),
+                    stop: stop.clone(),
+                    stuck: stuck.clone(),
+                    done: if w < nxa {
+                        xa_done.clone()
+                    } else {
+                        plain_done.clone()
+                    },
+                };
+                hs.push(std::thread::spawn(move || b.write(w, seed, w < nxa)));
+            }
+            {
+                let (c, stop) = (c.clone(), stop.clone());
+                hs.push(std::thread::spawn(move || {
+                    let mut r = Lcg(seed * 1000 + 99);
+                    while !stop.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(20 + r.next() % 80));
+                        let u = if r.next().is_multiple_of(2) { ua } else { ub };
+                        let to = VOTERS[usize::try_from(r.next() % 3).unwrap()];
+                        let from = c.leader(u);
+                        if from != to {
+                            let _ = c.replicas[&from].node.node().transfer_leader(u.0, to);
+                        }
+                    }
+                }));
+            }
+            std::thread::sleep(Duration::from_secs(secs));
+            stop.store(true, Ordering::Relaxed);
+            for h in hs {
+                h.join().unwrap();
+            }
+            // Every branch still listed anywhere is committed now.
+            let left: Vec<Vec<u8>> = until("XA RECOVER answers", || {
+                let mut all = Vec::new();
+                for r in c.replicas.values() {
+                    let path: Arc<dyn CommitPath> = Arc::new(r.engine.clone());
+                    all.extend(Txn::xa_recover(&path));
+                }
+                Some(all)
+            });
+            for x in &left {
+                bank_xa_commit(&c, x, Duration::from_secs(10));
+            }
+            let finals: Vec<Option<Bytes>> = ks.iter().map(|k| agreed(&c, k)).collect();
+            if bank_log() {
+                for (i, v) in finals.iter().enumerate() {
+                    println!("BANKFINAL {i} {} {}", val(v.as_ref()), val_tag(v.as_ref()));
+                }
+                for x in &left {
+                    println!("BANKLEFT {}", String::from_utf8_lossy(x));
+                }
+            }
+            let vals: Vec<i64> = finals.iter().map(|v| val(v.as_ref())).collect();
+            let total: i64 = vals.iter().sum();
+            println!(
+                "xa bank: {} XA, {} plain transfers; left prepared {left:?}; stuck {:?}; accounts {vals:?}",
+                xa_done.load(Ordering::Relaxed),
+                plain_done.load(Ordering::Relaxed),
+                stuck.lock().unwrap()
+            );
+            assert!(
+                nxa == 0 || xa_done.load(Ordering::Relaxed) > 10,
+                "too few XA transfers"
+            );
+            assert_eq!(total, 800, "money made or lost: {vals:?}");
+            assert!(stuck.lock().unwrap().is_empty(), "branches never committed");
+        },
+    );
+}
+
+/// SE2331: an XA branch across two units is prepared by one commit across
+/// units whose second unit's part (the branch's `xs:` share record there)
+/// is finished after the prepare was acknowledged. Here that resolution is
+/// lost and the unit's leadership moves: its next leader finishes it from
+/// the prepare record. The branch's row of that unit must stay held there
+/// from the moment the unit is led there. Before, the new leader held only
+/// the prepare commit's own keys (none), so a writer changed the branch's
+/// row, and the branch's `XA COMMIT` then put back the value it had
+/// computed before (a lost update). (When the record's unit isn't the
+/// lowest, as with shard units, its `xa:` record is that late part: the
+/// same holds for its listing.)
+#[test]
+fn a_prepared_xa_branch_whose_share_is_finished_by_the_next_leader_keeps_its_rows() {
+    within(
+        XA_TEST_LIMIT,
+        "a_prepared_xa_branch_whose_share_is_finished_by_the_next_leader_keeps_its_rows",
+        || {
+            use sprig_engine::txn::{CommitPath, Txn};
+            let c = Cluster::new("xa-late-share");
+            let t = TENANT + 62;
+            let (ua, ub) = (Engine::unit_of_tenant(t), Engine::unit_of_tenant(t + 1));
+            let (ka, kb) = (key(t, 1), key(t + 1, 1));
+            let l = lead_both(&c, ua, ub);
+            c.put(ua, &ka, b"100");
+            c.put(ub, &kb, b"100");
+            drop_resolutions(&c.replicas[&l].engine);
+            prepare_transfer(&c, l, (&ka, &kb), b"xl1");
+            c.replicas[&l]
+                .engine
+                .txn_shared()
+                .set_cross_unit_faults(None);
+            let to = VOTERS.into_iter().find(|id| *id != l).unwrap();
+            move_lead(&c, ub, to);
+            for _ in 0..30 {
+                c.replicas[&to].engine.resolve_cross_unit();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                try_put(&c, to, &kb, b"77").is_err(),
+                "a row the prepared branch wrote was changed on its unit's new leader"
+            );
+            move_lead(&c, ua, to);
+            let path: Arc<dyn CommitPath> = Arc::new(c.replicas[&to].engine.clone());
+            assert_eq!(Txn::xa_recover(&path), vec![b"xl1".to_vec()]);
+            xa_commit_on(&c, to, b"xl1");
+            assert_eq!(agreed(&c, &ka).as_deref(), Some(&b"90"[..]));
+            assert_eq!(agreed(&c, &kb).as_deref(), Some(&b"110"[..]));
+        },
+    );
+}
+
+/// SE2331: a node that leads both units of a prepared XA branch loses the
+/// branch's record unit while a writer waits for the branch's row in the
+/// other unit, which it still leads. The branch's locks there pass to the
+/// share's own lock owner without a gap: the writer keeps waiting. Before,
+/// the node released every lock of the branch first and held the share
+/// again after: the waiting writer was granted the row in between, wrote
+/// it and committed, and the branch's `XA COMMIT` then put back the value
+/// it had computed before (the M17 bank's lost updates: 63,998 under 3 gw
+/// auto, 63,952 under spread, each right after such a commit).
+#[test]
+fn a_writer_waiting_for_a_prepared_branchs_row_keeps_waiting_when_its_record_unit_moves() {
+    within(
+        XA_TEST_LIMIT,
+        "a_writer_waiting_for_a_prepared_branchs_row_keeps_waiting_when_its_record_unit_moves",
+        || {
+            let c = Cluster::new("xa-handover");
+            let t = TENANT + 66;
+            let (ua, ub) = (Engine::unit_of_tenant(t), Engine::unit_of_tenant(t + 1));
+            let (ka, kb) = (key(t, 1), key(t + 1, 1));
+            let l = lead_both(&c, ua, ub);
+            c.put(ua, &ka, b"100");
+            c.put(ub, &kb, b"100");
+            prepare_transfer(&c, l, (&ka, &kb), b"xw1");
+            let w = {
+                let e = c.replicas[&l].engine.clone();
+                let kb = Bytes::from(kb.clone());
+                std::thread::spawn(move || -> sprig_common::Result<()> {
+                    let opts = TxnOptions {
+                        lock_wait_timeout: Some(Duration::from_secs(3)),
+                        ..TxnOptions::default()
+                    };
+                    let mut t = e.begin(opts)?;
+                    t.lock_get_blocking(&kb, sprig_engine::txn::LockRequest::for_update())?;
+                    t.put(kb.to_vec(), Bytes::from_static(b"77"))?;
+                    t.commit()?.wait()
+                })
+            };
+            std::thread::sleep(Duration::from_millis(300));
+            let to = VOTERS.into_iter().find(|id| *id != l).unwrap();
+            move_lead(&c, ua, to);
+            assert!(
+                c.replicas[&l].engine.leader_epoch(ub) > 0,
+                "the branch's other unit must still be led where the writer waits"
+            );
+            let r = w.join().unwrap();
+            assert!(
+                r.is_err(),
+                "a writer took a prepared branch's row when its record unit moved"
+            );
+            xa_commit_on(&c, to, b"xw1");
+            assert_eq!(agreed(&c, &ka).as_deref(), Some(&b"90"[..]));
+            assert_eq!(agreed(&c, &kb).as_deref(), Some(&b"110"[..]));
+        },
+    );
+}
+
+/// `XA RECOVER` of the tenant on replica `id` (SE2332).
+fn recover_on(c: &Cluster, id: u64, tenant: u64) -> sprig_common::Result<Vec<Vec<u8>>> {
+    use sprig_engine::txn::{CommitPath, Txn};
+    let path: Arc<dyn CommitPath> = Arc::new(c.replicas[&id].engine.clone());
+    Txn::xa_recover_of(&path, tenant)
+}
+
+/// SE2332: `XA RECOVER` lists every prepared branch of the tenant on every
+/// node, also where the branch's record unit is led by another node, and
+/// while that unit's leadership moves it either lists the branch or fails
+/// as retryable: never an answer without it. Before, a node listed only
+/// the branches whose record unit it led, so while the leadership moved no
+/// node listed the branch, and a transaction manager (or the M17 bank's
+/// writer) took it for finished.
+#[test]
+fn xa_recover_lists_a_prepared_branch_on_every_node_and_never_omits_it_during_a_move() {
+    within(
+        XA_TEST_LIMIT,
+        "xa_recover_lists_a_prepared_branch_on_every_node_and_never_omits_it_during_a_move",
+        || {
+            let mut c = Cluster::new("xa-recover-all");
+            let t = TENANT + 68;
+            let ua = Engine::unit_of_tenant(t);
+            c.replicas[&1].node.start_unit(ua, &VOTERS).unwrap();
+            let ka = key(t, 1);
+            c.put(ua, &ka, b"100");
+            let l = c.leader(ua);
+            {
+                let e = &c.replicas[&l].engine;
+                let mut tx = e.begin(TxnOptions::default()).unwrap();
+                tx.put(ka.clone(), Bytes::from_static(b"90")).unwrap();
+                tx.xa_prepare(b"xr1").unwrap().wait().unwrap();
+            }
+            for id in VOTERS {
+                let got = until("an XA RECOVER answer", || recover_on(&c, id, t).ok());
+                assert_eq!(got, vec![b"xr1".to_vec()], "n{id}");
+            }
+            // Another tenant's XA RECOVER doesn't list it.
+            assert!(recover_on(&c, l, t + 1).unwrap().is_empty());
+            c.kill(l);
+            let (mut answers, mut refused) = (0, 0);
+            let t0 = Instant::now();
+            while t0.elapsed() < Duration::from_secs(3) {
+                for id in c.replicas.keys().copied().collect::<Vec<_>>() {
+                    match recover_on(&c, id, t) {
+                        Ok(got) => {
+                            answers += 1;
+                            assert_eq!(got, vec![b"xr1".to_vec()], "n{id} during the move");
+                        }
+                        Err(e) => {
+                            refused += 1;
+                            assert!(e.retryable, "n{id}: {e}");
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            println!("XA RECOVER during the move: {answers} answers, {refused} retryable refusals");
+            assert!(answers > 0);
+            let n = c.leader(ua);
+            xa_commit_on(&c, n, b"xr1");
+            assert_eq!(agreed(&c, &ka).as_deref(), Some(&b"90"[..]));
+            for id in c.replicas.keys().copied().collect::<Vec<_>>() {
+                let got = until("an XA RECOVER answer", || recover_on(&c, id, t).ok());
+                assert!(got.is_empty(), "n{id}: {got:?}");
+            }
+        },
+    );
+}
+
+/// Moves `unit`'s leadership to replica `to`, asking again until it leads.
+fn lead_on(c: &Cluster, unit: UnitId, to: u64) {
+    until("the unit led on the chosen replica", || {
+        if c.replicas[&to].engine.leader_epoch(unit) > 0 {
+            return Some(());
+        }
+        let from = c.leader(unit);
+        if from != to {
+            let _ = c.replicas[&from].node.node().transfer_leader(unit.0, to);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        None
+    });
+}
+
+/// What the SE2356 probe saw: the lock's answer (debug text), whether it
+/// was granted, its errno, whether it is retryable, and whether it says
+/// the leader changed.
+type TakeSeen = (String, bool, u16, bool, bool);
+
+/// A step of a take and when it happened.
+type TakeMark = (UnitId, sprig_engine::leader::TakePhase, Instant);
+
+/// SE2356: a writer that asks for a row while a node takes the row's unit,
+/// after the old lock holders were doomed and before the unit's prepared
+/// XA branch holds its rows again, is refused with 1213 carrying the
+/// leader-changed message (retried as a moved leader is, and not counted
+/// as a deadlock). Before, row locks never checked leadership: the writer
+/// got the row the prepared branch had written, committed once the unit
+/// counted as led, and the branch's XA COMMIT then wrote its older value
+/// over it (the XA bank above lost and made money, atomfix9's dbg3-4).
+/// After the take, a writer waits behind the branch.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn a_row_lock_asked_while_a_unit_is_taken_waits_for_its_prepared_branchs_rows() {
+    within(
+        XA_TEST_LIMIT,
+        "a_row_lock_asked_while_a_unit_is_taken_waits_for_its_prepared_branchs_rows",
+        || {
+            use sprig_engine::leader::TakePhase;
+            use sprig_engine::locks::Wait;
+            use sprig_engine::txn::LockRequest;
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let c = Cluster::new("xa-take-window");
+            let t = TENANT + 70;
+            let u = Engine::unit_of_tenant(t);
+            c.replicas[&1].node.start_unit(u, &VOTERS).unwrap();
+            let k = Bytes::from(key(t, 1));
+            c.put(u, &k, b"100");
+            let l = c.leader(u);
+            {
+                let e = &c.replicas[&l].engine;
+                let mut b = e.begin(TxnOptions::default()).unwrap();
+                assert!(b.lock_blocking(&k, LockRequest::for_update()).unwrap());
+                b.put(k.to_vec(), Bytes::from_static(b"90")).unwrap();
+                b.xa_prepare(b"xw1").unwrap().wait().unwrap();
+            }
+            c.converged(u);
+            let to = VOTERS.into_iter().find(|id| *id != l).unwrap();
+            let seen: Arc<std::sync::Mutex<Vec<TakeSeen>>> = Arc::default();
+            let fired = Arc::new(AtomicBool::new(false));
+            let r = &c.replicas[&to];
+            let deadlocks = r
+                .engine
+                .txn_shared()
+                .locks()
+                .stats
+                .deadlocks
+                .load(Ordering::Relaxed);
+            {
+                let (weak, k, seen, fired) =
+                    (r.engine.downgrade(), k.clone(), seen.clone(), fired.clone());
+                r.engine.set_take_probe(Some(Arc::new(move |unit, phase| {
+                    if unit != u || phase != TakePhase::Closed || fired.swap(true, Ordering::AcqRel)
+                    {
+                        return;
+                    }
+                    let Some(e) = weak.upgrade() else { return };
+                    let mut w = e.begin(TxnOptions::default()).unwrap();
+                    let got =
+                        w.lock_blocking(&k, LockRequest::for_update().with_wait(Wait::NoWait));
+                    let (errno, retryable, moved) = match &got {
+                        Ok(_) => (0, false, false),
+                        Err(e) => (
+                            e.protocol().mysql_errno,
+                            e.retryable,
+                            e.message.contains("leader changed"),
+                        ),
+                    };
+                    seen.lock().unwrap().push((
+                        format!("{got:?}"),
+                        matches!(got, Ok(true)),
+                        errno,
+                        retryable,
+                        moved,
+                    ));
+                    // A granted writer gives the row back at once (the old code:
+                    // no restore conflict then, so the assertion below names it).
+                    w.rollback();
+                })));
+            }
+            lead_on(&c, u, to);
+            r.engine.set_take_probe(None);
+            let seen = seen.lock().unwrap().clone();
+            assert_eq!(seen.len(), 1, "the probe ran once: {seen:?}");
+            let (text, granted, errno, retryable, moved) = &seen[0];
+            assert!(
+                !granted,
+                "a row lock inside the take must be refused, it was granted: {text}"
+            );
+            assert_eq!(*errno, 1213, "{text}");
+            assert!(*retryable && *moved, "retried as a moved leader: {text}");
+            assert_eq!(
+                r.engine
+                    .txn_shared()
+                    .locks()
+                    .stats
+                    .deadlocks
+                    .load(Ordering::Relaxed),
+                deadlocks,
+                "not counted as a deadlock"
+            );
+            assert_eq!(
+                r.engine
+                    .txn_shared()
+                    .stats
+                    .restore_conflicts
+                    .load(Ordering::Relaxed),
+                0,
+                "the restore met no writer"
+            );
+            assert!(
+                !r.engine.txn_shared().locks().is_closed(&k),
+                "open again after the take"
+            );
+            // After the take: a writer waits behind the prepared branch.
+            let mut w = r.engine.begin(TxnOptions::default()).unwrap();
+            let got = w.lock_blocking(&k, LockRequest::for_update().with_wait(Wait::NoWait));
+            assert!(
+                got.as_ref()
+                    .is_err_and(|e| e.protocol().mysql_errno != 1213),
+                "the prepared branch holds the row: {got:?}"
+            );
+            drop(w);
+            assert!(
+                bank_xa_commit(&c, b"xw1", Duration::from_secs(10)),
+                "XA COMMIT"
+            );
+            until("the branch's value on every replica", || {
+                VOTERS
+                    .iter()
+                    .all(|id| c.try_get(*id, &k).ok().flatten().as_deref() == Some(&b"90"[..]))
+                    .then_some(())
+            });
+        },
+    );
+}
+
+/// The cost of SE2356's closed window in a mass take-over (the lead's
+/// ask, 13 Dec): one replica takes `SPRIG_TAKE_UNITS` units (default
+/// 100) at once while writers lock rows of units it already leads. Prints
+/// the whole-table latch hold of each doom-and-close (Closing to Closed),
+/// each closed window (Closed to Reopened), and the writers' lock times
+/// before and during the take-over. A measurement, not a check: run with
+/// `--ignored --nocapture`.
+#[test]
+#[ignore = "a measurement: run with --ignored --nocapture"]
+#[allow(clippy::too_many_lines)]
+fn a_mass_take_over_measures_the_closed_window() {
+    use sprig_engine::leader::TakePhase;
+    use sprig_engine::txn::LockRequest;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let n: u64 = std::env::var("SPRIG_TAKE_UNITS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(100);
+    let c = Arc::new(Cluster::new("take-many"));
+    let (taker, giver) = (2, 3);
+    let units: Vec<UnitId> = (0..n)
+        .map(|i| Engine::unit_of_tenant(TENANT + 200 + i))
+        .collect();
+    let wunits: Vec<UnitId> = (0..4)
+        .map(|i| Engine::unit_of_tenant(TENANT + 190 + i))
+        .collect();
+    for u in units.iter().chain(&wunits) {
+        c.replicas[&1].node.start_unit(*u, &VOTERS).unwrap();
+    }
+    for (i, u) in units.iter().enumerate() {
+        c.put(*u, &key(TENANT + 200 + u64::try_from(i).unwrap(), 1), b"1");
+        lead_on(&c, *u, giver);
+    }
+    for u in &wunits {
+        lead_on(&c, *u, taker);
+    }
+    let marks: Arc<std::sync::Mutex<Vec<TakeMark>>> = Arc::default();
+    {
+        let marks = marks.clone();
+        c.replicas[&taker]
+            .engine
+            .set_take_probe(Some(Arc::new(move |u, p| {
+                marks.lock().unwrap().push((u, p, Instant::now()));
+            })));
+    }
+    // Writers: each locks and writes a row of its own unit on the taker.
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut hs = Vec::new();
+    for (i, _) in wunits.iter().enumerate() {
+        let (c, stop) = (c.clone(), stop.clone());
+        hs.push(std::thread::spawn(move || {
+            let k = Bytes::from(key(TENANT + 190 + u64::try_from(i).unwrap(), 1));
+            let mut out: Vec<(Instant, Duration)> = Vec::new();
+            while !stop.load(Ordering::Relaxed) {
+                let e = &c.replicas[&taker].engine;
+                let Ok(mut t) = e.begin(TxnOptions::default()) else {
+                    continue;
+                };
+                let t0 = Instant::now();
+                if t.lock_blocking(&k, LockRequest::for_update()).is_ok() {
+                    out.push((t0, t0.elapsed()));
+                    let _ = t.put(k.to_vec(), Bytes::from_static(b"w"));
+                    let _ = t.commit().map(|c| c.wait());
+                }
+            }
+            out
+        }));
+    }
+    std::thread::sleep(Duration::from_secs(2));
+    let started = Instant::now();
+    for u in &units {
+        let _ = c.replicas[&giver].node.node().transfer_leader(u.0, taker);
+    }
+    until("every unit taken", || {
+        units
+            .iter()
+            .all(|u| c.replicas[&taker].engine.leader_epoch(*u) > 0)
+            .then_some(())
+    });
+    let took = started.elapsed();
+    std::thread::sleep(Duration::from_secs(1));
+    stop.store(true, Ordering::Relaxed);
+    let samples: Vec<(Instant, Duration)> =
+        hs.into_iter().flat_map(|h| h.join().unwrap()).collect();
+    c.replicas[&taker].engine.set_take_probe(None);
+    let marks = marks.lock().unwrap().clone();
+    let at = |u: UnitId, p: TakePhase| {
+        marks
+            .iter()
+            .find(|(x, q, _)| *x == u && *q == p)
+            .map(|m| m.2)
+    };
+    let (mut hold, mut window) = (Vec::new(), Vec::new());
+    for u in &units {
+        if let (Some(a), Some(b), Some(r)) = (
+            at(*u, TakePhase::Closing),
+            at(*u, TakePhase::Closed),
+            at(*u, TakePhase::Reopened),
+        ) {
+            hold.push(b - a);
+            window.push(r - b);
+        }
+    }
+    let (first, last) = (
+        marks.iter().map(|m| m.2).min().unwrap_or(started),
+        marks.iter().map(|m| m.2).max().unwrap_or(started),
+    );
+    let pick = |during: bool| {
+        let mut v: Vec<Duration> = samples
+            .iter()
+            .filter(|(t0, _)| (*t0 >= first && *t0 <= last) == during && (during || *t0 < first))
+            .map(|(_, d)| *d)
+            .collect();
+        v.sort();
+        v
+    };
+    let q = |v: &[Duration], pct: usize| {
+        v.get(v.len().saturating_sub(1) * pct / 100)
+            .copied()
+            .unwrap_or_default()
+    };
+    hold.sort();
+    window.sort();
+    let (before, during) = (pick(false), pick(true));
+    println!(
+        "take-many: {} units taken in {took:?} (probe span {:?}); doom+close latch hold p50 {:?} p99 {:?} max {:?}; closed window p50 {:?} p99 {:?} max {:?}",
+        hold.len(),
+        last - first,
+        q(&hold, 50),
+        q(&hold, 99),
+        hold.last().copied().unwrap_or_default(),
+        q(&window, 50),
+        q(&window, 99),
+        window.last().copied().unwrap_or_default(),
+    );
+    println!(
+        "take-many: other units' lock times: before n={} p50 {:?} p99 {:?} max {:?}; during n={} p50 {:?} p99 {:?} max {:?}",
+        before.len(),
+        q(&before, 50),
+        q(&before, 99),
+        before.last().copied().unwrap_or_default(),
+        during.len(),
+        q(&during, 50),
+        q(&during, 99),
+        during.last().copied().unwrap_or_default(),
+    );
+    assert_eq!(hold.len(), units.len(), "every take was probed");
+}
+
+/// SE2357: an `XA COMMIT` of a branch across two units whose commit
+/// across units is refused part way (here the share's unit moves to
+/// another node between the prepares and the commit point, as in the XA
+/// bank) leaves the branch prepared, and the branch keeps its rows. Before,
+/// the aborted commit released the branch's own lock owner: a writer took
+/// the branch's row in the record's unit, still led here, and the branch's
+/// next `XA COMMIT` wrote its older value over that writer's (the bank's
+/// lost and made money: 778-817 of 800, with no guard trip).
+#[test]
+#[allow(clippy::too_many_lines)]
+fn an_xa_commit_refused_part_way_keeps_the_branchs_rows() {
+    within(
+        XA_TEST_LIMIT,
+        "an_xa_commit_refused_part_way_keeps_the_branchs_rows",
+        || {
+            use sprig_engine::locks::Wait;
+            use sprig_engine::txn::{CommitPath, LockRequest, Txn};
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let c = Arc::new(Cluster::new("xa-commit-refused"));
+            let t = TENANT + 72;
+            let (ua, ub) = (Engine::unit_of_tenant(t), Engine::unit_of_tenant(t + 1));
+            let (ka, kb) = (key(t, 1), key(t + 1, 1));
+            let l = lead_both(&c, ua, ub);
+            c.put(ua, &ka, b"100");
+            c.put(ub, &kb, b"100");
+            prepare_transfer(&c, l, (&ka, &kb), b"xr1");
+            let e = c.replicas[&l].engine.clone();
+            // The XA COMMIT's coordinator, after its prepares: the share's unit
+            // moves away, so the commit point is refused and the commit across
+            // units aborts.
+            let fired = Arc::new(AtomicBool::new(false));
+            {
+                let (c2, fired) = (c.clone(), fired.clone());
+                e.txn_shared()
+                    .set_cross_unit_faults(Some(Arc::new(move |s| {
+                        if s == CrossStage::Prepared && !fired.swap(true, Ordering::AcqRel) {
+                            let to = VOTERS.into_iter().find(|id| *id != l).unwrap();
+                            let _ = c2.replicas[&l].node.node().transfer_leader(ub.0, to);
+                            let t0 = Instant::now();
+                            while c2.replicas[&l].engine.leader_epoch(ub) > 0
+                                && t0.elapsed() < Duration::from_secs(10)
+                            {
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                        }
+                        CrossFault::Go
+                    })));
+            }
+            let path: Arc<dyn CommitPath> = Arc::new(e.clone());
+            let got = Txn::xa_commit(&path, b"xr1").and_then(|t| t.wait());
+            e.txn_shared().set_cross_unit_faults(None);
+            assert!(fired.load(Ordering::Acquire), "the fault ran");
+            assert!(got.is_err(), "the commit point is refused: {got:?}");
+            assert_eq!(e.leader_epoch(ub), 0, "the share's unit moved");
+            assert!(
+                e.leader_epoch(ua) > 0,
+                "the record's unit is still led here"
+            );
+            assert!(
+                Txn::xa_recover(&path).contains(&b"xr1".to_vec()),
+                "still prepared"
+            );
+            // Its row in the record's unit stays held: a writer can't take it,
+            // also after this node's resolver finished the aborted commit.
+            for _ in 0..50 {
+                e.resolve_cross_unit();
+                let mut w = e.begin(TxnOptions::default()).unwrap();
+                let r = w.lock_blocking(
+                    &Bytes::from(ka.clone()),
+                    LockRequest::for_update().with_wait(Wait::NoWait),
+                );
+                assert!(r.is_err(), "the prepared branch's row was released: {r:?}");
+                drop(w);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // The branch then commits whole.
+            lead_on(&c, ub, l);
+            assert!(
+                bank_xa_commit(&c, b"xr1", Duration::from_secs(30)),
+                "XA COMMIT"
+            );
+            assert_eq!(agreed(&c, &ka).as_deref(), Some(&b"90"[..]));
+            assert_eq!(agreed(&c, &kb).as_deref(), Some(&b"110"[..]));
+        },
+    );
+}
+
+/// SE2359: a transaction that locked and wrote a row on a node that didn't
+/// lead the row's unit, and whose locks were doomed when that node took
+/// the unit, is refused at `XA PREPARE` with 1213 (retryable, the leader
+/// changed), as its COMMIT is. Before, `XA PREPARE` checked no doom and no
+/// leadership: the branch was prepared from a read taken on the follower,
+/// beside a branch the old leader had prepared over the same row, and both
+/// committed (the XA bank's last lost updates, atomfix10 dbg2 seed 1).
+#[test]
+fn an_xa_prepare_whose_locks_a_leader_change_doomed_is_refused() {
+    within(
+        XA_TEST_LIMIT,
+        "an_xa_prepare_whose_locks_a_leader_change_doomed_is_refused",
+        || {
+            use sprig_engine::txn::LockRequest;
+            let c = Cluster::new("xa-prepare-doomed");
+            let t = TENANT + 74;
+            let u = Engine::unit_of_tenant(t);
+            c.replicas[&1].node.start_unit(u, &VOTERS).unwrap();
+            let (k, k2) = (key(t, 1), key(t, 2));
+            c.put(u, &k, b"100");
+            c.put(u, &k2, b"100");
+            let l = c.leader(u);
+            let f = VOTERS.into_iter().find(|id| *id != l).unwrap();
+            let e = c.replicas[&f].engine.clone();
+            // On the follower: rows locked and written there (its locks mean
+            // nothing while another node leads the unit).
+            let begin = |k: &Vec<u8>| {
+                let mut x = e.begin(TxnOptions::default()).unwrap();
+                assert!(
+                    x.lock_blocking(&Bytes::from(k.clone()), LockRequest::for_update())
+                        .unwrap()
+                );
+                x.put(k.clone(), Bytes::from_static(b"1")).unwrap();
+                x
+            };
+            let (mut xa, plain) = (begin(&k), begin(&k2));
+            // The follower takes the unit: its old lock holders are doomed.
+            lead_on(&c, u, f);
+            let got = xa.xa_prepare(b"xd1").and_then(|t| t.wait());
+            let err = got
+                .as_ref()
+                .expect_err("a doomed XA PREPARE must be refused");
+            assert_eq!(err.protocol().mysql_errno, 1213, "{err}");
+            assert!(
+                err.retryable && err.message.contains("leader changed"),
+                "{err}"
+            );
+            let got = plain.commit().and_then(|t| t.wait());
+            assert!(got.is_err(), "a doomed COMMIT is refused too: {got:?}");
+            for k in [&k, &k2] {
+                assert_eq!(
+                    agreed(&c, k).as_deref(),
+                    Some(&b"100"[..]),
+                    "nothing was written"
+                );
+            }
+            let path: Arc<dyn sprig_engine::txn::CommitPath> = Arc::new(e.clone());
+            assert!(
+                sprig_engine::txn::Txn::xa_recover(&path).is_empty(),
+                "nothing is prepared"
+            );
+        },
+    );
+}
+
+/// SE2371: a prepared XA branch across two units, both led by the node
+/// that prepared it, keeps its rows in the share's unit when its record's
+/// unit moves to another node before the share record reached the store
+/// (here the share's resolution is dropped, as when the step-down comes
+/// right after the prepare). Before, the share's rows were held under the
+/// branch's own owner on that node; the step-down released that owner,
+/// and the share record, not applied yet, couldn't be read back: a writer
+/// took the row and the branch then committed over it (atomfix10 dbg4
+/// seed 12, w3s135 and w1s127).
+#[test]
+fn a_share_keeps_its_rows_when_the_branchs_record_unit_moves_before_the_share_is_stored() {
+    within(
+        XA_TEST_LIMIT,
+        "a_share_keeps_its_rows_when_the_branchs_record_unit_moves_before_the_share_is_stored",
+        || {
+            use sprig_engine::locks::Wait;
+            use sprig_engine::txn::{CommitPath, LockRequest, Txn};
+            let c = Cluster::new("xa-share-unstored");
+            let t = TENANT + 76;
+            let (ua, ub) = (Engine::unit_of_tenant(t), Engine::unit_of_tenant(t + 1));
+            let (ka, kb) = (key(t, 1), key(t + 1, 1));
+            let l = lead_both(&c, ua, ub);
+            c.put(ua, &ka, b"100");
+            c.put(ub, &kb, b"100");
+            let e = c.replicas[&l].engine.clone();
+            // The share's unit doesn't get its resolution: the share record
+            // stays out of its store.
+            e.txn_shared()
+                .set_cross_unit_faults(Some(Arc::new(move |s| match s {
+                    CrossStage::Resolve(u) if u == ub.0 => CrossFault::Drop,
+                    _ => CrossFault::Go,
+                })));
+            prepare_transfer(&c, l, (&ka, &kb), b"xu1");
+            let m = VOTERS.into_iter().find(|id| *id != l).unwrap();
+            lead_on(&c, ua, m);
+            assert_eq!(e.leader_epoch(ua), 0, "the record's unit moved");
+            assert!(e.leader_epoch(ub) > 0, "the share's unit is still led here");
+            for _ in 0..20 {
+                let mut w = e.begin(TxnOptions::default()).unwrap();
+                let r = w.lock_blocking(
+                    &Bytes::from(kb.clone()),
+                    LockRequest::for_update().with_wait(Wait::NoWait),
+                );
+                assert!(
+                    r.is_err(),
+                    "the prepared branch's share row was released: {r:?}"
+                );
+                drop(w);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            e.txn_shared().set_cross_unit_faults(None);
+            let path: Arc<dyn CommitPath> = Arc::new(e.clone());
+            e.resolve_cross_unit();
+            let _ = Txn::xa_recover(&path);
+            assert!(
+                bank_xa_commit(&c, b"xu1", Duration::from_secs(30)),
+                "XA COMMIT"
+            );
+            assert_eq!(agreed(&c, &ka).as_deref(), Some(&b"90"[..]));
+            assert_eq!(agreed(&c, &kb).as_deref(), Some(&b"110"[..]));
+        },
+    );
 }

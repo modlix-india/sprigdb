@@ -133,7 +133,7 @@ From SQL, `EXPLAIN` shows a statement's plan, and `SHOW SPRIG SETTINGS` shows th
 | A query got slower, or is slow from the start | [Performance problems](performance.md#slow-queries) |
 | No automatic index appears | [Performance problems](performance.md#automatic-indexing-doesnt-act) |
 | Reads from copies are slow, or run on the leader | [Performance problems](performance.md#reads-from-copies) |
-| `ER_SPRIG_ADMISSION_TIMEOUT`, `ER_SPRIG_MEMORY_LIMIT`, `ER_SPRIG_PLAN_LIMIT_EXCEEDED` | [Performance problems](performance.md#timeouts-and-caps) |
+| `ER_SPRIG_ADMISSION_TIMEOUT`, `ER_SPRIG_MEMORY_LIMIT` | [Performance problems](performance.md#timeouts-and-caps) |
 
 ### Shards, moves and transactions
 
@@ -166,7 +166,7 @@ Collect these, and you will have what anyone needs to find the cause:
 3. `/readyz?verbose` from that gateway.
 4. The gateway log for a few minutes around the error.
 5. For data-path problems, `sprigctl tenant show <tenant>` and `sprigctl unit list` for the nodes holding the tenant's unit.
-6. For slow statements, the `EXPLAIN FORMAT=SPRIG` output and the trace from `/debug/traces`.
+6. For slow statements, the `EXPLAIN FORMAT=JSON` output and the trace from `/debug/traces`.
 
 ## Related
 

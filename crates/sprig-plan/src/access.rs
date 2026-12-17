@@ -228,6 +228,19 @@ pub trait Storage: Send + Sync {
     /// The row with this complete primary key.
     fn get(&self, table: &TableDef, key: &[Value], counters: &Counters) -> Result<Option<Row>>;
 
+    /// The rows with these complete primary keys, in the order given
+    /// (`None` where no row has the key). Storage whose rows lie elsewhere
+    /// reads them in one request rather than a round trip per key; by
+    /// default one [`Storage::get`] each.
+    fn get_many(
+        &self,
+        table: &TableDef,
+        keys: &[Vec<Value>],
+        counters: &Counters,
+    ) -> Result<Vec<Option<Row>>> {
+        keys.iter().map(|k| self.get(table, k, counters)).collect()
+    }
+
     /// The rows of `ranges` of `key`, range after range, each in key order
     /// (or, with `reverse`, every range backwards; the caller then passes
     /// the ranges last first). A full scan is one unbounded range of the

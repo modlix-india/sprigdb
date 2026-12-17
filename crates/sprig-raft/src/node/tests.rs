@@ -346,6 +346,313 @@ fn slow_follower_syncs_do_not_cost_the_leader_its_leadership() {
     assert_eq!(c.converged(30).data()[&(i % 3)].last(), Some(&i));
 }
 
+/// SE2321: when every member's log syncs take longer than an election
+/// timeout (three nodes on one busy disk), the leader keeps the group while
+/// writes go on: its heartbeats and appends don't wait for its own sync,
+/// so its followers keep hearing from it and none stands for election.
+#[test]
+fn slow_syncs_on_every_member_do_not_start_elections() {
+    let c = Cluster::with_stores(&[1, 2, 3], threaded(), |s| s.set_sync_pipeline(1));
+    c.create(31, &[1, 2, 3]);
+    c.put(31, 0, 1);
+    let l = c.leader(31);
+    // Four election timeouts of the fast timings (10 ms ticks, 10 ticks),
+    // on the leader too.
+    for m in c.members.values() {
+        m.store.set_sync_delay(|| Duration::from_millis(400));
+    }
+    let term = c.node(l).status(31).expect("status").term;
+    let began = Instant::now();
+    let mut i = 0;
+    while began.elapsed() < Duration::from_millis(3000) {
+        i += 1;
+        c.put(31, i % 3, i);
+        let st = c.node(l).status(31).expect("status");
+        assert!(
+            st.is_leader && st.term == term,
+            "the leader lost the group after {} ms ({i} writes): {st:?}",
+            began.elapsed().as_millis()
+        );
+    }
+    for (id, m) in &c.members {
+        m.store.set_sync_delay(|| Duration::ZERO);
+        let st = m.node.status(31).expect("status");
+        assert_eq!(st.term, term, "node {id} moved to a new term: {st:?}");
+    }
+    assert!(i >= 2, "{i} writes");
+    assert_eq!(c.converged(31).data()[&(i % 3)].last(), Some(&i));
+}
+
+/// SE2321: as above with the gateway's shape: many groups, leaders spread
+/// over the members, the default sync pipeline, writers on every group at
+/// once, every member's syncs 2-4 election timeouts long. No group may
+/// change its term.
+#[test]
+fn slow_syncs_on_every_member_keep_spread_leaders_under_load() {
+    let c = Cluster::with_stores(&[1, 2, 3], threaded(), |s| {
+        s.set_sync_pipeline(crate::logstore::SYNC_PIPELINE);
+    });
+    let groups: Vec<GroupId> = (40..52).collect();
+    for (i, g) in groups.iter().enumerate() {
+        c.create(*g, &[1, 2, 3]);
+        c.put(*g, 0, 1);
+        let want = 1 + (i as u64 % 3);
+        let l = c.leader(*g);
+        if l != want {
+            c.node(l).transfer_leader(*g, want).expect("transfer");
+            until("the spread leader", || (c.leader(*g) == want).then_some(()));
+        }
+    }
+    let terms: Vec<u64> = groups
+        .iter()
+        .map(|g| c.node(c.leader(*g)).status(*g).expect("status").term)
+        .collect();
+    let writes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    for m in c.members.values() {
+        let syncs = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        m.store.set_sync_delay(move || {
+            Duration::from_millis(200 + 200 * (syncs.fetch_add(1, Ordering::Relaxed) % 2))
+        });
+    }
+    let began = Instant::now();
+    std::thread::scope(|scope| {
+        for group in &groups {
+            for writer in 0..2u64 {
+                let (cluster, writes, group) = (&c, writes.clone(), *group);
+                scope.spawn(move || {
+                    let mut value = 0;
+                    while began.elapsed() < Duration::from_millis(4000) {
+                        value += 1;
+                        let leader = cluster.members.iter().find_map(|(id, m)| {
+                            m.node.status(group).filter(|st| st.is_leader).map(|_| *id)
+                        });
+                        let Some(leader) = leader else { continue };
+                        if let Ok(slot) = cluster.node(leader).propose(
+                            group,
+                            toy::put(writer, value),
+                            Durability::Strict,
+                        ) && matches!(slot.wait_timeout(WAIT), Some(Ok(_)))
+                        {
+                            writes.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+        }
+    });
+    for m in c.members.values() {
+        m.store.set_sync_delay(|| Duration::ZERO);
+    }
+    let mut moved = Vec::new();
+    for (g, t) in groups.iter().zip(&terms) {
+        for (id, m) in &c.members {
+            let st = m.node.status(*g).expect("status");
+            if st.term != *t {
+                moved.push(format!("group {g} node {id}: term {t} -> {}", st.term));
+            }
+        }
+    }
+    let writes = writes.load(Ordering::Relaxed);
+    assert!(
+        moved.is_empty(),
+        "{} replicas moved to a new term ({writes} writes): {moved:?}",
+        moved.len()
+    );
+    assert!(writes >= 12, "{writes} writes");
+}
+
+/// SE2321: a leader transfer while every member's syncs are slow (two to
+/// four election timeouts) elects its target once. The target's vote
+/// requests wait for its own term and vote to be durable, and each vote
+/// for its voter's; before, the third replica's election timer ran out
+/// meanwhile (it had heard of the new term, not of a leader in it), its
+/// pre-vote passed (no one knew a leader) and it stood too, and the
+/// elections went on: terms climbed by dozens and no write committed for
+/// seconds at a time (three gateways on one busy disk, spread shard
+/// leaders moved back and forth).
+#[test]
+fn transfers_under_slow_syncs_elect_their_target_once() {
+    let c = Cluster::with_stores(&[1, 2, 3], threaded(), |s| {
+        s.set_sync_pipeline(crate::logstore::SYNC_PIPELINE);
+    });
+    c.create(53, &[1, 2, 3]);
+    c.put(53, 0, 1);
+    let first = c.node(c.leader(53)).status(53).expect("status").term;
+    for m in c.members.values() {
+        let k = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        m.store.set_sync_delay(move || {
+            Duration::from_millis(200 + 200 * (k.fetch_add(1, Ordering::Relaxed) % 2))
+        });
+    }
+    // The disk stays slow: a few writes first (the stretch counts
+    // several slow syncs, never one).
+    for i in 0..4 {
+        c.put(53, 0, i);
+    }
+    let transfers = 6u64;
+    let mut took = Vec::new();
+    for i in 0..transfers {
+        let l = c.leader(53);
+        let to = 1 + (l % 3);
+        let began = Instant::now();
+        c.node(l).transfer_leader(53, to).expect("transfer");
+        let mut seen: Vec<(u128, u64, u64, Option<u64>, bool)> = Vec::new();
+        while !c.node(to).status(53).is_some_and(|s| s.is_leader) {
+            for (id, m) in &c.members {
+                let s = m.node.status(53).expect("status");
+                let row = (
+                    began.elapsed().as_millis(),
+                    *id,
+                    s.term,
+                    s.leader,
+                    s.is_leader,
+                );
+                let last = seen
+                    .iter()
+                    .rev()
+                    .find(|r| r.1 == *id)
+                    .map(|r| (r.2, r.3, r.4));
+                if last != Some((row.2, row.3, row.4)) {
+                    seen.push(row);
+                }
+            }
+            let st: Vec<String> = c
+                .members
+                .iter()
+                .map(|(id, m)| {
+                    let s = m.node.status(53).expect("status");
+                    format!(
+                        "n{id} term {} leader {:?} is_leader {}",
+                        s.term, s.leader, s.is_leader
+                    )
+                })
+                .collect();
+            assert!(
+                began.elapsed() < Duration::from_secs(5),
+                "transfer {i} from {l} to {to} not done in 5 s (term was {first} before the first; done ones took {took:?} ms): {st:?}; seen (ms, node, term, leader, leads) {seen:?}; stretch {:?}",
+                c.members
+                    .values()
+                    .map(|m| m.node.stats().election_stretch_per_mille)
+                    .collect::<Vec<_>>()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        took.push(began.elapsed().as_millis());
+        c.put(53, 1, i);
+    }
+    for (id, m) in &c.members {
+        let pm = m.node.stats().election_stretch_per_mille;
+        assert!(pm > 1000, "node {id}: no stretch while its syncs were slow");
+        m.store.set_sync_delay(|| Duration::ZERO);
+    }
+    let term = c.node(c.leader(53)).status(53).expect("status").term;
+    // The stretch ends once the slow syncs are older than its window.
+    let fast = Instant::now();
+    c.put(53, 2, 0);
+    for (id, m) in &c.members {
+        while m.node.stats().election_stretch_per_mille != 1000 {
+            assert!(
+                fast.elapsed() < super::stretch::WINDOW + Duration::from_secs(2),
+                "node {id}: still stretched {} ms after its syncs were fast again",
+                fast.elapsed().as_millis()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    assert_eq!(
+        term - first,
+        transfers,
+        "{transfers} transfers moved the term from {first} to {term} (each took {took:?} ms)"
+    );
+}
+
+/// Time to a new leader after the leader of a 3-node group stops, `kills`
+/// times, alternating the election stretch off and on (SE2321). Per mode,
+/// sorted, in ms.
+fn failovers(c: &mut Cluster, group: GroupId, kills: usize, both: bool) -> (Vec<u128>, Vec<u128>) {
+    let (mut off, mut on) = (Vec::new(), Vec::new());
+    for k in 0..kills * if both { 2 } else { 1 } {
+        let stretch_off = both && k % 2 == 0;
+        for m in c.members.values() {
+            m.node.set_stretch_off(stretch_off);
+        }
+        let l = c.leader(group);
+        let store = c.stop(l);
+        let began = Instant::now();
+        let new = until("a new leader", || {
+            c.members
+                .iter()
+                .find_map(|(id, m)| m.node.status(group).filter(|s| s.is_leader).map(|_| *id))
+        });
+        let took = began.elapsed().as_millis();
+        assert_ne!(new, l);
+        if stretch_off {
+            off.push(took);
+        } else {
+            on.push(took);
+        }
+        c.start(l, store);
+        c.node(l).set_stretch_off(stretch_off);
+        c.put(group, 0, k as u64);
+        let _ = c.converged(group);
+    }
+    off.sort_unstable();
+    on.sort_unstable();
+    (off, on)
+}
+
+/// SE2321: on healthy syncs the stretch is off (exactly 1.0) and a leader
+/// failover takes no longer with it than without it: 10 stops each,
+/// interleaved.
+#[test]
+fn failover_on_healthy_syncs_is_no_slower_with_the_stretch() {
+    let mut c = Cluster::new(&[1, 2, 3], threaded());
+    c.create(54, &[1, 2, 3]);
+    c.put(54, 0, 1);
+    let (off, on) = failovers(&mut c, 54, 10, true);
+    for (id, m) in &c.members {
+        assert_eq!(m.node.stats().election_stretch_per_mille, 1000, "node {id}");
+        assert_eq!(m.node.stats().stretched_ticks, 0, "node {id}");
+    }
+    println!("failover ms, healthy syncs: stretch off {off:?}, on {on:?}");
+    // Same code path when the stretch is 1.0: the medians differ by
+    // election-timeout randomness only.
+    let t = threaded().tick.as_millis() * threaded().election_ticks as u128;
+    assert!(
+        on[on.len() / 2] <= off[off.len() / 2] + t,
+        "off {off:?} on {on:?}"
+    );
+}
+
+/// SE2321: with every member's syncs slow (2-4 election timeouts), a
+/// leader failover still ends, within the stretch's cap: 10 stops.
+#[test]
+fn failover_on_slow_syncs_ends_within_the_stretch_cap() {
+    let mut c = Cluster::with_stores(&[1, 2, 3], threaded(), |s| {
+        s.set_sync_pipeline(crate::logstore::SYNC_PIPELINE);
+    });
+    c.create(55, &[1, 2, 3]);
+    c.put(55, 0, 1);
+    for m in c.members.values() {
+        let k = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        m.store.set_sync_delay(move || {
+            Duration::from_millis(200 + 200 * (k.fetch_add(1, Ordering::Relaxed) % 2))
+        });
+    }
+    c.put(55, 0, 2);
+    c.put(55, 0, 3);
+    let (_, on) = failovers(&mut c, 55, 10, false);
+    for m in c.members.values() {
+        m.store.set_sync_delay(|| Duration::ZERO);
+    }
+    println!("failover ms, syncs 200-400 ms: {on:?}");
+    // At most twice the capped timeout (raft-rs randomizes it up to 2x),
+    // and the election's syncs (a few).
+    let t = threaded().tick.as_millis() * threaded().election_ticks as u128;
+    let cap = 2 * u128::from(super::stretch::MAX_STRETCH) * t + 4 * 400;
+    assert!(on.iter().all(|ms| *ms <= cap), "{on:?} past {cap} ms");
+}
+
 #[test]
 fn a_log_writer_thread_installs_snapshots_on_a_lagging_follower() {
     let cfg = RaftConfig {
@@ -753,7 +1060,11 @@ fn a_leader_cut_off_from_its_followers_loses_its_lease() {
 /// host has the VM stopped (QEMU puts kvmclock back at the resume): after
 /// [`StopClock::resume`] it reads behind true time by the stop. With
 /// `counter`, its cycle counter kept counting (an x86 TSC on a plain
-/// stop and resume).
+/// stop and resume). While stopped the counter reads as at the stop: in a
+/// real freeze nothing reads it (the guest doesn't run), but here the
+/// driver keeps turning, and a counter that ran on would show the stop in
+/// turn-sized pieces, each under the stop bound, and wash it out (SE2416).
+/// At the resume it jumps by the whole stop.
 struct StopClock {
     origin: Instant,
     /// The time not counted so far, and when the clock stood still.
@@ -799,9 +1110,10 @@ impl Clock for StopClock {
     fn stop_sources(&self) -> sprig_common::time::StopSources {
         sprig_common::time::StopSources {
             boot: None,
-            counter: self
-                .counter
-                .then(|| u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(u64::MAX)),
+            counter: self.counter.then(|| {
+                let at = lock(&self.state).1.unwrap_or_else(Instant::now);
+                u64::try_from(at.duration_since(self.origin).as_nanos()).unwrap_or(u64::MAX)
+            }),
         }
     }
 }

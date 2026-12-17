@@ -348,16 +348,16 @@ meaning = "A split, merge or shard move holds a shard of the table, and the sche
 what_to_do = "Retry when the job named in the message finishes (`sprigctl shard list <tenant>`). For a backup or restore, retry: `sprigctl tenant backup` and `restore` retry by themselves for up to a minute. A moment not archived yet usually is within half a minute (each node uploads its archive at least that often): retry, or choose a moment at or before the time the message names."
 
 [ER_SPRIG_SPLIT_NOT_ALLOWED]
-meaning = "The split, merge or re-key can't run: the table group isn't active, the range is a single hash value, the shards to merge aren't adjacent, the request doesn't fit the shard map, or the object to split isn't a SQL table. On the storage engine SQL tables, Redis databases (`redis:<n>`), graphs and the tenant's queues (`queues`) split through `sprigctl shard split`, MongoDB collections through `shardCollection`, and streams stay on their partition groups; the message names the object's model. A table with a `FULLTEXT`, search or `VECTOR` index doesn't split, and a split table can't get one: the message names the index kind."
-what_to_do = "Check the group's shards with `sprigctl shard list <tenant>`; wait for running jobs, and merge only adjacent shards. To split, name a SQL table's object id, or use `--object largest`, which picks the largest SQL table not split yet. For a table with a `FULLTEXT`, search or `VECTOR` index, drop the index first, or keep the table whole until index files follow shards."
+meaning = "The split, merge or re-key can't run: the table group isn't active, the range is a single hash value, the shards to merge aren't adjacent, the request doesn't fit the shard map, or the object to split isn't a SQL table. On the storage engine SQL tables, Redis databases (`redis:<n>`), graphs and the tenant's queues (`queues`) split through `sprigctl shard split`, MongoDB collections through `shardCollection`, and streams stay on their partition groups; the message names the object's model. A table with a search (`CREATE SEARCH INDEX`) or `VECTOR` index doesn't split, and a split table can't get one: the message names the index kind. `FULLTEXT` keys split with their table."
+what_to_do = "Check the group's shards with `sprigctl shard list <tenant>`; wait for running jobs, and merge only adjacent shards. To split, name a SQL table's object id, or use `--object largest`, which picks the largest SQL table not split yet. For a table with a search or `VECTOR` index, drop the index first, or keep the table whole until index files follow shards."
 
 [ER_SPRIG_SHARDED_TENANT_MOVE]
 meaning = "A whole-tenant move was asked for a tenant whose tables are in table groups; moving the tenant whole would leave the groups' shard maps behind, so it is refused."
 what_to_do = "Not raised any more: it came from a mover of data between MariaDB clusters, which SprigDB no longer has."
 
 [ER_SPRIG_STATEMENT_NOT_DISTRIBUTABLE]
-meaning = "The router has no exact plan for the statement across shards, so it refuses rather than return an answer that differs from one MariaDB. The reason code in the message says why (`window_function`, `join_condition`, `cross_cluster`, ...)."
-what_to_do = "Filter on the distribution key so the statement runs on one shard, or rewrite it as the troubleshooting guide's table for the reason suggests. `EXPLAIN FORMAT=SPRIG` shows the `Reject` row."
+meaning = "The statement reads a table that is split into shards in a way SprigDB can't answer shard by shard with the result the same table would give unsplit, so it is refused rather than answered differently. Only one statement does this today: `MATCH ... AGAINST (... WITH QUERY EXPANSION)` on a split table, whose second search takes words from the whole table's best rows. The message names the table."
+what_to_do = "Search the split table in natural language or boolean mode, without `WITH QUERY EXPANSION`. To widen a search, run a second `MATCH` yourself with words taken from the first one's best rows. If the expansion must stay, keep that table unsplit."
 
 [ER_SPRIG_SHARD_MAP_CHANGED]
 meaning = "A shard the transaction used was moved, split or merged while the transaction was open, so the transaction was rolled back (SQLSTATE 40001)."
@@ -365,11 +365,11 @@ what_to_do = "Retry the whole transaction, as after a deadlock. Keep transaction
 
 [ER_SPRIG_ROUTER_MEMORY_LIMIT]
 meaning = "The rows one statement held in the gateway while merging, sorting or aggregating across shards passed `router.max_statement_memory_mb`."
-what_to_do = "Add a `LIMIT`, filter on the distribution key, or aggregate less data per statement; raise `router.max_statement_memory_mb` for the tenant only if gateways have the memory."
+what_to_do = "Not raised any more: it came from the router that merged a statement's rows from several MariaDB clusters in the gateway, which SprigDB no longer has."
 
 [ER_SPRIG_PLAN_LIMIT_EXCEEDED]
 meaning = "A gathered read copied more than `router.gather.max_rows` rows into the gateway, and the analytic engine couldn't take it over (`router.analytics.mode` is `off`, or it refused too)."
-what_to_do = "Narrow the query, or turn on `router.analytics.mode = fallback` so large reads move to the analytic engine; raise `router.gather.max_rows` only for small tables."
+what_to_do = "Not raised any more: it came from the router that gathered a read's rows from several MariaDB clusters, which SprigDB no longer has."
 
 [ER_SPRIG_LOGIN_RATE_LIMITED]
 meaning = "More than `auth.ip_failures_per_minute` logins failed from this client address on this gateway, so the address is refused for `auth.ip_block_seconds` before the server greeting."

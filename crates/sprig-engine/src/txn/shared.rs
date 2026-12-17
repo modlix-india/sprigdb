@@ -46,6 +46,29 @@ pub struct TxnStats {
     /// earlier statement had read at the view or the statement's rows had
     /// gone to the client (SE1613).
     pub uncertain_aborts: AtomicU64,
+    /// Rows restored to a prepared transaction's lock owner that another
+    /// transaction held (SE2331's guard; it should stay 0).
+    pub restore_conflicts: AtomicU64,
+}
+
+/// SE2331's guard over every engine in this process: the sum of every
+/// [`TxnStats::restore_conflicts`], kept also after an engine is dropped
+/// (a sim's crash, a restart). A release build has no `debug_assert`, so
+/// the sims read this after each seed (SE2334).
+static RESTORE_CONFLICTS_ALL: AtomicU64 = AtomicU64::new(0);
+
+/// Restore conflicts (SE2331's guard) counted by every engine of this
+/// process since it started. It should stay 0.
+#[must_use]
+pub fn restore_conflicts_total() -> u64 {
+    RESTORE_CONFLICTS_ALL.load(Ordering::Relaxed)
+}
+
+/// Counts one restore conflict without an engine, so a test can check that
+/// whatever reads [`restore_conflicts_total`] fails on it (SE2334).
+#[doc(hidden)]
+pub fn count_restore_conflict_for_test() {
+    RESTORE_CONFLICTS_ALL.fetch_add(1, Ordering::Relaxed);
 }
 
 type HeldQueue = (Mutex<VecDeque<(DurableTicket, TxnId)>>, Condvar);
@@ -64,6 +87,9 @@ pub(crate) struct PreparedTxn {
     pub(crate) durability: Option<Durability>,
     /// The unit holding its prepare record.
     pub(crate) home: u64,
+    /// Its other units: each holds a share record of the branch (its
+    /// writes and locks there), so each unit's leader holds them (SE2290).
+    pub(crate) shares: Vec<u64>,
     /// A session is committing or rolling it back right now. It stays
     /// listed meanwhile, so its XID stays taken.
     pub(crate) finishing: bool,
@@ -134,6 +160,18 @@ pub struct TxnShared {
     recovered: OnceLock<()>,
     /// Prepared (XA) transactions, by XID.
     prepared: Mutex<HashMap<Vec<u8>, PreparedTxn>>,
+    /// Lock owners of prepared XA branches' share records in units led
+    /// here whose branch isn't listed here (its record's unit is led by
+    /// another node), by unit and XID (SE2290).
+    xa_shares: Mutex<HashMap<(u64, Vec<u8>), TxnId>>,
+    /// Shares whose finishing entry is queued here and not yet applied:
+    /// their records aren't read back meanwhile (SE2331).
+    xa_shares_done: Mutex<std::collections::HashSet<(u64, Vec<u8>)>>,
+    /// Refused `XA COMMIT` and `XA ROLLBACK` tries per XID (logged).
+    xa_tries: Mutex<HashMap<Vec<u8>, u32>>,
+    /// Lock owners of branches no longer listed here whose rows in units
+    /// still led here are being handed to their shares' owners (SE2331).
+    xa_leaving: Mutex<Vec<TxnId>>,
     /// Commits across units not yet finished.
     pub(crate) cross: cross::CrossTable,
     /// Status counters.
@@ -350,6 +388,10 @@ impl TxnShared {
             releaser: OnceLock::new(),
             recovered: OnceLock::new(),
             prepared: Mutex::new(HashMap::new()),
+            xa_shares: Mutex::new(HashMap::new()),
+            xa_shares_done: Mutex::new(std::collections::HashSet::new()),
+            xa_tries: Mutex::new(HashMap::new()),
+            xa_leaving: Mutex::new(Vec::new()),
             cross: cross::CrossTable::default(),
             stats: TxnStats::default(),
         }
@@ -504,6 +546,44 @@ impl TxnShared {
         Ok(ticket)
     }
 
+    /// Takes `xid` for a prepare that is still being written (SE2290):
+    /// listed and claimed, so no other session prepares or finishes it.
+    ///
+    /// # Errors
+    /// 1440 if it is taken.
+    pub(crate) fn xa_reserve(&self, xid: &[u8], mut prepared: PreparedTxn) -> Result<()> {
+        let mut list = lock_or_recover(&self.prepared);
+        if list.contains_key(xid) {
+            return Err(super::xa::xaer_dupid());
+        }
+        prepared.finishing = true;
+        list.insert(xid.to_vec(), prepared);
+        Ok(())
+    }
+
+    /// Ends [`TxnShared::xa_reserve`]: prepared (its ticket), or not
+    /// (the XID is free again).
+    pub(crate) fn xa_reserved(
+        &self,
+        xid: &[u8],
+        done: Result<DurableTicket>,
+    ) -> Result<DurableTicket> {
+        let mut list = lock_or_recover(&self.prepared);
+        match done {
+            Ok(t) => {
+                if let Some(p) = list.get_mut(xid) {
+                    p.ticket = t.clone();
+                    p.finishing = false;
+                }
+                Ok(t)
+            }
+            Err(e) => {
+                list.remove(xid);
+                Err(e)
+            }
+        }
+    }
+
     /// Claims `xid`'s prepared transaction for one session to finish.
     /// `None`: no such transaction, or another session is finishing it. It
     /// stays listed until [`TxnShared::xa_finished`].
@@ -512,6 +592,19 @@ impl TxnShared {
         let p = list.get_mut(xid).filter(|p| !p.finishing)?;
         p.finishing = true;
         Some(p.clone())
+    }
+
+    /// Whether `t` is the lock owner of a prepared XA branch listed here.
+    pub(crate) fn xa_listed_owner(&self, t: TxnId) -> bool {
+        lock_or_recover(&self.prepared).values().any(|p| p.id == t)
+    }
+
+    /// Whether `xid` is listed here and claimed by an `XA COMMIT` or `XA
+    /// ROLLBACK` under way.
+    pub(crate) fn xa_claimed(&self, xid: &[u8]) -> bool {
+        lock_or_recover(&self.prepared)
+            .get(xid)
+            .is_some_and(|p| p.finishing)
     }
 
     /// Ends a claim: the transaction is finished (`done`) and leaves the
@@ -528,7 +621,13 @@ impl TxnShared {
     /// Forgets the prepared transactions recorded in `unit` and releases
     /// their locks (not one a session is finishing right now): the unit's
     /// leadership moved, and its store holds their records.
-    pub(crate) fn forget_xa_of(&self, unit: u64) {
+    ///
+    /// Returns the other units of those branches (their share records)
+    /// and the lock owners to release: the units still led here must hold
+    /// their shares' locks again first, under the shares' own owners, and
+    /// only then may the old owners go (SE2331: released first, a writer
+    /// waiting for a share's row was granted it in between).
+    pub(crate) fn forget_xa_of(&self, unit: u64) -> (Vec<u64>, Vec<TxnId>) {
         let gone: Vec<PreparedTxn> = {
             let mut p = lock_or_recover(&self.prepared);
             let xids: Vec<Vec<u8>> = p
@@ -538,9 +637,180 @@ impl TxnShared {
                 .collect();
             xids.into_iter().filter_map(|x| p.remove(&x)).collect()
         };
+        let mut units = Vec::new();
+        let mut ids = Vec::new();
         for t in gone {
-            self.locks.release_all(t.id);
+            ids.push(t.id);
+            units.extend(t.shares);
         }
+        units.sort_unstable();
+        units.dedup();
+        lock_or_recover(&self.xa_leaving).extend(&ids);
+        (units, ids)
+    }
+
+    /// Ends [`TxnShared::forget_xa_of`]'s hand-over: the branches' old lock
+    /// owners go.
+    pub(crate) fn release_xa_owners(&self, ids: &[TxnId]) {
+        for id in ids {
+            self.locks.release_all(*id);
+        }
+        lock_or_recover(&self.xa_leaving).retain(|t| !ids.contains(t));
+    }
+
+    /// Whether `t` is one of this node's own owners of rows prepared
+    /// transactions hold: a listed branch's, a share's, one being handed
+    /// over, or a commit across units' (SE2331).
+    ///
+    /// One lock at a time (SE2355): in one `||` expression each guard
+    /// would live to its end, so this held `prepared` while it took the
+    /// table of commits across units, which the resolvers hold while they
+    /// take `prepared`.
+    fn bookkeeping_owner(&self, t: TxnId) -> bool {
+        if self.xa_listed_owner(t) {
+            return true;
+        }
+        let share = lock_or_recover(&self.xa_shares).values().any(|x| *x == t);
+        if share {
+            return true;
+        }
+        let leaving = lock_or_recover(&self.xa_leaving).contains(&t);
+        leaving || self.cross_owner(t)
+    }
+
+    /// [`crate::locks::LockTable::restore_exclusive`] for an owner of rows
+    /// a prepared transaction holds: other holders it met that aren't
+    /// doomed go into `met`, for [`TxnShared::check_restored`] once no
+    /// latch of this table's is held.
+    pub(crate) fn restore_row(
+        &self,
+        id: TxnId,
+        weight: &Arc<std::sync::atomic::AtomicUsize>,
+        key: &Bytes,
+        met: &mut Vec<(TxnId, Bytes)>,
+    ) {
+        for t in self.locks.restore_exclusive(id, weight, key) {
+            met.push((t, key.clone()));
+        }
+    }
+
+    /// SE2331's guard: a row restored to a prepared transaction's owner
+    /// must not be held exclusively by anything but this node's own
+    /// bookkeeping owners (or a doomed transaction). Any other holder is a
+    /// writer that got the row while the prepared transaction should have
+    /// held it: its write and the prepared one can't both stand. Logged
+    /// as an error (the live harness fails a run on it), and a debug
+    /// build stops.
+    pub(crate) fn check_restored(&self, what: &str, met: Vec<(TxnId, Bytes)>) {
+        for (t, key) in met {
+            if self.bookkeeping_owner(t) {
+                continue;
+            }
+            self.stats.restore_conflicts.fetch_add(1, Ordering::Relaxed);
+            RESTORE_CONFLICTS_ALL.fetch_add(1, Ordering::Relaxed);
+            tracing::error!(
+                holder = t,
+                key = ?key,
+                what,
+                "a prepared transaction's row was held by another transaction when its lock was restored; a write may be lost (SE2331)"
+            );
+            debug_assert!(
+                false,
+                "{what}: a prepared transaction's row {key:?} was held by transaction {t}"
+            );
+        }
+    }
+
+    /// The lock owner of `xid`'s share in `unit`: always one of its own
+    /// (SE2290), also when the branch is listed here (SE2371). Under the
+    /// branch's own owner, a step-down of the branch's record unit
+    /// released the share's rows in a unit still led here whenever the
+    /// share record wasn't in the store yet (its commit across units not
+    /// finished), so it couldn't be read back; a writer took a row the
+    /// branch then committed over.
+    pub(crate) fn xa_share_owner(&self, unit: u64, xid: &[u8]) -> TxnId {
+        *lock_or_recover(&self.xa_shares)
+            .entry((unit, xid.to_vec()))
+            .or_insert_with(|| self.fresh_txn_id())
+    }
+
+    /// Releases the share locks held here for prepared branches in `unit`:
+    /// its leadership moved (its next leader reads them back).
+    pub(crate) fn forget_xa_shares_of(&self, unit: u64) {
+        lock_or_recover(&self.xa_shares_done).retain(|(u, _)| *u != unit);
+        let gone: Vec<TxnId> = {
+            let mut m = lock_or_recover(&self.xa_shares);
+            let keys: Vec<(u64, Vec<u8>)> = m.keys().filter(|(u, _)| *u == unit).cloned().collect();
+            keys.into_iter().filter_map(|k| m.remove(&k)).collect()
+        };
+        for id in gone {
+            self.locks.release_all(id);
+        }
+    }
+
+    /// Releases the share lock owner held here for `xid` in `unit` once
+    /// `ticket` (the entry that applies or drops that share, queued under
+    /// this leadership) is durable, which on a replicated log means applied
+    /// here (SE2331: never only once it is queued). Until then the share
+    /// isn't read back from its record again.
+    pub(crate) fn release_xa_share_at(&self, unit: u64, xid: &[u8], ticket: &DurableTicket) {
+        let k = (unit, xid.to_vec());
+        let gone = lock_or_recover(&self.xa_shares).remove(&k);
+        {
+            let mut done = lock_or_recover(&self.xa_shares_done);
+            if done.len() > 10_000 {
+                done.clear();
+            }
+            done.insert(k);
+        }
+        if let Some(id) = gone {
+            self.hold_until_durable(ticket.clone(), id);
+        }
+    }
+
+    /// Whether `xid`'s share in `unit` is being finished here (see
+    /// [`TxnShared::release_xa_share_at`]); `put`: a share record of it is
+    /// being written (a new branch under the XID), which ends that.
+    pub(crate) fn xa_share_done(&self, unit: u64, xid: &[u8], put: bool) -> bool {
+        let mut done = lock_or_recover(&self.xa_shares_done);
+        let k = (unit, xid.to_vec());
+        if put {
+            done.remove(&k);
+            false
+        } else {
+            done.contains(&k)
+        }
+    }
+
+    /// Releases the share locks held here for `xid`: it was committed or
+    /// rolled back.
+    pub(crate) fn release_xa_shares(&self, xid: &[u8]) {
+        let gone: Vec<TxnId> = {
+            let mut m = lock_or_recover(&self.xa_shares);
+            let keys: Vec<(u64, Vec<u8>)> = m.keys().filter(|(_, x)| x == xid).cloned().collect();
+            keys.into_iter().filter_map(|k| m.remove(&k)).collect()
+        };
+        for id in gone {
+            self.locks.release_all(id);
+        }
+        lock_or_recover(&self.xa_tries).remove(xid);
+    }
+
+    /// Forgets the refused tries of `xid` (it was finished).
+    pub(crate) fn xa_forget_tries(&self, xid: &[u8]) {
+        lock_or_recover(&self.xa_tries).remove(xid);
+    }
+
+    /// Counts a refused `XA COMMIT` or `XA ROLLBACK` of `xid`: its try
+    /// number.
+    pub(crate) fn xa_refused_try(&self, xid: &[u8]) -> u32 {
+        let mut m = lock_or_recover(&self.xa_tries);
+        if m.len() > 10_000 {
+            m.clear();
+        }
+        let n = m.entry(xid.to_vec()).or_default();
+        *n += 1;
+        *n
     }
 
     /// Lists a prepared transaction read back after a restart.
@@ -548,9 +818,34 @@ impl TxnShared {
         lock_or_recover(&self.prepared).insert(xid.to_vec(), prepared);
     }
 
+    /// Each prepared transaction's XID and lock owner, and whether it
+    /// wrote a key `pick` accepts.
+    pub(crate) fn xa_wrote(&self, pick: &dyn Fn(&[u8]) -> bool) -> Vec<(Vec<u8>, TxnId, bool)> {
+        let mut out: Vec<(Vec<u8>, TxnId, bool)> = lock_or_recover(&self.prepared)
+            .iter()
+            .map(|(x, p)| (x.clone(), p.id, p.writes.iter().any(|(k, _)| pick(k))))
+            .collect();
+        // By XID: the branch a cutover names doesn't depend on the map's
+        // order (the simulations compare reruns' traces).
+        out.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
     /// The XIDs of the prepared transactions, sorted.
     pub(crate) fn xa_list(&self) -> Vec<Vec<u8>> {
         let mut xids: Vec<Vec<u8>> = lock_or_recover(&self.prepared).keys().cloned().collect();
+        xids.sort_unstable();
+        xids
+    }
+
+    /// The XIDs listed here whose record is in a unit of `tenant`, sorted
+    /// (`XA RECOVER` of one tenant, SE2332).
+    pub(crate) fn xa_list_of(&self, tenant: u64) -> Vec<Vec<u8>> {
+        let mut xids: Vec<Vec<u8>> = lock_or_recover(&self.prepared)
+            .iter()
+            .filter(|(_, p)| crate::shards::unit_tenant(crate::log::UnitId(p.home)) == tenant)
+            .map(|(x, _)| x.clone())
+            .collect();
         xids.sort_unstable();
         xids
     }
@@ -635,19 +930,8 @@ impl TxnShared {
     /// the log, publishes them in the overlay, then releases the locks
     /// (early lock release) or hands them to the releaser (released at
     /// durability). `also_delete` is a reserved key the same entry removes
-    /// (a prepared transaction's record).
-    pub(crate) fn commit_writes(
-        &self,
-        path: &dyn CommitPath,
-        txn: TxnId,
-        writes: Vec<(Bytes, Option<Bytes>)>,
-        durability: Option<Durability>,
-        also_delete: Option<&[u8]>,
-    ) -> Result<(Ts, DurableTicket)> {
-        self.commit_writes_noted(path, txn, writes, durability, also_delete, &[])
-    }
-
-    /// [`TxnShared::commit_writes`], with log notes in the same entry.
+    /// (a prepared transaction's record); `notes` go in the same commit
+    /// (an XA branch's share records, SE2290).
     pub(crate) fn commit_writes_noted(
         &self,
         path: &dyn CommitPath,
@@ -780,6 +1064,21 @@ impl TxnShared {
         }
         if parts.is_empty() {
             parts.entry(notes_unit).or_default();
+        }
+        // S2: a unit it only locked rows of through a participant elsewhere
+        // joins as an empty share while that unit is a building source:
+        // the participant's prepare record then holds that node's cutover
+        // back until the commit is resolved, as it holds a written share's
+        // (SE2196). Its locks don't keep writers in the rows' new shards
+        // out, so without it the cutover could land between this commit's
+        // check of its maps and its timestamp, and a writer of a locked row
+        // in its new shard commit below it (SE2190's case 3 across nodes).
+        if !parts.is_empty() {
+            for u in remote.keys() {
+                if !parts.contains_key(u) && path.split_building(*u) {
+                    parts.entry(*u).or_default();
+                }
+            }
         }
         // S2: units served by a participant on their leader elsewhere.
         let far: Remotes = remote
