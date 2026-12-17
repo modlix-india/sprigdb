@@ -1359,6 +1359,9 @@ type SourcesMap = HashMap<UnitId, Vec<Arc<SourceState>>>;
 /// What is told about each unit born here.
 pub type BornListener = Arc<dyn Fn(&Born) + Send + Sync>;
 
+/// Moves a node's clock to at least a timestamp (SE2362).
+pub(crate) type ClockUp = Arc<dyn Fn(u64) + Send + Sync>;
+
 /// Who hears of the units born here, and every birth told since the engine
 /// opened: a listener that registers later hears those first (SE2221). A
 /// node registers the backup service after the engine's open (and its Raft
@@ -1406,6 +1409,19 @@ pub(crate) struct Shards {
     /// this node's clock hasn't been moved above the other source's
     /// versions, and its copy lacks that source's keys.
     half_born: RwLock<HashMap<UnitId, u64>>,
+    /// Targets born here since the engine opened, with their birth's
+    /// timestamp (SE2362). A commit on another thread takes its timestamp
+    /// before `admit`: one taken before the birth moved this node's clock
+    /// but admitted after the target took writes would sit below the
+    /// sources' versions. A commit to one at or below it is refused
+    /// (39110, retry). In memory only: after a restart every timestamp is
+    /// above the store's `max_ts`.
+    born_at: RwLock<HashMap<UnitId, u64>>,
+    /// Moves this node's clock to at least a timestamp: set at the
+    /// engine's open. A birth moves it inside the cutover's apply, before
+    /// the target takes writes (SE2362); a birth replayed before it is set
+    /// is covered by the open's own move above the store's `max_ts`.
+    clock: std::sync::OnceLock<ClockUp>,
     /// Never block a thread on a fence (a stepped engine, the simulator):
     /// refuse as retryable instead.
     no_wait: std::sync::atomic::AtomicBool,
@@ -2365,9 +2381,7 @@ impl Shards {
                     // until then this replica may lack another source's
                     // keys, and its clock may be below that source's
                     // versions, so the target takes no writes here.
-                    if whole {
-                        write(&self.half_born).remove(&t);
-                    } else {
+                    if !whole {
                         write(&self.half_born).insert(t, *job);
                     }
                     if whole {
@@ -2381,6 +2395,15 @@ impl Shards {
                         let ts_key = keys::unit_meta_key(t.0, b"max_ts");
                         let top = read_u64(store, &ts_key)?.max(max_ts);
                         batch.put(Cf::Data, ts_key, top.to_be_bytes());
+                        // SE2362: this node's clock goes above the birth,
+                        // and the birth is noted, before the target takes
+                        // writes in memory (it leaves `half_born` here and
+                        // the source's `targets` below). A timestamp taken
+                        // from now on is above the sources' versions; one
+                        // taken before is refused by `admit`.
+                        self.clock_up(top);
+                        write(&self.born_at).insert(t, top);
+                        write(&self.half_born).remove(&t);
                         // The new unit's log is held from its birth in the
                         // same batch, so no checkpoint trims an entry
                         // before an archiver holds it, even one between a
@@ -2440,6 +2463,8 @@ impl Shards {
         if born.is_empty() {
             return;
         }
+        #[cfg(test)]
+        tests::birth_pause(&born);
         // Kept for later listeners, and the listeners read, under one
         // latch: each listener hears each birth once, whichever of the two
         // comes first.
@@ -2458,6 +2483,18 @@ impl Shards {
             for l in &ls {
                 l(&b);
             }
+        }
+    }
+
+    /// Sets how a birth moves this node's clock (once, at the engine's
+    /// open; SE2362).
+    pub(crate) fn set_clock(&self, f: ClockUp) {
+        let _ = self.clock.set(f);
+    }
+
+    fn clock_up(&self, ts: u64) {
+        if let Some(f) = self.clock.get() {
+            f(ts);
         }
     }
 
@@ -2508,6 +2545,18 @@ impl Shards {
             return Err(SprigError::new(
                 SprigCode::ShardMoved,
                 "the shard is still being built; retry",
+            ));
+        }
+        // Read after the targets above, which the cutover's apply changes
+        // after it notes the birth: a target found born here has its note.
+        if let Some(at) = read(&self.born_at).get(&unit).copied()
+            && commit_ts(payload).is_some_and(|ts| ts <= at)
+            && command_of(unit, payload).is_none()
+            && !finishes_prepare(unit, payload)
+        {
+            return Err(SprigError::new(
+                SprigCode::ShardMoved,
+                "the shard was born after this commit took its timestamp; retry",
             ));
         }
         let states = self.states(unit);
@@ -3340,6 +3389,14 @@ fn moved(s: &SourceState) -> SprigError {
             targets.join(",")
         ),
     )
+}
+
+/// A commit's timestamp, from its payload: the version of its first
+/// versioned data write (a commit writes all its versions at its
+/// timestamp). `None` when it writes none (SE2362).
+fn commit_ts(payload: &[u8]) -> Option<u64> {
+    let k = crate::log::payload::find_put(payload, Cf::Data, |k| !keys::is_unversioned(k))?;
+    keys::split_version(k).map(|(_, ts)| ts.0)
 }
 
 /// Whether a payload writes into `s`'s span.

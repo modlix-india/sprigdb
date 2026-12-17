@@ -103,6 +103,81 @@ fn a_tenant_with_a_shard_unit_is_backed_up_and_restored_whole() {
     assert!(done.contains(&T), "{done:?}");
 }
 
+/// The daily run and its newest-backup listing ask for the policy of the
+/// tenants whose own unit is led here, never of a shard unit led here as if
+/// it were a tenant (SE2441: the gateway's settings have no tenant of that
+/// id, 39072, so every node leading a shard unit failed that read every
+/// pass). The tenant's own unit still gets its daily backup, which holds
+/// the shard unit; the archive still keeps the shard unit's log under its
+/// tenant; the `BackupMissed` gauge still covers the tenant.
+#[test]
+fn the_daily_run_asks_no_policy_for_a_led_shard_unit_and_still_backs_up_its_tenant() {
+    use std::sync::Mutex;
+    let d = Dir::new("units-daily-shard");
+    let e = open_engine(&d.0.join("engine"), StoreKind::Rocks);
+    for i in 0..20u32 {
+        commit(&e, &[(key(T, i), Some(format!("v{i}")))]);
+        commit(&e, &[(shard_key(T, 3, i), Some(format!("s{i}")))]);
+    }
+    settle(&e, T);
+    let shard = sprig_engine::shards::shard_unit(T, 3).unwrap();
+    assert!(
+        e.units().iter().any(|(u, _)| *u == shard),
+        "{:?}",
+        e.units()
+    );
+    // As the gateway's: no tenant has a shard unit's id.
+    let asked: Arc<Mutex<Vec<u64>>> = Arc::default();
+    let mut cfg = backup_cfg(&d);
+    let seen = Arc::clone(&asked);
+    cfg.policy = Arc::new(move |t| {
+        seen.lock().unwrap().push(t);
+        if units::owner(UnitId(t)).is_some() {
+            return Err(sprig_common::SprigError::internal(format!(
+                "tenant {t} has no directory entry"
+            )));
+        }
+        Ok(sprig_backup::service::Policy::default())
+    });
+    let svc = BackupService::open(e.clone(), cfg, Arc::new(TestKeys)).unwrap();
+    svc.archive_pass(true).unwrap();
+    // Now, not a day ahead: the gauge counts a tenant first seen without a
+    // backup from that sight, and keeps the later of it and its backup.
+    let done = svc.daily(sprig_backup::now_ms());
+    let not_tenants: Vec<u64> = asked
+        .lock()
+        .unwrap()
+        .iter()
+        .copied()
+        .filter(|&t| units::owner(UnitId(t)).is_some())
+        .collect();
+    assert!(
+        not_tenants.is_empty(),
+        "policy() asked for unit ids that are no tenant: {not_tenants:?}"
+    );
+    // The tenant's own unit: its daily backup, holding the shard unit.
+    assert_eq!(done, vec![T], "{done:?}");
+    let newest = svc.list(T).unwrap().last().cloned().unwrap();
+    let held: Vec<u64> = newest.units.iter().map(|u| u.unit).collect();
+    assert_eq!(held, vec![T, shard.0], "{newest:?}");
+    // The `BackupMissed` gauge covers the tenant: its newest backup.
+    assert_eq!(svc.oldest_backup_ms(), Some(newest.taken_ms));
+    // The shard unit's later rows: archived under its tenant, as before.
+    for i in 20..30u32 {
+        commit(&e, &[(shard_key(T, 3, i), Some(format!("s{i}")))]);
+    }
+    svc.archive_pass(true).unwrap();
+    let target = LocalDir::new(d.0.join("backups"));
+    assert!(target.list(&format!("t{}/", shard.0)).unwrap().is_empty());
+    assert!(
+        !target
+            .list(&format!("t{T}/log/u{:020}/", shard.0))
+            .unwrap()
+            .is_empty(),
+        "the shard unit's log isn't archived under its tenant"
+    );
+}
+
 /// A split's target that a backup finds on its node before the node's own
 /// cutover gave birth to it (a Raft group can start on a replica ahead of
 /// its source's cutover there: the store holds no applied index for it

@@ -402,8 +402,7 @@ impl PassSession {
         if state.objects().next().is_some() || !cat.ancestry.is_empty() {
             for a in cat.ancestry.iter() {
                 match svc
-                    .cache
-                    .get(a.id, Freshness::Cached { min_version: 0 })
+                    .catalog_anywhere(a.id, Freshness::Cached { min_version: 0 })
                     .await
                 {
                     Ok(c) => ancestors.push(c),
@@ -724,8 +723,7 @@ impl sprig_inherit::Runner for InhRunner<'_, '_, '_> {
         };
         // A direct child: its catalog's parent is this tenant.
         let c = svc
-            .cache
-            .get(t, Freshness::Cached { min_version: 0 })
+            .catalog_anywhere(t, Freshness::Cached { min_version: 0 })
             .await?;
         Ok((c.ancestry.last().map(|a| a.id) == Some(me)).then_some(t))
     }
@@ -761,7 +759,7 @@ impl sprig_inherit::Runner for InhRunner<'_, '_, '_> {
             return Err(SprigError::internal("no tenant"));
         };
         let svc = Arc::clone(ts.services());
-        svc.cache.get(t, Freshness::Latest).await
+        svc.catalog_anywhere(t, Freshness::Latest).await
     }
 
     async fn tree_ids(

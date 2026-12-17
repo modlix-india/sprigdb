@@ -43,7 +43,9 @@ use sprig_engine::keys::typed;
 use sprig_engine::txn::{LockMode, Wait};
 use sprig_exec::SqlError;
 use sprig_exec::ops::Row;
-use sprig_plan::access::{Counters, Fetch, KeyRange, RowCursor, Storage, key_holds};
+use sprig_plan::access::{
+    Counters, Fetch, KeyRange, Placement, RowCursor, ShardRead, Storage, key_holds,
+};
 use sprig_plan::catalog::{KeyId, TableDef as PlanTable};
 
 use super::names::TableUse;
@@ -123,6 +125,10 @@ pub(super) struct Bound {
     /// A Redis database's table (`engine::redistable`), read in the
     /// transaction.
     redis: Option<crate::engine::redistable::RedisTable>,
+    /// What the statement an `EXPLAIN` describes sends with the pages it
+    /// reads of this table on shards led elsewhere (`EXPLAIN`'s
+    /// `pushed_down`; SE2465).
+    pushed: Vec<String>,
 }
 
 impl Bound {
@@ -148,7 +154,15 @@ impl Bound {
             coll: t.coll.clone().map(coll::CollBound::new),
             stream: t.stream.as_ref().map(|s| Arc::clone(&s.storage)),
             redis: t.stream.as_ref().and_then(|s| s.redis),
+            pushed: Vec::new(),
         }
+    }
+
+    /// The same table, with what the described statement's remote pages
+    /// carry (see `pushed`).
+    pub(super) fn pushed(mut self, pushed: Vec<String>) -> Self {
+        self.pushed = pushed;
+        self
     }
 
     /// The same table, with the planner told whether the statement's
@@ -382,6 +396,43 @@ fn byte_range(b: &Bound, key: KeyId, range: &KeyRange) -> Result<Option<ByteRang
         None
     };
     Ok(Some(ByteRange { lo, hi, tail }))
+}
+
+/// The shards of a split table a read of `ranges` (`bytes` in bytes; the
+/// key's entries start with `prefix`) reads, in shard order: the one shard
+/// of one whole primary-key value, else every shard of the table's map, as
+/// the engine reads a range (SE582: every entry goes by the hash of its own
+/// key). `None` when the table isn't split here.
+fn shards_read(
+    b: &Bound,
+    key: KeyId,
+    ranges: &[KeyRange],
+    bytes: &[ByteRange],
+    prefix: &[u8],
+) -> Option<Vec<u32>> {
+    let (tenant, object) = head_of(prefix)?;
+    let e = crate::node_engine::engine_if_open()?;
+    let map = e.object_map(tenant, object)?;
+    if let ([r], [br]) = (ranges, bytes)
+        && key == KeyId::Primary
+        && r.is_point(b.def.pk.len())
+        && br.tail.is_none()
+        && br.lo.len() > prefix.len()
+        && let Some((_, s)) = sprig_engine::shards::shard_of_unit(e.placed_unit(&br.lo))
+    {
+        return Some(vec![s]);
+    }
+    let mut all = map.shards();
+    all.sort_unstable();
+    all.dedup();
+    Some(all)
+}
+
+/// The tenant and object a key's first 16 bytes name.
+fn head_of(key: &[u8]) -> Option<(u64, u32)> {
+    let tenant = u64::from_be_bytes(key.get(..8)?.try_into().ok()?);
+    let object = u32::from_be_bytes(key.get(12..16)?.try_into().ok()?);
+    Some((tenant, object))
 }
 
 /// The primary-key bytes an index entry points at, and whether the entry
@@ -903,6 +954,62 @@ impl Storage for TxStorage {
         let col = b.def.columns.get(column)?;
         let k = self.inner.known(b)?;
         Some(k.stats.column(&col.name)?.distinct)
+    }
+
+    fn placement(&self, table: &PlanTable, key: KeyId, ranges: &[KeyRange]) -> Option<Placement> {
+        let b = self.inner.bound(table).ok()?;
+        if b.coll.is_some() || b.stream.is_some() || b.redis.is_some() {
+            return None;
+        }
+        let bytes: Vec<ByteRange> = ranges
+            .iter()
+            .filter_map(|r| byte_range(b, key, r).ok().flatten())
+            .collect();
+        let prefix = key_prefix(b, key).ok()?;
+        let shards = shards_read(b, key, ranges, &bytes, &prefix)?;
+        let mut out = Placement {
+            shards: Vec::with_capacity(shards.len()),
+            pushed: b.pushed.clone(),
+        };
+        for s in shards {
+            // Read on the shard's leader elsewhere when the transaction
+            // reads that shard's part of the range remotely; else here (led
+            // here, or this node's copy).
+            let (lo, hi) = bytes.first().map_or_else(
+                || (prefix.clone(), keys::prefix_end(&prefix)),
+                |r| {
+                    (
+                        r.lo.clone(),
+                        bytes.last().map_or(r.hi.clone(), |l| l.hi.clone()),
+                    )
+                },
+            );
+            let (plo, phi) = (
+                sprig_engine::shards::with_shard(&lo, s),
+                sprig_engine::shards::with_shard(&hi, s),
+            );
+            let remote = self
+                .inner
+                .with(|tx| Ok(tx.reads_remotely(&plo, &phi)))
+                .ok()
+                .flatten()
+                .unwrap_or(false);
+            let node = if remote {
+                head_of(&prefix)
+                    .and_then(|(tenant, _)| sprig_engine::shards::shard_unit(tenant, s))
+                    .and_then(|u| match crate::node_engine::unit_leader(u.0) {
+                        crate::node_engine::UnitLeader::Node(n) => Some(n),
+                        _ => None,
+                    })
+            } else {
+                None
+            };
+            out.shards.push(ShardRead {
+                shard: s,
+                remote: node,
+            });
+        }
+        Some(out)
     }
 
     fn get(

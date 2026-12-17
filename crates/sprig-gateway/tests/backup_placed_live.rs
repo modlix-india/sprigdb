@@ -324,42 +324,6 @@ async fn held(n: u64, user: &str, pw: &str) -> (u64, u64) {
     (num(&r[0]), num(&r[1]))
 }
 
-/// `(count, sum of ids)` of `db.t` as `user` through the first gateway
-/// that answers, every one tried in turn for up to `wait`; `None` (each
-/// gateway's last answer printed) when none does (the restored tenant's
-/// units are placed on nodes of their own: SE2425).
-async fn held_anywhere(db: &str, user: &str, pw: &str, wait: Duration) -> Option<(u64, u64)> {
-    let t0 = Instant::now();
-    loop {
-        let mut last = Vec::new();
-        for n in 1..=NODES {
-            let r = http(
-                "POST",
-                &http_addr(n),
-                &format!("/v1/databases/{db}/sql:execute"),
-                Some((user, pw)),
-                Some(&json!({"sql": "SELECT COUNT(*), COALESCE(SUM(id), 0) FROM t"})),
-            )
-            .await;
-            if r.0 == 200 {
-                println!("bp: {user} read on gw{n}");
-                let row = first_row(&r.1);
-                return Some((num(&row[0]), num(&row[1])));
-            }
-            last.push((
-                n,
-                r.0,
-                r.1.to_string().chars().take(200).collect::<String>(),
-            ));
-        }
-        if t0.elapsed() > wait {
-            println!("bp: {user} read on no gateway: {last:?}");
-            return None;
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-}
-
 /// `shards:list` for `tenant` from the gateway that answers with the most
 /// jobs (then objects).
 async fn list(tenant: u64) -> Value {
@@ -933,14 +897,16 @@ async fn placed_scenario(nested: bool) {
     }
 }
 
-/// SE2425 (fail-first, open): a tenant restored into a new top-level
-/// tenant is read on at least one gateway within 60 s. On 17 Dec (6
-/// gateways, own placement) the copy of a child tenant, on [1, 5, 6], was
-/// read on none for 3 minutes: its home logged 432 "catalog load failed"
-/// for the source's parent (36000000000) and two for the source
-/// (36000000002), 39110 (no copy of those units there).
+/// SE2425: a child tenant restored into a new top-level tenant is read
+/// within 60 s on every gateway holding a copy of the new tenant's unit.
+/// On 17 Dec (6 gateways, own placement) the copy of a child tenant, on
+/// [1, 5, 6], was read on none for 3 minutes: its home logged 432 "catalog
+/// load failed" for the source's parent (36000000000), 39110 (no copy of
+/// that unit there). The restored catalog kept the source's ancestry, and
+/// nothing made the tree loop copy the new tenant's own (none) until its
+/// 300 s resync.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SE2425: restored copy's catalog needs the source's ancestors locally"]
+#[ignore = "live: tools/live/stack.sh up 6 with placement on, own placement, a backup dir, balancer off, and a tenant"]
 async fn a_restored_copy_is_readable_within_60s() {
     let (global, dc) = stores().await;
     let parent = var("SPRIG_LIVE_TENANT");
@@ -998,16 +964,103 @@ async fn a_restored_copy_is_readable_within_60s() {
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     let want = (300, (0..300).sum::<u64>());
-    let got = held_anywhere(
-        "rc_db",
-        &format!("{as_name}.app"),
-        &pw,
-        Duration::from_secs(60),
-    )
-    .await;
-    assert_eq!(
-        got,
-        Some(want),
-        "the restored copy {as_name} ({into}) read on no gateway within 60 s"
+    let copy = descriptor(dc.as_ref(), into).await;
+    let pd = descriptor(dc.as_ref(), tenant_id(global.as_ref(), &parent).await).await;
+    println!(
+        "bp: the copy {as_name} ({into}) on {:?} (home {}), the source's parent on {:?}",
+        copy.voters, copy.home, pd.voters
+    );
+    let t1 = Instant::now();
+    for &n in &copy.voters {
+        let mut last;
+        loop {
+            last = http(
+                "POST",
+                &http_addr(n),
+                "/v1/databases/rc_db/sql:execute",
+                Some((&format!("{as_name}.app"), &pw)),
+                Some(&json!({"sql": "SELECT COUNT(*), COALESCE(SUM(id), 0) FROM t"})),
+            )
+            .await;
+            if last.0 == 200 || t1.elapsed() > Duration::from_secs(60) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        assert_eq!(
+            last.0, 200,
+            "the restored copy {as_name} ({into}) read on gw{n} within 60 s: {}",
+            last.1
+        );
+        let r = first_row(&last.1);
+        assert_eq!((num(&r[0]), num(&r[1])), want, "gw{n}: {}", last.1);
+        println!("bp: the copy read on gw{n} after {:?}", t1.elapsed());
+    }
+}
+
+/// SE2425 (fail-first): a child tenant whose unit is placed on nodes
+/// holding no copy of its parent's unit runs SQL at its home within 60 s.
+/// On 17 Dec (6 gateways, own placement) a child on [4, 5, 6], its parent
+/// on [1, 2, 3], answered 39110 at its home for 2 minutes: "catalog load
+/// failed" for the parent there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "live: tools/live/stack.sh up 6 with placement on, own placement, a backup dir, balancer off, and a tenant"]
+async fn a_child_placed_away_from_its_parent_runs_sql_within_60s() {
+    let (global, dc) = stores().await;
+    let parent = var("SPRIG_LIVE_TENANT");
+    let pw = var("SPRIG_LIVE_PASSWORD");
+    let pd = descriptor(dc.as_ref(), tenant_id(global.as_ref(), &parent).await).await;
+    let mut away = None;
+    for k in 0..8 {
+        let name = format!("{parent}-a{}{k}", std::process::id());
+        assert!(
+            stack(&["tenant", &name, &pw, &parent]),
+            "stack.sh tenant {name} under {parent}"
+        );
+        let d = descriptor(dc.as_ref(), tenant_id(global.as_ref(), &name).await).await;
+        println!(
+            "bp: {name}'s unit on {:?} (home {}), its parent's on {:?}",
+            d.voters, d.home, pd.voters
+        );
+        if !pd.holds(d.home) {
+            away = Some((name, d.home));
+            break;
+        }
+    }
+    let (name, home) = away.expect("a child whose home holds no copy of its parent's unit");
+    let user = format!("{name}.app");
+    let t0 = Instant::now();
+    let steps = [
+        "CREATE DATABASE IF NOT EXISTS ca_db",
+        "CREATE TABLE IF NOT EXISTS ca_db.t (id BIGINT NOT NULL PRIMARY KEY)",
+        "INSERT IGNORE INTO ca_db.t (id) VALUES (1), (2), (3)",
+        "SELECT COUNT(*) FROM ca_db.t",
+    ];
+    let mut last = (0, Value::Null);
+    for q in steps {
+        loop {
+            last = http(
+                "POST",
+                &http_addr(home),
+                "/v1/databases/-/sql:execute",
+                Some((&user, &pw)),
+                Some(&json!({"sql": q})),
+            )
+            .await;
+            if last.0 == 200 || t0.elapsed() > Duration::from_secs(60) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        assert_eq!(
+            last.0, 200,
+            "{q} at {name}'s home gw{home} within 60 s: {}",
+            last.1
+        );
+    }
+    assert_eq!(num(&first_row(&last.1)[0]), 3, "{}", last.1);
+    println!(
+        "bp: {name} ran SQL at its home gw{home} after {:?}",
+        t0.elapsed()
     );
 }

@@ -275,7 +275,10 @@ async fn parent_line(
     }
     let mut line: Vec<Arc<TenantCatalog>> = Vec::new();
     for a in cat.ancestry.iter() {
-        match svc.cache.get(a.id, sprig_catalog::Freshness::Latest).await {
+        match svc
+            .catalog_anywhere(a.id, sprig_catalog::Freshness::Latest)
+            .await
+        {
             Ok(c) => line.push(c),
             Err(_) => return Vec::new(),
         }

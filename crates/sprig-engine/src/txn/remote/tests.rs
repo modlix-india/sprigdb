@@ -1647,6 +1647,7 @@ struct SlowCopies {
     running: AtomicUsize,
     most: AtomicUsize,
     in_policy: AtomicUsize,
+    in_runtime: AtomicUsize,
 }
 
 impl UnitReader for SlowCopies {
@@ -1664,6 +1665,9 @@ impl UnitReader for SlowCopies {
         self.most.fetch_max(now, Ordering::SeqCst);
         if crate::reads::current().is_some() {
             self.in_policy.fetch_add(1, Ordering::SeqCst);
+        }
+        if tokio::runtime::Handle::try_current().is_ok() {
+            self.in_runtime.fetch_add(1, Ordering::SeqCst);
         }
         std::thread::sleep(Duration::from_millis(100));
         self.prepared.lock().unwrap().push((at.unit, at.rts));
@@ -1829,6 +1833,7 @@ fn a_scan_readies_its_shards_copies_side_by_side() {
         running: AtomicUsize::new(0),
         most: AtomicUsize::new(0),
         in_policy: AtomicUsize::new(0),
+        in_runtime: AtomicUsize::new(0),
     });
     let p: Arc<dyn CommitPath> = Arc::new(ThroughCopies {
         local: e.clone(),
@@ -1859,6 +1864,55 @@ fn a_scan_readies_its_shards_copies_side_by_side() {
     assert!(
         took < Duration::from_millis(250),
         "{took:?} (one after another: 400 ms)"
+    );
+}
+
+/// SE2450's follow-up: the copies' waits a statement runs side by side
+/// run in the caller's runtime context, each of the four (so time reads
+/// as on the caller: a paused test or simulation clock is the runtime's).
+/// Before, only the first, on the caller's own thread, did.
+#[test]
+fn a_scans_copy_waits_run_in_the_callers_runtime() {
+    let dir = TempDir::new("readat-copies-runtime");
+    let e = open(&dir);
+    let ks: Vec<Vec<u8>> = (0..64).map(logical).collect();
+    let rows_in: Vec<(&[u8], Option<&str>)> =
+        ks.iter().map(|k| (k.as_slice(), Some("v"))).collect();
+    put(&e, &rows_in);
+    split_in_four(&e);
+    let reader = Arc::new(SlowCopies {
+        leader: e.clone(),
+        prepared: Mutex::new(Vec::new()),
+        running: AtomicUsize::new(0),
+        most: AtomicUsize::new(0),
+        in_policy: AtomicUsize::new(0),
+        in_runtime: AtomicUsize::new(0),
+    });
+    let p: Arc<dyn CommitPath> = Arc::new(ThroughCopies {
+        local: e.clone(),
+        reader: Arc::clone(&reader),
+    });
+    let table = KeyRange::prefix(&logical(0)[..logical(0).len() - 4]);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let got = {
+        let _in = rt.enter();
+        let mut t = Txn::begin_on(Arc::clone(&p), TxnOptions::mariadb());
+        t.scan(&table, Dir::Forward, usize::MAX, ReadMode::Snapshot)
+    }
+    .unwrap();
+    assert_eq!(got.len(), ks.len(), "every row, from the four shards");
+    assert_eq!(
+        reader.prepared.lock().unwrap().len(),
+        4,
+        "each copy readied"
+    );
+    assert_eq!(reader.most.load(Ordering::SeqCst), 4, "side by side");
+    assert_eq!(
+        reader.in_runtime.load(Ordering::SeqCst),
+        4,
+        "every wait in the caller's runtime"
     );
 }
 

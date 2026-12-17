@@ -177,6 +177,27 @@ pub trait RowCursor: Send {
     fn refused(&mut self) {}
 }
 
+/// One shard of a split table that a step of a plan reads, for `EXPLAIN`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShardRead {
+    /// The shard's number (as `sprigctl shard list` gives it).
+    pub shard: u32,
+    /// The node whose leader copy answers the step's reads of it, when that
+    /// is another node; `None` when it is read on this node.
+    pub remote: Option<u64>,
+}
+
+/// Where a step of a plan reads a split table, for `EXPLAIN`: its shards,
+/// in shard order, and what goes with the pages read on other nodes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Placement {
+    /// The shards read.
+    pub shards: Vec<ShardRead>,
+    /// What the pages read on other nodes carry (`condition`: the
+    /// statement's `WHERE`; `limit`: each shard's share of a `LIMIT`).
+    pub pushed: Vec<String>,
+}
+
 /// The storage under the planner's row sources.
 pub trait Storage: Send + Sync {
     /// The table's row count, as well as storage knows it.
@@ -223,6 +244,15 @@ pub trait Storage: Send + Sync {
     /// whether it locks.
     fn locks_rows(&self, _table: &TableDef) -> bool {
         true
+    }
+
+    /// For `EXPLAIN`: the shards a read of `ranges` of `key` reads when the
+    /// table is split (every shard, unless the ranges are one point of a
+    /// key placed by its whole value), and where each is read; `None` for a
+    /// table that isn't split, and by default.
+    fn placement(&self, table: &TableDef, key: KeyId, ranges: &[KeyRange]) -> Option<Placement> {
+        let _ = (table, key, ranges);
+        None
     }
 
     /// The row with this complete primary key.

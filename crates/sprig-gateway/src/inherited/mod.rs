@@ -59,12 +59,13 @@ pub fn state_of(cat: &TenantCatalog) -> Arc<MsgState> {
     )
 }
 
-/// A tenant's snapshot, fresh as the directory watch has it.
+/// A tenant's snapshot, fresh as the directory watch has it; read on its
+/// unit's leader when this node holds no copy of it (SE2425).
 ///
 /// # Errors
 /// The cache's.
 pub async fn catalog(svc: &TenantServices, t: TenantId) -> Result<Arc<TenantCatalog>> {
-    svc.cache.get(t, Freshness::Latest).await
+    svc.catalog_anywhere(t, Freshness::Latest).await
 }
 
 /// `cat`'s tenant and its ancestors, nearest first, with their rows.
@@ -77,7 +78,7 @@ pub async fn chain(svc: &TenantServices, cat: &Arc<TenantCatalog>) -> Result<Cha
         state: Some(state_of(cat)),
     }];
     for a in cat.ancestry.iter().rev() {
-        let st = if let Some(c) = svc.cache.cached(a.id) {
+        let st = if let Some(c) = svc.cached_anywhere(a.id) {
             state_of(&c)
         } else {
             let c = catalog(svc, a.id).await?;

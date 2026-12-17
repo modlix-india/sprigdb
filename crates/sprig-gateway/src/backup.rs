@@ -235,7 +235,7 @@ fn policy(tenant: u64) -> Result<Policy> {
     let read = local_or_remote(
         || catalog_blocking(&svc.cache, &t.rt, TenantId(tenant)).map(|c| (c, None)),
         || remote_catalog_blocking(&svc, &t.rt, TenantId(tenant)).map(|(c, p)| (c, Some(p))),
-        || holds_tenant_unit(tenant),
+        || crate::tenant::holds_tenant_unit(tenant),
     )
     .map(|(cat, proven)| (policy_in(&svc, &cat), proven));
     match read {
@@ -350,16 +350,6 @@ fn local_or_remote<T>(
         }),
         Err(e) => Err(e),
     }
-}
-
-/// Whether this node holds a copy of `tenant`'s own unit (a voter or a
-/// read copy), where its catalog loads from its own records; also when it
-/// can't tell (no engine, or the unit isn't replicated).
-fn holds_tenant_unit(tenant: u64) -> bool {
-    let unit = sprig_engine::Engine::unit_of_tenant(tenant);
-    crate::node_engine::engine()
-        .ok()
-        .is_none_or(|e| !e.is_replicated_unit(unit) || e.units().iter().any(|(u, _)| *u == unit))
 }
 
 /// `cat`'s tenant's `backup.*` policy.
@@ -713,10 +703,22 @@ fn announce_restore(tenant: u64) {
             // The restored records carry the source's versions and change
             // index: caches reload in full rather than apply rows changed
             // after their own (older) version, which would miss rows the
-            // source wrote at lower versions (SE1942).
+            // source wrote at lower versions (SE1942). The restored
+            // tenant-scope rows are the source's, its copied ancestry and
+            // ancestors' rows too: the change moves `settings_version`, as
+            // a settings write does, so the tree loop copies this tenant's
+            // own ancestry from the directory at once rather than at its
+            // next resync (a top-level copy of a child kept needing the
+            // source's parent's catalog until then: SE2425).
             let mut c = svc
                 .catalog
-                .change(id, sprig_catalog::VersionKind::Catalog)
+                .change_with(
+                    id,
+                    sprig_catalog::VersionKind::Catalog,
+                    sprig_catalog::ChangeOpts {
+                        tenant_settings: true,
+                    },
+                )
                 .await?;
             let v = c.version();
             c.tx().reload_caches_in_full(v).await?;

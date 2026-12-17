@@ -148,6 +148,18 @@ pub fn is_explain_extended<'a>(names: impl IntoIterator<Item = &'a [u8]>) -> boo
     n == EXPLAIN_EXTENDED_COLUMNS.len()
 }
 
+/// Whether `names` are MariaDB's `EXPLAIN EXTENDED` columns followed by a
+/// last `partitions` column, which the engine adds when a step of the plan
+/// reads a split table (its shards, as MySQL lists a partitioned table's
+/// partitions read; SE2465). Port 3306 shows it where MySQL's
+/// `partitions` is ([`PARTITIONS_AT`]).
+pub fn is_explain_extended_with_partitions<'a>(names: impl IntoIterator<Item = &'a [u8]>) -> bool {
+    let names: Vec<&[u8]> = names.into_iter().collect();
+    names.len() == EXPLAIN_EXTENDED_COLUMNS.len() + 1
+        && names.last() == Some(&&b"partitions"[..])
+        && is_explain_extended(names[..EXPLAIN_EXTENDED_COLUMNS.len()].iter().copied())
+}
+
 /// Which tree a client's `EXPLAIN` asked for: `Some(false)` for `EXPLAIN
 /// FORMAT=TREE`, `Some(true)` for `EXPLAIN ANALYZE`; `None` otherwise.
 #[must_use]
@@ -700,5 +712,14 @@ mod tests {
             .collect();
         assert!(is_explain_extended(names.clone()));
         assert!(!is_explain_extended(names[..10].to_vec()));
+        // A split table's shards come as a last `partitions` column.
+        assert!(!is_explain_extended_with_partitions(names.clone()));
+        let mut with = names.clone();
+        with.push(b"partitions");
+        assert!(is_explain_extended_with_partitions(with.clone()));
+        assert!(!is_explain_extended(with.clone()));
+        with.pop();
+        with.push(b"partition");
+        assert!(!is_explain_extended_with_partitions(with));
     }
 }

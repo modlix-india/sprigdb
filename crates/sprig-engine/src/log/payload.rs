@@ -299,6 +299,42 @@ pub(crate) fn single_put(data: &[u8]) -> Option<(Cf, &[u8], &[u8])> {
     r.0.is_empty().then_some((cf, k, v))
 }
 
+/// The key of the payload's first put into `cf` that `f` accepts (SE2362:
+/// a commit's timestamp is in its versioned keys). `None` when there is
+/// none, or the payload is malformed.
+pub(crate) fn find_put(data: &[u8], cf: Cf, f: impl Fn(&[u8]) -> bool) -> Option<&[u8]> {
+    let mut r = Reader(data);
+    if r.byte().ok()? != FORMAT {
+        return None;
+    }
+    while !r.0.is_empty() {
+        match r.byte().ok()? {
+            PUT => {
+                let c = r.cf().ok()?;
+                let k = r.slice().ok()?;
+                r.slice().ok()?;
+                if c == cf && f(k) {
+                    return Some(k);
+                }
+            }
+            DELETE => {
+                r.cf().ok()?;
+                r.slice().ok()?;
+            }
+            RANGE => {
+                r.cf().ok()?;
+                r.slice().ok()?;
+                r.slice().ok()?;
+            }
+            NOTE | BLOB => {
+                r.slice().ok()?;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// One operation of a payload as stored: its code, all its bytes, and for a
 /// note or a blob reference the bytes it carries.
 pub(crate) type RawOp<'a> = (u8, &'a [u8], &'a [u8]);

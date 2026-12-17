@@ -153,6 +153,16 @@ pub(crate) fn encode(filter: &CExpr, def: &TableDef, sp: &Space, a: &Args<'_>) -
     (w.0.len() <= MAX_BYTES).then(|| Bytes::from(w.0))
 }
 
+/// Whether [`encode`] would send part of `filter` (some conjunct of it is
+/// made only of what this module sends): `EXPLAIN`'s `pushed_down`
+/// (SE2465). A filter past [`MAX_BYTES`] or naming parameters it lacks is
+/// still counted.
+pub(crate) fn sends(filter: &CExpr, def: &TableDef) -> bool {
+    let mut parts = Vec::new();
+    conjuncts(filter, &mut parts);
+    parts.into_iter().any(|c| sendable(c, def, 0))
+}
+
 fn conjuncts<'e>(e: &'e CExpr, out: &mut Vec<&'e CExpr>) {
     if let CExpr::And(a, b) = e {
         conjuncts(a, out);

@@ -259,8 +259,12 @@ impl<'a> IntMetaSink<'a> {
         self.cur = None;
         // MySQL's twelve EXPLAIN columns.
         // Binary rows too (a prepared EXPLAIN).
-        if sprig_sql::compat::explain::is_explain_extended(columns.iter().map(|c| &c.name[..])) {
-            let after = explain_columns(columns);
+        // With a last `partitions` column: a split table's shards (SE2465).
+        let names = || columns.iter().map(|c| &c.name[..]);
+        if sprig_sql::compat::explain::is_explain_extended(names())
+            || sprig_sql::compat::explain::is_explain_extended_with_partitions(names())
+        {
+            let after = explain_columns(&columns[..EXTENDED_COLUMNS]);
             self.cur = Some(Rows {
                 format,
                 before: columns.to_vec(),
@@ -444,6 +448,22 @@ fn language_column(like: &ColumnDef) -> ColumnDef {
     c
 }
 
+/// How many columns MariaDB's `EXPLAIN EXTENDED` has.
+const EXTENDED_COLUMNS: usize = sprig_sql::compat::explain::EXPLAIN_EXTENDED_COLUMNS.len();
+
+/// A traditional `EXPLAIN`'s text row as MySQL 8.4 sends it: `partitions`
+/// after `table`, from the engine's last column when it sent one (a split
+/// table's shards, SE2465), else `NULL`.
+fn explain_text(mut vals: Vec<Option<&[u8]>>) -> Vec<Option<&[u8]>> {
+    let parts = if vals.len() > EXTENDED_COLUMNS {
+        vals.pop().flatten()
+    } else {
+        None
+    };
+    vals.insert(sprig_sql::compat::explain::PARTITIONS_AT, parts);
+    vals
+}
+
 /// MariaDB's `EXPLAIN EXTENDED` columns as MySQL 8.4's `EXPLAIN` has
 /// them: `partitions` (`MEDIUM_BLOB`) after `table`, `rows` a `LONGLONG`.
 fn explain_columns(columns: &[ColumnDef]) -> Vec<ColumnDef> {
@@ -468,10 +488,15 @@ fn explain_columns(columns: &[ColumnDef]) -> Vec<ColumnDef> {
 }
 
 /// A prepared EXPLAIN's binary row as MySQL 8.4 sends it: `partitions`
-/// (`NULL`) after `table`, and `rows` an integer (MariaDB sends it as
-/// text).
+/// after `table` (from the engine's last column when it sent one, else
+/// `NULL`), and `rows` an integer (MariaDB sends it as text).
 fn explain_binary(mut vals: Vec<sprig_proto_mysql::Value>) -> Vec<sprig_proto_mysql::Value> {
     use sprig_proto_mysql::Value;
+    let parts = if vals.len() > EXTENDED_COLUMNS {
+        vals.pop().unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
     if let Some(v) = vals.get_mut(8)
         && let Value::Bytes(b) = v
         && let Some(n) = std::str::from_utf8(b)
@@ -480,7 +505,7 @@ fn explain_binary(mut vals: Vec<sprig_proto_mysql::Value>) -> Vec<sprig_proto_my
     {
         *v = Value::Int(n);
     }
-    vals.insert(sprig_sql::compat::explain::PARTITIONS_AT, Value::Null);
+    vals.insert(sprig_sql::compat::explain::PARTITIONS_AT, parts);
     vals
 }
 
@@ -592,9 +617,7 @@ impl Rows {
         match self.format {
             RowFormat::Text if self.explain => {
                 let vals = decode_text_row(payload, self.before.len()).ok()?;
-                let mut out: Vec<Option<&[u8]>> = vals;
-                out.insert(sprig_sql::compat::explain::PARTITIONS_AT, None);
-                Some(encode_text_row(out))
+                Some(encode_text_row(explain_text(vals)))
             }
             RowFormat::Text => {
                 if self.json.is_empty()
@@ -692,8 +715,7 @@ impl ResultSink for IntMetaSink<'_> {
         if let (Some(cur), RowValues::Text(vals)) = (&self.cur, &values)
             && cur.explain
         {
-            let mut out: Vec<Option<&[u8]>> = vals.to_vec();
-            out.insert(sprig_sql::compat::explain::PARTITIONS_AT, None);
+            let out = explain_text(vals.to_vec());
             return self.inner.row(RowValues::Text(&out)).await;
         }
         // A prepared EXPLAIN's decoded binary rows.
@@ -791,7 +813,47 @@ impl ResultSink for IntMetaSink<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_value, coll_value, expr_value};
+    use super::{check_value, coll_value, explain_binary, explain_text, expr_value};
+
+    #[test]
+    fn a_split_tables_shards_go_where_mysqls_partitions_are() {
+        use sprig_proto_mysql::Value;
+        // The engine's MariaDB-shaped row (11 columns), and with a last
+        // `partitions` column (SE2465).
+        let row: Vec<Option<&[u8]>> = vec![
+            Some(b"1"),
+            Some(b"SIMPLE"),
+            Some(b"big"),
+            Some(b"ALL"),
+            None,
+            None,
+            None,
+            None,
+            Some(b"100"),
+            Some(b"100.00"),
+            Some(b"Using where"),
+        ];
+        let plain = explain_text(row.clone());
+        assert_eq!(plain.len(), 12);
+        assert_eq!(plain[3], None);
+        assert_eq!(plain[2], Some(&b"big"[..]));
+        assert_eq!(plain[4], Some(&b"ALL"[..]));
+        let mut split = row;
+        split.push(Some(b"shard2,shard3"));
+        let out = explain_text(split);
+        assert_eq!(out.len(), 12);
+        assert_eq!(out[3], Some(&b"shard2,shard3"[..]));
+        assert_eq!(out[11], Some(&b"Using where"[..]));
+        // Binary rows (a prepared EXPLAIN).
+        let b = |v: &str| Value::Bytes(bytes::Bytes::copy_from_slice(v.as_bytes()));
+        let mut vals: Vec<Value> = (0..11).map(|i| b(&i.to_string())).collect();
+        assert_eq!(explain_binary(vals.clone())[3], Value::Null);
+        vals.push(b("shard4"));
+        let out = explain_binary(vals);
+        assert_eq!(out.len(), 12);
+        assert_eq!(out[3], b("shard4"));
+        assert_eq!(out[9], Value::Int(8));
+    }
 
     #[test]
     fn functional_part_expressions_as_mysql_prints_them() {

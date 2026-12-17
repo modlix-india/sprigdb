@@ -1835,6 +1835,170 @@ fn an_abort_of_a_merge_clears_its_half_born_target() {
     );
 }
 
+/// SE2362: a commit to a target born here whose timestamp is at or below
+/// the birth's (taken on another thread before the birth moved this node's
+/// clock) is refused, retryable; one above it goes in. Before, the first
+/// was admitted once the cutover's apply had let writes into the target,
+/// below the source's versions.
+#[test]
+fn a_commit_timed_before_its_targets_birth_is_refused() {
+    let dir = TempDir::new("shards-born-at");
+    let e = Engine::open(cfg(dir.path())).unwrap();
+    let tu = UnitId(T);
+    for i in 0..8 {
+        put(&e, key(0, 1, i), "1000").unwrap();
+    }
+    let spec = SplitSpec {
+        job: 16,
+        tenant: T,
+        sources: vec![0],
+        objects: vec![1],
+        targets: vec![
+            Target { lo: 0, shard: 2 },
+            Target {
+                lo: 1 << 63,
+                shard: 3,
+            },
+        ],
+        dist: Vec::new(),
+    };
+    step(&e, tu, &SplitCmd::Build(spec));
+    copy_all(&e, tu, 16, 1 << 20);
+    cutover(&e, tu, 16);
+    let s2 = shard_unit(T, 2).unwrap();
+    let cut = e
+        .split_states(tu)
+        .into_iter()
+        .find(|st| st.spec.job == 16)
+        .unwrap()
+        .cut_ts;
+    let payload = |ts: u64| {
+        let mut p = crate::log::payload::Payload::new();
+        p.put(
+            Cf::Data,
+            &keys::versioned(&key(2, 1, 1000), keys::Ts(ts)),
+            b"x",
+        );
+        p.into_bytes()
+    };
+    let err = e.shards().admit(s2, &payload(cut)).err().unwrap();
+    assert_eq!(err.code(), Some(SprigCode::ShardMoved), "{err:?}");
+    let now = e.txn_shared().now().0;
+    assert!(now > cut, "the birth moved the clock: {now} vs {cut}");
+    assert!(e.shards().admit(s2, &payload(now)).is_ok());
+    // A payload without versioned writes isn't timed: it goes in.
+    let mut p = crate::log::payload::Payload::new();
+    p.note(b"n");
+    assert!(e.shards().admit(s2, &p.into_bytes()).is_ok());
+    // An ordinary commit after the birth goes in.
+    put(&e, key(2, 1, 1001), "late").unwrap();
+}
+
+/// SE2362's test pause: the births of job [`PAUSE_JOB`] wait this many
+/// milliseconds before they are told (after their batch is in the store),
+/// so a test can run commits between a cutover's in-memory change and the
+/// birth's tell. Other tests' jobs never wait.
+static BIRTH_PAUSE: AtomicU64 = AtomicU64::new(0);
+const PAUSE_JOB: u64 = 2362;
+
+pub(super) fn birth_pause(born: &[Born]) {
+    let ms = BIRTH_PAUSE.load(Ordering::Acquire);
+    if ms > 0 && born.iter().any(|b| b.job == PAUSE_JOB) {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+}
+
+/// SE2362, on threads: a committer writes a split's target in a loop while
+/// the split cuts over on another thread. The source holds versions 60 s
+/// ahead of this node's clock (as a source led elsewhere, by a node whose
+/// clock runs ahead, would), and the birth's tell waits 300 ms. Every
+/// commit the target takes is above those versions. Before, the commits
+/// between the cutover's in-memory change and the birth's clock move (in
+/// the tell) took this node's clock, below the sources' versions.
+#[test]
+fn commits_racing_a_birth_land_above_the_sources_versions() {
+    let dir = TempDir::new("shards-birth-race");
+    let e = Engine::open(cfg(dir.path())).unwrap();
+    let tu = UnitId(T);
+    for i in 0..8 {
+        put(&e, key(0, 1, i), "1000").unwrap();
+    }
+    // Straight into the source's log, as a leader elsewhere writes: this
+    // node's clock doesn't move.
+    let ahead = keys::Ts::from_parts(e.txn_shared().now().physical_ms() + 60_000, 0);
+    let mut p = crate::log::payload::Payload::new();
+    for i in 0..8 {
+        let mut v = Vec::new();
+        crate::txn::mvcc::encode_value_into(&mut v, Some(b"ahead"));
+        p.put(Cf::Data, &keys::versioned(&key(0, 1, i), ahead), &v);
+    }
+    let t = e
+        .consensus()
+        .propose(tu, p.into_bytes(), Durability::Local)
+        .unwrap();
+    settle(&e, &t);
+    assert!(e.txn_shared().now() < ahead, "the clock stayed behind");
+    let spec = SplitSpec {
+        job: PAUSE_JOB,
+        tenant: T,
+        sources: vec![0],
+        objects: vec![1],
+        targets: vec![
+            Target { lo: 0, shard: 2 },
+            Target {
+                lo: 1 << 63,
+                shard: 3,
+            },
+        ],
+        dist: Vec::new(),
+    };
+    step(&e, tu, &SplitCmd::Build(spec));
+    copy_all(&e, tu, PAUSE_JOB, 1 << 20);
+    BIRTH_PAUSE.store(300, Ordering::Release);
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let (taken, refused) = std::thread::scope(|sc| {
+        let committer = sc.spawn(|| {
+            let mut taken = Vec::new();
+            let mut refused = 0usize;
+            let mut i = 0;
+            while !stop.load(Ordering::Acquire) {
+                i += 1;
+                let mut t = e
+                    .begin(TxnOptions {
+                        durability: Some(Durability::Local),
+                        ..TxnOptions::default()
+                    })
+                    .unwrap();
+                let r = t
+                    .put(key(2, 1, 10_000 + i), b"x".to_vec())
+                    .and_then(|()| t.commit());
+                match r {
+                    Ok(c) => taken.push(c.cts()),
+                    Err(_) => refused += 1,
+                }
+            }
+            (taken, refused)
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        cutover(&e, tu, PAUSE_JOB);
+        std::thread::sleep(Duration::from_millis(20));
+        stop.store(true, Ordering::Release);
+        committer.join().unwrap()
+    });
+    BIRTH_PAUSE.store(0, Ordering::Release);
+    assert!(refused > 0, "the committer ran before the birth");
+    assert!(!taken.is_empty(), "the target took commits after its birth");
+    let low: Vec<_> = taken.iter().filter(|ts| **ts <= ahead).collect();
+    assert!(
+        low.is_empty(),
+        "{} of {} commits into the born target at or below the sources' versions {ahead:?} \
+         ({refused} refused): {:?}",
+        low.len(),
+        taken.len(),
+        &low[..low.len().min(5)]
+    );
+}
+
 /// SE2140 refuses only locks and writes that straddle a cutover: snapshot
 /// reads on either side of it go on, a transaction that only read before
 /// it writes after it, and one whose locks and writes all came after it

@@ -49,6 +49,34 @@ EXPLAIN ANALYZE SELECT COUNT(*) FROM orders WHERE total > 20;
 
 `EXPLAIN` of a statement with `MATCH … AGAINST` on a table's `FULLTEXT` key or search index shows its plan, with access type `fulltext` and the key's name. `EXPLAIN` of `sprig_search()` adds its `SEARCH` row.
 
+### EXPLAIN of split tables
+
+A table split into shards (see [Shards and table groups](../concepts/shards-and-table-groups.md)) shows its shards the way the servers show a partitioned table's partitions. Each shard is named `shard<n>`, where `n` is the number `sprigctl shard list` shows and `sprigctl shard split --shard` takes.
+
+- **Which shards a step reads.** A read of one whole primary-key value reads only its own shard. Any other step, such as a scan, a range, a read by a secondary key or a join's lookups, lists every shard.
+- **MySQL persona, traditional form:** the `partitions` column lists them, comma-separated. It stays `NULL` for a table that isn't split.
+- **Both personas, `FORMAT=JSON`:** each table entry has `partitions` right after `table_name`. When some of those shards are read on their leaders on other nodes, the entry also has a `remote` member, which is SprigDB's own:
+  - `reads`: one item per node, with `node` (the node's id) and the `partitions` read there;
+  - `pushed_down`: what travels with those reads. `condition` means the parts of `WHERE` SprigDB can send go with each page, so the other node leaves out rows they refuse. `limit` means a `LIMIT` is shared out, so each node is asked for about its share of the rows. An empty list means the rows come back unfiltered, as for aggregates and joins, locking reads, or with `replication.scan_pushdown` off.
+- **MariaDB persona, traditional form:** unchanged, as MariaDB's plain `EXPLAIN` has no `partitions` column.
+
+A table that isn't split shows exactly what it showed before. Shards are read on other nodes only with `replication.global_snapshot` on and shard leaders on more than one node. Otherwise every shard is read on the node that runs the statement, and there is no `remote` member.
+
+```json
+"table": {
+  "table_name": "big",
+  "partitions": ["shard2", "shard3", "shard4", "shard5"],
+  "access_type": "ALL",
+  ...
+  "remote": {
+    "reads": [
+      {"node": 2, "partitions": ["shard3", "shard5"]}
+    ],
+    "pushed_down": ["condition"]
+  }
+}
+```
+
 
 ## Workload fingerprints
 

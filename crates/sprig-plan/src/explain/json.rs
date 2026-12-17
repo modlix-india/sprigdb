@@ -267,6 +267,12 @@ fn table(
 ) -> J {
     let name = r.table.clone().unwrap_or_default();
     let mut t: Vec<(&'static str, J)> = vec![("table_name", J::Str(name.clone()))];
+    // A split table's shards read, as both servers list a partitioned
+    // table's partitions: right after its name.
+    let partitions = r.partitions();
+    if !partitions.is_empty() {
+        t.push(("partitions", strs(&partitions)));
+    }
     if let Some(a) = &r.access {
         t.push(("access_type", s(a)));
     }
@@ -359,6 +365,32 @@ fn table(
             ]),
         ));
     }
+    // SprigDB's own member: the shards read on their leaders on other
+    // nodes, by node, and what their pages carry.
+    let remote = r.remote_reads();
+    if !remote.is_empty() {
+        let reads = remote
+            .iter()
+            .map(|(node, shards)| {
+                J::Obj(vec![
+                    ("node", J::Num(node.to_string())),
+                    ("partitions", strs(shards)),
+                ])
+            })
+            .collect();
+        let pushed = r
+            .placement
+            .as_ref()
+            .map(|p| p.pushed.clone())
+            .unwrap_or_default();
+        t.push((
+            "remote",
+            J::Obj(vec![
+                ("reads", J::Arr(reads)),
+                ("pushed_down", strs(&pushed)),
+            ]),
+        ));
+    }
     // A derived table or materialized subquery: its block inside.
     if let Some(id) = materialized_id(&name)
         && rows.iter().any(|x| x.id == id)
@@ -404,6 +436,10 @@ fn write(v: &J, depth: usize, maria: bool, out: &mut String) {
         }
         J::Arr(items) => {
             let plain = items.iter().all(|x| matches!(x, J::Str(_) | J::Num(_)));
+            if items.is_empty() {
+                out.push_str("[]");
+                return;
+            }
             if maria && plain {
                 out.push('[');
                 for (i, x) in items.iter().enumerate() {
@@ -486,5 +522,63 @@ mod tests {
             document(&[r], false),
             "{\n  \"query_block\": {\n    \"select_id\": 1,\n    \"message\": \"No tables used\"\n  }\n}"
         );
+    }
+    fn split(remote: &[(u32, Option<u64>)], pushed: &[&str]) -> ExplainRow {
+        use crate::access::{Placement, ShardRead};
+        ExplainRow {
+            placement: Some(Placement {
+                shards: remote
+                    .iter()
+                    .map(|&(shard, remote)| ShardRead { shard, remote })
+                    .collect(),
+                pushed: pushed.iter().map(|p| (*p).to_owned()).collect(),
+            }),
+            ..row("ALL", 100)
+        }
+    }
+
+    #[test]
+    fn a_split_tables_shards_are_its_partitions_and_remote_reads() {
+        let r = split(
+            &[(2, None), (3, Some(2)), (4, Some(3)), (5, Some(2))],
+            &["condition"],
+        );
+        let m = document(std::slice::from_ref(&r), true);
+        assert!(
+            m.contains("\"table_name\": \"t\",\n          \"partitions\": [\"shard2\", \"shard3\", \"shard4\", \"shard5\"],\n          \"access_type\": \"ALL\","),
+            "{m}"
+        );
+        assert!(
+            m.contains("\"remote\": {\n            \"reads\": [\n              {\n                \"node\": 2,\n                \"partitions\": [\"shard3\", \"shard5\"]\n              },\n              {\n                \"node\": 3,\n                \"partitions\": [\"shard4\"]\n              }\n            ],\n            \"pushed_down\": [\"condition\"]\n          }"),
+            "{m}"
+        );
+        let y = document(std::slice::from_ref(&r), false);
+        assert!(
+            y.contains("\"table_name\": \"t\",\n      \"partitions\": [\n        \"shard2\",\n        \"shard3\",\n        \"shard4\",\n        \"shard5\"\n      ],\n      \"access_type\": \"ALL\","),
+            "{y}"
+        );
+        assert!(
+            y.contains("\"pushed_down\": [\n          \"condition\"\n        ]"),
+            "{y}"
+        );
+        // Every shard read here: partitions, no remote member; nothing
+        // pushed is an empty list.
+        let here = split(&[(2, None), (3, None)], &[]);
+        let m = document(std::slice::from_ref(&here), true);
+        assert!(
+            m.contains("\"partitions\": [\"shard2\", \"shard3\"]"),
+            "{m}"
+        );
+        assert!(!m.contains("remote"), "{m}");
+        let none = split(&[(3, Some(1))], &[]);
+        assert!(document(&[none], false).contains("\"pushed_down\": []"));
+    }
+
+    #[test]
+    fn an_unsplit_table_has_neither_member() {
+        for maria in [true, false] {
+            let m = document(&[row("ALL", 3)], maria);
+            assert!(!m.contains("partitions") && !m.contains("remote"), "{m}");
+        }
     }
 }

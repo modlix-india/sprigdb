@@ -355,6 +355,7 @@ impl<'a> Planner<'a> {
             recording: Vec::new(),
             shared: Vec::new(),
             refs: 0,
+            describing: false,
         };
         let mut json = false;
         let (query, explain, extended) = match &statement {
@@ -381,6 +382,7 @@ impl<'a> Planner<'a> {
             }
             _ => return Err(unsupported("this statement")),
         };
+        cx.describing = explain;
         let calc = calc_found_rows(query)? && !explain;
         let stripped;
         let query = if calc && query.limit_clause.is_some() {
@@ -496,6 +498,7 @@ impl Planner<'_> {
             recording: Vec::new(),
             shared: Vec::new(),
             refs: 0,
+            describing: false,
         };
         let cols = table
             .columns
@@ -584,6 +587,9 @@ pub(crate) struct Cx<'a> {
     /// How many column names the block being resolved is written with
     /// (see [`exprs::COPY_BUDGET`]).
     pub(crate) refs: usize,
+    /// The plan is only described (`EXPLAIN`): its table steps ask storage
+    /// where they read a split table ([`Storage::placement`]).
+    pub(crate) describing: bool,
 }
 
 impl<'a> Cx<'a> {
@@ -614,6 +620,7 @@ impl<'a> Cx<'a> {
             recording: Vec::new(),
             shared: Vec::new(),
             refs: 0,
+            describing: false,
         }
     }
 
@@ -646,6 +653,7 @@ impl<'a> Cx<'a> {
             recording: Vec::new(),
             shared: Vec::new(),
             refs: 0,
+            describing: false,
         }
     }
 }
@@ -2589,6 +2597,9 @@ impl<'a> Cx<'a> {
                         if let Some((index, key_len, shown)) = &path.vec {
                             crate::explain::describe_vector(row, index, *key_len, *shown);
                         }
+                        if cx.describing {
+                            row.placement = cx.storage.placement(table, path.key, &path.ranges);
+                        }
                         let scan = ScanSource {
                             storage: cx.storage.clone(),
                             table: table.clone(),
@@ -2736,6 +2747,12 @@ impl<'a> Cx<'a> {
                     row.rows = Some(lookup.rows.max(1.0).round() as u64);
                     if lookup.covering {
                         row.extra.push("Using index".into());
+                    }
+                    // A lookup per outer row: any of the key's entries.
+                    if self.describing {
+                        row.placement =
+                            self.storage
+                                .placement(table, lookup.key, &[KeyRange::all()]);
                     }
                     let inner: Box<dyn InnerSource> = Box::new(LookupInner {
                         storage: self.storage.clone(),

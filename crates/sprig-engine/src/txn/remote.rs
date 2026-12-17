@@ -296,8 +296,10 @@ pub trait UnitReader: Send + Sync {
 
 /// Runs [`UnitReader::prepare`] for every reader that has waits to run,
 /// side by side (SE2230): each on its own thread but the first, under the
-/// statement's read policy, off the runtime's worker. With fewer than two
-/// such readers nothing is done here: the read itself waits.
+/// statement's read policy and in the caller's runtime context (so time
+/// reads as on the caller, as in [`get_all`]), off the runtime's worker.
+/// With fewer than two such readers nothing is done here: the read itself
+/// waits.
 pub(super) fn prepare_all(items: &[(Arc<dyn UnitReader>, ReadAt)]) {
     let waiting: Vec<&(Arc<dyn UnitReader>, ReadAt)> =
         items.iter().filter(|(r, at)| r.wants_prepare(at)).collect();
@@ -308,13 +310,18 @@ pub(super) fn prepare_all(items: &[(Arc<dyn UnitReader>, ReadAt)]) {
         return;
     }
     let policy = crate::reads::current();
+    let rt = tokio::runtime::Handle::try_current().ok();
     super::mvcc::off_worker(|| {
         std::thread::scope(|s| {
             for &(r, at) in rest {
                 let p = policy.clone();
-                let run = move || match p {
-                    Some(p) => crate::reads::sync_scope(p, || r.prepare(at)),
-                    None => r.prepare(at),
+                let rt = rt.clone();
+                let run = move || {
+                    let _rt = rt.as_ref().map(tokio::runtime::Handle::enter);
+                    match p {
+                        Some(p) => crate::reads::sync_scope(p, || r.prepare(at)),
+                        None => r.prepare(at),
+                    }
                 };
                 let spawned = std::thread::Builder::new()
                     .name("copy-prepare".into())

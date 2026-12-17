@@ -543,21 +543,29 @@ impl BackupService {
         }
     }
 
+    /// The tenants whose own unit this node leads. A shard unit or
+    /// partition group led here is no tenant (SE2441: its id was asked for
+    /// as one, every pass, and failed 39072): the archive pass archives it
+    /// under its tenant, and its tenant's backup, taken where the tenant's
+    /// own unit is led, holds it (SE1676).
+    fn led_tenants(&self) -> Vec<u64> {
+        self.inner
+            .engine
+            .units()
+            .into_iter()
+            .map(|(u, _)| u)
+            .filter(|&u| is_tenant_unit(u) && crate::units::owner(u).is_none() && self.leads(u))
+            .map(|UnitId(t)| t)
+            .collect()
+    }
+
     /// For the `BackupMissed` alert: the oldest "newest backup" (ms) among
     /// the enabled tenants this node leads, a tenant without one counting
     /// from when this node started leading it; `None` when it leads none.
     /// Tenants it no longer leads drop out.
     #[must_use]
     pub fn oldest_backup_ms(&self) -> Option<u64> {
-        let led: std::collections::HashSet<u64> = self
-            .inner
-            .engine
-            .units()
-            .into_iter()
-            .map(|(u, _)| u)
-            .filter(|u| is_tenant_unit(*u) && self.leads(*u))
-            .map(|UnitId(t)| t)
-            .collect();
+        let led: std::collections::HashSet<u64> = self.led_tenants().into_iter().collect();
         let mut n = lock(&self.inner.newest);
         n.retain(|t, _| led.contains(t));
         n.values().map(|x| x.ms).min()
@@ -567,15 +575,7 @@ impl BackupService {
     /// the newest backup of up to `budget` tenants not listed yet (spread
     /// over passes, so a node with many tenants lists a few at a time).
     fn track(&self, now: u64, budget: usize) {
-        let led: Vec<u64> = self
-            .inner
-            .engine
-            .units()
-            .into_iter()
-            .map(|(u, _)| u)
-            .filter(|u| is_tenant_unit(*u) && self.leads(*u))
-            .map(|UnitId(t)| t)
-            .collect();
+        let led = self.led_tenants();
         let mut listed = 0usize;
         for t in led {
             if self.inner.stop.load(Ordering::Relaxed) {
@@ -812,15 +812,7 @@ impl BackupService {
         }
         // Only the unit's leader: a leader change hands it over, and the
         // new leader sees the day's backup in the shared location.
-        let tenants: Vec<u64> = self
-            .inner
-            .engine
-            .units()
-            .into_iter()
-            .map(|(u, _)| u)
-            .filter(|u| is_tenant_unit(*u) && self.leads(*u))
-            .map(|UnitId(t)| t)
-            .collect();
+        let tenants = self.led_tenants();
         for t in tenants {
             if self.inner.stop.load(Ordering::Relaxed) {
                 break;

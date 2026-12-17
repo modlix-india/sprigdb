@@ -881,6 +881,14 @@ impl Engine {
                 }
             });
         engine.shards().on_born(&observe);
+        // And inside the cutover's apply, before the target takes writes
+        // (SE2362): a timestamp taken after that is above the birth's.
+        let weak_txn = Arc::downgrade(&engine.inner.txn);
+        engine.shards().set_clock(Arc::new(move |ts| {
+            if let Some(t) = weak_txn.upgrade() {
+                t.observe(keys::Ts(ts));
+            }
+        }));
         if engine.inner.cfg.hold_born_logs {
             // A birth wrote its unit's floor with the cutover (SE2225):
             // the checkpoint's caps see it from now on. A birth the

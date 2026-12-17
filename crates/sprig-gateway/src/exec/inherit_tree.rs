@@ -1693,7 +1693,7 @@ pub(crate) async fn adopt(
     }
     let mut line: Vec<Arc<TenantCatalog>> = Vec::with_capacity(cat.ancestry.len() + 1);
     for a in cat.ancestry.iter() {
-        line.push(svc.cache.get(a.id, Freshness::Latest).await?);
+        line.push(svc.catalog_anywhere(a.id, Freshness::Latest).await?);
     }
     line.push(Arc::clone(cat));
     // Nothing shared to anyone on the line: nothing to do.

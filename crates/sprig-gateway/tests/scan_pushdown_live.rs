@@ -34,6 +34,15 @@
 //!   led elsewhere on their leaders: at most 1.3 times the rows of those
 //!   shards.
 //!
+//! - `pd_7_explain_shows_shards_nodes_and_push_down` (SE2465): from each
+//!   gateway, `EXPLAIN` of the split table names its shards as partitions
+//!   (3306's `partitions` column: all four for a scan, one for a key, also
+//!   prepared; `NULL` for an unsplit table), and both ports' JSON names them
+//!   too, with `remote`: the shards led on other gateways by node, and
+//!   `pushed_down` (`condition` for the single-table path's filter while
+//!   push-down is on, `limit` for a `LIMIT`, nothing for the planner's
+//!   aggregate).
+//!
 //! ```sh
 //! SPRIGDB_ENGINE_GLOBAL_SNAPSHOT=on SPRIGDB_ENGINE_SHARD_LEADERS=spread \
 //!   SPRIGDB_ENGINE_REMOTE_PARTICIPANT=on SPRIGDB_ENGINE_SESSIONS_ANYWHERE=on \
@@ -1285,4 +1294,243 @@ async fn pd_6_a_statistics_pass_reads_each_row_about_once() {
     }
     println!("pd6: worst rows read on the leaders per row of their shards {worst:.3}x");
     assert!(worst <= 1.3, "the leaders read {worst:.3}x their rows");
+}
+
+// ----- distributed EXPLAIN (SE2465) --------------------------------------------
+
+/// A JSON `EXPLAIN`'s first table entry: MySQL's `query_block.table`, or
+/// MariaDB's first `nested_loop` item's.
+fn first_table(doc: &Value) -> Value {
+    let qb = &doc["query_block"];
+    if qb["table"].is_object() {
+        return qb["table"].clone();
+    }
+    qb["nested_loop"][0]["table"].clone()
+}
+
+/// The shard number of a `shard<n>` partition name.
+fn shard_no(name: &str) -> u32 {
+    name.strip_prefix("shard")
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("not a shard name: {name}"))
+}
+
+/// The JSON plan of `q` through gateway `n` (MariaDB port with `maria`).
+async fn json_plan(env: &Env, n: u64, db: &str, maria: bool, q: &str) -> Value {
+    let mut c = env.conn(n, db, maria).await;
+    let doc: Option<String> = c
+        .query_first(format!("EXPLAIN FORMAT=JSON {q}"))
+        .await
+        .unwrap_or_else(|e| panic!("gw{n} maria={maria} EXPLAIN FORMAT=JSON {q}: {e}"));
+    serde_json::from_str(&doc.expect("one row")).unwrap()
+}
+
+/// The remote reads a table entry should show from gateway `n`: the
+/// shards in `parts` led on another gateway, by gateway.
+fn want_remote(tenant: u64, parts: &[String], leaders: &BTreeMap<u64, u64>, n: u64) -> Value {
+    let mut by: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+    for p in parts {
+        let unit = sprig_engine::shards::shard_unit(tenant, shard_no(p))
+            .unwrap()
+            .0;
+        let l = leaders[&unit];
+        if l != n {
+            by.entry(l).or_default().push(p.clone());
+        }
+    }
+    Value::Array(
+        by.into_iter()
+            .map(|(node, ps)| json!({"node": node, "partitions": ps}))
+            .collect(),
+    )
+}
+
+fn pushed(t: &Value) -> Vec<String> {
+    t["remote"]["pushed_down"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "live: 3 gateways with spread shard leaders and global snapshot (see the module doc)"]
+async fn pd_7_explain_shows_shards_nodes_and_push_down() {
+    let env = env().await;
+    let rows = num("SPRIG_PD_XROWS", 2_000);
+    let tenant = env.tenant_id().await;
+    let home = env.home(tenant).await;
+    let db = "pdx_db";
+    fill_big(&env.opts(home, None, false), db, rows).await;
+    {
+        let opts = env.opts(home, Some(db), false);
+        let mut c = Conn::new(opts.clone()).await.unwrap();
+        run_retrying(
+            &mut c,
+            &opts,
+            "CREATE TABLE small (id BIGINT NOT NULL PRIMARY KEY, k INT NOT NULL)",
+        )
+        .await;
+        run_retrying(&mut c, &opts, "INSERT INTO small VALUES (1, 7), (2, 8)").await;
+    }
+    spread(&env, tenant, 4).await;
+    env.pushdown(true).await;
+    // The units of the shards `parts` names.
+    let units_of = |parts: &[String]| -> BTreeSet<u64> {
+        parts
+            .iter()
+            .map(|p| {
+                sprig_engine::shards::shard_unit(tenant, shard_no(p))
+                    .unwrap()
+                    .0
+            })
+            .collect()
+    };
+    let mut last_units = BTreeSet::new();
+    let mut checked = 0;
+    for n in [1u64, 2, 3] {
+        let mut ok = false;
+        for attempt in 0..3 {
+            // (a) 3306's traditional form: `partitions` names the shards.
+            let mut c = env.conn(n, db, false).await;
+            let res: Vec<Row> = c
+                .query("EXPLAIN SELECT id FROM big WHERE k = 7")
+                .await
+                .unwrap();
+            let cols: Vec<String> = res[0]
+                .columns_ref()
+                .iter()
+                .map(|c| c.name_str().into_owned())
+                .collect();
+            assert_eq!(cols.len(), 12, "gw{n}: {cols:?}");
+            assert_eq!(cols[3], "partitions", "gw{n}: {cols:?}");
+            let parts: Option<String> = res[0].get(3).unwrap();
+            let parts: Vec<String> = parts
+                .expect("a split table's partitions")
+                .split(',')
+                .map(str::to_owned)
+                .collect();
+            let nos: BTreeSet<u32> = parts.iter().map(|p| shard_no(p)).collect();
+            assert_eq!(nos.len(), 4, "gw{n}: {parts:?}");
+            let units = units_of(&parts);
+            last_units.clone_from(&units);
+            let leaders = env.leaders(&units).await;
+            assert_eq!(leaders.len(), 4, "gw{n}: shards {parts:?} led: {leaders:?}");
+            let one: Row = c
+                .query_first("EXPLAIN SELECT * FROM big WHERE id = 42")
+                .await
+                .unwrap()
+                .unwrap();
+            let one: Option<String> = one.get(3).unwrap();
+            let one = one.expect("the point's partition");
+            assert!(
+                parts.contains(&one) && !one.contains(','),
+                "gw{n}: id = 42 in {one}"
+            );
+            // The same point, prepared (binary rows).
+            let prep: Row = c
+                .exec_first("EXPLAIN SELECT * FROM big WHERE id = ?", (42,))
+                .await
+                .unwrap()
+                .unwrap();
+            let prep: Option<String> = prep.get(3).unwrap();
+            assert_eq!(prep.as_deref(), Some(one.as_str()), "gw{n}: prepared");
+            let small: Row = c
+                .query_first("EXPLAIN SELECT * FROM small WHERE k = 7")
+                .await
+                .unwrap()
+                .unwrap();
+            let sp: Option<String> = small.get(3).unwrap();
+            assert_eq!(sp, None, "gw{n}: an unsplit table's partitions");
+            // (b) JSON on both ports: the same partitions, and the shards
+            // read on their leaders elsewhere by node.
+            let want = want_remote(tenant, &parts, &leaders, n);
+            let mut moved = false;
+            for maria in [false, true] {
+                if maria && !env.maria.contains_key(&n) {
+                    continue;
+                }
+                let t = first_table(
+                    &json_plan(&env, n, db, maria, "SELECT id FROM big WHERE k = 7").await,
+                );
+                let jp: Vec<String> = t["partitions"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("gw{n} maria={maria}: no partitions in {t}"))
+                    .iter()
+                    .map(|v| v.as_str().unwrap().to_owned())
+                    .collect();
+                assert_eq!(jp, parts, "gw{n} maria={maria}");
+                let got = t["remote"]["reads"].clone();
+                let empty = want.as_array().is_some_and(Vec::is_empty);
+                if (empty && !t["remote"].is_null()) || (!empty && got != want) {
+                    println!(
+                        "pd7: gw{n} maria={maria}: remote {got} against {want} (leaders {leaders:?})"
+                    );
+                    moved = true;
+                    continue;
+                }
+                if !empty {
+                    assert_eq!(pushed(&t), ["condition"], "gw{n} maria={maria}: {t}");
+                    // (c) The planner's path pushes no condition; a LIMIT
+                    // is shared out.
+                    let agg = first_table(
+                        &json_plan(&env, n, db, maria, "SELECT COUNT(*), SUM(k) FROM big").await,
+                    );
+                    assert!(
+                        !pushed(&agg).contains(&"condition".to_owned()),
+                        "gw{n}: {agg}"
+                    );
+                    let lim = first_table(
+                        &json_plan(
+                            &env,
+                            n,
+                            db,
+                            maria,
+                            "SELECT id FROM big ORDER BY id LIMIT 10",
+                        )
+                        .await,
+                    );
+                    assert_eq!(pushed(&lim), ["limit"], "gw{n} maria={maria}: {lim}");
+                }
+                // (d) An unsplit table: neither member.
+                let st = first_table(
+                    &json_plan(&env, n, db, maria, "SELECT * FROM small WHERE k = 7").await,
+                );
+                assert!(
+                    st["partitions"].is_null() && st["remote"].is_null(),
+                    "gw{n} maria={maria}: {st}"
+                );
+                println!(
+                    "pd7: gw{n} maria={maria}: partitions {parts:?}, remote {got}, pushed {:?}",
+                    pushed(&t)
+                );
+                checked += 1;
+            }
+            if !moved && env.leaders(&units).await == leaders {
+                ok = true;
+                break;
+            }
+            println!("pd7: gw{n}: leaders moved during attempt {attempt}; again");
+        }
+        assert!(ok, "gw{n}: leaders kept moving");
+    }
+    // (c) With push-down off the condition stays on the coordinator.
+    env.pushdown(false).await;
+    let leaders = env.leaders(&last_units).await;
+    let mut seen_off = false;
+    for n in [1u64, 2, 3] {
+        let t = first_table(&json_plan(&env, n, db, false, "SELECT id FROM big WHERE k = 7").await);
+        if t["remote"].is_object() {
+            assert!(pushed(&t).is_empty(), "gw{n}: push-down off: {t}");
+            seen_off = true;
+        }
+    }
+    env.pushdown(true).await;
+    println!("pd7: {checked} JSON checks; push-down off checked: {seen_off}; leaders {leaders:?}");
+    assert!(
+        seen_off,
+        "no gateway read a shard elsewhere with push-down off"
+    );
+    assert!(checked >= 3, "{checked} JSON checks");
 }

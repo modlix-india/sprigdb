@@ -140,6 +140,12 @@ pub(crate) struct General {
     pub view_named: Vec<Option<(String, String)>>,
     /// The sequences its sequence functions name.
     pub sequences: Vec<names::SeqUse>,
+    /// An `EXPLAIN` of a statement the single-table path runs on a range of
+    /// its primary key: whether its `WHERE` has a part that goes with the
+    /// pages read on shards led elsewhere (SE2240, with push-down on), and
+    /// whether it has a `LIMIT` each shard is asked its share of (SE2242).
+    /// `EXPLAIN`'s `pushed_down` (SE2465).
+    pub explain_fast: Option<(bool, bool)>,
 }
 
 impl General {
@@ -380,11 +386,19 @@ fn bind_in(
     // A plain `EXPLAIN` reads no rows: the plan is the query's without
     // its locking clause, as on both servers (SE1485; Django's
     // `explain()` of a `select_for_update()`). `EXPLAIN ANALYZE` runs it.
+    let locked = lock.is_some();
     let lock = lock.filter(|_| !explain || analyze_json.is_some());
     if lock.is_some() && explain {
         return Err(not_on_engine("EXPLAIN ANALYZE of a locking read"));
     }
     let top = top_tables(&a.stmt, &a.tables);
+    // A locking read sends no filter (SE2240): it locks through the
+    // shard's leader instead.
+    let explain_fast = if explain && analyze_json.is_none() && !locked {
+        fast_pushed(cx, stmt)
+    } else {
+        None
+    };
     Ok(Some(General {
         stmt: a.stmt,
         explain,
@@ -405,7 +419,52 @@ fn bind_in(
         views: a.views,
         view_named: a.view_named,
         sequences: a.sequences,
+        explain_fast,
     }))
+}
+
+/// `EXPLAIN`'s `pushed_down` for the one table of a statement the
+/// single-table path runs ([`General::explain_fast`]): `condition` while
+/// push-down is on (`replication.scan_pushdown`), `limit`.
+fn explain_pushed(g: &General) -> Vec<String> {
+    let Some((cond, limit)) = g.explain_fast else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if cond && crate::engine::pushdown::on() {
+        out.push("condition".to_owned());
+    }
+    if limit {
+        out.push("limit".to_owned());
+    }
+    out
+}
+
+/// For an `EXPLAIN` (`stmt`) of a statement the single-table path runs on
+/// a range of its primary key (where its pages read on shards led
+/// elsewhere may carry its filter, SE2240, and a `LIMIT` sizes each
+/// shard's share, SE2242): whether its `WHERE` has a part to send, and
+/// whether it has a `LIMIT`. `None` for any other statement: the planner
+/// runs it, and its reads of such shards carry neither (SE2385).
+fn fast_pushed(cx: &BindCtx<'_>, stmt: &Statement) -> Option<(bool, bool)> {
+    let Statement::Explain { statement, .. } = stmt else {
+        return None;
+    };
+    let p = crate::engine::plan::bind(cx, statement).ok().flatten()?;
+    if !p.is_select()
+        || p.lock.is_some()
+        || !matches!(
+            p.access,
+            Access::Full | Access::PkRange { .. } | Access::PkPrefix(_)
+        )
+    {
+        return None;
+    }
+    let cond = p
+        .filter
+        .as_ref()
+        .is_some_and(|f| crate::engine::pushdown::sends(f, &p.table));
+    Some((cond, p.limit.is_some()))
 }
 
 /// Per table of `tables`: whether the outermost query block of `stmt`
@@ -941,7 +1000,13 @@ impl Engine {
                 // Without a transaction nothing is read, so nothing is
                 // locked; the planner still hears of the lock, so a plan
                 // refused under it is refused when only described too.
-                Bound::new(t, sp, l.filter(|_| !dry)).locking(l.is_some())
+                Bound::new(t, sp, l.filter(|_| !dry))
+                    .locking(l.is_some())
+                    .pushed(if i == 0 {
+                        explain_pushed(g)
+                    } else {
+                        Vec::new()
+                    })
             })
             .collect();
         let interrupt = lock

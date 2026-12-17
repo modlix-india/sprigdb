@@ -110,12 +110,13 @@ pub struct TenantServices {
     pub cache: TenantCache,
     /// Catalog snapshots read on the tenant unit's leader (through
     /// [`Self::writers`]), for a node that holds no copy of the tenant's
-    /// unit and so can't load it from its own records (39110): only the
-    /// backup policy of a shard led there reads it (SE2393), each read
-    /// checked against the directory entry read just before it, since
-    /// nothing here (no replication of the tenant's records, no pin)
-    /// reloads these snapshots. It shares the directory feed with
-    /// [`Self::cache`].
+    /// unit and so can't load it from its own records (39110): the backup
+    /// policy of a shard led there (SE2393), each read checked against the
+    /// directory entry read just before it, since nothing here (no
+    /// replication of the tenant's records, no pin) reloads these
+    /// snapshots; and another tenant's catalog a statement reads, such as
+    /// an ancestor's ([`Self::catalog_anywhere`], SE2425). It shares the
+    /// directory feed with [`Self::cache`].
     pub remote_cache: TenantCache,
     /// The directory feed both caches follow; a policy read through
     /// [`Self::remote_cache`] is reused only while this feed shows the
@@ -184,6 +185,35 @@ fn settings_guard(live: &LiveSettings) -> Arc<dyn sprig_settings::ValueGuard> {
     ))
 }
 
+/// Whether this node holds a copy of `tenant`'s own unit (a voter or a
+/// read copy), where its catalog loads from its own records; also when it
+/// can't tell (no engine, or the unit isn't replicated).
+pub(crate) fn holds_tenant_unit(tenant: u64) -> bool {
+    let unit = sprig_engine::Engine::unit_of_tenant(tenant);
+    crate::node_engine::engine()
+        .ok()
+        .is_none_or(|e| !e.is_replicated_unit(unit) || e.units().iter().any(|(u, _)| *u == unit))
+}
+
+/// [`TenantServices::catalog_anywhere`] over `local` and `remote`, with
+/// `holds` telling whether this node holds a copy of the tenant's unit.
+///
+/// # Errors
+/// The cache's, `remote`'s for a tenant whose unit isn't held here.
+pub async fn catalog_anywhere_in(
+    local: &TenantCache,
+    remote: &TenantCache,
+    tenant: TenantId,
+    fresh: sprig_catalog::Freshness,
+    holds: impl FnOnce(TenantId) -> bool,
+) -> Result<Arc<sprig_catalog::TenantCatalog>> {
+    if holds(tenant) {
+        local.get(tenant, fresh).await
+    } else {
+        remote.get(tenant, fresh).await
+    }
+}
+
 impl TenantServices {
     /// `tenant`'s catalog for a read of its tenant-scoped settings: the
     /// snapshot cached here, else one loaded at the directory's latest
@@ -196,6 +226,37 @@ impl TenantServices {
         tenant: TenantId,
     ) -> Result<Arc<sprig_catalog::TenantCatalog>> {
         settings_catalog_in(&self.cache, tenant).await
+    }
+
+    /// Another tenant's catalog (an ancestor's, a member's): this node's
+    /// cache, or, on a node holding no copy of that tenant's unit, the
+    /// snapshot read on the unit's leader ([`Self::remote_cache`]). With own
+    /// placement a child's unit, or a restored copy's, can sit on nodes
+    /// holding none of its ancestors' units; their catalogs then load from
+    /// no node's own records there (39110, SE2425).
+    ///
+    /// # Errors
+    /// The cache's.
+    pub async fn catalog_anywhere(
+        &self,
+        tenant: TenantId,
+        fresh: sprig_catalog::Freshness,
+    ) -> Result<Arc<sprig_catalog::TenantCatalog>> {
+        catalog_anywhere_in(&self.cache, &self.remote_cache, tenant, fresh, |t| {
+            holds_tenant_unit(t.0)
+        })
+        .await
+    }
+
+    /// The snapshot [`Self::catalog_anywhere`] would serve without loading,
+    /// if it has one.
+    #[must_use]
+    pub fn cached_anywhere(&self, tenant: TenantId) -> Option<Arc<sprig_catalog::TenantCatalog>> {
+        if holds_tenant_unit(tenant.0) {
+            self.cache.cached(tenant)
+        } else {
+            self.remote_cache.cached(tenant)
+        }
     }
 
     /// Builds the services over `live`'s stores (the global tier for the
@@ -568,5 +629,43 @@ impl sprig_catalog::CatalogSource for LocatedSource {
         node: sprig_catalog::Node,
     ) -> Result<Option<(u64, u64)>> {
         self.inner.committed(tenant, node).await
+    }
+}
+
+#[cfg(test)]
+mod anywhere_tests {
+    use sprig_catalog::Freshness;
+    use sprig_common::ids::TenantId;
+
+    use super::catalog_anywhere_in;
+    use super::testcache::TestCache;
+
+    /// SE2425: another tenant's catalog (an ancestor's) is read on its
+    /// unit's leader when this node holds no copy of its unit, where this
+    /// node's own load fails; where it holds one, this node's load is the
+    /// only read, its failure included.
+    #[tokio::test]
+    async fn another_tenants_catalog_is_read_on_its_leader_only_where_no_copy_is_held() {
+        let t = TenantId(42);
+        let local = TestCache::start(t).await;
+        let remote = TestCache::start(t).await;
+        local.mem.set_failing(true);
+        let far = catalog_anywhere_in(&local.cache, &remote.cache, t, Freshness::Latest, |_| false)
+            .await
+            .expect("read on the leader");
+        assert_eq!(far.tenant, t);
+        assert!(
+            catalog_anywhere_in(&local.cache, &remote.cache, t, Freshness::Latest, |_| true)
+                .await
+                .is_err(),
+            "a node holding a copy reads its own records only"
+        );
+        local.mem.set_failing(false);
+        let near = catalog_anywhere_in(&local.cache, &remote.cache, t, Freshness::Latest, |_| true)
+            .await
+            .expect("read here");
+        assert_eq!(near.tenant, t);
+        let (r, w) = remote.mem.loads();
+        assert_eq!(r + w, 1, "the leader was asked once, for the far read only");
     }
 }
