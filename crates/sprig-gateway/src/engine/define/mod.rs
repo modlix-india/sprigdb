@@ -554,10 +554,16 @@ fn create_in(toks: &[Tok], cx: &Ctx) -> Result<Created, Fail> {
         return Err(Fail::Syntax(p.i));
     }
     table_options(&mut p, &mut raw.opts)?;
-    let part = if p.is("PARTITION") {
-        Some(partition::read(&mut p, &cx.db_cs.0)?)
-    } else {
+    // A stored definition's partitioning is read as it was taken, and so
+    // is the copy a `CREATE TABLE ... LIKE` runs as ([`COPIED`]); only a
+    // statement's own is judged by the servers' rules (SE2531, SE2577).
+    let stored = STORED.get() || COPIED.try_with(|()| ()).is_ok();
+    let part = if !p.is("PARTITION") {
         None
+    } else if stored {
+        Some(partition::read_stored(&mut p, &cx.db_cs.0)?)
+    } else {
+        Some(partition::read(&mut p, &cx.db_cs.0)?)
     };
     if p.is("AS") || p.is("SELECT") || p.is("IGNORE") || p.is("REPLACE") || p.is("WITH") {
         return Err(refuse("CREATE TABLE ... SELECT"));
@@ -568,7 +574,12 @@ fn create_in(toks: &[Tok], cx: &Ctx) -> Result<Created, Fail> {
     }
     let mut def = finish(name, raw, cx)?;
     if let Some(s) = part {
-        partition::check(&s, &def, cx.mysql)?;
+        let judge = if stored {
+            partition::Judge::Kept
+        } else {
+            partition::Judge::Stated
+        };
+        partition::check(&s, &def, cx.mysql, judge)?;
         def.partition = Some(s);
         no_vector_partitions(&def)?;
     }
@@ -860,10 +871,18 @@ pub(crate) fn key_body(p: &mut P<'_>, kind: KeyKind, named: bool) -> Result<Key,
     Ok(k)
 }
 
+tokio::task_local! {
+    /// Set while a `CREATE TABLE new LIKE old` runs as the statement built
+    /// from `old`'s definition (`exec::tenant`'s `create_like_text`): its
+    /// partitioning is `old`'s, judged when it was stated (SE2577).
+    pub(crate) static COPIED: ();
+}
+
 thread_local! {
     /// Set while [`parse_stored`] reads the engine's own text: only there
     /// does a key take the engine's state option (a user's statement
-    /// can't write it).
+    /// can't write it), and is a partitioning read as it was taken
+    /// (SE2577).
     static STORED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 

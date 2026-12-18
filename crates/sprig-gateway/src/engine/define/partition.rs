@@ -624,20 +624,37 @@ fn int_type(base: &str) -> bool {
     )
 }
 
+/// Which of SE2531's expression rules [`check`] applies (SE2577): the
+/// servers judge an expression when a statement states it, on that
+/// statement's port; one kept as stored was judged when it was stated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Judge {
+    /// The statement states the partitioning: every rule.
+    Stated,
+    /// The partitioning is kept as stored: none of them (a table taken
+    /// before SE2531, or on the other port, keeps working).
+    Kept,
+    /// Kept, but the statement changed the type of a column the
+    /// expression reads: the type rules (1486, 1491) only (SE2578).
+    Retyped,
+}
+
 /// Checks `spec` against `def` as the servers do (`mysql`: MySQL's
-/// wording).
+/// wording); `judge`: which expression rules apply.
 ///
 /// # Errors
 /// 1054, 1480, 1481, 1486, 1491, 1492, 1493, 1495, 1503, 1517, 1564, 1659.
 #[allow(clippy::too_many_lines)] // one check after another, in the servers' order
-pub(crate) fn check(spec: &Spec, def: &Def, mysql: bool) -> Result<(), Fail> {
+pub(crate) fn check(spec: &Spec, def: &Def, mysql: bool, judge: Judge) -> Result<(), Fail> {
     let what = |m: Method| match m {
         Method::Range => "RANGE",
         _ => "LIST",
     };
     // The expression's operators and functions (SE2531), before its
     // columns.
-    if let Some(e) = &spec.expr {
+    if judge == Judge::Stated
+        && let Some(e) = &spec.expr
+    {
         super::partexpr::allowed(e)?;
     }
     // Columns that exist, of allowed types.
@@ -690,7 +707,9 @@ pub(crate) fn check(spec: &Spec, def: &Def, mysql: bool) -> Result<(), Fail> {
         }
     }
     // Its value: of the row alone, an integer (SE2531).
-    if let Some(e) = &spec.expr {
+    if judge != Judge::Kept
+        && let Some(e) = &spec.expr
+    {
         super::partexpr::typed(e, def, mysql)?;
     }
     if matches!(spec.method, Method::Range | Method::List) && spec.parts.is_empty() {
@@ -977,12 +996,14 @@ fn unknown(name: &str, table: &str) -> Fail {
 
 /// `def` after change `c` (its rows are the caller's: dropped and
 /// truncated partitions' rows are deleted, a new layout's checked).
+/// `kept`: the expression rules for a change that doesn't state the
+/// partitioning (`PARTITION BY` is always [`Judge::Stated`]).
 ///
 /// # Errors
 /// The servers' errors for each change: 1505 (not partitioned), 1507,
 /// 1508, 1509, 1510, 1512, 1735, and [`check`]'s for the result.
 #[allow(clippy::too_many_lines)] // one arm per change
-pub(crate) fn apply(def: &mut Def, c: &Change, mysql: bool) -> Result<(), Fail> {
+pub(crate) fn apply(def: &mut Def, c: &Change, mysql: bool, kept: Judge) -> Result<(), Fail> {
     let not_partitioned = || {
         err(
             1505,
@@ -1154,7 +1175,12 @@ pub(crate) fn apply(def: &mut Def, c: &Change, mysql: bool) -> Result<(), Fail> 
         }
     }
     if let Some(s) = &def.partition {
-        check(s, def, mysql)?;
+        let judge = if matches!(c, Change::By(_)) {
+            Judge::Stated
+        } else {
+            kept
+        };
+        check(s, def, mysql, judge)?;
     }
     Ok(())
 }

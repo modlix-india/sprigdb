@@ -152,6 +152,9 @@ pub(super) struct IntMetaSink<'a> {
     plan: PlanState,
     /// The current resultset, when its rows change.
     cur: Option<Rows>,
+    /// The session's `@sprig_explain_remote`: tree forms carry SprigDB's
+    /// remote-read note.
+    remote_note: bool,
 }
 
 /// Whether the statement's plan has been read.
@@ -195,8 +198,9 @@ struct Rows {
     /// [`sprig_sql::compat::explain::PARTITIONS_AT`] (text rows).
     explain: bool,
     /// `EXPLAIN FORMAT=TREE` or `EXPLAIN ANALYZE`: MariaDB's
-    /// JSON plan rendered as MySQL's tree; `(analyze, outer LIMIT)`.
-    tree: Option<(bool, Option<u64>)>,
+    /// JSON plan rendered as MySQL's tree; `(analyze, outer LIMIT,
+    /// SprigDB's remote-read note)`.
+    tree: Option<(bool, Option<u64>, bool)>,
 }
 
 impl<'a> IntMetaSink<'a> {
@@ -211,7 +215,16 @@ impl<'a> IntMetaSink<'a> {
             lex,
             plan: PlanState::Unread,
             cur: None,
+            remote_note: false,
         }
+    }
+
+    /// With the session's `@sprig_explain_remote` (`on`): `EXPLAIN
+    /// FORMAT=TREE` and `EXPLAIN ANALYZE` note the shards read on other
+    /// nodes under their tables' iterators.
+    pub(super) fn explain_remote(mut self, on: bool) -> Self {
+        self.remote_note = on;
+        self
     }
 
     /// Whether a statement can have a resultset worth checking: a query,
@@ -304,7 +317,7 @@ impl<'a> IntMetaSink<'a> {
                 trigs: Vec::new(),
                 language: None,
                 explain: false,
-                tree: Some((analyze, limit)),
+                tree: Some((analyze, limit, self.remote_note)),
             });
             return Some(after);
         }
@@ -608,10 +621,10 @@ impl Rows {
         use sprig_proto_mysql::resultset::{
             decode_binary_row, decode_text_row, encode_binary_row, encode_text_row,
         };
-        if let (RowFormat::Text, Some((analyze, limit))) = (self.format, self.tree) {
+        if let (RowFormat::Text, Some((analyze, limit, note))) = (self.format, self.tree) {
             let vals = decode_text_row(payload, 1).ok()?;
             let plan = vals.first().copied().flatten()?;
-            let t = sprig_sql::compat::explain::tree(plan, analyze, limit)?;
+            let t = sprig_sql::compat::explain::tree_noted(plan, analyze, limit, note)?;
             return Some(encode_text_row([Some(t.as_bytes())]));
         }
         match self.format {
@@ -726,9 +739,9 @@ impl ResultSink for IntMetaSink<'_> {
             return self.inner.row(RowValues::Binary(&out)).await;
         }
         if let (Some(cur), RowValues::Text(vals)) = (&self.cur, &values)
-            && let Some((analyze, limit)) = cur.tree
+            && let Some((analyze, limit, note)) = cur.tree
             && let Some(Some(plan)) = vals.first()
-            && let Some(t) = sprig_sql::compat::explain::tree(plan, analyze, limit)
+            && let Some(t) = sprig_sql::compat::explain::tree_noted(plan, analyze, limit, note)
         {
             return self.inner.row(RowValues::Text(&[Some(t.as_bytes())])).await;
         }
@@ -814,6 +827,137 @@ impl ResultSink for IntMetaSink<'_> {
 #[cfg(test)]
 mod tests {
     use super::{check_value, coll_value, explain_binary, explain_text, expr_value};
+
+    /// Keeps the rows a sink was given, as text.
+    #[derive(Default)]
+    struct Keep {
+        rows: Vec<Vec<Option<Vec<u8>>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::pipeline::ResultSink for Keep {
+        fn wire(&self) -> crate::pipeline::Wire {
+            crate::pipeline::Wire {
+                persona: sprig_proto_mysql::Persona::MySql84,
+                caps: sprig_proto_mysql::Caps::empty(),
+            }
+        }
+        async fn begin_rows(
+            &mut self,
+            _columns: &[sprig_proto_mysql::ColumnDef],
+            _format: crate::pipeline::RowFormat,
+        ) -> sprig_common::Result<()> {
+            Ok(())
+        }
+        async fn row(
+            &mut self,
+            values: crate::pipeline::RowValues<'_>,
+        ) -> sprig_common::Result<()> {
+            if let crate::pipeline::RowValues::Text(v) = values {
+                self.rows
+                    .push(v.iter().map(|c| c.map(<[u8]>::to_vec)).collect());
+            }
+            Ok(())
+        }
+        async fn raw_row(&mut self, payload: bytes::Bytes) -> sprig_common::Result<()> {
+            let v = sprig_proto_mysql::resultset::decode_text_row(&payload, 1).unwrap();
+            self.rows
+                .push(v.iter().map(|c| c.map(<[u8]>::to_vec)).collect());
+            Ok(())
+        }
+        async fn end_rows(&mut self, _end: crate::pipeline::EndOfRows) -> sprig_common::Result<()> {
+            Ok(())
+        }
+        async fn ok(
+            &mut self,
+            _ok: sprig_proto_mysql::packets::OkPacket,
+        ) -> sprig_common::Result<()> {
+            Ok(())
+        }
+        async fn error(&mut self, _err: &sprig_common::SprigError) -> sprig_common::Result<()> {
+            Ok(())
+        }
+        async fn column_list(
+            &mut self,
+            _columns: &[sprig_proto_mysql::ColumnDef],
+            _end: crate::pipeline::EndOfRows,
+        ) -> sprig_common::Result<()> {
+            Ok(())
+        }
+        async fn local_infile_request(&mut self, _file_name: &[u8]) -> sprig_common::Result<()> {
+            Ok(())
+        }
+        async fn local_infile_read(&mut self) -> sprig_common::Result<bytes::Bytes> {
+            Ok(bytes::Bytes::new())
+        }
+        async fn flush(&mut self) -> sprig_common::Result<()> {
+            Ok(())
+        }
+        fn finished(&self) -> bool {
+            false
+        }
+    }
+
+    /// The tree the 3306 sink sends for `sql` when the engine answers
+    /// with `plan` (once as a raw text row, once decoded).
+    async fn drawn(sql: &str, plan: &[u8], note: bool) -> Vec<String> {
+        use crate::pipeline::{ResultSink, RowFormat, RowValues};
+        let mut keep = Keep::default();
+        {
+            let mut sink = super::IntMetaSink::new(
+                &mut keep,
+                sql.as_bytes(),
+                sprig_sql::lex::LexOptions::mysql84(),
+            )
+            .explain_remote(note);
+            let col = sprig_proto_mysql::ColumnDef {
+                name: bytes::Bytes::from_static(b"ANALYZE"),
+                ..Default::default()
+            };
+            for raw in [true, false] {
+                sink.begin_rows(std::slice::from_ref(&col), RowFormat::Text)
+                    .await
+                    .unwrap();
+                if raw {
+                    let row = sprig_proto_mysql::resultset::encode_text_row([Some(plan)]);
+                    sink.raw_row(row).await.unwrap();
+                } else {
+                    sink.row(RowValues::Text(&[Some(plan)])).await.unwrap();
+                }
+            }
+        }
+        keep.rows
+            .into_iter()
+            .map(|r| String::from_utf8(r[0].clone().unwrap()).unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn tree_forms_note_remote_reads_only_when_the_session_asks() {
+        // SE2513 (c): the plan's JSON as the engine answers a split table
+        // read in part on node 2 (SE2465's `remote`).
+        let plan = br#"{"query_block":{"select_id":1,"r_loops":1,"nested_loop":[{"table":{"table_name":"big","partitions":["shard2","shard3","shard4","shard5"],"access_type":"ALL","loops":1,"r_loops":1,"rows":2000,"r_rows":2000,"cost":0.3,"r_table_time_ms":1.5,"filtered":100,"r_filtered":1,"attached_condition":"big.k = 7","remote":{"reads":[{"node":2,"partitions":["shard3","shard5"]}],"pushed_down":["condition"]}}}]}}"#;
+        let note = "-> Remote read on node 2: shard3, shard5 (pushed: condition)";
+        for (sql, analyze) in [
+            ("EXPLAIN FORMAT=TREE SELECT id FROM big WHERE k = 7", false),
+            ("EXPLAIN ANALYZE SELECT id FROM big WHERE k = 7", true),
+        ] {
+            let off = sprig_sql::compat::explain::tree(plan, analyze, None).unwrap();
+            for t in drawn(sql, plan, false).await {
+                assert_eq!(t, off, "{sql}: the default stays MySQL's tree");
+            }
+            for t in drawn(sql, plan, true).await {
+                assert_eq!(t.matches("Remote read").count(), 1, "{sql}: {t}");
+                let line = t.lines().find(|l| l.contains("Remote read")).unwrap();
+                assert_eq!(line.trim_start(), note, "{sql}: {t}");
+                // One level under the table's iterator.
+                let scan = t.lines().find(|l| l.contains("Table scan on big")).unwrap();
+                let indent = |l: &str| l.len() - l.trim_start().len();
+                assert_eq!(indent(line), indent(scan) + 4, "{sql}: {t}");
+                assert_eq!(t.replace(&format!("{line}\n"), ""), off, "{sql}");
+            }
+        }
+    }
 
     #[test]
     fn a_split_tables_shards_go_where_mysqls_partitions_are() {

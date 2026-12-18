@@ -546,6 +546,7 @@ fn run(d: &mut Def, clauses: Vec<Clause>, cx: &Ctx, notes: &mut Vec<Note>) -> Re
     if cx.mysql {
         mysql_dependents(d, &clauses)?;
     }
+    let read_before = expr_types(d);
     // Phase 1: drops.
     let mut dropped_cols: Vec<String> = Vec::new();
     for c in &clauses {
@@ -1052,17 +1053,37 @@ fn run(d: &mut Def, clauses: Vec<Clause>, cx: &Ctx, notes: &mut Vec<Note>) -> Re
     }
     settle(d, cx)?;
     // Partitioning changes last, against the table as the statement left
-    // it; the partitioning is checked again in any case.
+    // it; the partitioning is checked again in any case. An expression
+    // the statement doesn't state was judged when it was stated (SE2577):
+    // only a new type of a column it reads is judged again (SE2578).
+    let judge = if expr_types(d) == read_before {
+        super::partition::Judge::Kept
+    } else {
+        super::partition::Judge::Retyped
+    };
     for ch in &part_changes {
-        super::partition::apply(d, ch, cx.mysql)?;
+        super::partition::apply(d, ch, cx.mysql, judge)?;
     }
     if part_changes.is_empty()
         && let Some(s) = &d.partition
     {
-        super::partition::check(s, d, cx.mysql)?;
+        super::partition::check(s, d, cx.mysql, judge)?;
     }
     super::no_vector_partitions(d)?;
     Ok(())
+}
+
+/// The types of the columns a partitioning expression reads, in its order
+/// (`None`: no expression).
+fn expr_types(d: &Def) -> Option<Vec<Option<String>>> {
+    let s = d.partition.as_ref()?;
+    s.expr.as_ref()?;
+    Some(
+        s.read_columns(d)
+            .iter()
+            .map(|c| d.col(c).map(|i| d.cols[i].ty.base.clone()))
+            .collect(),
+    )
 }
 
 /// Adds a clause's keys, foreign keys and checks.

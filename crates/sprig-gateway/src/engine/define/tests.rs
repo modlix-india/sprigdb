@@ -1472,3 +1472,199 @@ fn partitioning_expression_errors_read_as_the_servers() {
     let s = shown("create table hp (id int) partition by hash (id % 5) partitions 3");
     assert!(s.contains("PARTITION BY HASH (`id` MOD 5)"), "{s}");
 }
+
+fn on_port(mysql: bool) -> Ctx {
+    Ctx {
+        mysql,
+        db_cs: (
+            "utf8mb4".into(),
+            if mysql {
+                "utf8mb4_0900_ai_ci"
+            } else {
+                "utf8mb4_uca1400_ai_ci"
+            }
+            .into(),
+        ),
+    }
+}
+
+fn errno<T>(r: Result<T, sprig_common::SprigError>) -> u16 {
+    r.err().map_or(0, |e| e.protocol().mysql_errno)
+}
+
+/// review18 #2 and #7 (SE2577): a partitioning kept as stored is read as
+/// it was taken. A table the old code took (`HASH (id & 3)`, before
+/// SE2531's checks), as it stored it, loads for SHOW CREATE TABLE,
+/// `information_schema`, RENAME and CREATE ... LIKE, and every ALTER that
+/// doesn't state the partitioning runs on both ports; one that states it
+/// gets the servers' checks.
+#[test]
+fn a_stored_partitioning_is_read_as_it_was_taken() {
+    let text = shown("create table t (id int, a int) partition by hash (id div 4) partitions 4")
+        .replace("`id` DIV 4", "`id` & 3");
+    assert!(text.contains("HASH (`id` & 3)"), "{text}");
+    let d = super::parse_stored(&text).unwrap_or_else(|e| panic!("parse_stored: {e}"));
+    // information_schema and the engine's own copies read this text.
+    assert_eq!(render(&d), text);
+    for mysql in [false, true] {
+        let s = crate::engine::show::with_counter_for(
+            &crate::engine::show::visible(d.clone(), false),
+            None,
+            mysql,
+        );
+        assert!(s.contains("& 3"), "SHOW CREATE TABLE (mysql {mysql}): {s}");
+    }
+    let r = render(&super::renamed(&d, "t2"));
+    assert!(
+        r.starts_with("CREATE TABLE `t2`") && r.contains("& 3"),
+        "{r}"
+    );
+    let l = render(&super::like(&d, "t3"));
+    assert!(
+        l.starts_with("CREATE TABLE `t3`") && l.contains("& 3"),
+        "{l}"
+    );
+    let mut wrong = Vec::new();
+    for mysql in [false, true] {
+        let c = on_port(mysql);
+        for sql in [
+            "ALTER TABLE t ADD COLUMN c INT",
+            "ALTER TABLE t ADD INDEX (a)",
+            "ALTER TABLE t MODIFY a BIGINT",
+            "ALTER TABLE t MODIFY id BIGINT",
+            "ALTER TABLE t RENAME COLUMN a TO b",
+            "ALTER TABLE t COMMENT 'x'",
+            "ALTER TABLE t ADD PARTITION PARTITIONS 2",
+            "ALTER TABLE t COALESCE PARTITION 1",
+            "ALTER TABLE t TRUNCATE PARTITION p0",
+            "ALTER TABLE t REMOVE PARTITIONING",
+            "ALTER TABLE t PARTITION BY HASH (id DIV 2) PARTITIONS 2",
+        ] {
+            if let Err(e) = alter(&d, sql, &c) {
+                wrong.push(format!("{sql} (mysql {mysql}): {e}"));
+            }
+        }
+        // A statement that states the partitioning gets the checks.
+        let got = errno(alter(
+            &d,
+            "ALTER TABLE t PARTITION BY HASH (id & 3) PARTITIONS 2",
+            &c,
+        ));
+        if got != 1564 {
+            wrong.push(format!("restated id & 3 (mysql {mysql}): {got}, want 1564"));
+        }
+        let got = errno(create(
+            "create table t (id int) partition by hash (id & 3) partitions 4",
+            &c,
+        ));
+        if got != 1564 {
+            wrong.push(format!("CREATE id & 3 (mysql {mysql}): {got}, want 1564"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// review18 #2 scenario 2 (SE2577): `HASH (id + x'01')` defined on 3306
+/// (MySQL takes `x'..'` as a number) stays usable on 3307, which only
+/// judges the expression when a statement there states it (1491, as
+/// MariaDB reads `x'..'` as a string). An ALTER that changes the type of
+/// a column the expression reads keeps today's answer (SE2578).
+#[test]
+fn a_partitioning_is_judged_on_the_port_that_states_it() {
+    let (my, ma) = (on_port(true), on_port(false));
+    let sql = "create table h (id int, a int) partition by hash (id + x'01') partitions 2";
+    assert_eq!(errno(create(sql, &ma)), 1491);
+    let Ok(Created::Def(created)) = create(sql, &my) else {
+        panic!("3306 refused {sql}")
+    };
+    let text = render(&created);
+    let mut wrong = Vec::new();
+    // The ALTER path alone (review18 #7), on the definition as created.
+    let alters = |d: &super::Def, how: &str, wrong: &mut Vec<String>| {
+        for (c, port) in [(&my, 3306), (&ma, 3307)] {
+            for sql in [
+                "ALTER TABLE h ADD COLUMN c INT",
+                "ALTER TABLE h ADD INDEX (a)",
+                "ALTER TABLE h ADD PARTITION PARTITIONS 1",
+                "ALTER TABLE h REMOVE PARTITIONING",
+            ] {
+                if let Err(e) = alter(d, sql, c) {
+                    wrong.push(format!("{sql} ({port}, {how}): {e}"));
+                }
+            }
+        }
+    };
+    alters(&created, "as created", &mut wrong);
+    // The stored text's readers (review18 #2).
+    let d = match super::parse_stored(&text) {
+        Ok(d) => d,
+        Err(e) => {
+            wrong.push(format!("parse_stored: {e}"));
+            *created
+        }
+    };
+    assert_eq!(render(&d), text);
+    alters(&d, "stored", &mut wrong);
+    let restate = "ALTER TABLE h PARTITION BY HASH (id + x'01') PARTITIONS 3";
+    for (c, port, want) in [(&my, 3306, 0), (&ma, 3307, 1491)] {
+        let got = errno(alter(&d, restate, c));
+        if got != want {
+            wrong.push(format!("{restate} ({port}): {got}, want {want}"));
+        }
+    }
+    // A read column's new type is judged (1491 for a decimal), on both.
+    let Ok(Created::Def(p)) = create(
+        "create table p (id int) partition by hash (id + 1) partitions 2",
+        &ma,
+    ) else {
+        panic!("hash (id + 1)")
+    };
+    for (c, port) in [(&my, 3306), (&ma, 3307)] {
+        for (sql, want) in [
+            ("ALTER TABLE p MODIFY id DECIMAL(10,2)", 1491),
+            ("ALTER TABLE p CHANGE id id DOUBLE", 1491),
+            ("ALTER TABLE p MODIFY id BIGINT", 0),
+        ] {
+            let got = errno(alter(&p, sql, c));
+            if got != want {
+                wrong.push(format!("{sql} ({port}): {got}, want {want}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// review18 #2 (SE2577): `CREATE TABLE new LIKE old` runs as the
+/// statement built from `old`'s definition (`exec::tenant`'s
+/// `create_like_text`); under [`super::COPIED`] its partitioning is
+/// `old`'s, not judged again, on either port.
+#[test]
+fn a_like_copy_keeps_its_source_partitioning() {
+    let (my, ma) = (on_port(true), on_port(false));
+    let Ok(Created::Def(h)) = create(
+        "create table h (id int) partition by hash (id + x'01') partitions 2",
+        &my,
+    ) else {
+        panic!("3306 hash (id + x'01')")
+    };
+    let copy = render(&super::renamed(&h, "l"));
+    let and3 = shown("create table t (id int) partition by hash (id div 4) partitions 4")
+        .replace("`id` DIV 4", "`id` & 3");
+    let mut wrong = Vec::new();
+    for (text, c, port, alone) in [
+        (&copy, &ma, 3307, 1491),
+        (&copy, &my, 3306, 0),
+        (&and3, &ma, 3307, 1564),
+        (&and3, &my, 3306, 1564),
+    ] {
+        let got = errno(create(text, c));
+        if got != alone {
+            wrong.push(format!("{port} {text}: {got}, want {alone} as a statement"));
+        }
+        let got = super::COPIED.sync_scope((), || errno(create(text, c)));
+        if got != 0 {
+            wrong.push(format!("{port} {text}: {got} as a LIKE copy"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

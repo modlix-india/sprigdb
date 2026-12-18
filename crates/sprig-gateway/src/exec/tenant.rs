@@ -542,7 +542,8 @@ impl PassSession {
                     && super::compat_sink::IntMetaSink::wanted(&piece) =>
                 {
                     let lex = self.lex_opts().0;
-                    let mut wrapped = super::compat_sink::IntMetaSink::new(&mut *out, &piece, lex);
+                    let mut wrapped = super::compat_sink::IntMetaSink::new(&mut *out, &piece, lex)
+                        .explain_remote(self.explain_remote);
                     Box::pin(self.tenant_text(
                         cx,
                         &piece,
@@ -938,6 +939,21 @@ impl PassSession {
         {
             if let Err(e) = r {
                 return self.fail(out, &e).await;
+            }
+            let s = status(self.status());
+            out.ok(OkPacket::new(s)).await?;
+            return Ok(Step {
+                errored: false,
+                status: Some(s),
+            });
+        }
+
+        // `SET @sprig_explain_remote`: the gateway's, on both ports (3306's
+        // tree forms read it; 3307 has none).
+        if let Some(r) = sprig_sql::compat::explain::remote_flag(text, &lex) {
+            match r {
+                Ok(on) => self.explain_remote = on,
+                Err(e) => return self.fail(out, &e.into()).await,
             }
             let s = status(self.status());
             out.ok(OkPacket::new(s)).await?;
@@ -1998,6 +2014,9 @@ impl PassSession {
             }
             Err(e) => return Ok(Route::Done(self.fail(out, &e.into()).await?)),
         };
+        // A `CREATE TABLE ... LIKE` runs as the statement built from its
+        // source's definition, whose partitioning it copies (SE2577).
+        let copied = matches!(&sp.action, Action::CreateLike { .. });
         // The physical text.
         let physical = match &sp.action {
             Action::Forward { sql, .. } => {
@@ -2110,9 +2129,16 @@ impl PassSession {
         // objects; nothing of the statement runs on MariaDB.
         let result = {
             let exec = EngineOnlyDdl::new();
-            match &engine_hook {
-                Some(h) => svc.ddl.execute(&req, &h.over(&exec)).await,
-                None => svc.ddl.execute(&req, &exec).await,
+            let run = async {
+                match &engine_hook {
+                    Some(h) => svc.ddl.execute(&req, &h.over(&exec)).await,
+                    None => svc.ddl.execute(&req, &exec).await,
+                }
+            };
+            if copied {
+                crate::engine::define::COPIED.scope((), run).await
+            } else {
+                run.await
             }
         };
         // The engine applies a published change of its tables, and gives

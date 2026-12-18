@@ -193,6 +193,7 @@ impl Executor for PassThrough {
             globals_applied: false,
             lex_memo: std::sync::Mutex::new(None),
             eng: engine_seam::EngineState::default(),
+            explain_remote: false,
         })
     }
 }
@@ -236,6 +237,10 @@ pub struct PassSession {
     /// The session's state on the storage engine: its transaction there,
     /// and its variables as the engine path last read them.
     eng: engine_seam::EngineState,
+    /// `SET @sprig_explain_remote = ON`: 3306's tree forms of `EXPLAIN`
+    /// note the shards read on other nodes (MariaDB has no tree form, so
+    /// on 3307 it changes nothing). Off again after a reset.
+    explain_remote: bool,
 }
 
 impl std::fmt::Debug for PassSession {
@@ -675,6 +680,7 @@ impl SessionExec for PassSession {
         if let Some(ts) = self.tenant.as_deref_mut() {
             ts.reset();
         }
+        self.explain_remote = false;
         // A reset session starts from the tenant's defaults again.
         self.globals_applied = false;
         // Its transaction on the storage engine is rolled back.
@@ -1267,7 +1273,8 @@ impl PassSession {
                     }
                     (None, Some(l)) => {
                         let lex = self.engine_lex().unwrap_or_else(|| self.lex_opts().0);
-                        let mut wrapped = compat_sink::IntMetaSink::new(out, &l, lex);
+                        let mut wrapped = compat_sink::IntMetaSink::new(out, &l, lex)
+                            .explain_remote(self.explain_remote);
                         self.execute(cx, stmt, raw, params, &mut wrapped).await
                     }
                     (None, None) => self.execute(cx, stmt, raw, params, out).await,

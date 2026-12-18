@@ -380,7 +380,21 @@ pub fn check_reserved(ch: &IndexChanges, vis: Visibility) -> Result<(), NameErro
 /// 39051 when the variable is set together with others or to something
 /// that isn't a boolean literal (`1`, `0`, `ON`, `OFF`, `TRUE`, `FALSE`,
 /// quoted or not).
+#[must_use]
 pub fn session_flag(text: &[u8], opts: &LexOptions) -> Option<Result<bool, NameError>> {
+    flag_named(text, opts, SHOW_AUTO_INDEXES_VAR)
+}
+
+/// `SET @<var> = <value>`, alone in its statement, for one of SprigDB's
+/// boolean session flags (`var` without the `@`, matched without regard
+/// to case): the new value; `None` when the statement doesn't set `var`.
+///
+/// # Errors
+/// 39051 when the variable is set together with others or to something
+/// that isn't a boolean literal (`1`, `0`, `ON`, `OFF`, `TRUE`, `FALSE`,
+/// quoted or not).
+#[must_use]
+pub fn flag_named(text: &[u8], opts: &LexOptions, var: &str) -> Option<Result<bool, NameError>> {
     let toks: Vec<Token> = lex::lex(text, opts)
         .ok()?
         .into_iter()
@@ -395,15 +409,14 @@ pub fn session_flag(text: &[u8], opts: &LexOptions) -> Option<Result<bool, NameE
     let is_flag = |t: &Token| {
         t.kind == TokenKind::UserVar && {
             let raw = &t.bytes(text)[1..];
-            String::from_utf8_lossy(&ident_value(raw)).eq_ignore_ascii_case(SHOW_AUTO_INDEXES_VAR)
-                || unquote_single(raw)
-                    .is_some_and(|s| s.eq_ignore_ascii_case(SHOW_AUTO_INDEXES_VAR))
+            String::from_utf8_lossy(&ident_value(raw)).eq_ignore_ascii_case(var)
+                || unquote_single(raw).is_some_and(|s| s.eq_ignore_ascii_case(var))
         }
     };
     let at = w.toks.iter().position(is_flag)?;
     let unsupported = || {
         Some(Err(NameError::Unsupported(format!(
-            "set @{SHOW_AUTO_INDEXES_VAR} alone, to 1 or 0"
+            "set @{var} alone, to 1 or 0"
         ))))
     };
     if at != 1 || w.toks.len() != 4 {

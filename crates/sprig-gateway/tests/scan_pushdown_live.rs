@@ -41,7 +41,11 @@
 //!   too, with `remote`: the shards led on other gateways by node, and
 //!   `pushed_down` (`condition` for the single-table path's filter while
 //!   push-down is on, `limit` for a `LIMIT`, nothing for the planner's
-//!   aggregate).
+//!   aggregate). With `SET @sprig_explain_remote = ON`, 3306's
+//!   `EXPLAIN FORMAT=TREE` and `EXPLAIN ANALYZE` carry one `-> Remote read
+//!   on node <n>: <shards> (pushed: condition)` line per node of that
+//!   `remote` (SE2513 (c)); off, and in a fresh session, the tree is the
+//!   same text with no such line; on 3307 the flag changes nothing.
 //!
 //! ```sh
 //! SPRIGDB_ENGINE_GLOBAL_SNAPSHOT=on SPRIGDB_ENGINE_SHARD_LEADERS=spread \
@@ -1354,6 +1358,161 @@ fn pushed(t: &Value) -> Vec<String> {
         .collect()
 }
 
+/// The one-column text a tree `EXPLAIN` answers.
+async fn tree_of(c: &mut Conn, sql: &str) -> String {
+    let t: Option<String> = c
+        .query_first(sql)
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    t.expect("one row")
+}
+
+/// A tree's remote-read lines, without their indent.
+fn note_lines(tree: &str) -> Vec<String> {
+    tree.lines()
+        .filter(|l| l.contains("Remote read on node"))
+        .map(|l| l.trim_start().to_owned())
+        .collect()
+}
+
+/// SE2513 (c) on 3306 from gateway `n`: with `@sprig_explain_remote = ON`
+/// the trees of `EXPLAIN FORMAT=TREE` and `EXPLAIN ANALYZE` carry one line
+/// per node of `want` (the JSON's `remote.reads`), one level under the
+/// table's iterator; off, and in a fresh session, the tree has none and is
+/// the same text. `EXPLAIN FORMAT=TREE` says `pushed: condition`, as
+/// `EXPLAIN FORMAT=JSON` does; `EXPLAIN ANALYZE` runs the statement on the
+/// planner's path, which sends nothing, so its note says what 3307's
+/// `ANALYZE FORMAT=JSON` says (`none`). `false` when the notes don't match
+/// `want` (the leaders may have moved: the caller tries again).
+async fn tree_notes_remote_reads(env: &Env, n: u64, db: &str, want: &Value) -> bool {
+    let q = "SELECT id FROM big WHERE k = 7";
+    let lines_for = |pushed: &str| -> Vec<String> {
+        want.as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                let parts: Vec<&str> = r["partitions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|p| p.as_str().unwrap())
+                    .collect();
+                format!(
+                    "-> Remote read on node {}: {} (pushed: {pushed})",
+                    r["node"],
+                    parts.join(", ")
+                )
+            })
+            .collect()
+    };
+    let lines = lines_for("condition");
+    // What `ANALYZE` sends with its remote reads, by 3307's JSON form.
+    let analyze_pushed = if env.maria.contains_key(&n) {
+        let mut maria = env.conn(n, db, true).await;
+        let doc = tree_of(&mut maria, &format!("ANALYZE FORMAT=JSON {q}")).await;
+        let entry = first_table(&serde_json::from_str(&doc).unwrap());
+        let sent = pushed(&entry);
+        println!(
+            "pd7: gw{n} 3307 ANALYZE FORMAT=JSON remote: {}",
+            entry["remote"]
+        );
+        if sent.is_empty() {
+            "none".to_owned()
+        } else {
+            sent.join(", ")
+        }
+    } else {
+        "none".to_owned()
+    };
+    let analyzed_lines = lines_for(&analyze_pushed);
+    let mut c = env.conn(n, db, false).await;
+    let plain = tree_of(&mut c, &format!("EXPLAIN FORMAT=TREE {q}")).await;
+    c.query_drop("SET @sprig_explain_remote = ON")
+        .await
+        .unwrap();
+    let noted = tree_of(&mut c, &format!("EXPLAIN FORMAT=TREE {q}")).await;
+    let analyzed = tree_of(&mut c, &format!("EXPLAIN ANALYZE {q}")).await;
+    c.query_drop("SET @sprig_explain_remote = OFF")
+        .await
+        .unwrap();
+    let off = tree_of(&mut c, &format!("EXPLAIN FORMAT=TREE {q}")).await;
+    let fresh = tree_of(
+        &mut env.conn(n, db, false).await,
+        &format!("EXPLAIN FORMAT=TREE {q}"),
+    )
+    .await;
+    println!(
+        "pd7: gw{n} tree with the note:\n{noted}pd7: gw{n} EXPLAIN ANALYZE with the note:\n{analyzed}"
+    );
+    if note_lines(&noted) != lines || note_lines(&analyzed) != analyzed_lines {
+        println!(
+            "pd7: gw{n}: notes {:?} / {:?} against {lines:?} / {analyzed_lines:?}",
+            note_lines(&noted),
+            note_lines(&analyzed)
+        );
+        // Other nodes or shards: the leaders moved (the caller tries
+        // again). The same reads with other pushed parts: a wrong note.
+        let reads = |v: &[String]| -> Vec<String> {
+            v.iter()
+                .map(|l| l.split(" (pushed: ").next().unwrap_or(l).to_owned())
+                .collect()
+        };
+        let moved = reads(&note_lines(&noted)) != reads(&lines)
+            || reads(&note_lines(&analyzed)) != reads(&analyzed_lines);
+        assert!(
+            moved,
+            "gw{n}: the notes name the right reads with the wrong pushed parts: {:?} / {:?} against {lines:?} / {analyzed_lines:?}",
+            note_lines(&noted),
+            note_lines(&analyzed)
+        );
+        return false;
+    }
+    assert!(
+        note_lines(&plain).is_empty(),
+        "gw{n}: default tree: {plain}"
+    );
+    assert_eq!(off, plain, "gw{n}: the tree after `= OFF`");
+    assert_eq!(fresh, plain, "gw{n}: a fresh session's tree");
+    // The note is the only difference, one level under the table's line.
+    let indent = |l: &str| l.len() - l.trim_start().len();
+    for t in [&noted, &analyzed] {
+        let all: Vec<&str> = t.lines().collect();
+        let at = all.iter().position(|l| l.contains("Remote read")).unwrap();
+        let scan = all[..at]
+            .iter()
+            .rev()
+            .find(|l| l.contains(" on big"))
+            .unwrap_or_else(|| panic!("gw{n}: no table line above the note: {t}"));
+        assert_eq!(indent(all[at]), indent(scan) + 4, "gw{n}: {t}");
+    }
+    let mut stripped = noted
+        .lines()
+        .filter(|l| !l.contains("Remote read"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    stripped.push('\n');
+    assert_eq!(stripped, plain, "gw{n}: the noted tree less its notes");
+    true
+}
+
+/// SE2513 (c) on 3307 from gateway `n`: `SET @sprig_explain_remote = ON`
+/// answers OK and `EXPLAIN FORMAT=JSON` stays the same document. `false`
+/// when the two documents differ (the leaders may have moved).
+async fn maria_flag_changes_nothing(env: &Env, n: u64, db: &str) -> bool {
+    let q = "EXPLAIN FORMAT=JSON SELECT id FROM big WHERE k = 7";
+    let mut c = env.conn(n, db, true).await;
+    let before = tree_of(&mut c, q).await;
+    c.query_drop("SET @sprig_explain_remote = ON")
+        .await
+        .unwrap();
+    let after = tree_of(&mut c, q).await;
+    if before != after {
+        println!("pd7: gw{n} 3307: the JSON moved with the flag on:\n{before}\n{after}");
+        return false;
+    }
+    true
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "live: 3 gateways with spread shard leaders and global snapshot (see the module doc)"]
 async fn pd_7_explain_shows_shards_nodes_and_push_down() {
@@ -1389,6 +1548,7 @@ async fn pd_7_explain_shows_shards_nodes_and_push_down() {
     };
     let mut last_units = BTreeSet::new();
     let mut checked = 0;
+    let (mut trees, mut flags) = (0, 0);
     for n in [1u64, 2, 3] {
         let mut ok = false;
         for attempt in 0..3 {
@@ -1492,6 +1652,23 @@ async fn pd_7_explain_shows_shards_nodes_and_push_down() {
                         .await,
                     );
                     assert_eq!(pushed(&lim), ["limit"], "gw{n} maria={maria}: {lim}");
+                    // (e) SE2513 (c): the tree forms note the remote reads
+                    // only when the session asks; 3307 has no tree, and the
+                    // flag changes nothing there.
+                    let fine = if maria {
+                        maria_flag_changes_nothing(&env, n, db).await
+                    } else {
+                        tree_notes_remote_reads(&env, n, db, &want).await
+                    };
+                    if !fine {
+                        moved = true;
+                        continue;
+                    }
+                    if maria {
+                        flags += 1;
+                    } else {
+                        trees += 1;
+                    }
                 }
                 // (d) An unsplit table: neither member.
                 let st = first_table(
@@ -1527,7 +1704,10 @@ async fn pd_7_explain_shows_shards_nodes_and_push_down() {
         }
     }
     env.pushdown(true).await;
-    println!("pd7: {checked} JSON checks; push-down off checked: {seen_off}; leaders {leaders:?}");
+    println!(
+        "pd7: {checked} JSON checks; {trees} tree-note checks (3306), {flags} flag checks (3307); push-down off checked: {seen_off}; leaders {leaders:?}"
+    );
+    assert!(trees >= 3, "{trees} tree-note checks");
     assert!(
         seen_off,
         "no gateway read a shard elsewhere with push-down off"

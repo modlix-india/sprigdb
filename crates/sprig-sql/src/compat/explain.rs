@@ -26,6 +26,13 @@
 //! MySQL's), `rows` its estimate, and `actual time` the total of MariaDB's
 //! `r_*_time_ms` per loop. MariaDB's JSON names no aggregation, so MySQL's
 //! `Group aggregate` lines don't appear.
+//!
+//! **Remote reads in the tree.** MySQL's tree names no partitions, so by
+//! default neither does SprigDB's. A session that sets
+//! `@sprig_explain_remote = ON` ([`remote_flag`]) gets SprigDB's own
+//! line under each table iterator whose shards are read on other nodes
+//! ([`tree_noted`]): `-> Remote read on node 2: shard3, shard5 (pushed:
+//! condition)`, the same facts as the JSON form's `remote` member.
 
 use crate::lex::{self, LexOptions, TokenKind};
 
@@ -305,8 +312,49 @@ fn fetched_before() -> Node {
     Node::new("Rows fetched before execution  (cost=0..0 rows=1)")
 }
 
+/// How a tree is drawn: `EXPLAIN ANALYZE`'s numbers, and SprigDB's
+/// remote-read note ([`tree_noted`]).
+#[derive(Clone, Copy)]
+struct Draw {
+    analyze: bool,
+    remote: bool,
+}
+
+/// SprigDB's remote-read lines of a table entry: one per node of its
+/// `remote.reads`.
+fn remote_reads(t: &serde_json::Value) -> Vec<Node> {
+    fn strs(v: Option<&serde_json::Value>) -> Vec<&str> {
+        v.and_then(serde_json::Value::as_array)
+            .map(|a| a.iter().filter_map(serde_json::Value::as_str).collect())
+            .unwrap_or_default()
+    }
+    let Some(remote) = t.get("remote") else {
+        return Vec::new();
+    };
+    let pushed = strs(remote.get("pushed_down"));
+    let pushed = if pushed.is_empty() {
+        "none".to_owned()
+    } else {
+        pushed.join(", ")
+    };
+    remote
+        .get("reads")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|r| {
+            let node = r.get("node").and_then(serde_json::Value::as_u64)?;
+            let parts = strs(r.get("partitions"));
+            Some(Node::new(format!(
+                "Remote read on node {node}: {} (pushed: {pushed})",
+                parts.join(", ")
+            )))
+        })
+        .collect()
+}
+
 /// One table access, with its filter on top.
-fn table_node(t: &serde_json::Value, analyze: bool) -> Node {
+fn table_node(t: &serde_json::Value, d: Draw) -> Node {
     let name = st(t, "table_name").unwrap_or("?").to_owned();
     let key = st(t, "key").unwrap_or("");
     let covering = t.get("using_index").and_then(serde_json::Value::as_bool) == Some(true);
@@ -365,22 +413,25 @@ fn table_node(t: &serde_json::Value, analyze: bool) -> Node {
         .unwrap_or(0.0);
     let mut node = Node::new(label);
     node.est = Some((cost, rows));
-    if analyze {
+    if d.analyze {
         node.actual = actual(t);
+    }
+    if d.remote {
+        node.children.extend(remote_reads(t));
     }
     if let Some(m) = t
         .get("materialized")
         .or_else(|| t.get("materialized_from_subquery"))
         .and_then(|m| m.get("query_block"))
     {
-        node = node.with(Node::new("Materialize").with(block(m, analyze)));
+        node = node.with(Node::new("Materialize").with(block(m, d)));
     }
     match st(t, "attached_condition") {
         Some(c) => {
             let filtered = f(t, "filtered").unwrap_or(100.0);
             let mut fnode = Node::new(format!("Filter: {}", cond(c)));
             fnode.est = Some((cost, rows * filtered / 100.0));
-            if analyze {
+            if d.analyze {
                 fnode.actual = actual(t)
                     .map(|(tm, r, l)| (tm, r * f(t, "r_filtered").unwrap_or(100.0) / 100.0, l));
             }
@@ -399,15 +450,15 @@ fn actual(t: &serde_json::Value) -> Option<(f64, f64, f64)> {
 }
 
 /// One element of a `nested_loop`.
-fn access(item: &serde_json::Value, analyze: bool) -> Option<(Node, bool, bool)> {
+fn access(item: &serde_json::Value, d: Draw) -> Option<(Node, bool, bool)> {
     // (node, a BNL join, the table's condition is a join's trigcond)
     if let Some(t) = item.get("table") {
         let outer = st(t, "attached_condition").is_some_and(|c| c.contains("trigcond("));
-        return Some((table_node(t, analyze), false, outer));
+        return Some((table_node(t, d), false, outer));
     }
     if let Some(b) = item.get("block-nl-join") {
         let t = b.get("table")?;
-        let mut n = table_node(t, analyze);
+        let mut n = table_node(t, d);
         if let Some(c) = st(b, "attached_condition") {
             let outer = c.contains("trigcond(");
             n = Node {
@@ -420,15 +471,15 @@ fn access(item: &serde_json::Value, analyze: bool) -> Option<(Node, bool, bool)>
         return Some((Node::new("Hash").with(n), true, false));
     }
     if let Some(r) = item.get("read_sorted_file") {
-        return access(r, analyze);
+        return access(r, d);
     }
     if let Some(fs) = item.get("filesort") {
         let key = st(fs, "sort_key").unwrap_or("").replace(" desc", " DESC");
-        let inner = sorted_input(fs, analyze)?;
+        let inner = sorted_input(fs, d)?;
         return Some((Node::new(format!("Sort: {key}")).with(inner), false, false));
     }
     if let Some(tt) = item.get("temporary_table") {
-        let inner = sorted_input(tt, analyze)?;
+        let inner = sorted_input(tt, d)?;
         return Some((
             Node::new("Table scan on <temporary>").with(Node::new("Temporary table").with(inner)),
             false,
@@ -439,24 +490,24 @@ fn access(item: &serde_json::Value, analyze: bool) -> Option<(Node, bool, bool)>
 }
 
 /// What a `filesort` or `temporary_table` reads.
-fn sorted_input(v: &serde_json::Value, analyze: bool) -> Option<Node> {
+fn sorted_input(v: &serde_json::Value, d: Draw) -> Option<Node> {
     if let Some(t) = v.get("table") {
-        return Some(table_node(t, analyze));
+        return Some(table_node(t, d));
     }
     if v.get("nested_loop").is_some() {
-        return Some(nested(v, analyze));
+        return Some(nested(v, d));
     }
     for k in ["temporary_table", "filesort", "read_sorted_file"] {
         if let Some(x) = v.get(k) {
             let wrapped = serde_json::json!({ k: x });
-            return access(&wrapped, analyze).map(|(n, _, _)| n);
+            return access(&wrapped, d).map(|(n, _, _)| n);
         }
     }
     None
 }
 
 /// A `nested_loop`: the tables joined left to right.
-fn nested(v: &serde_json::Value, analyze: bool) -> Node {
+fn nested(v: &serde_json::Value, d: Draw) -> Node {
     let items = v
         .get("nested_loop")
         .and_then(serde_json::Value::as_array)
@@ -473,7 +524,7 @@ fn nested(v: &serde_json::Value, analyze: bool) -> Node {
     }
     let mut acc: Option<Node> = None;
     for item in &items {
-        let Some((n, hash, outer)) = access(item, analyze) else {
+        let Some((n, hash, outer)) = access(item, d) else {
             continue;
         };
         acc = Some(match acc {
@@ -512,7 +563,7 @@ fn nested(v: &serde_json::Value, analyze: bool) -> Node {
 }
 
 /// A `query_block`.
-fn block(qb: &serde_json::Value, analyze: bool) -> Node {
+fn block(qb: &serde_json::Value, d: Draw) -> Node {
     let mut node = if let Some(u) = qb.get("union_result") {
         let specs = u
             .get("query_specifications")
@@ -527,7 +578,7 @@ fn block(qb: &serde_json::Value, analyze: bool) -> Node {
         });
         for s in &specs {
             if let Some(q) = s.get("query_block") {
-                m.children.push(block(q, analyze));
+                m.children.push(block(q, d));
             }
         }
         if dedup {
@@ -536,18 +587,18 @@ fn block(qb: &serde_json::Value, analyze: bool) -> Node {
             m
         }
     } else if qb.get("nested_loop").is_some() {
-        nested(qb, analyze)
+        nested(qb, d)
     } else if let Some(t) = qb.get("table") {
         // MySQL's JSON form names one table without a `nested_loop`.
         if st(t, "access_type").is_some_and(|a| a == "const" || a == "system") {
             fetched_before()
         } else {
-            table_node(t, analyze)
+            table_node(t, d)
         }
     } else if let Some((n, _, _)) = ["filesort", "temporary_table", "read_sorted_file"]
         .iter()
         .find_map(|k| qb.get(*k).map(|x| serde_json::json!({ *k: x })))
-        .and_then(|w| access(&w, analyze))
+        .and_then(|w| access(&w, d))
     {
         n
     } else {
@@ -569,7 +620,7 @@ fn block(qb: &serde_json::Value, analyze: bool) -> Node {
                     .unwrap_or(0);
                 node.children.push(
                     Node::new(format!("Select #{id} (subquery in condition; dependent)"))
-                        .with(block(q, analyze)),
+                        .with(block(q, d)),
                 );
             }
         }
@@ -582,15 +633,54 @@ fn block(qb: &serde_json::Value, analyze: bool) -> Node {
 /// `LIMIT`; `None` when the text isn't a plan.
 #[must_use]
 pub fn tree(json: &[u8], analyze: bool, limit: Option<u64>) -> Option<String> {
+    tree_noted(json, analyze, limit, false)
+}
+
+/// [`tree`], with SprigDB's remote-read note when `remote_note` (the
+/// session's `@sprig_explain_remote`): under each table iterator whose
+/// plan entry has SprigDB's `remote` member, one line per node in the
+/// order `reads` lists them, `-> Remote read on node 2: shard3, shard5
+/// (pushed: condition)`, naming the shards read on that node's leaders and
+/// what travels with those reads (`pushed_down`; `none` when nothing
+/// does). Without it the tree is MySQL's, which names no partitions.
+#[must_use]
+pub fn tree_noted(
+    json: &[u8],
+    analyze: bool,
+    limit: Option<u64>,
+    remote_note: bool,
+) -> Option<String> {
     let v: serde_json::Value = serde_json::from_slice(json).ok()?;
     let qb = v.get("query_block")?;
-    let mut root = block(qb, analyze);
+    let d = Draw {
+        analyze,
+        remote: remote_note,
+    };
+    let mut root = block(qb, d);
     if let Some(n) = limit {
         root = Node::new(format!("Limit: {n} row(s)")).with(root);
     }
     let mut out = String::new();
     root.render(0, &mut out);
     Some(out)
+}
+
+/// The session flag that asks for SprigDB's remote-read note in the tree
+/// forms: `SET @sprig_explain_remote = ON`.
+pub const EXPLAIN_REMOTE_VAR: &str = "sprig_explain_remote";
+
+/// `SET @sprig_explain_remote = <value>`, alone in its statement: the new
+/// value; `None` when the statement doesn't set that variable.
+///
+/// # Errors
+/// 39051 when the variable is set together with others or to something
+/// that isn't a boolean literal.
+#[must_use]
+pub fn remote_flag(
+    text: &[u8],
+    opts: &LexOptions,
+) -> Option<Result<bool, crate::names::NameError>> {
+    crate::names::autoindex::flag_named(text, opts, EXPLAIN_REMOTE_VAR)
 }
 
 /// The literal row count of the outermost `LIMIT` of `sql`, an `EXPLAIN`.
@@ -719,6 +809,107 @@ mod tests {
                 !t.contains("shard") && !t.contains("p0") && !t.contains("remote"),
                 "{t}"
             );
+        }
+    }
+
+    /// A join whose split table is read in part on node 2, as SE2465's
+    /// JSON shows it, and the same plan without the placement.
+    const PLACED: &[u8] = br#"{"query_block":{"select_id":1,"nested_loop":[{"table":{"table_name":"big","partitions":["shard2","shard3","shard4","shard5"],"access_type":"ALL","loops":1,"rows":2000,"cost":0.3,"filtered":100,"attached_condition":"big.k = 7","remote":{"reads":[{"node":2,"partitions":["shard3","shard5"]}],"pushed_down":["condition"]}}},{"table":{"table_name":"h","partitions":["p0","p1","p2","p3"],"access_type":"eq_ref","key":"PRIMARY","used_key_parts":["id"],"ref":["d.big.k"],"loops":2000,"rows":1,"cost":0.5,"filtered":100}}]}}"#;
+
+    #[test]
+    fn the_remote_note_names_node_shards_and_what_is_pushed() {
+        // SE2513 (c): with the session's flag on, one line under the
+        // table's iterator per node its shards are read on.
+        assert_eq!(
+            tree_noted(PLACED, false, None, true).unwrap(),
+            "-> Nested loop inner join\n    -> Filter: (big.k = 7)  (cost=0.3 rows=2000)\n        -> Table scan on big  (cost=0.3 rows=2000)\n            -> Remote read on node 2: shard3, shard5 (pushed: condition)\n    -> Single-row index lookup on h using PRIMARY (id=big.k)  (cost=0.5 rows=1)\n"
+        );
+        // Two nodes, in the order `reads` lists them; both parts pushed.
+        let two = br#"{"query_block":{"select_id":1,"table":{"table_name":"big","partitions":["shard2","shard3","shard4","shard5"],"access_type":"range","key":"PRIMARY","used_key_parts":["id"],"rows":10,"cost":0.01,"filtered":100,"remote":{"reads":[{"node":1,"partitions":["shard2"]},{"node":3,"partitions":["shard4","shard5"]}],"pushed_down":["condition","limit"]}}}}"#;
+        assert_eq!(
+            tree_noted(two, false, Some(10), true).unwrap(),
+            "-> Limit: 10 row(s)\n    -> Index range scan on big using PRIMARY  (cost=0.01 rows=10)\n        -> Remote read on node 1: shard2 (pushed: condition, limit)\n        -> Remote read on node 3: shard4, shard5 (pushed: condition, limit)\n"
+        );
+        // Nothing pushed: an empty or a missing `pushed_down`.
+        for remote in [
+            r#"{"reads":[{"node":2,"partitions":["shard3"]}],"pushed_down":[]}"#,
+            r#"{"reads":[{"node":2,"partitions":["shard3"]}]}"#,
+        ] {
+            let plan = format!(
+                r#"{{"query_block":{{"select_id":1,"table":{{"table_name":"big","access_type":"ALL","rows":5,"cost":0.1,"remote":{remote}}}}}}}"#
+            );
+            assert_eq!(
+                tree_noted(plan.as_bytes(), false, None, true).unwrap(),
+                "-> Table scan on big  (cost=0.1 rows=5)\n    -> Remote read on node 2: shard3 (pushed: none)\n",
+                "{remote}"
+            );
+        }
+        // A table without `remote` (all its shards read here, or not
+        // split) gets no line.
+        let t = tree_noted(PLACED, false, None, true).unwrap();
+        assert_eq!(t.matches("Remote read").count(), 1, "{t}");
+    }
+
+    #[test]
+    fn without_the_flag_the_tree_is_mysqls() {
+        // The default: byte for byte the tree drawn before the note
+        // existed, for both tree forms.
+        for analyze in [false, true] {
+            assert_eq!(
+                tree_noted(PLACED, analyze, None, false),
+                tree(PLACED, analyze, None)
+            );
+            assert_eq!(
+                tree_noted(PLACED, analyze, Some(3), false),
+                tree(PLACED, analyze, Some(3))
+            );
+        }
+        assert!(tree_noted(b"not json", false, None, true).is_none());
+    }
+
+    #[test]
+    fn explain_analyze_carries_the_same_note() {
+        let bare = br#"{"query_block":{"select_id":1,"r_loops":1,"nested_loop":[{"table":{"table_name":"big","access_type":"ALL","loops":1,"r_loops":1,"rows":3,"r_rows":3,"cost":0.0028,"r_table_time_ms":0.008,"r_other_time_ms":0.0047,"filtered":100,"r_filtered":66.67,"attached_condition":"big.k = 7"}}]}}"#;
+        let placed = br#"{"query_block":{"select_id":1,"r_loops":1,"nested_loop":[{"table":{"table_name":"big","partitions":["shard2","shard3"],"access_type":"ALL","loops":1,"r_loops":1,"rows":3,"r_rows":3,"cost":0.0028,"r_table_time_ms":0.008,"r_other_time_ms":0.0047,"filtered":100,"r_filtered":66.67,"attached_condition":"big.k = 7","remote":{"reads":[{"node":2,"partitions":["shard3"]}],"pushed_down":["condition"]}}}]}}"#;
+        assert_eq!(
+            tree_noted(placed, true, None, true).unwrap(),
+            "-> Filter: (big.k = 7)  (cost=0.0028 rows=3) (actual time=0.0127..0.0127 rows=2 loops=1)\n    -> Table scan on big  (cost=0.0028 rows=3) (actual time=0.0127..0.0127 rows=3 loops=1)\n        -> Remote read on node 2: shard3 (pushed: condition)\n"
+        );
+        assert_eq!(
+            tree_noted(placed, true, None, false).unwrap(),
+            tree(bare, true, None).unwrap()
+        );
+    }
+
+    #[test]
+    fn the_session_flag_is_read_as_auto_indexes_is() {
+        let o = LexOptions::mysql84();
+        let f = |s: &str| remote_flag(s.as_bytes(), &o);
+        for (sql, v) in [
+            ("SET @sprig_explain_remote = ON", true),
+            ("set @SPRIG_EXPLAIN_REMOTE := 1", true),
+            ("SET @`sprig_explain_remote` = TRUE;", true),
+            ("SET @sprig_explain_remote = 'on'", true),
+            ("SET @sprig_explain_remote = OFF", false),
+            ("SET @sprig_explain_remote = 0", false),
+            ("SET @'sprig_explain_remote' = FALSE", false),
+        ] {
+            assert_eq!(f(sql).unwrap().unwrap(), v, "{sql}");
+        }
+        for sql in [
+            "SET @sprig_show_auto_indexes = 1",
+            "SELECT @sprig_explain_remote",
+            "SET sql_mode = ''",
+            "EXPLAIN FORMAT=TREE SELECT 1",
+        ] {
+            assert!(f(sql).is_none(), "{sql}");
+        }
+        for sql in [
+            "SET @a = 1, @sprig_explain_remote = 1",
+            "SET @sprig_explain_remote = 2",
+            "SET @sprig_explain_remote = @x",
+        ] {
+            assert_eq!(f(sql).unwrap().unwrap_err().errno(), 39051, "{sql}");
         }
     }
 

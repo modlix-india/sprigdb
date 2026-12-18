@@ -95,6 +95,60 @@ const CALL_EXTRA: Duration = Duration::from_secs(10);
 /// How often a waiting coordinator looks at its statement's kill flag.
 const INTERRUPT_POLL: Duration = Duration::from_millis(50);
 
+/// A `Release` the proxy's node didn't acknowledge is sent again after
+/// these pauses (SE2590): it is idempotent there, and a proxy left behind
+/// keeps its locks until the sweep (30 s of silence). The pauses add up to
+/// about 3 s (each attempt has [`CALL_EXTRA`]); a node that answers none of
+/// them is left to the sweep.
+const RELEASE_RETRY: [Duration; 5] = [
+    Duration::from_millis(50),
+    Duration::from_millis(150),
+    Duration::from_millis(300),
+    Duration::from_millis(800),
+    Duration::from_millis(1_600),
+];
+
+/// Test only (SE2592): `SPRIGDB_TEST_PART_FAULT`, a comma list of
+/// `release_lost` (the first send of each remote `Release` fails as a
+/// refused connection would) and `prepare_unsent` (each remote `Prepare`
+/// fails before its request leaves, as a connect failure would). Honoured
+/// only with `SPRIGDB_ENGINE_INSECURE_CLUSTER=true` (test stacks); ignored,
+/// with a warning, anywhere else.
+#[derive(Clone, Copy, Default)]
+struct PartFault {
+    release_lost: bool,
+    prepare_unsent: bool,
+}
+
+fn part_fault() -> PartFault {
+    static FAULT: std::sync::OnceLock<PartFault> = std::sync::OnceLock::new();
+    *FAULT.get_or_init(|| {
+        let Ok(v) = std::env::var("SPRIGDB_TEST_PART_FAULT") else {
+            return PartFault::default();
+        };
+        let mut f = PartFault::default();
+        for w in v.split(',').map(str::trim).filter(|w| !w.is_empty()) {
+            match w {
+                "release_lost" => f.release_lost = true,
+                "prepare_unsent" => f.prepare_unsent = true,
+                other => tracing::warn!(fault = other, "SPRIGDB_TEST_PART_FAULT: unknown fault ignored"),
+            }
+        }
+        let test = std::env::var("SPRIGDB_ENGINE_INSECURE_CLUSTER")
+            .is_ok_and(|v| v.eq_ignore_ascii_case("true"));
+        if !test {
+            tracing::warn!("SPRIGDB_TEST_PART_FAULT is ignored: it is honoured only on test clusters (SPRIGDB_ENGINE_INSECURE_CLUSTER=true)");
+            return PartFault::default();
+        }
+        tracing::warn!(
+            release_lost = f.release_lost,
+            prepare_unsent = f.prepare_unsent,
+            "remote participant calls fail on purpose (SPRIGDB_TEST_PART_FAULT, test)"
+        );
+        f
+    })
+}
+
 /// The switch's value from [`REMOTE_PARTICIPANT_VAR`], when set.
 pub(super) fn env_override() -> Option<bool> {
     env_switch(REMOTE_PARTICIPANT_VAR)
@@ -760,9 +814,16 @@ impl UnitParticipant for PeerParticipant {
 
     fn prepare(&self, at: &PartRef, req: &PrepareReq) -> PartResult<Ts> {
         let node = self.proxy_node(at)?;
-        self.unpin(at);
         let started = Instant::now();
         let out = prepare_on(node, at.clone(), req.clone(), Vec::new());
+        // SE2591: the pin goes only once the proxy prepared (its locks then
+        // follow the prepare record). A prepare that failed, even one that
+        // never reached the node, leaves the pin, so the transaction's
+        // rollback sends the proxy its Release; one that did reach it and
+        // prepared is aborted there by that Release (or by Resolve).
+        if out.is_ok() {
+            self.unpin(at);
+        }
         count("prepare", if out.is_ok() { "ok" } else { "refused" });
         metrics::histogram!("sprig_unit_peer_participant_seconds", "call" => "prepare")
             .record(started.elapsed().as_secs_f64());
@@ -802,14 +863,44 @@ impl UnitParticipant for PeerParticipant {
                 }
                 return;
             }
-            if let Ok((mut c, addr)) = client(node).await {
-                let mut r = tonic::Request::new(UnitReleaseRequest {
-                    part: Some(part_msg(&at)),
-                    interrupt_only,
-                });
-                r.set_timeout(CALL_EXTRA);
-                let _ = super::within(&addr, CALL_EXTRA, c.release(r)).await;
+            // SE2590: sent again until the node acknowledges it (the
+            // serving side is idempotent), or it stops leading the unit (its
+            // proxy is then rolled back there as moved).
+            let lost_once = part_fault().release_lost;
+            for (attempt, pause) in std::iter::once(None)
+                .chain(RELEASE_RETRY.iter().copied().map(Some))
+                .enumerate()
+            {
+                if let Some(p) = pause {
+                    tokio::time::sleep(p).await;
+                }
+                if attempt == 0 && lost_once {
+                    continue;
+                }
+                match release_on(node, &at, interrupt_only).await {
+                    Ok(()) => {
+                        if attempt > 0 {
+                            count("release", "retried");
+                        }
+                        return;
+                    }
+                    Err(CallErr::NotLed(_)) => return,
+                    Err(CallErr::Retry(_)) => {}
+                    Err(CallErr::Fatal(e)) => {
+                        count("release", "failed");
+                        tracing::warn!(node, unit = at.unit, txn = at.gtxn.id, error = %e.message,
+                            "UnitPeer: a remote transaction's Release was refused; its proxy keeps its locks until the sweep");
+                        return;
+                    }
+                }
             }
+            count("release", "failed");
+            tracing::warn!(
+                node,
+                unit = at.unit,
+                txn = at.gtxn.id,
+                "UnitPeer: a remote transaction's Release had no answer; its proxy keeps its locks until the sweep"
+            );
         });
     }
 
@@ -869,6 +960,20 @@ fn writes_of(writes: Vec<UnitWrite>) -> Vec<(Bytes, Option<Bytes>)> {
         .collect()
 }
 
+/// One `Release` to `node` (another node: the caller handles its own).
+async fn release_on(node: u64, at: &PartRef, interrupt_only: bool) -> Result<(), CallErr> {
+    let (mut c, addr) = client(node).await?;
+    let mut r = tonic::Request::new(UnitReleaseRequest {
+        part: Some(part_msg(at)),
+        interrupt_only,
+    });
+    r.set_timeout(CALL_EXTRA);
+    super::within(&addr, CALL_EXTRA, c.release(r))
+        .await
+        .map(|_| ())
+        .map_err(|s| super::call_failed(&addr, &s))
+}
+
 /// One `Prepare` (with `others`: a commit the proxy's node coordinates) to
 /// `node`, or the local engine when it is this node.
 fn prepare_on(node: u64, at: PartRef, req: PrepareReq, others: Vec<OtherShare>) -> PartResult<Ts> {
@@ -885,6 +990,16 @@ fn prepare_on(node: u64, at: PartRef, req: PrepareReq, others: Vec<OtherShare>) 
                 })
                 .await
                 .map_err(|e| PartError::ends(SprigError::internal(format!("{e}"))))?;
+            }
+            if part_fault().prepare_unsent {
+                // SE2592's test hook: as a connect failure before the
+                // request leaves (the participant never sees it).
+                return Err(PartError::ends(SprigError::new(
+                    SprigCode::ShardMoved,
+                    format!(
+                        "ER_SPRIG_SHARD_MOVED: UnitPeer: node {node} wasn't reached (SPRIGDB_TEST_PART_FAULT prepare_unsent); retry"
+                    ),
+                )));
             }
             let (mut c, addr) = client(node).await.map_err(|e| match e {
                 CallErr::NotLed(_) => proxy_gone(at.unit, "its node no longer leads the unit"),

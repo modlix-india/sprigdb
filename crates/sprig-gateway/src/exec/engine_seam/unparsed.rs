@@ -1227,15 +1227,45 @@ fn unknown_type(name: &str) -> SprigError {
 
 /// Where the server stops on the first reserved word among `aliases`
 /// written after `AS` (`SELECT 1 AS select`, `FROM t AS order`).
+/// A cast's `AS <type>` and the `AS` before a `CREATE`'s or `ALTER`'s
+/// query (`CREATE VIEW v AS SELECT`) are passed over: their word isn't an
+/// alias, even when it is a reserved alias of the statement (review18,
+/// SE2579).
 #[allow(clippy::option_option)] // as `join_stop`
 fn alias_stop(t: &[Token], text: &[u8], aliases: &[(String, bool)]) -> Option<Option<usize>> {
-    (1..t.len())
-        .find(|&i| {
-            t[i].kind == TokenKind::Word
-                && word(t, text, i - 1) == "AS"
-                && aliases.iter().any(|(a, _)| *a == word(t, text, i))
-        })
-        .map(|i| Some(t[i].start as usize))
+    let ddl = matches!(word(t, text, 0).as_str(), "CREATE" | "ALTER");
+    let mut query_seen = false;
+    // The open parentheses around each token: whether a `CAST` opened it.
+    let mut open: Vec<bool> = Vec::new();
+    for i in 0..t.len() {
+        if is_punct(t, text, i, b"(") {
+            open.push(i > 0 && word(t, text, i - 1) == "CAST");
+            continue;
+        }
+        if is_punct(t, text, i, b")") {
+            open.pop();
+            continue;
+        }
+        let w = word(t, text, i);
+        let head = ddl && !query_seen && open.is_empty();
+        if open.is_empty() && matches!(w.as_str(), "SELECT" | "WITH" | "VALUES" | "TABLE") {
+            // `CREATE TABLE` names its table after `TABLE`: only a word
+            // after a head `AS` starts the query.
+            if !(ddl && w == "TABLE" && !query_seen) {
+                query_seen = true;
+            }
+        }
+        if i == 0 || t[i].kind != TokenKind::Word || word(t, text, i - 1) != "AS" {
+            continue;
+        }
+        if open.last() == Some(&true) || head {
+            continue;
+        }
+        if aliases.iter().any(|(a, _)| *a == w) {
+            return Some(Some(t[i].start as usize));
+        }
+    }
+    None
 }
 
 /// MySQL's 1235 for a cast to `... ARRAY` outside a functional index.
@@ -2127,6 +2157,24 @@ mod tests {
             ("SELECT a FROM t AS window", "window", "window"),
             ("SELECT 1 AS offset", "-", "offset"),
             ("SELECT 1 AS returning", "-", "returning"),
+            // A cast's `AS <type>` and a view's `AS` aren't the alias
+            // (review18, SE2579).
+            (
+                "SELECT CAST(a AS DECIMAL(5,2)) AS decimal FROM t",
+                "decimal FROM t",
+                "decimal FROM t",
+            ),
+            (
+                "SELECT CAST(a AS BINARY) AS binary FROM t",
+                "binary FROM t",
+                "binary FROM t",
+            ),
+            (
+                "SELECT CAST(a AS CHAR) AS char FROM t",
+                "char FROM t",
+                "char FROM t",
+            ),
+            ("CREATE VIEW v AS SELECT 1 AS select", "select", "select"),
         ] {
             for (e, want, server) in [(mysql(text), my, "MySQL"), (maria(text), ma, "MariaDB")] {
                 if want == "-" {

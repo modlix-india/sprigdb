@@ -497,3 +497,80 @@ async fn the_mysql_port_answers_mysqls_codes() {
 async fn the_mariadb_port_answers_mariadbs_codes() {
     port(&env()[1], false).await;
 }
+
+/// review18 #2/#7 (SE2577): a partitioning is judged only where a
+/// statement states it, on that statement's port. `HASH (id + x'01')` is
+/// taken on 3306 (MySQL reads `x'..'` as a number; MariaDB as a string,
+/// 1491); the table then serves SHOW CREATE TABLE, `information_schema`,
+/// ALTER, CREATE ... LIKE and RENAME from both ports. Restating an
+/// expression either server refuses is still refused.
+#[tokio::test]
+#[ignore = "live: needs SPRIG_TEST_SQLERR; tools/live/README.md"]
+async fn a_partitioning_is_judged_where_a_statement_states_it() {
+    let db = "sqlerr_live_part";
+    let e = env();
+    let mut my = login(&e[0], None).await;
+    my.query_drop(format!("DROP DATABASE IF EXISTS {db}"))
+        .await
+        .unwrap();
+    my.query_drop(format!("CREATE DATABASE {db}"))
+        .await
+        .unwrap();
+    my.query_drop(format!("USE {db}")).await.unwrap();
+    let mut ma = login(&e[1], Some(db)).await;
+    let create = "CREATE TABLE h (id INT, a INT) PARTITION BY HASH (id + x'01') PARTITIONS 2";
+    let mut wrong = Vec::new();
+    match run(&mut ma, create).await {
+        Some((1491, ..)) => {}
+        other => wrong.push(format!("3307 {create}: {other:?}, want 1491")),
+    }
+    my.query_drop(create).await.unwrap();
+    my.query_drop("INSERT INTO h VALUES (1, 1), (2, 2), (3, 3)")
+        .await
+        .unwrap();
+    for (c, port) in [(&mut my, 3306), (&mut ma, 3307)] {
+        match c
+            .query_first::<(String, String), _>("SHOW CREATE TABLE h")
+            .await
+        {
+            Ok(Some((_, text))) if text.contains("PARTITION BY HASH") => {}
+            other => wrong.push(format!("{port} SHOW CREATE TABLE: {other:?}")),
+        }
+        let n: Option<i64> = c
+            .query_first(format!(
+                "SELECT COUNT(*) FROM information_schema.PARTITIONS WHERE TABLE_SCHEMA = '{db}' \
+                 AND TABLE_NAME = 'h'"
+            ))
+            .await
+            .unwrap();
+        if n != Some(2) {
+            wrong.push(format!("{port} information_schema.PARTITIONS rows: {n:?}"));
+        }
+        for sql in [
+            format!("ALTER TABLE h ADD COLUMN c{port} INT"),
+            format!("CREATE TABLE l{port} LIKE h"),
+            "RENAME TABLE h TO h_renamed".to_owned(),
+            "RENAME TABLE h_renamed TO h".to_owned(),
+        ] {
+            if let Some(got) = run(c, &sql).await {
+                wrong.push(format!("{port} {sql}: {got:?}"));
+            }
+        }
+        let sql = "ALTER TABLE h PARTITION BY HASH (id & 3) PARTITIONS 2";
+        match run(c, sql).await {
+            Some((1564, ..)) => {}
+            other => wrong.push(format!("{port} {sql}: {other:?}, want 1564")),
+        }
+    }
+    let sql = "ALTER TABLE h PARTITION BY HASH (id + x'01') PARTITIONS 3";
+    match run(&mut ma, sql).await {
+        Some((1491, ..)) => {}
+        other => wrong.push(format!("3307 {sql}: {other:?}, want 1491")),
+    }
+    let rows: Option<i64> = my.query_first("SELECT COUNT(*) FROM h").await.unwrap();
+    if rows != Some(3) {
+        wrong.push(format!("rows after: {rows:?}"));
+    }
+    my.query_drop(format!("DROP DATABASE {db}")).await.unwrap();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

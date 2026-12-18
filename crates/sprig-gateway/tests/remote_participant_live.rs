@@ -374,6 +374,12 @@ struct Bank {
 }
 
 async fn bank(db: &str, rows: u64) -> Bank {
+    bank_with(db, rows, 1).await
+}
+
+/// [`bank`] with account ids `0, step, 2 * step, ...` (the ids between are
+/// free for inserts in every shard).
+async fn bank_with(db: &str, rows: u64, step: u64) -> Bank {
     let env = Arc::new(env().await);
     let tenant = env.tenant_id().await;
     let desc = sprig_catalog::units::read(env.dc.as_ref(), tenant)
@@ -413,7 +419,7 @@ async fn bank(db: &str, rows: u64) -> Bank {
             if n > 0 {
                 q.push(',');
             }
-            q.push_str(&format!("({id},100)"));
+            q.push_str(&format!("({},100)", id * step));
             id += 1;
         }
         run_retrying(&mut c, &opts, &[q]).await;
@@ -2152,5 +2158,175 @@ async fn unique_and_foreign_keys_across_shards_hold() {
     );
     println!(
         "unique/FK across shards: {kid_id} children, 20 races (20 won, {dup} refused), {cascaded} children cascaded, wait {waited:?}"
+    );
+}
+
+// ----- remote locks end with their transaction (lockleak, SE2590-SE2592) ---
+
+const LOCKLEAK_IGNORE: &str = "live: tools/live/stack.sh up 3 with placement on, SPRIGDB_ENGINE_SHARD_LEADERS=spread, \
+     SPRIGDB_ENGINE_REMOTE_PARTICIPANT=on, SPRIGDB_ENGINE_GLOBAL_SNAPSHOT=off, SPRIGDB_ENGINE_INSECURE_CLUSTER=true and \
+     SPRIGDB_TEST_PART_FAULT=release_lost,prepare_unsent";
+
+/// The stack (this test's own environment) runs with SE2592's hook on.
+fn fault_on(want: &str) {
+    let v = std::env::var("SPRIGDB_TEST_PART_FAULT").unwrap_or_default();
+    assert!(
+        v.split(',').any(|w| w.trim() == want),
+        "start the stack with SPRIGDB_TEST_PART_FAULT including {want} ({LOCKLEAK_IGNORE})"
+    );
+}
+
+/// A remote lock outlives nothing: a transaction on the home locks every
+/// account (every shard's, those led away from the home through proxies)
+/// within this bound once the transaction before it ended.
+const FREED_WITHIN: Duration = Duration::from_secs(2);
+
+/// Locks every account `FOR UPDATE` on gateway `n` with a 40 s lock wait,
+/// then rolls back: the statement's answer and how long it took.
+async fn lock_all(env: &Env, n: u64, db: &str) -> (Result<usize, Option<u16>>, Duration) {
+    let mut c = Conn::new(env.opts(n, Some(db))).await.unwrap();
+    c.query_drop("SET SESSION innodb_lock_wait_timeout = 40")
+        .await
+        .unwrap();
+    c.query_drop("BEGIN").await.unwrap();
+    let t0 = Instant::now();
+    let r = c.query::<u64, _>("SELECT id FROM acct FOR UPDATE").await;
+    let took = t0.elapsed();
+    let _ = c.query_drop("ROLLBACK").await;
+    (r.map(|v| v.len()).map_err(|e| code(&e)), took)
+}
+
+/// SE2590: the first send of each remote `Release` fails (the hook). The
+/// coordinator sends it again, so the proxies' locks go at the rollback;
+/// before, the Release was sent once, and the locks stayed until the
+/// proxy's sweep (30 s), past the next transaction's 10 s cap (1205).
+#[tokio::test]
+#[ignore = "live: see LOCKLEAK_IGNORE (release_lost)"]
+async fn a_rollback_whose_release_is_lost_once_frees_the_remote_locks() {
+    fault_on("release_lost");
+    let rows = 64;
+    let b = bank_with("ns2_ll1", rows, 2).await;
+    let env = &b.env;
+    for round in 0..3 {
+        let (r, took) = lock_all(env, b.home, "ns2_ll1").await;
+        assert_eq!(
+            r,
+            Ok(rows as usize),
+            "round {round}: the first transaction's locks"
+        );
+        let (r, took2) = lock_all(env, b.home, "ns2_ll1").await;
+        println!(
+            "round {round}: locked in {took:?}; the next transaction locked in {took2:?}: {r:?}"
+        );
+        assert_eq!(
+            r,
+            Ok(rows as usize),
+            "round {round}: after a rollback ({took2:?})"
+        );
+        assert!(
+            took2 < FREED_WITHIN,
+            "round {round}: the rolled-back transaction's remote locks stayed {took2:?}"
+        );
+    }
+    let retried = participant_calls(env, "release", "retried").await;
+    println!("releases sent again: {retried}");
+    assert!(
+        retried > 0.0,
+        "the hook didn't fire: no Release was sent again"
+    );
+}
+
+/// SE2591: every remote `Prepare` fails before it leaves (the hook), so the
+/// commit fails. Its proxies keep their pins and get their `Release` at
+/// the rollback; before, the prepare unpinned first, the rollback sent
+/// nothing, and the participant (which never saw the prepare) ignored the
+/// abort: the locks stayed until the sweep.
+#[tokio::test]
+#[ignore = "live: see LOCKLEAK_IGNORE (prepare_unsent)"]
+async fn a_commit_whose_prepare_never_left_frees_the_remote_locks() {
+    fault_on("prepare_unsent");
+    let rows = 64;
+    let b = bank_with("ns2_ll2", rows, 2).await;
+    let env = &b.env;
+    for round in 0..3 {
+        let mut c = Conn::new(env.opts(b.home, Some("ns2_ll2"))).await.unwrap();
+        c.query_drop("BEGIN").await.unwrap();
+        c.query_drop("UPDATE acct SET bal = bal + 1").await.unwrap();
+        let commit = c.query_drop("COMMIT").await;
+        println!("round {round}: the commit across shards answered {commit:?}");
+        assert!(
+            commit.is_err(),
+            "round {round}: the hook didn't fail the commit"
+        );
+        drop(c);
+        let (r, took) = lock_all(env, b.home, "ns2_ll2").await;
+        println!("round {round}: the next transaction locked in {took:?}: {r:?}");
+        assert_eq!(
+            r,
+            Ok(rows as usize),
+            "round {round}: after the failed commit ({took:?})"
+        );
+        assert!(
+            took < FREED_WITHIN,
+            "round {round}: the failed commit's remote locks stayed {took:?}"
+        );
+    }
+    let (sum, n) = sum_of(env, b.home, "ns2_ll2").await;
+    assert_eq!(
+        (sum, n),
+        (b.total, rows),
+        "a failed commit changed the bank"
+    );
+}
+
+/// SE1626, as built: a statement rolled back keeps the insert locks it took
+/// on shards led elsewhere until its transaction ends (another transaction
+/// inserting those keys waits); once it ends, they go within the bound.
+#[tokio::test]
+#[ignore = "live: see LOCKLEAK_IGNORE (release_lost)"]
+async fn a_statement_rolled_back_keeps_its_remote_insert_locks_until_the_transaction_ends() {
+    fault_on("release_lost");
+    let rows = 64;
+    let b = bank_with("ns2_ll3", rows, 2).await;
+    let env = &b.env;
+    // Odd ids fall between the even accounts, in every shard; account 0
+    // exists, so the statement fails at its last row (1062) and rolls back.
+    let mut q = String::from("INSERT INTO acct (id, bal) VALUES ");
+    for i in 0..rows {
+        q.push_str(&format!("({},1),", 2 * i + 1));
+    }
+    let odd = q.trim_end_matches(',').to_owned();
+    q.push_str("(0,1)");
+    let mut c1 = Conn::new(env.opts(b.home, Some("ns2_ll3"))).await.unwrap();
+    c1.query_drop("BEGIN").await.unwrap();
+    let e = c1.query_drop(&q).await.expect_err("account 0 exists");
+    assert_eq!(code(&e), Some(1062), "{e}");
+    let mut c2 = Conn::new(env.opts(b.home, Some("ns2_ll3"))).await.unwrap();
+    c2.query_drop("SET SESSION innodb_lock_wait_timeout = 1")
+        .await
+        .unwrap();
+    c2.query_drop("BEGIN").await.unwrap();
+    let held = c2.query_drop(&odd).await;
+    println!("while the first transaction is open, the same inserts answered {held:?}");
+    assert_eq!(
+        held.as_ref().err().and_then(code),
+        Some(1205),
+        "the rolled-back statement's remote insert locks are kept until its transaction ends (SE1626)"
+    );
+    let _ = c2.query_drop("ROLLBACK").await;
+    c1.query_drop("ROLLBACK").await.unwrap();
+    c2.query_drop("SET SESSION innodb_lock_wait_timeout = 40")
+        .await
+        .unwrap();
+    c2.query_drop("BEGIN").await.unwrap();
+    let t0 = Instant::now();
+    let r = c2.query_drop(&odd).await;
+    let took = t0.elapsed();
+    let _ = c2.query_drop("ROLLBACK").await;
+    println!("after the rollback the inserts answered {r:?} in {took:?}");
+    assert!(r.is_ok(), "after the rollback: {r:?}");
+    assert!(
+        took < FREED_WITHIN,
+        "the remote insert locks stayed {took:?}"
     );
 }
