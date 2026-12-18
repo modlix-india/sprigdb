@@ -46,6 +46,7 @@
 //! location), with backups off.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -72,6 +73,13 @@ pub const ROUTE: &str = "/admin/v1/engine/backups";
 static SERVICE: OnceLock<Option<BackupService>> = OnceLock::new();
 static LIVE: OnceLock<LiveSettings> = OnceLock::new();
 static TENANTS: OnceLock<Tenants> = OnceLock::new();
+/// Set by [`open_on`]: this process is a gateway, so a tenant's policy
+/// comes from its catalog, never the defaults meant for tools and tests,
+/// even before the tenant registry gives the settings (SE2490).
+static GATEWAY: AtomicBool = AtomicBool::new(false);
+/// How long a move's leaving leader waits at most for the unit's archive to
+/// reach what it applied before it hands the leadership over (SE2426 (c)).
+const ARCHIVE_BEFORE_HAND_OFF: Duration = Duration::from_secs(10);
 
 /// The tenant catalogs the policies come from, and the runtime their loads
 /// run on (the service's threads aren't the runtime's).
@@ -183,6 +191,14 @@ fn note_if_deleted(tenant: u64) {
 fn policy(tenant: u64) -> Result<Policy> {
     static MEMO: OnceLock<std::sync::Mutex<std::collections::HashMap<u64, Memo>>> = OnceLock::new();
     let Some(live) = LIVE.get() else {
+        if GATEWAY.load(Ordering::Relaxed) {
+            // The engine opened before the tenant registry started: the
+            // archive waits a pass rather than run every tenant under the
+            // defaults (SE2490).
+            return Err(crate::tenant::settings_unavailable(
+                &"the gateway is starting",
+            ));
+        }
         // No tenant catalogs in this process (tools, tests).
         return Ok(Policy::default());
     };
@@ -522,6 +538,8 @@ fn daily_hour() -> u64 {
 /// Opens the backup service on the node's engine, once (the engine's
 /// initialisation calls it).
 pub(crate) fn open_on(e: &Engine) {
+    // Before the archive thread's first pass (SE2490).
+    GATEWAY.store(true, Ordering::Relaxed);
     // Marks of unfinished restores are enforced with backups off too.
     crate::restore_guard::set_engine(e);
     let opened = SERVICE.get_or_init(|| {
@@ -775,6 +793,16 @@ pub fn archive_stalls() -> Vec<sprig_backup::archive::Stall> {
         .unwrap_or_default()
 }
 
+/// Before a move hands `unit`'s leadership from this node to another voter
+/// (SE2426 (c)): the unit's archive is uploaded up to what this node
+/// applied, waiting at most [`ARCHIVE_BEFORE_HAND_OFF`]. Whether it got
+/// there; `true` when backups are off here.
+pub(crate) fn archive_before_hand_off(unit: u64) -> bool {
+    SERVICE.get().cloned().flatten().is_none_or(|s| {
+        s.archive_before_leaving(sprig_engine::UnitId(unit), ARCHIVE_BEFORE_HAND_OFF)
+    })
+}
+
 /// Archive floors let go on this node since it started: (led units'
 /// (SE1161), followed units' (SE1150)).
 #[must_use]
@@ -941,6 +969,88 @@ fn cancel(svc: &BackupService, t: u64, body: &Value, caller: &str) -> Result<Val
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SE2490_CHILD: &str = "SPRIG_TEST_SE2490_CHILD";
+
+    /// SE2490: in a gateway, the archive's first pass (at the engine's open,
+    /// before the tenant registry gives the settings) uploads nothing under
+    /// the default policy: `policy()` answers 39301 "the gateway is
+    /// starting" until then, and the pass waits, as for any tenant whose
+    /// settings can't be read. A process that never opened the node's engine
+    /// (tools, tests) still reads the defaults. Run as a child process: the
+    /// settings and the engine are process-wide.
+    #[test]
+    fn the_first_archive_pass_waits_for_the_tenants_settings() {
+        if std::env::var(SE2490_CHILD).is_ok() {
+            first_pass_child();
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("sprig-se2490-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "backup::tests::the_first_archive_pass_waits_for_the_tenants_settings",
+                "--nocapture",
+                "--test-threads",
+                "1",
+            ])
+            .env(SE2490_CHILD, "1")
+            .env(crate::node_engine::DIR_VAR, dir.join("engine"))
+            .env(LOCATION_VAR, dir.join("backups"))
+            .env_remove(OFF_VAR)
+            .env_remove(crate::node_engine::RAFT_PEERS_VAR)
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(out.status.success(), "{text}");
+        assert!(text.contains("se2490 child: done"), "{text}");
+    }
+
+    fn first_pass_child() {
+        use sprig_backup::target::BackupTarget;
+        let t = 7u64;
+        assert_eq!(policy(t).unwrap(), Policy::default(), "not a gateway yet");
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let _in = rt.enter();
+        let e = crate::node_engine::engine().unwrap();
+        let svc = service().unwrap();
+        let row = sprig_engine::keys::KeyPrefix {
+            tenant: t,
+            shard: 0,
+            object: 3,
+            kind: sprig_engine::keys::kind::PRIMARY,
+            index: 0,
+        }
+        .to_vec();
+        let mut tx = e.begin(sprig_engine::txn::TxnOptions::default()).unwrap();
+        tx.put(row, bytes::Bytes::from_static(b"r")).unwrap();
+        tx.commit().unwrap().wait().unwrap();
+        let err = policy(t).unwrap_err();
+        assert_eq!(err.code(), Some(SprigCode::AuthUnavailable), "{err}");
+        assert!(err.to_string().contains("the gateway is starting"), "{err}");
+        let p = svc.archive_pass(true).unwrap();
+        assert!(
+            p.failed
+                .iter()
+                .any(|(u, m)| *u == t && m.contains("the gateway is starting")),
+            "{p:?}"
+        );
+        assert_eq!(p.segments, 0, "{p:?}");
+        let loc = std::env::var(LOCATION_VAR).unwrap();
+        let target = sprig_backup::LocalDir::new(PathBuf::from(loc));
+        assert!(target.list(&format!("t{t}/")).unwrap().is_empty());
+        println!("se2490 child: done");
+    }
 
     /// SE1690: sprig-backup reads partition groups' units as the stream
     /// log numbers them.

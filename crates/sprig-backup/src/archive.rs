@@ -155,6 +155,11 @@ pub struct ArchiveConfig {
     /// while its floor holds less than this; from it on, the archive is
     /// behind and uploads at full speed until it catches up (SE1875).
     pub paced_under_bytes: u64,
+    /// How often the node leading a tenant's own unit reads the archives of
+    /// the tenant's units led elsewhere for a hole after its newest backup
+    /// (SE2426 (b)): a gap noted where such a unit is led gets no backup
+    /// there, so the tenant's leader takes it.
+    pub gap_check_every: Duration,
 }
 
 impl Default for ArchiveConfig {
@@ -172,6 +177,7 @@ impl Default for ArchiveConfig {
             due_bytes: 32 << 20,
             busy_tick: Duration::from_secs(1),
             paced_under_bytes: 64 << 20,
+            gap_check_every: Duration::from_secs(60),
         }
     }
 }
@@ -437,6 +443,13 @@ impl Archiver {
     #[must_use]
     pub fn complete_of(&self, u: UnitId) -> Option<u64> {
         lock(&self.heads).get(&u).and_then(|(_, c)| *c)
+    }
+
+    /// The last index a led unit's archive holds, as this node wrote or read
+    /// its head; `None`: not led here (at its last pass), or not known.
+    #[must_use]
+    pub fn head_of(&self, u: UnitId) -> Option<u64> {
+        lock(&self.heads).get(&u).map(|(h, _)| *h)
     }
 
     /// The led units whose archive is failing now, by unit (SE1161).
@@ -1495,6 +1508,32 @@ pub fn segments(
         .collect();
     out.sort();
     Ok(out)
+}
+
+/// The first index after `index` that `unit`'s archived segments lack
+/// while a later segment exists: a restore from a backup holding the unit
+/// at `index` can't cross it (restore's own check). `None`: the segments
+/// after `index` follow on from it, or there are none yet (SE2426 (b)).
+///
+/// # Errors
+/// The storage failed.
+pub fn gap_after(
+    target: &dyn BackupTarget,
+    tenant: u64,
+    unit: u64,
+    index: u64,
+) -> Result<Option<u64>> {
+    let mut need = index + 1;
+    for (first, last, _) in segments(target, tenant, unit)? {
+        if last < need {
+            continue;
+        }
+        if first > need {
+            return Ok(Some(need));
+        }
+        need = last + 1;
+    }
+    Ok(None)
 }
 
 /// The applied index unit `u` had in its tenant's newest backup holding

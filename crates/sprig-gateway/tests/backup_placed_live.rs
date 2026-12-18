@@ -15,12 +15,11 @@
 //!   the tenant's catalog can't load there, 39110), and no gateway's
 //!   `sprig_backup_archive_stalled_units` (the `BackupArchiveStalled`
 //!   alert's gauge) counts a unit;
-//! - a restore of the tenant to a moment before the moves (into a new
-//!   tenant) holds every row written before that moment, the moved
-//!   shards' included. A moment after the moves can't be restored yet:
-//!   the moved shard's new voters joined by snapshot past entries no
-//!   archive holds, and the rebase backup that gap needs isn't taken
-//!   where the shard is led (SE2426);
+//! - a restore of the tenant to a moment between the backup and the moves
+//!   (into a new tenant, with no archive pass forced before the moves: each
+//!   moved leader uploads its archive before its hand-off, SE2426 (c))
+//!   holds every row written before that moment, the moved shards'
+//!   included (a moment after the moves isn't restored here);
 //! - a tenant-scope `backup.location` change reaches the node leading the
 //!   moved shard within 45 s (its archive then writes to the new
 //!   location), and with the tenant's unit leaderless that node's archive
@@ -624,18 +623,14 @@ async fn placed_scenario(nested: bool) {
     println!("bp: {want:?} (rows, sum) at moment {moment}, before the moves");
     assert_eq!(want.0, BEFORE);
     tokio::time::sleep(Duration::from_millis(200)).await;
-    // The shards' leaders archive their logs past the moment while they
-    // still lead: the far shard's voters are all replaced next, and its new
-    // ones join by snapshot, so entries archived by nobody before the moves
-    // are in no archive (SE2426 (c)). A write to every row first gives
-    // each shard's archive an entry after the moment, so a restore knows
-    // it saw everything up to it.
+    // A write to every row after the moment, so the tenant's archive holds
+    // an entry past it and a restore knows it saw everything up to it. No
+    // archive pass before the moves: the far shard's voters are all replaced
+    // next and its new ones join by snapshot, so its leader uploads its
+    // archive up to what it applied before it hands the leadership over
+    // (SE2426 (c)). Before, those entries were in no archive and the restore
+    // below failed with 39999 "a gap at log entry 6".
     sql(gw(), "bp_db", "UPDATE t SET v = CONCAT('u', id)").await;
-    let (failed, _) = archive_all().await;
-    assert!(
-        failed.is_empty(),
-        "archive passes before the moves: {failed:?}"
-    );
 
     // One shard's voters all to the nodes without a copy of the tenant's
     // unit; one voter of another to one of them.

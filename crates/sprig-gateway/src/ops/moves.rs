@@ -18,8 +18,11 @@
 //!                                           writes the descriptor once every
 //!                                           unit following it held here has
 //!                                           dropped `from` too
-//!   to and from both voters (four)    → on `from`: leadership to `to` (one
-//!                                           transfer, writes pause briefly);
+//!   to and from both voters (four)    → on `from`: the archive uploaded up
+//!                                           to what it applied (bounded,
+//!                                           SE2426 (c)), then leadership to
+//!                                           `to` (one transfer, writes pause
+//!                                           briefly);
 //!                                           on any other leader: `from` leaves
 //!   to a voter beside from (three),
 //!   or from no longer a voter             → own unit: give the move up
@@ -879,12 +882,29 @@ fn wait_for_target(node: &sprig_raft::Node, unit: u64, to: u64, max: Duration) -
     waited
 }
 
-/// Hands `unit`'s leadership to `to` and waits briefly for it to land.
+/// Hands `unit`'s leadership to `to` and waits briefly for it to land,
+/// after the unit's archive is uploaded up to what this node applied
+/// (SE2426 (c)).
 fn hand_off(unit: u64, to: u64) {
     let Some(raft) = node_engine::engine_raft() else {
         return;
     };
     let node = raft.node();
+    // The target may have joined by a snapshot past entries this node's
+    // archive hasn't uploaded yet: they go up first. Past the bound the
+    // move goes on, and the new leader's archive notes the gap and asks for
+    // a new backup (SE2426 (c)).
+    let archive_started = Instant::now();
+    if !crate::backup::archive_before_hand_off(unit) {
+        tracing::warn!(
+            unit,
+            to,
+            waited_ms = u64::try_from(archive_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "move: the unit's archive didn't reach what this leader applied in time; the hand-off goes on, \
+             and the new leader's archive notes the gap and asks for a new backup"
+        );
+    }
+    let archived = archive_started.elapsed();
     // First, if set, the target must keep up without waiting on its volume
     // (SE2125).
     let settled = settle_max(std::env::var(HAND_OFF_SETTLE_VAR).ok().as_deref())
@@ -920,16 +940,134 @@ fn hand_off(unit: u64, to: u64) {
         ms,
         drain_ms = u64::try_from(drained.as_millis()).unwrap_or(u64::MAX),
         settle_ms = u64::try_from(settled.as_millis()).unwrap_or(u64::MAX),
+        archive_ms = u64::try_from(archived.as_millis()).unwrap_or(u64::MAX),
         "move: the leaving node handed the unit's leadership over"
     );
 }
 
 /// `to` joins `unit`'s group and takes `from`'s place (on its leader).
+///
+/// Before the change that takes `from` out, once `to` holds the log, the
+/// unit's archive is uploaded up to what this leader applied (SE2426 (c)):
+/// `to` joined by a snapshot, and any voter may lead next (this move, the
+/// spread leaders' preference, an election); a voter whose log starts past
+/// the archive's head would leave the entries between them in no archive
+/// once the last voter holding them is gone.
 fn replace(unit: u64, from: u64, to: u64) -> sprig_common::Result<()> {
     let raft = node_engine::engine_raft()
         .ok_or_else(|| sprig_common::SprigError::internal("the node doesn't replicate"))?;
-    raft.replace_replica(sprig_engine::UnitId(unit), from, to, REPLACE_STEP)
+    let deadline = Instant::now() + REPLACE_STEP;
+    catch_up(raft.node(), unit, to, deadline, true)?;
+    let started = Instant::now();
+    let archived = crate::backup::archive_before_hand_off(unit);
+    let archive_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    tracing::info!(
+        unit,
+        from,
+        to,
+        archive_ms,
+        archived,
+        "move: the target caught up; the archive pass before the voter change ended"
+    );
+    if !archived {
+        tracing::warn!(
+            unit,
+            from,
+            to,
+            waited_ms = archive_ms,
+            "move: the unit's archive didn't reach what this leader applied in time; the move goes on, \
+             and a later leader's archive notes the gap and asks for a new backup"
+        );
+    }
+    let left = deadline
+        .checked_duration_since(Instant::now())
+        .unwrap_or(Duration::from_secs(1));
+    raft.replace_replica(sprig_engine::UnitId(unit), from, to, left)
         .map_err(|e| sprig_common::SprigError::internal(e.to_string()))
+}
+
+/// `to` joins `unit`'s group as a learner (unless it is in it already) and
+/// takes everything committed, by `deadline` (on the unit's leader). With
+/// `leading`, a leadership lost meanwhile ends the wait.
+fn catch_up(
+    node: &sprig_raft::Node,
+    unit: u64,
+    to: u64,
+    deadline: Instant,
+    leading: bool,
+) -> sprig_common::Result<()> {
+    use sprig_raft::{ConfChangeSingle, ConfChangeType, ConfChangeV2};
+    let err = |m: String| sprig_common::SprigError::internal(m);
+    let st = node
+        .status(unit)
+        .ok_or_else(|| err(format!("unit {unit} isn't held here")))?;
+    if !st.learners.contains(&to) && !st.voters.contains(&to) {
+        let mut c = ConfChangeSingle::default();
+        c.set_change_type(ConfChangeType::AddLearnerNode);
+        c.node_id = to;
+        let mut cc = ConfChangeV2::default();
+        cc.mut_changes().push(c);
+        let slot = node
+            .change_membership(unit, cc)
+            .map_err(|e| err(e.to_string()))?;
+        slot.wait_timeout(Duration::from_secs(30))
+            .ok_or_else(|| err("adding the target as a learner: no answer".into()))?
+            .map_err(|e| err(e.to_string()))?;
+    }
+    wait_caught_up(unit, deadline, leading, &mut || {
+        node.status(unit).map(|st| Caught {
+            leads: st.is_leader,
+            leader: st.leader,
+            committed: st.committed,
+            matched: node.matched(unit, to),
+        })
+    })
+}
+
+/// What [`wait_caught_up`] reads of a unit's group on each turn.
+#[derive(Debug, Clone, Copy)]
+struct Caught {
+    /// This node leads the group.
+    leads: bool,
+    /// The leader this node knows.
+    leader: Option<u64>,
+    /// The group's commit index.
+    committed: u64,
+    /// How far the target's log matches the leader's.
+    matched: Option<u64>,
+}
+
+/// Waits until the target holds everything committed (`look` reads the
+/// group; `None`: the unit isn't held here), by `deadline`. Past it, an
+/// error saying "timed out": the move's next pass tries again, the learner
+/// keeping what it received, as before (a move older than
+/// [`MOVE_TIMEOUT`] is given up). With `leading`, a leadership lost
+/// meanwhile ends the wait.
+fn wait_caught_up(
+    unit: u64,
+    deadline: Instant,
+    leading: bool,
+    look: &mut dyn FnMut() -> Option<Caught>,
+) -> sprig_common::Result<()> {
+    let err = |m: String| sprig_common::SprigError::internal(m);
+    loop {
+        let c = look().ok_or_else(|| err(format!("unit {unit} isn't held here")))?;
+        if leading && !c.leads {
+            return Err(err(format!(
+                "this node no longer leads unit {unit} (leader {:?})",
+                c.leader
+            )));
+        }
+        if c.matched.is_some_and(|m| m >= c.committed) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(err(
+                "the target: timed out waiting for it to catch up".into()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// `to` joins `unit`'s group as a learner, catches up and becomes a voter
@@ -955,26 +1093,7 @@ fn promote(unit: u64, to: u64) -> sprig_common::Result<()> {
             .map(|_| ())
             .map_err(|e| err(e.to_string()))
     };
-    let st = node
-        .status(unit)
-        .ok_or_else(|| err(format!("unit {unit} isn't held here")))?;
-    if !st.learners.contains(&to) && !st.voters.contains(&to) {
-        change(ConfChangeType::AddLearnerNode)?;
-    }
-    loop {
-        let st = node
-            .status(unit)
-            .ok_or_else(|| err(format!("unit {unit} isn't held here")))?;
-        if node.matched(unit, to).is_some_and(|m| m >= st.committed) {
-            break;
-        }
-        if Instant::now() >= deadline {
-            return Err(err(
-                "promoting the target: timed out waiting for it to catch up".into(),
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    catch_up(node, unit, to, deadline, false)?;
     change(ConfChangeType::AddNode)?;
     tracing::info!(
         unit,
@@ -1046,6 +1165,53 @@ fn remove_learner(unit: u64, l: u64) -> sprig_common::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SE2426 (c): a learner that never catches up ends the wait at its
+    /// bound with "timed out" (the move's next pass tries again, as before:
+    /// the move doesn't hang, and no archive pass or voter change comes
+    /// first); a leadership lost meanwhile ends it at once; one that
+    /// catches up returns.
+    #[test]
+    fn a_learner_that_doesnt_catch_up_ends_the_wait_at_its_bound() {
+        let bound = Duration::from_millis(200);
+        let stuck = |leads: bool| {
+            move || {
+                Some(Caught {
+                    leads,
+                    leader: Some(1),
+                    committed: 100,
+                    matched: Some(50),
+                })
+            }
+        };
+        let t0 = Instant::now();
+        let e = wait_caught_up(7, t0 + bound, true, &mut stuck(true)).unwrap_err();
+        let took = t0.elapsed();
+        assert!(e.message.contains("timed out"), "{e}");
+        assert!(
+            took >= bound && took < bound + Duration::from_millis(500),
+            "{took:?}"
+        );
+        let t0 = Instant::now();
+        let e = wait_caught_up(7, t0 + bound, true, &mut stuck(false)).unwrap_err();
+        assert!(e.message.contains("no longer leads"), "{e}");
+        assert!(t0.elapsed() < Duration::from_millis(100));
+        // Not leading isn't asked of a promotion on the leaving node.
+        let e = wait_caught_up(7, Instant::now() + bound, false, &mut stuck(false)).unwrap_err();
+        assert!(e.message.contains("timed out"), "{e}");
+        let mut turns = 0;
+        let mut slow = || {
+            turns += 1;
+            Some(Caught {
+                leads: true,
+                leader: Some(1),
+                committed: 100,
+                matched: Some(if turns > 5 { 100 } else { 90 }),
+            })
+        };
+        wait_caught_up(7, Instant::now() + Duration::from_secs(5), true, &mut slow).unwrap();
+        assert!(wait_caught_up(7, Instant::now(), true, &mut || None).is_err());
+    }
 
     /// SE2125: a target that acks within 30 ms for half a second is ready;
     /// one slow ack (its volume still busy) restarts the window; an entry

@@ -468,3 +468,264 @@ fn a_new_leader_past_the_backup_with_nothing_archived_flags_the_gap() {
     assert!(p.gaps.is_empty(), "{p:?}");
     assert!(p.segments >= 1, "{p:?}");
 }
+
+/// A primary key of `tenant` under shard `shard` (shard 2 and up: a shard
+/// unit of its own).
+fn shard_key(tenant: u64, shard: u32, id: u32) -> Vec<u8> {
+    let mut k = sprig_engine::keys::KeyPrefix {
+        tenant,
+        shard,
+        object: 3,
+        kind: sprig_engine::keys::kind::PRIMARY,
+        index: 0,
+    }
+    .to_vec();
+    k.extend_from_slice(&id.to_be_bytes());
+    k
+}
+
+/// How often the tenant leader reads its units' archives in these tests.
+const CHECK: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// SE2426 (b)'s setting: one engine stands for two nodes. Service `a` leads
+/// tenant `T`'s own unit, `b` its shard unit (shard 3). After a backup on
+/// `a`, `b` takes the shard over with its log past the backup (a replica
+/// given a snapshot, nothing archived since the backup): `b` notes the gap,
+/// and drops the rebase, as it doesn't lead the tenant. Returns the
+/// services, the shard unit and a moment after the gap.
+fn gap_away(
+    d: &Dir,
+    local: bool,
+) -> (
+    sprig_engine::Engine,
+    BackupService,
+    BackupService,
+    UnitId,
+    u64,
+) {
+    let e = open_engine(&d.0.join("engine"), StoreKind::Rocks);
+    let shard = sprig_engine::shards::shard_unit(T, 3).unwrap();
+    let mut cfg = backup_cfg(d);
+    cfg.default_is_local = local;
+    cfg.archive = ArchiveConfig {
+        close_after: std::time::Duration::ZERO,
+        follow_every: std::time::Duration::ZERO,
+        gap_check_every: CHECK,
+        ..ArchiveConfig::default()
+    };
+    let mut a_cfg = cfg.clone();
+    a_cfg.leads = Some(Arc::new(move |u| u != shard));
+    let mut b_cfg = cfg;
+    b_cfg.leads = Some(Arc::new(move |u| u == shard));
+    let a = BackupService::open(e.clone(), a_cfg, Arc::new(common::TestKeys)).unwrap();
+    let b = BackupService::open(e.clone(), b_cfg, Arc::new(common::TestKeys)).unwrap();
+    let rows = |from: u32, to: u32, tag: &str| {
+        for i in from..to {
+            commit(&e, &[(key(T, i), Some(format!("{tag}{i}")))]);
+            commit(&e, &[(shard_key(T, 3, i), Some(format!("s{tag}{i}")))]);
+        }
+        settle(&e, T);
+        settle(&e, shard.0);
+    };
+    rows(0, 50, "a");
+    let m = a.backup_now(T).unwrap().manifest;
+    assert!(m.units.iter().any(|u| u.unit == shard.0), "{m:?}");
+    // The tenant leader's archive and first check: nothing to see yet.
+    a.archive_pass(true).unwrap();
+    assert!(a.daily(sprig_backup::now_ms()).is_empty());
+    rows(50, 100, "b");
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let moment = sprig_backup::now_ms();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let applied = e.last_applied_of(shard);
+    e.set_log_floors("backup", &[(shard, applied - 5)]).unwrap();
+    let p = b.archive_pass(true).unwrap();
+    assert_eq!(p.gaps, vec![shard.0], "{p:?}");
+    assert!(p.segments >= 1, "{p:?}");
+    // The shard's leader doesn't lead the tenant: no backup there.
+    assert!(b.daily(sprig_backup::now_ms()).is_empty());
+    a.archive_pass(true).unwrap();
+    (e, a, b, shard, moment)
+}
+
+/// SE2426 (b): a gap in a shard unit's archive noted on the node leading
+/// the shard, which doesn't lead the tenant's own unit, gets its new backup
+/// on the tenant unit's leader: its daily run reads the archives of the
+/// tenant's units led elsewhere (the newest backup's index for each, then
+/// its head and segments) at most every `gap_check_every`, finds the hole
+/// after the backup and takes the backup itself. Moments after it restore.
+/// Before, nothing told the tenant's leader, and every later moment failed
+/// with 39999 "a gap at log entry N" until the next daily backup.
+#[test]
+fn a_gap_noted_away_from_the_tenant_leader_is_rebased_there() {
+    let d = Dir::new("gap-away");
+    let (e, a, b, shard, moment) = gap_away(&d, false);
+    let err = a.restore(T, Some(moment), 9, false).unwrap_err();
+    assert!(err.to_string().contains("has a gap at log entry"), "{err}");
+
+    // Within the check's interval (plus a margin), the tenant's leader
+    // takes the backup.
+    let t0 = std::time::Instant::now();
+    loop {
+        if a.daily(sprig_backup::now_ms()).contains(&T) {
+            break;
+        }
+        assert!(
+            t0.elapsed() < CHECK + std::time::Duration::from_secs(3),
+            "no rebase on the tenant's leader within {:?} of the gap",
+            CHECK + std::time::Duration::from_secs(3)
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let backups = a.list(T).unwrap();
+    assert_eq!(backups.len(), 2, "{backups:?}");
+    let floor = e.log_floor_of(shard, "backup").unwrap();
+    let at = backups[1]
+        .units
+        .iter()
+        .find(|u| u.unit == shard.0)
+        .map(|u| u.index);
+    assert!(at.is_some_and(|i| i >= floor), "{at:?} {floor}");
+
+    // Rows after it on both units: a moment after them restores whole.
+    for i in 100..120u32 {
+        commit(&e, &[(key(T, i), Some(format!("c{i}")))]);
+        commit(&e, &[(shard_key(T, 3, i), Some(format!("sc{i}")))]);
+    }
+    settle(&e, T);
+    settle(&e, shard.0);
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let later = sprig_backup::now_ms();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    b.archive_pass(true).unwrap();
+    a.archive_pass(true).unwrap();
+    let r = a.restore(T, Some(later), 10, false).unwrap();
+    assert_eq!(
+        r.units,
+        vec![10, sprig_engine::shards::shard_unit(10, 3).unwrap().0],
+        "{r:?}"
+    );
+    for i in 0..120u32 {
+        assert_eq!(get(&e, &key(10, i)), get(&e, &key(T, i)), "row {i}");
+        assert_eq!(
+            get(&e, &shard_key(10, 3, i)),
+            get(&e, &shard_key(T, 3, i)),
+            "shard row {i}"
+        );
+        assert!(get(&e, &shard_key(10, 3, i)).is_some(), "shard row {i}");
+    }
+    // The next checks find no gap: no backup more.
+    std::thread::sleep(CHECK);
+    assert!(a.daily(sprig_backup::now_ms()).is_empty());
+}
+
+/// SE2426 (b), SE1536: a tenant archiving to the default location while that
+/// is each node's own directory gets no check on its leader: the shard's
+/// archive is in its own leader's directory, which no other node reads, so
+/// the leader would see holes that aren't there. Its gaps show only to a
+/// restore, as before.
+#[test]
+fn a_tenant_on_its_leaders_own_directory_isnt_checked_for_gaps() {
+    let d = Dir::new("gap-away-local");
+    let (_e, a, _b, _shard, _moment) = gap_away(&d, true);
+    let t0 = std::time::Instant::now();
+    while t0.elapsed() < CHECK * 3 {
+        assert!(a.daily(sprig_backup::now_ms()).is_empty());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(a.list(T).unwrap().len(), 1);
+}
+
+/// SE2426 (c): a leader about to hand a unit's leadership to a voter that
+/// may have joined by a snapshot uploads its archive up to the index it
+/// applied first, whether or not a segment is due (here it isn't: 30 s
+/// `close_after`). A unit not led here: nothing, at once. A location that
+/// doesn't answer: `false` after the bound, and the caller goes on.
+#[test]
+fn a_leader_handing_off_archives_up_to_its_applied_index() {
+    let d = Dir::new("leaving");
+    let e = open_engine(&d.0.join("engine"), StoreKind::Rocks);
+    let leading = Arc::new(AtomicBool::new(true));
+    let mut cfg = backup_cfg(&d);
+    let l = Arc::clone(&leading);
+    cfg.leads = Some(Arc::new(move |_| l.load(Ordering::SeqCst)));
+    let loc = std::path::PathBuf::from(&cfg.default_location);
+    let svc = BackupService::open(e.clone(), cfg, Arc::new(common::TestKeys)).unwrap();
+    for i in 0..50u32 {
+        commit(&e, &[(key(T, i), Some(format!("a{i}")))]);
+    }
+    settle(&e, T);
+    svc.backup_now(T).unwrap();
+    for i in 50..80u32 {
+        commit(&e, &[(key(T, i), Some(format!("b{i}")))]);
+    }
+    settle(&e, T);
+    let p = svc.archive_pass(false).unwrap();
+    assert_eq!(p.segments, 0, "not due yet: {p:?}");
+    let applied = e.last_applied_of(UnitId(T));
+    assert!(svc.archive_before_leaving(UnitId(T), std::time::Duration::from_secs(10)));
+    let target = svc.target(T).unwrap();
+    let head = read_head(target.as_ref(), &common::TestKeys, UnitId(T))
+        .unwrap()
+        .unwrap();
+    assert!(head >= applied, "head {head}, applied {applied}");
+
+    // Not led here: nothing uploaded.
+    leading.store(false, Ordering::SeqCst);
+    for i in 80..90u32 {
+        commit(&e, &[(key(T, i), Some(format!("c{i}")))]);
+    }
+    settle(&e, T);
+    let segs = segments(target.as_ref(), T, T).unwrap().len();
+    assert!(svc.archive_before_leaving(UnitId(T), std::time::Duration::from_secs(10)));
+    assert_eq!(segments(target.as_ref(), T, T).unwrap().len(), segs);
+
+    // The location doesn't answer: false after the bound.
+    leading.store(true, Ordering::SeqCst);
+    svc.archive_pass(false).unwrap();
+    std::fs::rename(&loc, d.0.join("away")).unwrap();
+    std::fs::write(&loc, b"not a directory").unwrap();
+    for i in 90..100u32 {
+        commit(&e, &[(key(T, i), Some(format!("d{i}")))]);
+    }
+    settle(&e, T);
+    let t0 = std::time::Instant::now();
+    assert!(!svc.archive_before_leaving(UnitId(T), std::time::Duration::from_millis(300)));
+    let took = t0.elapsed();
+    assert!(
+        took >= std::time::Duration::from_millis(300) && took < std::time::Duration::from_secs(5),
+        "{took:?}"
+    );
+}
+
+/// SE2426 (c), the cost with backups off: a tenant whose backups are off
+/// reads its policy and nothing else before a hand-off or a voter change:
+/// no close, no pass, nothing in the location.
+#[test]
+fn a_tenant_with_backups_off_does_nothing_before_a_hand_off() {
+    let d = Dir::new("leaving-off");
+    let e = open_engine(&d.0.join("engine"), StoreKind::Rocks);
+    let mut cfg = backup_cfg(&d);
+    cfg.leads = Some(Arc::new(|_| true));
+    cfg.policy = Arc::new(|_| {
+        Ok(Policy {
+            enabled: false,
+            ..Policy::default()
+        })
+    });
+    let svc = BackupService::open(e.clone(), cfg, Arc::new(common::TestKeys)).unwrap();
+    for i in 0..20u32 {
+        commit(&e, &[(key(T, i), Some(format!("a{i}")))]);
+    }
+    settle(&e, T);
+    let t0 = std::time::Instant::now();
+    assert!(svc.archive_before_leaving(UnitId(T), std::time::Duration::from_secs(10)));
+    assert!(
+        t0.elapsed() < std::time::Duration::from_millis(50),
+        "{:?}",
+        t0.elapsed()
+    );
+    // Nothing of the tenant in its location.
+    assert!(!d.0.join("backups").join(format!("t{T}")).exists());
+    assert_eq!(e.log_floor_of(UnitId(T), "backup"), None);
+}
