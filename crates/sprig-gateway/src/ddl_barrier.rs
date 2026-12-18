@@ -30,10 +30,18 @@ use sprig_meta::{ListOpts, MetaStore};
 /// How long the gateways get before the ones missing are fenced.
 pub const TIMEOUT: Duration = Duration::from_secs(5);
 
+/// What a gateway gets past its definition drain to load the catalog and
+/// acknowledge, before it is fenced.
+const DRAIN_MARGIN: Duration = Duration::from_secs(3);
+
 /// The barrier over the DC tier's acknowledgement keys.
 pub struct NodeBarrier {
     dc: Arc<dyn MetaStore>,
     timeout: Duration,
+    /// The timeout grows with the gateways' definition drain
+    /// (`ddl.definition_drain_ms`, SE2535): a gateway acknowledges only
+    /// after it.
+    with_drain: bool,
 }
 
 impl std::fmt::Debug for NodeBarrier {
@@ -51,6 +59,7 @@ impl NodeBarrier {
         Self {
             dc,
             timeout: TIMEOUT,
+            with_drain: true,
         }
     }
 
@@ -58,6 +67,7 @@ impl NodeBarrier {
     #[must_use]
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self.with_drain = false;
         self
     }
 
@@ -97,7 +107,13 @@ impl VersionBarrier for NodeBarrier {
         if version == 0 || self.all_hold(tenant, version).await.unwrap_or(false) {
             return Ok(());
         }
-        let out = sprig_shard::lookup::publish::wait_for_gateways(&self.dc, tenant, version, self.timeout)
+        let timeout = if self.with_drain {
+            self.timeout
+                .max(crate::engine::defdrain::bound(tenant.0) + DRAIN_MARGIN)
+        } else {
+            self.timeout
+        };
+        let out = sprig_shard::lookup::publish::wait_for_gateways(&self.dc, tenant, version, timeout)
             .await
             .map_err(|e| {
                 SprigError::new(

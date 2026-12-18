@@ -108,7 +108,16 @@ type Config struct {
 	// Attributes go in Hello beside application (the smart driver's
 	// sprig_redirect, sprig_read_from, sprig_max_lag_ms).
 	Attributes map[string]string
+	// LivenessTimeout: while a request waits for its answer and nothing
+	// has been read from the socket for half of it, the driver sends a
+	// Ping; when nothing at all has been read for the whole of it, the
+	// connection is closed as silent (a frozen node or a cut network that
+	// sends no reset). 0: 2 s; negative: off.
+	LivenessTimeout time.Duration
 }
+
+// DefaultLivenessTimeout is Config.LivenessTimeout's default.
+const DefaultLivenessTimeout = 2 * time.Second
 
 type frame struct {
 	kind    uint8
@@ -131,7 +140,14 @@ type Conn struct {
 	channels []bool
 	closed   *ErrClosed
 	nextID   atomic.Uint32
-	Welcome  struct {
+	// quietSince (unix ns): the last frame read, or the moment a request
+	// was sent on a socket with nothing waiting, whichever is later.
+	quietSince atomic.Int64
+	// silent: closed because the server answered nothing within the
+	// liveness timeout.
+	silent  atomic.Bool
+	done    chan struct{}
+	Welcome struct {
 		ConnectionID       uint64
 		ServerVersion      string
 		MaxChannels        uint32
@@ -217,7 +233,8 @@ func Connect(ctx context.Context, cfg Config) (*Conn, error) {
 	if dl, ok := ctx.Deadline(); ok {
 		_ = nc.SetDeadline(dl)
 	}
-	c := &Conn{nc: nc, w: bufio.NewWriter(nc), routes: map[[2]uint32]chan frame{}, ended: map[uint16]*Error{}, Addr: addr}
+	c := &Conn{nc: nc, w: bufio.NewWriter(nc), routes: map[[2]uint32]chan frame{}, ended: map[uint16]*Error{}, Addr: addr,
+		done: make(chan struct{})}
 	if err := c.handshake(cfg); err != nil {
 		nc.Close()
 		return nil, err
@@ -226,8 +243,70 @@ func Connect(ctx context.Context, cfg Config) (*Conn, error) {
 	c.channels = make([]bool, c.Welcome.MaxChannels+1)
 	c.channels[0] = true
 	c.nextID.Store(10)
+	c.quietSince.Store(time.Now().UnixNano())
 	go c.readLoop()
+	live := cfg.LivenessTimeout
+	if live == 0 {
+		live = DefaultLivenessTimeout
+	}
+	if live > 0 {
+		go c.watch(live)
+	}
 	return c, nil
+}
+
+// watch is the liveness check (review18 #3): while a request waits and
+// nothing has been read for half of t, one Ping goes out on channel 0 (the
+// server answers it on its reader, even while a statement runs); when
+// nothing at all has been read for t, the connection closes as silent, so
+// its waiting requests fail as on a closed socket and the cluster's
+// failover starts.
+func (c *Conn) watch(t time.Duration) {
+	tick := time.NewTicker(max(t/8, 10*time.Millisecond))
+	defer tick.Stop()
+	var pinged int64
+	for {
+		select {
+		case <-c.done:
+			return
+		case <-tick.C:
+		}
+		c.mu.Lock()
+		waiting := len(c.routes) > 0
+		c.mu.Unlock()
+		if !waiting {
+			continue
+		}
+		since := c.quietSince.Load()
+		quiet := time.Since(time.Unix(0, since))
+		if quiet >= t {
+			c.silent.Store(true)
+			c.shut(&Error{Code: 2013, Name: "NO_ANSWER", SQLState: "08S01",
+				Message: fmt.Sprintf("the server sent nothing for %v while a request waited, not even an answer to a ping; the connection is closed", t)})
+			return
+		}
+		if quiet >= t/2 && pinged != since {
+			pinged = since
+			// Not on this goroutine: a write to a frozen peer can block.
+			go func() { _ = c.write(frame{kind: kPing, body: encodePing(1)}) }()
+		}
+	}
+}
+
+// silentClosed says whether the connection was closed by the liveness
+// check (its node answered nothing).
+func (c *Conn) silentClosed() bool { return c.silent.Load() }
+
+// abandon closes the connection as silent because another socket to the
+// same node answered nothing: its waiting requests fail now, not after
+// their own liveness timeout.
+func (c *Conn) abandon() {
+	if c.Closed() {
+		return
+	}
+	c.silent.Store(true)
+	c.shut(&Error{Code: 2013, Name: "NO_ANSWER", SQLState: "08S01",
+		Message: "another socket to this node answered nothing within the liveness timeout; the connection is closed"})
 }
 
 func (c *Conn) handshake(cfg Config) error {
@@ -336,8 +415,20 @@ type bufferedConn struct {
 
 func (b *bufferedConn) Read(p []byte) (int, error) { return b.r.Read(p) }
 
+// liveReader notes every read that brought bytes: the liveness check's
+// clock (a large frame arriving slowly is not silence).
+type liveReader struct{ c *Conn }
+
+func (l liveReader) Read(p []byte) (int, error) {
+	n, err := l.c.nc.Read(p)
+	if n > 0 {
+		l.c.quietSince.Store(time.Now().UnixNano())
+	}
+	return n, err
+}
+
 func (c *Conn) readLoop() {
-	r := bufio.NewReaderSize(c.nc, 64<<10)
+	r := bufio.NewReaderSize(liveReader{c}, 64<<10)
 	for {
 		f, err := readFrame(r)
 		if err != nil {
@@ -383,6 +474,9 @@ func (c *Conn) shut(reason *Error) {
 	c.mu.Lock()
 	if c.closed == nil {
 		c.closed = &ErrClosed{Reason: reason}
+		if c.done != nil {
+			close(c.done)
+		}
 	}
 	for k, ch := range c.routes {
 		close(ch)
@@ -432,6 +526,10 @@ func (c *Conn) send(ch uint16, kind uint8, body []byte) (uint32, chan frame, err
 	if e := c.ended[ch]; e != nil {
 		c.mu.Unlock()
 		return 0, nil, &notSentError{e}
+	}
+	if len(c.routes) == 0 {
+		// The silence the liveness check measures starts now.
+		c.quietSince.Store(time.Now().UnixNano())
 	}
 	c.routes[[2]uint32{uint32(ch), id}] = out
 	c.mu.Unlock()
@@ -581,7 +679,7 @@ func (c *Conn) session(ctx context.Context, database string, taken func()) (*Ses
 	c.mu.Unlock()
 	taken()
 	if n < 0 {
-		return nil, errors.New("sprig: every channel of the connection is open")
+		return nil, &configError{"every channel of the connection is open"}
 	}
 	free := func() {
 		c.mu.Lock()
@@ -606,7 +704,14 @@ func (c *Conn) session(ctx context.Context, database string, taken func()) (*Ses
 			return nil, decodeError(f.body)
 		}
 	case <-ctx.Done():
-		free()
+		// The server opens the channel anyway (review18 #1): close it right
+		// behind the open (the server reads a socket's frames in order) and
+		// free the number only then, so a later open of n finds it free.
+		go func() {
+			ch := uint32(n)
+			_ = c.write(frame{kind: kRequest, request: c.nextID.Add(1), body: request{closeChannel: &ch}.encode()})
+			free()
+		}()
 		return nil, ctx.Err()
 	}
 	return &Session{c: c, ch: uint16(n)}, nil
@@ -661,6 +766,14 @@ func (s *Session) run(ctx context.Context, q *sqlRequest) ([]Result, []Column, u
 	var cur Result
 	var types []WireType
 	var params []Column
+	// Credit goes out once half the window is read, as the Rust and Java
+	// drivers do (SE2546): a small result costs no extra frame and a large
+	// one never waits for the window.
+	window := int(s.c.Welcome.InitialWindowBytes)
+	if window <= 0 {
+		window = 1 << 20
+	}
+	creditAt, unread := max(window/2, 1), 0
 	for {
 		var f frame
 		var ok bool
@@ -690,7 +803,10 @@ func (s *Session) run(ctx context.Context, q *sqlRequest) ([]Result, []Column, u
 				return nil, nil, 0, err
 			}
 			cur.Rows = append(cur.Rows, rows...)
-			_ = s.c.write(frame{kind: kCredit, channel: s.ch, request: id, body: encodeCredit(uint32(len(f.body)))})
+			if unread += len(f.body); unread >= creditAt {
+				_ = s.c.write(frame{kind: kCredit, channel: s.ch, request: id, body: encodeCredit(uint32(unread))})
+				unread = 0
+			}
 		case kDone:
 			d, err := decodeDone(f.body)
 			if err != nil {

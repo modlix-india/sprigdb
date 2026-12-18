@@ -12,6 +12,11 @@
 //!   0.3 s of a survivor naming the new leader (the driver's share; SE2503,
 //!   the Go and Java rule), the balances still add up, and no acknowledged
 //!   transfer is missing.
+//! - **d2 frozen** (review18 #3): the same, but the leader's process is
+//!   frozen (`stack.sh pause`, SIGSTOP: its sockets stay open and answer
+//!   nothing) and resumed (`cont`) after the round: every session commits
+//!   again within 0.6 s of the later of the election and the liveness
+//!   timeout (2 s), which is how long a silent socket is waited for.
 //!
 //! ```sh
 //! tools/live/stack.sh up 3 && tools/live/stack.sh tenant acme
@@ -398,6 +403,26 @@ async fn worker(s: ClusterSession, w: u64, stop: Arc<AtomicBool>, rec: Arc<Mutex
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "live: needs `stack.sh up 3` and its env (see the file's header)"]
 async fn d2_sessions_serve_again_after_a_leader_kill_and_lose_no_acknowledged_write() {
+    d2(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "live: needs `stack.sh up 3` and its env (see the file's header)"]
+async fn d2_frozen_sessions_leave_a_frozen_leader_and_lose_no_acknowledged_write() {
+    d2(true).await;
+}
+
+/// D2's three rounds: the leader killed (`kill -9`), or frozen (SIGSTOP)
+/// and resumed after the round.
+async fn d2(frozen: bool) {
+    let what = if frozen { "froze" } else { "killed" };
+    // A frozen node's sockets answer nothing: the driver waits this long.
+    let liveness = sprig_driver::DEFAULT_LIVENESS_TIMEOUT;
+    let bound = if frozen {
+        Duration::from_millis(600)
+    } else {
+        Duration::from_millis(300)
+    };
     let unit = tenant_id();
     let c = all_seeds_cluster().await;
     let s = c.session(None).await.unwrap();
@@ -418,16 +443,32 @@ async fn d2_sessions_serve_again_after_a_leader_kill_and_lose_no_acknowledged_wr
     let mut report = Vec::new();
     let mut late = Vec::new();
     for round in 1..=3 {
-        let leader = c.layout().leader;
-        let mut l = gw_of(&leader);
+        // The 16 sessions, all on one node: after a restart or a freeze the
+        // node that came back may take its preferred leadership back while
+        // they open (a leader move, not a failure), so they open again then.
+        let mut sessions = Vec::new();
+        for attempt in 1..=10 {
+            sessions.clear();
+            for _ in 0..16 {
+                sessions.push(c.session(Some(DB)).await.unwrap());
+            }
+            let nodes: HashSet<String> = sessions.iter().filter_map(ClusterSession::node).collect();
+            if nodes.len() == 1 {
+                break;
+            }
+            println!(
+                "round {round}: sessions opened on {nodes:?} (a leader move); again ({attempt})"
+            );
+            assert!(attempt < 10, "round {round}: the leader kept moving");
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        let leader = sessions[0].node().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let recs: Vec<Arc<Mutex<Worker>>> = (0..16)
             .map(|_| Arc::new(Mutex::new(Worker::default())))
             .collect();
         let mut tasks = Vec::new();
-        for (w, rec) in recs.iter().enumerate() {
-            let s = c.session(Some(DB)).await.unwrap();
-            assert_eq!(s.node().unwrap(), leader);
+        for (w, (rec, s)) in recs.iter().zip(sessions).enumerate() {
             tasks.push(tokio::spawn(worker(
                 s,
                 u64::try_from(w).unwrap() + u64::try_from(round).unwrap() * 100,
@@ -435,6 +476,7 @@ async fn d2_sessions_serve_again_after_a_leader_kill_and_lose_no_acknowledged_wr
                 Arc::clone(rec),
             )));
         }
+        let mut l = gw_of(&leader);
         tokio::time::sleep(Duration::from_secs(3)).await;
         // Kill the unit's leader now, as the nodes report it: it may have
         // moved since the sessions opened (a restarted node takes its
@@ -447,7 +489,7 @@ async fn d2_sessions_serve_again_after_a_leader_kill_and_lose_no_acknowledged_wr
             );
             l = now;
         }
-        stack(&["kill", &format!("gw{l}")]);
+        stack(&[if frozen { "pause" } else { "kill" }, &format!("gw{l}")]);
         let killed = Instant::now();
         // The election's share: until a survivor names another leader.
         let survivors: Vec<u64> = (1..=3u64).filter(|n| *n != l).collect();
@@ -465,11 +507,16 @@ async fn d2_sessions_serve_again_after_a_leader_kill_and_lose_no_acknowledged_wr
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        // The old driver's path: connect again to the same address.
-        let old = Connection::connect(&cfg(&[native(l)])).await;
+        // The old driver's path: connect again to the same address (a frozen
+        // node accepts the TCP connection and never answers the login).
+        let old = tokio::time::timeout(
+            Duration::from_secs(2),
+            Connection::connect(&cfg(&[native(l)])),
+        )
+        .await;
         println!(
-            "round {round}: the current driver through the killed address: {:?}",
-            old.err()
+            "round {round}: the current driver through the {what} address: {:?}",
+            old.map(Result::err)
         );
         tokio::time::sleep(Duration::from_secs(8)).await;
         stop.store(true, Ordering::Relaxed);
@@ -508,9 +555,11 @@ async fn d2_sessions_serve_again_after_a_leader_kill_and_lose_no_acknowledged_wr
             .map(|t| t.unwrap_or(Duration::MAX))
             .max()
             .unwrap();
-        let share = elected.map(|e| max.saturating_sub(e));
+        // The driver's share: past the election, and for a frozen leader
+        // past the liveness timeout too (nothing can tell it sooner).
+        let share = elected.map(|e| max.saturating_sub(if frozen { e.max(liveness) } else { e }));
         println!(
-            "round {round}: killed gw{l}; new leader named after {elected:?}; \
+            "round {round}: {what} gw{l}; new leader named after {elected:?}; \
              every session committing again after {max:?} (driver share {share:?}); new layout {:?}",
             c.layout()
         );
@@ -539,8 +588,9 @@ async fn d2_sessions_serve_again_after_a_leader_kill_and_lose_no_acknowledged_wr
         }
         let missing = acked.iter().filter(|u| !present.contains(*u)).count();
         let line = format!(
-            "D2 round {round}: killed gw{l}; new leader named after {elected:?}; every session \
+            "D2{} round {round}: {what} gw{l}; new leader named after {elected:?}; every session \
              committing again after {max:?} (driver share {share:?}); {} acknowledged, {missing} missing",
+            if frozen { " frozen" } else { "" },
             acked.len()
         );
         println!("{line}");
@@ -550,13 +600,13 @@ async fn d2_sessions_serve_again_after_a_leader_kill_and_lose_no_acknowledged_wr
         // still shows the others' numbers.
         match share {
             None => late.push(format!("round {round}: no new leader named within 10 s")),
-            Some(d) if d > Duration::from_millis(300) => late.push(format!(
-                "round {round}: driver share {d:?} over 0.3 s (back after {max:?}, election {elected:?})"
+            Some(d) if d > bound => late.push(format!(
+                "round {round}: driver share {d:?} over {bound:?} (back after {max:?}, election {elected:?})"
             )),
             Some(_) => {}
         }
         drop(check);
-        stack(&["start", &format!("gw{l}")]);
+        stack(&[if frozen { "cont" } else { "start" }, &format!("gw{l}")]);
         // The node rejoins before the next round.
         let deadline = Instant::now() + Duration::from_secs(120);
         while leader_of(l, unit).await.is_none() {

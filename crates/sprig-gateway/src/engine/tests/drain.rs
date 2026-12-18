@@ -1,0 +1,139 @@
+//! Older table definitions drained before a gateway acknowledges a newer
+//! one, and refused at commit past the drain (SE2535).
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use sprig_engine::txn::TxnOptions as O;
+
+use super::super::defdrain;
+use super::*;
+
+/// `sbtest1` at catalog version 2 (the same columns and indexes): what
+/// the gateway loads once a change of the table is published.
+fn newer() -> Fake {
+    let mut f = Fake::new();
+    f.tables.insert(
+        "sbtest1".into(),
+        Arc::new(table::parse(ObjectId(10), 2, DB, SBTEST)),
+    );
+    f
+}
+
+fn v2() -> HashMap<u32, u64> {
+    HashMap::from([(10, 2)])
+}
+
+fn errno(r: sprig_common::Result<()>) -> u16 {
+    r.err().map_or(0, |e| e.protocol().mysql_errno)
+}
+
+async fn k_of(e: &Engine, f: &Fake, id: i64) -> String {
+    let o = run(e, f, &format!("SELECT k FROM sbtest1 WHERE id = {id}"), &[])
+        .await
+        .unwrap();
+    format!("{:?}", o.rows)
+}
+
+/// (1) A transaction that wrote under the older definition and commits
+/// within the drain's bound: the drain waits for it, the commit goes
+/// through. Later writes under the older definition fail with 1412 (2).
+#[tokio::test]
+async fn the_drain_waits_for_a_transaction_on_the_older_definition() {
+    let (e, f, _d) = sysbench(3).await;
+    let f2 = newer();
+    let mut tx = e.begin_session(O::default()).unwrap();
+    let p = bind(&f, "UPDATE sbtest1 SET k = 11 WHERE id = 1")
+        .unwrap()
+        .unwrap();
+    e.run_in(TENANT.0, &p, &[], false, &mut tx).await.unwrap();
+    // A statement on the newer definition works its keyspace out: the
+    // older entry, with the transaction on it, is retired, not forgotten.
+    run(&e, &f2, "SELECT k FROM sbtest1 WHERE id = 2", &[])
+        .await
+        .unwrap();
+    let newest = v2();
+    let started = Instant::now();
+    let (left, committed) = tokio::join!(
+        defdrain::settle_on(&e, TENANT.0, &newest, Some(Duration::from_secs(10))),
+        async {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            tx.finish().await
+        }
+    );
+    committed.unwrap();
+    assert_eq!(left, 0, "nobody on the older definition once it is done");
+    assert!(
+        started.elapsed() >= Duration::from_millis(150),
+        "the drain waited for the transaction"
+    );
+    assert!(k_of(&e, &f2, 1).await.contains("11"));
+    // Noted: a write under the older definition can't commit (1412),
+    // in a session's transaction or on its own; reads may.
+    let mut tx = e.begin_session(O::default()).unwrap();
+    let p = bind(&f, "UPDATE sbtest1 SET k = 12 WHERE id = 1")
+        .unwrap()
+        .unwrap();
+    e.run_in(TENANT.0, &p, &[], false, &mut tx).await.unwrap();
+    assert_eq!(errno(tx.finish().await), 1412);
+    let r = run(&e, &f, "UPDATE sbtest1 SET k = 13 WHERE id = 1", &[]).await;
+    assert_eq!(code(r), 1412);
+    let mut tx = e.begin_session(O::default()).unwrap();
+    let q = bind(&f, "SELECT k FROM sbtest1 WHERE id = 1")
+        .unwrap()
+        .unwrap();
+    e.run_in(TENANT.0, &q, &[], false, &mut tx).await.unwrap();
+    tx.finish().await.unwrap();
+    assert!(k_of(&e, &f2, 1).await.contains("11"));
+    // The newer definition writes.
+    run(&e, &f2, "UPDATE sbtest1 SET k = 14 WHERE id = 1", &[])
+        .await
+        .unwrap();
+    assert!(k_of(&e, &f2, 1).await.contains("14"));
+}
+
+/// (1) past its bound: the drain gives up on the transaction, which then
+/// ends with 1412 at COMMIT; its write never shows.
+#[tokio::test]
+async fn past_the_drain_an_older_definition_transaction_ends_with_1412() {
+    let (e, f, _d) = sysbench(3).await;
+    let mut tx = e.begin_session(O::default()).unwrap();
+    let p = bind(&f, "UPDATE sbtest1 SET k = 11 WHERE id = 1")
+        .unwrap()
+        .unwrap();
+    e.run_in(TENANT.0, &p, &[], false, &mut tx).await.unwrap();
+    let started = Instant::now();
+    let left = defdrain::settle_on(&e, TENANT.0, &v2(), Some(Duration::from_millis(200))).await;
+    assert_eq!(left, 1, "the transaction outlived the drain");
+    assert!(started.elapsed() >= Duration::from_millis(200));
+    // The change's next step doesn't wait for it again: its commit fails.
+    let started = Instant::now();
+    let v3 = HashMap::from([(10, 3)]);
+    let left = defdrain::settle_on(&e, TENANT.0, &v3, Some(Duration::from_secs(5))).await;
+    assert_eq!(left, 0);
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(errno(tx.finish().await), 1412);
+    assert!(k_of(&e, &newer(), 1).await.contains("10"));
+}
+
+/// (2) The commit check on its own (no drain): a transaction that wrote
+/// under an older definition than the one noted gets 1412 at COMMIT.
+#[tokio::test]
+async fn a_commit_under_an_older_definition_than_noted_gets_1412() {
+    let (e, f, _d) = sysbench(3).await;
+    let mut tx = e.begin_session(O::default()).unwrap();
+    let p = bind(&f, "DELETE FROM sbtest1 WHERE id = 2")
+        .unwrap()
+        .unwrap();
+    e.run_in(TENANT.0, &p, &[], false, &mut tx).await.unwrap();
+    defdrain::settle_on(&e, TENANT.0, &v2(), None).await;
+    assert_eq!(errno(tx.finish().await), 1412);
+    assert!(k_of(&e, &newer(), 2).await.contains("20"));
+    // Another table's definition is not this one's.
+    let mut tx = e.begin_session(O::default()).unwrap();
+    let p = bind(&f, "INSERT INTO named (name, k) VALUES ('x', 1)")
+        .unwrap()
+        .unwrap();
+    e.run_in(TENANT.0, &p, &[], false, &mut tx).await.unwrap();
+    tx.finish().await.unwrap();
+}

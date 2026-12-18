@@ -16,7 +16,10 @@ package sprig
 // tenant), application=<name>, timeout=<duration>; smart=on|off (default
 // on), readFrom=follower|nearest (every connection a read-only reader on a
 // copy), maxLagMs=<ms> (nearest), maxSocketsPerNode=<n> (4),
-// sessionsPerSocket=<n> (16), failoverTimeout=<duration> (10s).
+// sessionsPerSocket=<n> (16), failoverTimeout=<duration> (10s),
+// retries=<n> (3; 0: none), livenessTimeout=<duration> (2s; 0: off: a
+// socket on which a request waits and nothing arrives for this long, not
+// even a ping's answer, is closed and its sessions fail over).
 
 import (
 	"context"
@@ -105,6 +108,14 @@ func ParseDSNFull(dsn string) (DSN, error) {
 			return DSN{}, err
 		}
 	}
+	if t := q.Get("livenessTimeout"); t != "" {
+		if cfg.LivenessTimeout, err = time.ParseDuration(t); err != nil || cfg.LivenessTimeout < 0 {
+			return DSN{}, fmt.Errorf("sprig: livenessTimeout=%s", t)
+		}
+		if cfg.LivenessTimeout == 0 {
+			cfg.LivenessTimeout = -1 // off
+		}
+	}
 	d := DSN{Config: cfg, Database: strings.TrimPrefix(u.Path, "/"), Smart: true, Options: DefaultClusterOptions()}
 	switch q.Get("smart") {
 	case "", "on", "1", "true":
@@ -128,6 +139,16 @@ func ParseDSNFull(dsn string) (DSN, error) {
 	}
 	if err := num("sessionsPerSocket", &d.Options.SessionsPerSocket); err != nil {
 		return DSN{}, err
+	}
+	if v := q.Get("retries"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 {
+			return DSN{}, fmt.Errorf("sprig: retries=%s", v)
+		}
+		d.Options.Retries = n
+		if n == 0 {
+			d.Options.Retries = -1 // none
+		}
 	}
 	if t := q.Get("failoverTimeout"); t != "" {
 		if d.Options.FailoverTimeout, err = time.ParseDuration(t); err != nil {

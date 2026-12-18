@@ -396,6 +396,9 @@ class Cluster:
 
 _clusters = {}
 _clusters_lock = _threading.Lock()
+# One lock per cluster key while its cluster connects, so a slow connect (up to the failover timeout) holds up only
+# connections with the same key, not every other key or close_clusters() (review18 smarttp 1).
+_key_locks = {}
 
 
 def close_clusters():
@@ -423,11 +426,17 @@ def connect(host="127.0.0.1", port=None, user=None, password=None, database=None
                sessions_per_socket, failover_timeout)
         with _clusters_lock:
             cl = _clusters.get(key)
-            if cl is None:
-                cl = Cluster(seeds, host, port, user, password, None, token, tls, ca_file, server_name, application,
-                             compression, connect_timeout, max_sockets_per_node, sessions_per_socket, None,
-                             failover_timeout)
-                _clusters[key] = cl
+            kl = _key_locks.setdefault(key, _threading.Lock()) if cl is None else None
+        if cl is None:
+            with kl:
+                with _clusters_lock:
+                    cl = _clusters.get(key)
+                if cl is None:
+                    cl = Cluster(seeds, host, port, user, password, None, token, tls, ca_file, server_name,
+                                 application, compression, connect_timeout, max_sockets_per_node,
+                                 sessions_per_socket, None, failover_timeout)
+                    with _clusters_lock:
+                        _clusters[key] = cl
         if read_from:
             return cl.reader(database, read_from, max_lag_ms, autocommit)
         return cl.connection(database, autocommit)

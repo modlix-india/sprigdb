@@ -9,7 +9,7 @@ source: the metric macros in the source tree, and docs/metrics-help.toml
 
 Every metric SprigDB records, as exported on each process's telemetry port (`/metrics`, Prometheus text) and through OTLP. Counters end in `_total`; durations are histograms in seconds.
 
-483 metrics in 58 groups.
+484 metrics in 58 groups.
 
 ## `sprig_advisor_*`
 
@@ -199,6 +199,7 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 |---|---|---|---|---|
 | `sprig_ddl_abandoned_jobs_resolved_total` | counter | `action`, `by`, `owner` | sprig-catalog | Schema-change jobs finished or undone after the process running them stopped; `by` is who resolved it, `owner` is `this_engine` or `gone`, `action` what was done. Unit: count. |
 | `sprig_ddl_backfill_rows_total` | counter | `shard` | sprig-gateway | Rows an online index build's backfill read on this node, per source shard it leads; `shard` is the shard number (0: a table that isn't split). Unit: rows. |
+| `sprig_ddl_definition_drain_left_total` | counter | - | sprig-gateway | Statements and transactions still using a table's older definition when this gateway stopped waiting for them (`ddl.definition_drain_ms`) and acknowledged the newer one; each such transaction ends with 1412 at COMMIT (SE2535). Unit: count. |
 | `sprig_ddl_job_duration_seconds` | histogram | `kind` | sprig-gateway | Time from an online schema change's start to its end, counted where it ended (a job taken over by another node counts from its first start); `kind` is `add_index`, `add_unique`, `drop_index`, `drop_column` or `rewrite`. Unit: seconds. |
 | `sprig_ddl_jobs_total` | counter | `kind`, `outcome` | sprig-catalog, sprig-gateway | Schema-change jobs; `kind` is the job kind (`schema` for a change across MariaDB-era shards; `add_index`, `add_unique`, `drop_index`, `drop_column` or `rewrite` for an online change of an engine table), `outcome` how it ended (`ok` or `rolled_back`). Unit: count. |
 | `sprig_ddl_shard_skew_total` | counter | - | sprig-catalog | Shards whose definition of a table differed from the first shard's after a schema change. Unit: count. |

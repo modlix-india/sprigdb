@@ -139,6 +139,25 @@ final class SprigConnection extends BaseConnection {
         return session.isClosed();
     }
 
+    /**
+     * A pool lends the connection (JDBC 4.3): a transaction lost by an earlier borrower is not this one's, so the
+     * lost-transaction guard is dropped, as Go's ResetSession does (review18 smartgj 3).
+     */
+    @Override
+    public void beginRequest() {
+        if (session instanceof ClusterSession cs) {
+            cs.resetLostTransaction();
+        }
+    }
+
+    /** A pool takes the connection back (JDBC 4.3): the borrower gave its transaction up; the guard is dropped. */
+    @Override
+    public void endRequest() {
+        if (session instanceof ClusterSession cs) {
+            cs.resetLostTransaction();
+        }
+    }
+
     @Override
     public DatabaseMetaData getMetaData() {
         return new SprigDatabaseMetaData(this);

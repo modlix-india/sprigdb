@@ -2338,6 +2338,7 @@ async fn large_updates_and_deletes_go_a_batch_at_a_time() {
 }
 
 mod ddl;
+mod drain;
 mod embedwrite;
 mod fk;
 mod hidden;

@@ -10,6 +10,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"strings"
@@ -38,6 +39,46 @@ type mockNode struct {
 	prepared   map[uint32]bool
 	nextStmt   uint32
 	dead       bool
+
+	// driverfix (review18) switches and counters.
+	window         uint32        // Welcome's initial_window_bytes (0: not sent)
+	maxChannels    uint32        // Welcome's max_channels (0: 64)
+	slowOpen       time.Duration // an OpenChannel is answered this late
+	frozen         bool          // answers nothing, keeps its sockets (SIGSTOP)
+	refuseOpens    bool          // OpenChannel refused retryably, no leader named
+	openLeaderSelf bool          // OpenChannel refused 39502 naming this node
+	opens, closes  int
+	pings, credits int
+	stopped        chan struct{}
+}
+
+// lockedConn: the scripted node writes from more than one goroutine (a
+// slow statement's answer beside the pings it answers meanwhile).
+type lockedConn struct {
+	net.Conn
+	mu sync.Mutex
+}
+
+func (l *lockedConn) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.Conn.Write(p)
+}
+
+// freeze stops the node answering as SIGSTOP would: its sockets stay
+// open, new TCP connections are accepted, nothing is answered.
+func (n *mockNode) freeze() { n.set(func(n *mockNode) { n.frozen = true }) }
+
+// stall blocks a serving goroutine of a frozen node until the node is
+// killed; false when not frozen.
+func (n *mockNode) stall() bool {
+	n.mu.Lock()
+	f := n.frozen
+	n.mu.Unlock()
+	if f {
+		<-n.stopped
+	}
+	return f
 }
 
 func newMockNode(t *testing.T) *mockNode {
@@ -46,7 +87,8 @@ func newMockNode(t *testing.T) *mockNode {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n := &mockNode{t: t, ln: ln, addr: ln.Addr().String(), errs: map[string]*Error{}, prepared: map[uint32]bool{}}
+	n := &mockNode{t: t, ln: ln, addr: ln.Addr().String(), errs: map[string]*Error{}, prepared: map[uint32]bool{},
+		stopped: make(chan struct{})}
 	go func() {
 		for {
 			c, err := ln.Accept()
@@ -66,6 +108,9 @@ func newMockNode(t *testing.T) *mockNode {
 // kill stops the node: its listener and every connection (as kill -9).
 func (n *mockNode) kill() {
 	n.mu.Lock()
+	if !n.dead {
+		close(n.stopped)
+	}
 	n.dead = true
 	cs := n.conns
 	n.conns = nil
@@ -136,15 +181,16 @@ func encodeTestLayout(l *Layout) []byte {
 	return w.b
 }
 
-func (n *mockNode) serve(c net.Conn) {
-	defer c.Close()
+func (n *mockNode) serve(raw net.Conn) {
+	defer raw.Close()
 	var pre [8]byte
-	if _, err := io.ReadFull(c, pre[:]); err != nil {
+	if _, err := io.ReadFull(raw, pre[:]); err != nil {
 		return
 	}
-	r := bufio.NewReader(c)
+	r := bufio.NewReader(raw)
+	c := &lockedConn{Conn: raw}
 	f, err := readFrame(r)
-	if err != nil || f.kind != kHello {
+	if err != nil || f.kind != kHello || n.stall() {
 		return
 	}
 	attrs := map[string]string{}
@@ -166,10 +212,19 @@ func (n *mockNode) serve(c net.Conn) {
 	n.mu.Lock()
 	n.hellos = append(n.hellos, attrs)
 	n.mu.Unlock()
+	n.mu.Lock()
+	maxCh, win := n.maxChannels, n.window
+	n.mu.Unlock()
+	if maxCh == 0 {
+		maxCh = 64
+	}
 	var wl pbWriter
 	wl.uint(1, 1)
 	wl.uint(5, 7)
-	wl.uint(7, 64)
+	wl.uint(7, uint64(maxCh))
+	if win > 0 {
+		wl.uint(9, uint64(win))
+	}
 	if writeFrame(c, frame{kind: kWelcome, request: f.request, body: wl.b}) != nil {
 		return
 	}
@@ -194,6 +249,7 @@ func (n *mockNode) serve(c net.Conn) {
 		return
 	}
 	inTxn := map[uint16]bool{}
+	open := map[uint32]bool{}
 	done := func(ch uint16, id uint32, stmt uint32) error {
 		var d pbWriter
 		d.uint(1, 1)
@@ -203,12 +259,15 @@ func (n *mockNode) serve(c net.Conn) {
 	}
 	for {
 		f, err := readFrame(r)
-		if err != nil {
+		if err != nil || n.stall() {
 			return
 		}
 		switch f.kind {
 		case kPing:
+			n.set(func(n *mockNode) { n.pings++ })
 			_ = writeFrame(c, frame{kind: kPong, channel: f.channel, request: f.request, body: f.body})
+		case kCredit:
+			n.set(func(n *mockNode) { n.credits++ })
 		case kGoaway:
 			return
 		case kRequest:
@@ -216,6 +275,36 @@ func (n *mockNode) serve(c net.Conn) {
 			for _, x := range fs {
 				switch x.num {
 				case 1, 2: // open / close channel
+					var ch uint32
+					if cf, _ := pbFields(x.bytes); len(cf) > 0 && cf[0].num == 1 {
+						ch = uint32(cf[0].u)
+					}
+					if x.num == 2 {
+						delete(open, ch)
+						n.set(func(n *mockNode) { n.closes++ })
+						_ = done(0, f.request, 0)
+						continue
+					}
+					n.mu.Lock()
+					n.opens++
+					slow, refuse, self := n.slowOpen, n.refuseOpens, n.openLeaderSelf
+					n.mu.Unlock()
+					time.Sleep(slow)
+					var e *Error
+					switch {
+					case refuse:
+						e = &Error{Code: 39788, Message: "not serving yet", Retryable: true}
+					case self:
+						e = &Error{Code: 39502, SQLState: "08S01", Message: "connect to " + n.addr, Retryable: true, Leader: n.addr}
+					case open[ch]:
+						// As the gateway (native/conn.rs): not retryable.
+						e = &Error{Code: 39150, Message: fmt.Sprintf("channel %d is open already", ch)}
+					}
+					if e != nil {
+						_ = writeFrame(c, frame{kind: kError, flags: flagLast, request: f.request, body: encodeTestError(e)})
+						continue
+					}
+					open[ch] = true
 					_ = done(0, f.request, 0)
 				case 4: // layout
 					n.mu.Lock()
@@ -238,7 +327,7 @@ func (n *mockNode) serve(c net.Conn) {
 }
 
 // sql answers one SqlRequest; true when the socket was closed.
-func (n *mockNode) sql(c net.Conn, f frame, body []byte, inTxn map[uint16]bool, done func(uint16, uint32, uint32) error) bool {
+func (n *mockNode) sql(c *lockedConn, f frame, body []byte, inTxn map[uint16]bool, done func(uint16, uint32, uint32) error) bool {
 	fs, _ := pbFields(body)
 	for _, x := range fs {
 		switch x.num {
@@ -251,6 +340,29 @@ func (n *mockNode) sql(c net.Conn, f frame, body []byte, inTxn map[uint16]bool, 
 			if hang {
 				c.Close()
 				return true
+			}
+			switch q {
+			case "SLEEP 4":
+				// Answered 4 s later; the node answers pings meanwhile.
+				go func(ch uint16, id uint32) {
+					time.Sleep(4 * time.Second)
+					var d pbWriter
+					d.uint(1, 1)
+					_ = writeFrame(c, frame{kind: kDone, flags: flagLast, channel: ch, request: id, body: d.b})
+				}(f.channel, f.request)
+				return false
+			case "SELECT small", "SELECT big":
+				// Row batches of no columns, padded (the padding is read as
+				// bytes of the result, which is what Credit counts).
+				k, size := 1, 1
+				if q == "SELECT big" {
+					k, size = 10, 1000
+				}
+				for i := 0; i < k; i++ {
+					_ = writeFrame(c, frame{kind: kRowBatch, channel: f.channel, request: f.request, body: make([]byte, size)})
+				}
+				_ = done(f.channel, f.request, 0)
+				return false
 			}
 			if e != nil {
 				_ = writeFrame(c, frame{kind: kError, flags: flagLast, channel: f.channel, request: f.request, body: encodeTestError(e)})

@@ -37,7 +37,7 @@ const r = await cluster.reader('shop', 'follower')                       // read
 await cluster.end()
 ```
 
-- Options beside the login: `readFrom` (`'follower'` or `'nearest'`, with `maxLagMs`) makes `getSession` hand out reader sessions; the second argument sets `maxSocketsPerNode` (4), `sessionsPerSocket` (16), `socketRequestsPerS`, `failoverTimeoutMs` (10,000) and `retries` (3).
+- Options beside the login: `readFrom` (`'follower'` or `'nearest'`, with `maxLagMs`) makes `getSession` hand out reader sessions; the second argument sets `maxSocketsPerNode` (4), `sessionsPerSocket` (16), `socketRequestsPerS`, `failoverTimeoutMs` (10,000) and `retries` (3). A socket that answers nothing, not even a ping, for 2 s while a statement waits is closed and its sessions reopen elsewhere (a frozen node or a network cut; the Rust core's `liveness_timeout`).
 - A request the server answered `retryable` outside a transaction runs again. A request whose socket broke while it waited may have run: its error goes to you (`retryable` says you may run it again). A transaction lost with its node refuses every statement until `BEGIN` or `ROLLBACK` (`session.transactionLost()`).
 - `session.node()`, `cluster.layout()` and `cluster.sockets()` say where things run. `end()` stops new sessions; the sockets close when the open sessions end.
 

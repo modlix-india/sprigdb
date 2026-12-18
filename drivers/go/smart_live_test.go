@@ -13,6 +13,10 @@ package sprig
 //     killed (kill -9), 3 times: every connection commits again within the
 //     election + 0.3 s, the balances add up, no acknowledged transfer is
 //     missing.
+//   - D2 frozen (review18 #3): the same with the leader's gateway stopped
+//     (SIGSTOP, `stack.sh pause`) instead of killed, so no reset reaches
+//     the driver: every connection commits again within max(election,
+//     the 2 s liveness timeout) + 0.6 s; the gateway is continued after.
 
 import (
 	"context"
@@ -426,8 +430,17 @@ func bankLoop(ctx context.Context, c *sql.Conn, w int64, stop *atomic.Bool, rec 
 	}
 }
 
-func TestSmartD2ConnectionsServeAgainAfterALeaderKill(t *testing.T) {
+func TestSmartD2ConnectionsServeAgainAfterALeaderKill(t *testing.T) { smartD2(t, false) }
+
+// TestSmartD2Frozen: D2 with the leader's gateway frozen (SIGSTOP).
+func TestSmartD2Frozen(t *testing.T) { smartD2(t, true) }
+
+func smartD2(t *testing.T, frozen bool) {
 	smartLive(t)
+	how := "killed"
+	if frozen {
+		how = "froze"
+	}
 	ctx := context.Background()
 	unit := tenantUnit(t)
 	rows := make([]string, 100)
@@ -483,7 +496,14 @@ func TestSmartD2ConnectionsServeAgainAfterALeaderKill(t *testing.T) {
 			t.Logf("round %d: the leader moved from gw%d to gw%d since the connections opened", round, l, now)
 			l = now
 		}
-		stackCmd(t, "kill", fmt.Sprintf("gw%d", l))
+		if frozen {
+			stackCmd(t, "pause", fmt.Sprintf("gw%d", l))
+			// A failed round mustn't leave the gateway stopped.
+			stack, gw := liveVar(t, "SPRIG_OPS_STACK"), fmt.Sprintf("gw%d", l)
+			t.Cleanup(func() { _ = exec.Command("bash", stack, "cont", gw).Run() })
+		} else {
+			stackCmd(t, "kill", fmt.Sprintf("gw%d", l))
+		}
 		killed := time.Now()
 		var elected time.Duration
 		for time.Since(killed) < 10*time.Second && elected == 0 {
@@ -499,7 +519,7 @@ func TestSmartD2ConnectionsServeAgainAfterALeaderKill(t *testing.T) {
 		}
 		// Today's driver's path: connect again to the same address.
 		_, oldErr := Connect(ctx, Config{Addr: leader, User: liveVar(t, "SPRIG_LIVE_USER"), Password: liveVar(t, "SPRIG_LIVE_PASSWORD"), NoTLS: true, Timeout: 2 * time.Second})
-		t.Logf("round %d: today's driver through the killed address: %v", round, oldErr)
+		t.Logf("round %d: today's driver through the %s gateway's address: %v", round, how, oldErr)
 		time.Sleep(8 * time.Second)
 		stop.Store(true)
 		wg.Wait()
@@ -519,9 +539,19 @@ func TestSmartD2ConnectionsServeAgainAfterALeaderKill(t *testing.T) {
 			acked = append(acked, r.acked...)
 			t.Logf("round %d worker %d: %d commits, back after %v, first errors %v", round, i, len(r.acked), took, r.errs)
 		}
-		share := back - elected
-		line := fmt.Sprintf("D2 round %d: killed gw%d; new leader named after %v; every connection committing again after %v (driver share %v); %d acknowledged",
-			round, l, elected, back, share, len(acked))
+		// Killed: the driver's share is what follows the election. Frozen:
+		// nothing tells the driver, so its share starts when the liveness
+		// check may close the socket, or at the election if that is later.
+		from, bound := elected, 300*time.Millisecond
+		if frozen {
+			from, bound = max(elected, DefaultLivenessTimeout), 600*time.Millisecond
+		}
+		share := back - from
+		line := fmt.Sprintf("D2 round %d: %s gw%d; new leader named after %v; every connection committing again after %v (driver share %v); %d acknowledged",
+			round, how, l, elected, back, share, len(acked))
+		if frozen {
+			line = "frozen " + line
+		}
 		t.Log(line)
 		// Nothing acknowledged is lost, and the money adds up.
 		var sum int64
@@ -561,13 +591,17 @@ func TestSmartD2ConnectionsServeAgainAfterALeaderKill(t *testing.T) {
 		if elected == 0 {
 			t.Fatalf("round %d: no new leader named within 10 s", round)
 		}
-		if share > 300*time.Millisecond {
-			t.Errorf("round %d: D2 driver share %v over 0.3 s", round, share)
+		if share > bound {
+			t.Errorf("round %d: D2 driver share %v over %v (%s)", round, share, bound, how)
 		}
 		for _, c := range conns {
 			c.Close()
 		}
-		stackCmd(t, "start", fmt.Sprintf("gw%d", l))
+		if frozen {
+			stackCmd(t, "cont", fmt.Sprintf("gw%d", l))
+		} else {
+			stackCmd(t, "start", fmt.Sprintf("gw%d", l))
+		}
 		deadline := time.Now().Add(120 * time.Second)
 		for leaderOf(t, l, unit) == 0 {
 			if time.Now().After(deadline) {

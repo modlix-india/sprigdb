@@ -1155,7 +1155,8 @@ impl Engine {
 
     /// Makes later statements on the table wait for the caller (which
     /// holds the table's lock), then waits until no statement or
-    /// transaction uses the table through the keyspace `sp` was taken from.
+    /// transaction uses the table through the keyspace `sp` was taken from
+    /// or an entry an older definition left (SE2535).
     /// When they don't finish in time the table is left as it was.
     async fn quiesce(&self, sp: &Space, wait: Duration) -> Result<()> {
         let key = (sp.tenant, sp.object);
@@ -1173,7 +1174,9 @@ impl Engine {
             _ => Arc::strong_count(&sp.ids),
         };
         let deadline = Instant::now() + wait;
-        while users(&removed) > 1 {
+        // The users of entries an older definition left (SE2535) count
+        // too, those whose commits fail aside.
+        while users(&removed) + self.retired_users(sp.tenant, sp.object) > 1 {
             if Instant::now() >= deadline {
                 if let Some(c) = removed {
                     self.spaces

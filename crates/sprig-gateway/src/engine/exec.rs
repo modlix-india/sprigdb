@@ -795,6 +795,7 @@ impl Engine {
             }
             break r?;
         };
+        tx.definition_current(tenant, &plan.table)?;
         tx.finish().await?;
         // The table's statistics, when its writes made them stale.
         super::stats::wrote(tenant, &plan.table);

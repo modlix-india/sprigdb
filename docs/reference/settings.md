@@ -9,7 +9,7 @@ source: the settings registry (sprig-settings)
 
 Every setting SprigDB declares, with its default, the scopes that may set it, hard bounds and when a change applies. Settings resolve from the most specific scope: object, database, tenant and its ancestors, cluster, data center, global, then the built-in default. Read them with `SHOW SPRIG SETTINGS`, change them with `ALTER TENANT|DATABASE|TABLE … SPRIG SET (key = value)` or `sprigctl settings`.
 
-593 settings in 57 groups.
+594 settings in 57 groups.
 
 ## `advisor`
 
@@ -312,6 +312,7 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 |---|---|---|---|---|---|---|
 | `ddl.backfill_mb_per_second` | int | `16` | tenant, dc, global | 1 to 1024 | live | MiB of index entries per second each source shard of an online index build writes at most; lowered by itself while the logs' commit latency is above 1.5 times its level when the build began |
 | `ddl.backfill_parallel` | int | `4` | tenant, dc, global | 1 to 64 | live | Source shards of one online index build that each node backfills at once |
+| `ddl.definition_drain_ms` | int | `2000` | tenant, dc, global | 0 to 60000 | live | How long each gateway waits for its open statements and transactions on a table's older definition before it acknowledges a definition change; past it, those transactions end with 1412 at COMMIT |
 
 ## `decisions`
 

@@ -8,6 +8,7 @@ import java.sql.DriverPropertyInfo;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
 import java.sql.SQLNonTransientConnectionException;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.Properties;
@@ -25,13 +26,16 @@ import java.util.logging.Logger;
  * served and connects there itself, and a node failure or leader move is handled inside the driver (SE2499). More
  * parameters: {@code smart=on|off} (off: one native connection per JDBC connection, to the first host), {@code
  * readFrom=follower|nearest} (read-only reader connections on a copy), {@code maxLagMs}, {@code maxSocketsPerNode}
- * (4), {@code sessionsPerSocket} (16), {@code failoverTimeout} (ms, 10000).
+ * (4), {@code sessionsPerSocket} (16), {@code failoverTimeout} (ms, 10000), {@code livenessTimeoutMs} (2000; a socket
+ * with a request waiting that reads nothing for this long is closed, a ping going out at half of it; 0: off).
  */
 public final class SprigDriver implements java.sql.Driver {
     static final String PREFIX = "jdbc:sprig://";
 
     /** The clusters of this process, by URL and login. */
     private static final Map<String, Cluster> CLUSTERS = new ConcurrentHashMap<>();
+    /** One lock per cluster key, so a slow first connect holds up only connections of its own key (review18 smarttp 1). */
+    private static final Map<String, Object> MAKING = new ConcurrentHashMap<>();
 
     static {
         try {
@@ -125,7 +129,7 @@ public final class SprigDriver implements java.sql.Driver {
             return new NativeConnection.Options(hp.host(), hp.port(), props.getProperty("user", ""),
                     props.getProperty("password"), props.getProperty("token"),
                     !"off".equals(props.getProperty("tls", "required")), props.getProperty("application"),
-                    num("connectTimeout", 10000));
+                    num("connectTimeout", 10000), Map.of(), num("livenessTimeoutMs", NativeConnection.LIVENESS_MS));
         }
     }
 
@@ -162,7 +166,7 @@ public final class SprigDriver implements java.sql.Driver {
         if (c != null) {
             return c;
         }
-        synchronized (CLUSTERS) {
+        synchronized (MAKING.computeIfAbsent(key, k -> new Object())) {
             c = CLUSTERS.get(key);
             if (c == null) {
                 c = new Cluster(u.hosts(), u.native0(u.hosts().split(",")[0]), u.options());
@@ -174,9 +178,11 @@ public final class SprigDriver implements java.sql.Driver {
 
     /** Closes every cluster's sockets (their connections end); later connections make new ones. */
     public static void closeClusters() {
-        synchronized (CLUSTERS) {
-            CLUSTERS.values().forEach(Cluster::close);
-            CLUSTERS.clear();
+        for (String k : List.copyOf(CLUSTERS.keySet())) {
+            Cluster c = CLUSTERS.remove(k);
+            if (c != null) {
+                c.close();
+            }
         }
     }
 
@@ -195,6 +201,7 @@ public final class SprigDriver implements java.sql.Driver {
             new DriverPropertyInfo("application", null),
             new DriverPropertyInfo("smart", "on"),
             new DriverPropertyInfo("readFrom", null),
+            new DriverPropertyInfo("livenessTimeoutMs", Integer.toString(NativeConnection.LIVENESS_MS)),
         };
     }
 

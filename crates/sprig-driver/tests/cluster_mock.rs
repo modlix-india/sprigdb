@@ -8,6 +8,10 @@
 //! for redirects (`sprig_redirect`) on a node that doesn't lead is answered
 //! 39502 naming the leader; a login without it is served where it lands (no
 //! relay here). `SELECT node` answers the serving node's number (1-based).
+//! As the gateway, a node refuses to open a channel already open on the
+//! connection and answers `Ping`. Switches make a node slow to open, freeze
+//! (sockets kept, nothing answered: SIGSTOP), refuse opens, or redirect in a
+//! cycle (review18 part B).
 
 #![allow(
     clippy::unwrap_used,
@@ -31,6 +35,7 @@ use sprig_proto_native::messages::{
 };
 use sprig_proto_native::rows::{RowEncoder, WireType};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
@@ -49,6 +54,19 @@ struct Mock {
     retries: AtomicU64,
     tasks: Mutex<Vec<Vec<JoinHandle<()>>>>,
     dead: Vec<AtomicBool>,
+    /// Frozen nodes: their sockets stay open and nothing is answered.
+    frozen: Vec<AtomicBool>,
+    /// `OpenChannel` answered after this many milliseconds.
+    open_delay_ms: AtomicU64,
+    /// `OpenChannel` refused: 1 retryable naming no leader (39788), 2 with
+    /// 39502 naming the node itself.
+    refuse_opens: AtomicUsize,
+    /// Redirect logins go back and forth: nodes 1 and 2 name each other.
+    cycle: AtomicBool,
+    /// Per node: `OpenChannel` and `CloseChannel` requests seen, `Ping`s.
+    opens: Vec<AtomicU64>,
+    closes: Vec<AtomicU64>,
+    pings: Vec<AtomicU64>,
 }
 
 impl Mock {
@@ -70,6 +88,13 @@ impl Mock {
             retries: AtomicU64::new(0),
             tasks: Mutex::new((0..nodes).map(|_| Vec::new()).collect()),
             dead: (0..nodes).map(|_| AtomicBool::new(false)).collect(),
+            frozen: (0..nodes).map(|_| AtomicBool::new(false)).collect(),
+            open_delay_ms: AtomicU64::new(0),
+            refuse_opens: AtomicUsize::new(0),
+            cycle: AtomicBool::new(false),
+            opens: (0..nodes).map(|_| AtomicU64::new(0)).collect(),
+            closes: (0..nodes).map(|_| AtomicU64::new(0)).collect(),
+            pings: (0..nodes).map(|_| AtomicU64::new(0)).collect(),
         });
         for (i, l) in ls.into_iter().enumerate() {
             let mm = Arc::clone(&m);
@@ -91,6 +116,16 @@ impl Mock {
         for h in self.tasks.lock().unwrap()[i].drain(..) {
             h.abort();
         }
+    }
+
+    /// Node `i` freezes: it keeps its sockets and accepts new ones, and
+    /// answers nothing (a SIGSTOP, or a cut that sends no RST).
+    fn freeze(&self, i: usize) {
+        self.frozen[i].store(true, Ordering::SeqCst);
+    }
+
+    fn is_frozen(&self, i: usize) -> bool {
+        self.frozen[i].load(Ordering::SeqCst)
     }
 
     fn served(&self, i: usize) -> u64 {
@@ -119,31 +154,41 @@ impl Mock {
     }
 }
 
+/// A mock connection's reading side.
 struct Conn {
-    s: TcpStream,
+    r: OwnedReadHalf,
     buf: BytesMut,
     codec: FrameCodec,
 }
 
 impl Conn {
-    async fn send(&mut self, f: Frame) -> bool {
-        let mut b = BytesMut::new();
-        self.codec.encode(&f, &mut b).unwrap();
-        self.s.write_all(&b).await.is_ok()
-    }
-
     async fn frame(&mut self) -> Option<Frame> {
         loop {
             if let Some(f) = self.codec.decode(&mut self.buf).ok()? {
                 return Some(f);
             }
-            if self.s.read_buf(&mut self.buf).await.ok()? == 0 {
+            if self.r.read_buf(&mut self.buf).await.ok()? == 0 {
                 return None;
             }
         }
     }
+}
 
-    async fn error(&mut self, ch: u16, request: u32, code: u32, retryable: bool, leader: &str) {
+/// A mock connection's writing side, shared with answers sent later.
+#[derive(Clone)]
+struct W {
+    w: Arc<tokio::sync::Mutex<OwnedWriteHalf>>,
+    codec: FrameCodec,
+}
+
+impl W {
+    async fn send(&self, f: Frame) -> bool {
+        let mut b = BytesMut::new();
+        self.codec.encode(&f, &mut b).unwrap();
+        self.w.lock().await.write_all(&b).await.is_ok()
+    }
+
+    async fn error(&self, ch: u16, request: u32, code: u32, retryable: bool, leader: &str) {
         let e = ErrorMsg {
             code,
             name: format!("E{code}"),
@@ -156,12 +201,12 @@ impl Conn {
             .await;
     }
 
-    async fn done(&mut self, ch: u16, request: u32, d: &Done) {
+    async fn done(&self, ch: u16, request: u32, d: &Done) {
         self.send(Frame::message(Kind::Done, ch, request, d).last())
             .await;
     }
 
-    async fn int_row(&mut self, ch: u16, request: u32, v: i64, in_txn: bool) {
+    async fn int_row(&self, ch: u16, request: u32, v: i64, in_txn: bool) {
         let col = Column {
             name: "n".into(),
             r#type: ColumnType::Int64 as i32,
@@ -187,16 +232,25 @@ impl Conn {
 }
 
 async fn serve_one(m: Arc<Mock>, i: usize, s: TcpStream) {
+    let (r, w) = s.into_split();
     let mut c = Conn {
-        s,
+        r,
         buf: BytesMut::new(),
         codec: FrameCodec::default(),
     };
+    let out = W {
+        w: Arc::new(tokio::sync::Mutex::new(w)),
+        codec: FrameCodec::default(),
+    };
     let mut preface = [0u8; 8];
-    if c.s.read_exact(&mut preface).await.is_err() {
+    if c.r.read_exact(&mut preface).await.is_err() {
         return;
     }
     let Some(f) = c.frame().await else { return };
+    if m.is_frozen(i) {
+        // Accepted by the kernel, never answered.
+        std::future::pending::<()>().await;
+    }
     let hello: Hello = f.decode().unwrap();
     let w = Welcome {
         version: 1,
@@ -209,19 +263,25 @@ async fn serve_one(m: Arc<Mock>, i: usize, s: TcpStream) {
         initial_window_bytes: 1 << 20,
         ..Welcome::default()
     };
-    c.send(Frame::message(Kind::Welcome, 0, 1, &w)).await;
+    out.send(Frame::message(Kind::Welcome, 0, 1, &w)).await;
     let Some(f) = c.frame().await else { return };
     let _start: AuthStart = f.decode().unwrap();
     let attr = |k: &str| hello.attributes.get(k).cloned().unwrap_or_default();
     let reader = !attr("sprig_read_from").is_empty();
     let leader = m.leader.load(Ordering::SeqCst);
+    if attr("sprig_redirect") == "1" && !reader && m.cycle.load(Ordering::SeqCst) {
+        let next = usize::from(i == 0);
+        out.error(0, f.request, 39_502, true, &m.addrs[next]).await;
+        return;
+    }
     if attr("sprig_redirect") == "1" && !reader && leader != i {
         if leader == NONE {
             // An election: no one to name yet.
-            c.error(0, f.request, 39_788, true, "").await;
+            out.error(0, f.request, 39_788, true, "").await;
         } else {
             m.redirected[i].fetch_add(1, Ordering::SeqCst);
-            c.error(0, f.request, 39_502, true, &m.addrs[leader]).await;
+            out.error(0, f.request, 39_502, true, &m.addrs[leader])
+                .await;
         }
         return;
     }
@@ -236,24 +296,51 @@ async fn serve_one(m: Arc<Mock>, i: usize, s: TcpStream) {
         host: "127.0.0.1".into(),
         ..AuthOk::default()
     };
-    c.send(Frame::message(Kind::AuthOk, 0, f.request, &ok))
+    out.send(Frame::message(Kind::AuthOk, 0, f.request, &ok))
         .await;
     let mut txn: HashMap<u16, bool> = HashMap::new();
+    let mut open: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let node = i64::try_from(i + 1).unwrap();
     while let Some(f) = c.frame().await {
+        if m.is_frozen(i) {
+            std::future::pending::<()>().await;
+        }
         match (f.kind, f.channel) {
+            (Kind::Ping, ch) => {
+                m.pings[i].fetch_add(1, Ordering::SeqCst);
+                out.send(Frame::new(Kind::Pong, ch, f.request, f.body).last())
+                    .await;
+            }
             (Kind::Request, 0) => {
                 let r: Request = f.decode().unwrap();
                 match r.body {
-                    Some(request::Body::OpenChannel(_) | request::Body::CloseChannel(_)) => {
-                        c.done(0, f.request, &Done::default()).await;
+                    Some(request::Body::OpenChannel(o)) => {
+                        m.opens[i].fetch_add(1, Ordering::SeqCst);
+                        let delay = m.open_delay_ms.load(Ordering::SeqCst);
+                        if delay > 0 {
+                            tokio::time::sleep(Duration::from_millis(delay)).await;
+                        }
+                        match m.refuse_opens.load(Ordering::SeqCst) {
+                            1 => out.error(0, f.request, 39_788, true, "").await,
+                            2 => out.error(0, f.request, 39_502, true, &m.addrs[i]).await,
+                            // As the gateway: one session per channel number.
+                            _ if !open.insert(o.channel) => {
+                                out.error(0, f.request, 39_150, false, "").await;
+                            }
+                            _ => out.done(0, f.request, &Done::default()).await,
+                        }
+                    }
+                    Some(request::Body::CloseChannel(cl)) => {
+                        m.closes[i].fetch_add(1, Ordering::SeqCst);
+                        open.remove(&cl.channel);
+                        out.done(0, f.request, &Done::default()).await;
                     }
                     Some(request::Body::Layout(_)) if m.layouts => {
                         let l = m.layout(i);
-                        c.send(Frame::message(Kind::LAYOUT, 0, f.request, &l).last())
+                        out.send(Frame::message(Kind::LAYOUT, 0, f.request, &l).last())
                             .await;
                     }
-                    _ => c.error(0, f.request, 39_150, false, "").await,
+                    _ => out.error(0, f.request, 39_150, false, "").await,
                 }
             }
             (Kind::Request, ch) => {
@@ -264,7 +351,17 @@ async fn serve_one(m: Arc<Mock>, i: usize, s: TcpStream) {
                 let in_txn = txn.get(&ch).copied().unwrap_or(false);
                 match sql.op {
                     Some(sql_request::Op::Query(q)) if q == "SELECT node" => {
-                        c.int_row(ch, f.request, node, in_txn).await;
+                        out.int_row(ch, f.request, node, in_txn).await;
+                    }
+                    // A statement that runs 4 s: the node still reads (and
+                    // answers pings) meanwhile.
+                    Some(sql_request::Op::Query(q)) if q == "SLEEP4" => {
+                        let out = out.clone();
+                        let id = f.request;
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_secs(4)).await;
+                            out.int_row(ch, id, node, in_txn).await;
+                        });
                     }
                     Some(sql_request::Op::Query(q)) if q == "BEGIN" => {
                         txn.insert(ch, true);
@@ -272,21 +369,21 @@ async fn serve_one(m: Arc<Mock>, i: usize, s: TcpStream) {
                             in_transaction: true,
                             ..Done::default()
                         };
-                        c.done(ch, f.request, &d).await;
+                        out.done(ch, f.request, &d).await;
                     }
                     Some(sql_request::Op::Query(q)) if q == "COMMIT" || q == "ROLLBACK" => {
                         txn.insert(ch, false);
-                        c.done(ch, f.request, &Done::default()).await;
+                        out.done(ch, f.request, &Done::default()).await;
                     }
                     Some(sql_request::Op::Query(q)) if q == "RETRY" => {
                         if m.retries.fetch_add(1, Ordering::SeqCst) == 0 {
-                            c.error(ch, f.request, 1213, true, "").await;
+                            out.error(ch, f.request, 1213, true, "").await;
                         } else {
                             let d = Done {
                                 in_transaction: in_txn,
                                 ..Done::default()
                             };
-                            c.done(ch, f.request, &d).await;
+                            out.done(ch, f.request, &d).await;
                         }
                     }
                     Some(sql_request::Op::Query(q)) if q.starts_with("UPDATE") => {
@@ -295,28 +392,28 @@ async fn serve_one(m: Arc<Mock>, i: usize, s: TcpStream) {
                             in_transaction: in_txn,
                             ..Done::default()
                         };
-                        c.done(ch, f.request, &d).await;
+                        out.done(ch, f.request, &d).await;
                     }
                     Some(sql_request::Op::Prepare(_)) => {
                         let h = ResultHeader::default();
-                        c.send(Frame::message(Kind::ResultHeader, ch, f.request, &h))
+                        out.send(Frame::message(Kind::ResultHeader, ch, f.request, &h))
                             .await;
                         let d = Done {
                             statement_id: 100 + u32::try_from(i).unwrap(),
                             ..Done::default()
                         };
-                        c.done(ch, f.request, &d).await;
+                        out.done(ch, f.request, &d).await;
                     }
                     // A statement prepared here answers this node's number;
                     // one prepared elsewhere is unknown (1243).
                     Some(sql_request::Op::Execute(id)) => {
                         if id == 100 + u32::try_from(i).unwrap() {
-                            c.int_row(ch, f.request, node, in_txn).await;
+                            out.int_row(ch, f.request, node, in_txn).await;
                         } else {
-                            c.error(ch, f.request, 1243, false, "").await;
+                            out.error(ch, f.request, 1243, false, "").await;
                         }
                     }
-                    _ => c.error(ch, f.request, 1064, false, "").await,
+                    _ => out.error(ch, f.request, 1064, false, "").await,
                 }
             }
             (Kind::Goaway, _) => return,
@@ -537,10 +634,24 @@ async fn transaction_lost_reports_a_loss_until_rollback() {
     s.query("ROLLBACK").await.unwrap();
     assert!(!s.transaction_lost());
     assert_eq!(int(&s.query("SELECT node").await.unwrap().rows[0][0]), 2);
-    // Outside a transaction a lost socket is no lost transaction.
+    // Outside a transaction a lost socket is no lost transaction: once the
+    // driver has seen the socket closed (the session dropped), the guard is
+    // still clear (review18 smarttp 2: a fixed sleep could pass unseen).
     m.leader.store(0, Ordering::SeqCst);
     m.kill(1);
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    let t0 = Instant::now();
+    loop {
+        let lost = s.transaction_lost();
+        if s.node().is_none() {
+            assert!(!lost, "a lost socket outside a transaction");
+            break;
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "the closed socket wasn't seen"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert!(!s.transaction_lost());
 }
 
@@ -602,4 +713,292 @@ async fn sessions_spread_over_sockets_as_they_open() {
     n.sort_unstable();
     // Two each as they opened; past the cap, the seventh joins one of them.
     assert_eq!(n, [2, 2, 3]);
+}
+
+/// review18 #1: a session open whose caller stopped waiting (the future
+/// dropped) while the node opened the channel closes that channel behind
+/// it, so its number can be opened again on the socket.
+#[tokio::test]
+async fn a_cancelled_open_closes_its_channel_and_frees_its_number() {
+    let m = Mock::start(1, 0, true).await;
+    let conn = sprig_driver::Connection::connect(&cfg(&[&m.addrs[0]]))
+        .await
+        .unwrap();
+    m.open_delay_ms.store(200, Ordering::SeqCst);
+    let r = tokio::time::timeout(Duration::from_millis(50), conn.session(None)).await;
+    assert!(r.is_err(), "the open was meant to be cut short");
+    m.open_delay_ms.store(0, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The socket has 4 channels: all 4 open again.
+    let mut s = Vec::new();
+    for k in 0..4 {
+        match conn.session(None).await {
+            Ok(x) => s.push(x),
+            Err(e) => panic!("open {k} after the cancelled open: {e}"),
+        }
+    }
+    assert_eq!(m.closes[0].load(Ordering::SeqCst), 1, "one CloseChannel");
+}
+
+/// review18 #3: a frozen leader (sockets open, nothing answered) is left
+/// within the liveness timeout; the sessions serve again on the new leader.
+#[tokio::test]
+async fn sessions_leave_a_frozen_leader_within_the_liveness_timeout() {
+    let m = Mock::start(3, 0, true).await;
+    let c = Cluster::connect(&cfg(&[&m.addrs[1]]), opts())
+        .await
+        .unwrap();
+    let mut sessions = Vec::new();
+    for _ in 0..8 {
+        let s = c.session(None).await.unwrap();
+        assert_eq!(int(&s.query("SELECT node").await.unwrap().rows[0][0]), 1);
+        sessions.push(s);
+    }
+    m.leader.store(NONE, Ordering::SeqCst);
+    m.freeze(0);
+    let mm = Arc::clone(&m);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        mm.leader.store(2, Ordering::SeqCst);
+    });
+    let frozen = Instant::now();
+    let mut handles = Vec::new();
+    for (k, s) in sessions.into_iter().enumerate() {
+        handles.push(tokio::spawn(async move {
+            loop {
+                match s.query("SELECT node").await {
+                    Ok(r) => return (k, int(&r.rows[0][0]), frozen.elapsed()),
+                    Err(e) => {
+                        println!("session {k} at {:?}: {e}", frozen.elapsed());
+                        assert!(e.is_retryable(), "{e}");
+                    }
+                }
+            }
+        }));
+    }
+    let all = tokio::time::timeout(Duration::from_secs(8), async {
+        let mut v = Vec::new();
+        for h in handles {
+            v.push(h.await.unwrap());
+        }
+        v
+    })
+    .await
+    .expect("sessions still waiting on the frozen leader 8 s after the freeze");
+    for (k, node, took) in all {
+        assert_eq!(node, 3, "session {k} runs on the new leader");
+        assert!(took < Duration::from_millis(3500), "session {k}: {took:?}");
+    }
+}
+
+/// review18 #3: the liveness check doesn't cut a long statement: the node
+/// answers its pings meanwhile.
+#[tokio::test]
+async fn a_long_statement_is_not_cut_by_the_liveness_check() {
+    let m = Mock::start(1, 0, true).await;
+    let c = Cluster::connect(&cfg(&[&m.addrs[0]]), opts())
+        .await
+        .unwrap();
+    let s = c.session(None).await.unwrap();
+    let r = s.query("SLEEP4").await.unwrap();
+    assert_eq!(int(&r.rows[0][0]), 1);
+    assert!(
+        m.pings[0].load(Ordering::SeqCst) >= 1,
+        "no ping while it ran"
+    );
+}
+
+/// review18 #4: `ROLLBACK TO SAVEPOINT` after a loss doesn't lift the
+/// lost-transaction guard; only a new transaction or ROLLBACK does.
+#[tokio::test]
+async fn rollback_to_a_savepoint_keeps_the_lost_transaction_guard() {
+    let m = Mock::start(2, 0, true).await;
+    let c = Cluster::connect(&cfg(&[&m.addrs[0], &m.addrs[1]]), opts())
+        .await
+        .unwrap();
+    let s = c.session(None).await.unwrap();
+    s.query("BEGIN").await.unwrap();
+    s.query("UPDATE a").await.unwrap();
+    m.leader.store(1, Ordering::SeqCst);
+    m.kill(0);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let e = s.query("UPDATE b").await.unwrap_err();
+    assert!(e.is_retryable(), "{e}");
+    let e = s.query("ROLLBACK TO SAVEPOINT a").await.unwrap_err();
+    assert_eq!(e.code(), Some(39_502), "ROLLBACK TO after the loss: {e}");
+    let e = s.query("UPDATE b").await.unwrap_err();
+    assert_eq!(e.code(), Some(39_502), "UPDATE after ROLLBACK TO: {e}");
+    assert!(s.transaction_lost());
+    s.query("ROLLBACK").await.unwrap();
+    s.query("UPDATE b").await.unwrap();
+}
+
+/// review18 #5: a leader that refuses session opens without naming another
+/// leader costs a few logins a second, not one per try, and the sockets stay
+/// within `max_sockets_per_node`; also when it names itself.
+#[tokio::test]
+async fn refused_opens_back_off_and_keep_to_the_socket_cap() {
+    for (how, what) in [(1, "no leader named"), (2, "the node names itself")] {
+        let m = Mock::start(1, 0, true).await;
+        let o = ClusterOptions {
+            failover_timeout: Duration::from_secs(1),
+            ..opts()
+        };
+        let c = Cluster::connect(&cfg(&[&m.addrs[0]]), o).await.unwrap();
+        let (logins, opens) = (m.served(0), m.opens[0].load(Ordering::SeqCst));
+        m.refuse_opens.store(how, Ordering::SeqCst);
+        let t0 = Instant::now();
+        assert!(c.session(None).await.is_err(), "{what}");
+        let took = t0.elapsed();
+        let logins = m.served(0) - logins;
+        let opens = m.opens[0].load(Ordering::SeqCst) - opens;
+        let socks = c.sockets().len();
+        println!("{what}: {logins} logins, {opens} opens, {socks} sockets in {took:?}");
+        assert!(logins <= 15, "{what}: {logins} logins in {took:?}");
+        assert!(opens <= 15, "{what}: {opens} opens in {took:?}");
+        assert!(socks <= 4, "{what}: {socks} sockets (cap 4)");
+    }
+}
+
+/// review18 smartdrv 4: nodes naming each other in a cycle (stale views in
+/// an election) are waited out like a node not serving yet, not a final
+/// error.
+#[tokio::test]
+async fn a_redirect_cycle_is_waited_out() {
+    let m = Mock::start(3, 2, true).await;
+    let c = Cluster::connect(&cfg(&[&m.addrs[0]]), opts())
+        .await
+        .unwrap();
+    let s = c.session(None).await.unwrap();
+    assert_eq!(int(&s.query("SELECT node").await.unwrap().rows[0][0]), 3);
+    // The leader dies; nodes 1 and 2 name each other for 500 ms.
+    m.cycle.store(true, Ordering::SeqCst);
+    m.leader.store(1, Ordering::SeqCst);
+    m.kill(2);
+    let mm = Arc::clone(&m);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        mm.cycle.store(false, Ordering::SeqCst);
+    });
+    let t0 = Instant::now();
+    loop {
+        match s.query("SELECT node").await {
+            Ok(r) => {
+                assert_eq!(int(&r.rows[0][0]), 2);
+                break;
+            }
+            Err(e) => assert!(e.is_retryable(), "during the cycle: {e}"),
+        }
+        assert!(t0.elapsed() < Duration::from_secs(4), "not back");
+    }
+}
+
+/// review18 smartdrv 5: a dial to one node that doesn't answer holds up
+/// only that node's sessions: a reader socket to a frozen copy doesn't
+/// delay a new socket to the leader.
+#[tokio::test]
+async fn a_slow_dial_holds_up_only_its_node() {
+    let m = Mock::start(2, 0, true).await;
+    let o = ClusterOptions {
+        sessions_per_socket: 1,
+        ..opts()
+    };
+    let c = Cluster::connect(&cfg(&[&m.addrs[0]]), o).await.unwrap();
+    let _first = c.session(None).await.unwrap();
+    m.freeze(1);
+    let cc = c.clone();
+    let reader = tokio::spawn(async move { cc.reader(None, ReadFrom::Follower).await.is_ok() });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let t0 = Instant::now();
+    let s = c.session(None).await.unwrap();
+    let took = t0.elapsed();
+    assert_eq!(int(&s.query("SELECT node").await.unwrap().rows[0][0]), 1);
+    assert!(
+        took < Duration::from_secs(1),
+        "a leader socket waited {took:?} behind the copy's dial"
+    );
+    reader.abort();
+}
+
+/// review18 smartdrv 6: seeds that each redirect to a leader address that
+/// can't be reached cost one connect timeout before the relay, not one per
+/// seed.
+#[tokio::test]
+async fn redirects_to_a_silent_node_cost_one_timeout() {
+    // Node 3 leads but answers nothing (an address only the cluster routes).
+    let m = Mock::start(4, 3, true).await;
+    m.freeze(3);
+    let t0 = Instant::now();
+    let c = Cluster::connect(&cfg(&[&m.addrs[0], &m.addrs[1], &m.addrs[2]]), opts())
+        .await
+        .unwrap();
+    let took = t0.elapsed();
+    // cfg's connect timeout is 2 s: one of them, not three (the mock's
+    // relay pass lands on seed 1, whose layout names it).
+    assert!(!c.layout().leader.is_empty());
+    assert!(took < Duration::from_secs(4), "first connect took {took:?}");
+}
+
+/// review18 #3: when one socket to a frozen node closes silent, the node's
+/// other sockets close too: sessions on a socket that was idle at the freeze
+/// don't wait for their own liveness timeout (live D2 frozen, Go round 2:
+/// 4.3 s).
+#[tokio::test]
+async fn a_silent_node_s_idle_sockets_close_with_it() {
+    let m = Mock::start(3, 0, true).await;
+    let c = Cluster::connect(&cfg(&[&m.addrs[1]]), opts())
+        .await
+        .unwrap();
+    let mut busy = Vec::new();
+    let mut idle = Vec::new();
+    for k in 0..8 {
+        let s = c.session(None).await.unwrap();
+        assert_eq!(int(&s.query("SELECT node").await.unwrap().rows[0][0]), 1);
+        // max_channels 4: sessions 0-3 on one socket, 4-7 on another.
+        if k < 4 { busy.push(s) } else { idle.push(s) }
+    }
+    m.leader.store(2, Ordering::SeqCst);
+    m.freeze(0);
+    let frozen = Instant::now();
+    // The busy socket's sessions find the node silent and reopen; the idle
+    // socket's sessions start only then.
+    let seen = Arc::new(Mutex::new(None::<Duration>));
+    let run = |k: usize,
+               s: sprig_driver::ClusterSession,
+               wait: bool,
+               seen: Arc<Mutex<Option<Duration>>>| {
+        tokio::spawn(async move {
+            while wait && seen.lock().unwrap().is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            loop {
+                match s.query("SELECT node").await {
+                    Ok(r) => return (k, int(&r.rows[0][0]), frozen.elapsed()),
+                    Err(e) => {
+                        assert!(e.is_retryable(), "{e}");
+                        seen.lock().unwrap().get_or_insert(frozen.elapsed());
+                    }
+                }
+            }
+        })
+    };
+    let mut handles = Vec::new();
+    for (k, s) in busy.into_iter().enumerate() {
+        handles.push(run(k, s, false, Arc::clone(&seen)));
+    }
+    for (k, s) in idle.into_iter().enumerate() {
+        handles.push(run(k + 4, s, true, Arc::clone(&seen)));
+    }
+    for h in handles {
+        let (k, node, took) = tokio::time::timeout(Duration::from_secs(8), h)
+            .await
+            .expect("a session still waiting 8 s after the freeze")
+            .unwrap();
+        let detected = seen.lock().unwrap().unwrap();
+        assert_eq!(node, 3);
+        assert!(
+            took < detected + Duration::from_millis(1000),
+            "session {k} back after {took:?}; the node was found silent after {detected:?}"
+        );
+    }
 }

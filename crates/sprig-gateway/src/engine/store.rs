@@ -239,6 +239,45 @@ impl Tx {
             .map(|(_, sp)| sp.clone())
     }
 
+    /// The commit's definition check (SE2535) for a transaction that
+    /// wrote, over the tables it holds and `extra` (tenant, object,
+    /// catalog version of the definition used). What the check returns is
+    /// kept until the transaction ends: a gateway's acknowledgement waits
+    /// for the commits that passed it.
+    ///
+    /// # Errors
+    /// 1412 when one of them has a newer definition this gateway
+    /// acknowledged (`defdrain::check`).
+    fn definitions_current(&mut self, extra: Option<(u64, u32, u64)>) -> Result<()> {
+        if self.counts.tables().next().is_none() {
+            return Ok(());
+        }
+        let passed = super::defdrain::check(
+            self.eng,
+            self.held
+                .iter()
+                .map(|(d, sp)| (sp.tenant, sp.object, d.version))
+                .chain(extra),
+        )?;
+        for p in passed {
+            self.kept.push(Box::new(p));
+        }
+        Ok(())
+    }
+
+    /// [`Tx::finish`]'s definition check (SE2535), also over `def` of
+    /// `tenant`, which the transaction's one statement used without
+    /// holding it.
+    ///
+    /// # Errors
+    /// As for [`Tx::finish`]'s check: 1412.
+    pub(crate) fn definition_current(&mut self, tenant: u64, def: &TableDef) -> Result<()> {
+        match super::object_of(def) {
+            Ok(o) => self.definitions_current(Some((tenant, o, def.version))),
+            Err(_) => Ok(()),
+        }
+    }
+
     /// The transaction uses `def` through `sp` from now on.
     pub(crate) fn hold(&mut self, def: &Arc<TableDef>, sp: &Space) {
         self.held.push((Arc::clone(def), sp.clone()));
@@ -758,6 +797,7 @@ impl Tx {
     /// # Errors
     /// The engine's (the xid is taken, the log refused).
     pub(crate) fn xa_prepare(&mut self, xid: &[u8]) -> Result<sprig_engine::txn::DurableTicket> {
+        self.definitions_current(None)?;
         self.flush_counts();
         self.t.xa_prepare(xid)
     }
@@ -768,6 +808,9 @@ impl Tx {
     /// # Errors
     /// The log refused the commit, or failed before it was durable.
     pub(crate) async fn finish(mut self) -> Result<()> {
+        // A table used under an older definition than this gateway
+        // acknowledged: 1412, rolled back as it is dropped (SE2535).
+        self.definitions_current(None)?;
         let written = self.written();
         self.flush_counts();
         // A graph statement's commit check (39906): refused, the

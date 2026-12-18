@@ -49,6 +49,7 @@ pub(crate) mod control;
 pub(crate) mod ddl;
 pub(crate) mod ddlexec;
 pub(crate) mod ddljob;
+pub(crate) mod defdrain;
 pub(crate) mod define;
 pub(crate) mod exec;
 pub(crate) mod expr;
@@ -93,6 +94,7 @@ pub(crate) mod view;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use sprig_common::{Result, SprigError};
@@ -186,13 +188,36 @@ impl Cached {
     /// The statements and transactions using the table through this
     /// entry's index numbers (the entry's own references aside).
     fn users(&self) -> usize {
-        Arc::strong_count(&self.ids).saturating_sub(1)
-            + self
-                .id_copies
-                .iter()
-                .filter_map(OnceLock::get)
-                .map(|c| Arc::strong_count(c).saturating_sub(1))
-                .sum::<usize>()
+        users_of(&self.ids, &self.id_copies)
+    }
+}
+
+/// The users counted over index numbers `ids` and their per-thread
+/// copies (one reference to each is the holder's own).
+fn users_of(ids: &Arc<[u16]>, copies: &[OnceLock<Arc<[u16]>>]) -> usize {
+    Arc::strong_count(ids).saturating_sub(1)
+        + copies
+            .iter()
+            .filter_map(OnceLock::get)
+            .map(|c| Arc::strong_count(c).saturating_sub(1))
+            .sum::<usize>()
+}
+
+/// A cache entry that a newer definition replaced while statements or
+/// transactions still used it (SE2535): its users stay counted, so this
+/// gateway acknowledges the newer definition only once they are done
+/// ([`Engine::drain_older`]), and a definition change on this node waits
+/// for them as for the current entry's (`ddl::Engine::quiesce`).
+struct Retired {
+    /// The catalog version of the definition the entry was worked out for.
+    version: u64,
+    ids: Arc<[u16]>,
+    id_copies: Arc<[OnceLock<Arc<[u16]>>]>,
+}
+
+impl Retired {
+    fn users(&self) -> usize {
+        users_of(&self.ids, &self.id_copies)
     }
 }
 
@@ -241,6 +266,9 @@ pub(crate) struct Engine {
     /// Each table's key index numbers, per (tenant, object), for the index
     /// identities they were given for.
     spaces: RwLock<Spaces>,
+    /// Entries of `spaces` that a newer definition replaced while they
+    /// had users, per (tenant, object) (SE2535).
+    retired: Mutex<HashMap<(u64, u32), Vec<Retired>>>,
     /// One lock per table (tenant, object): it serializes changes of the
     /// table's records (its indexes, row format and layout), index builds
     /// and definition changes. A definition change holds it from before it
@@ -265,6 +293,14 @@ impl std::fmt::Debug for Engine {
     }
 }
 
+impl Drop for Engine {
+    fn drop(&mut self) {
+        // What was noted for this engine's address goes with it (another
+        // engine may open at the same address: tests).
+        defdrain::forget(self.addr());
+    }
+}
+
 static ENGINE: OnceLock<std::result::Result<Engine, String>> = OnceLock::new();
 
 /// The process's SQL backend, on the node's engine (opened at first use).
@@ -282,6 +318,11 @@ pub(crate) fn engine() -> Result<&'static Engine> {
         })
         .as_ref()
         .map_err(|e| SprigError::internal(format!("the storage engine is not available: {e}")))
+}
+
+/// The process's SQL backend when it is open already (nothing opens it).
+pub(crate) fn engine_if_open() -> Option<&'static Engine> {
+    ENGINE.get().and_then(|e| e.as_ref().ok())
 }
 
 /// The object number of `def` in keys (engine object numbers are 32-bit).
@@ -340,6 +381,7 @@ impl Engine {
             autoinc: Mutex::new(HashMap::new()),
             rowids: Mutex::new(HashMap::new()),
             spaces: RwLock::new(HashMap::new()),
+            retired: Mutex::new(HashMap::new()),
             tables: Mutex::new(HashMap::new()),
             swept: Mutex::new(std::collections::HashSet::new()),
             seqs: Mutex::new(HashMap::new()),
@@ -869,14 +911,18 @@ impl Engine {
         };
         drop(tx);
         let (ids, fresh, next) = record.assign(wanted);
-        // The same numbers stay the same shared list: the statements and
-        // transactions holding it stay counted as the table's users.
+        // The same numbers of the same definition stay the same shared
+        // list: the statements and transactions holding it stay counted as
+        // the table's users. An entry of an older definition is retired
+        // with its users instead (SE2535): they are the older
+        // definition's, which a gateway waits for before it acknowledges
+        // the newer one.
         let known = self
             .spaces
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&key)
-            .filter(|c| c.ids[..] == ids[..])
+            .filter(|c| c.ids[..] == ids[..] && c.version == def.version)
             .map(|c| (Arc::clone(&c.ids), Arc::clone(&c.id_copies)));
         let (ids, id_copies) = known.unwrap_or_else(|| (Arc::from(ids), slots().into()));
         let sp = Space {
@@ -900,7 +946,8 @@ impl Engine {
                 }
             }
         }
-        self.spaces
+        let prev = self
+            .spaces
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(
@@ -915,7 +962,139 @@ impl Engine {
                     copies: slots(),
                 },
             );
+        if let Some(p) = prev
+            && !Arc::ptr_eq(&p.ids, &sp.ids)
+        {
+            self.retire(key, p);
+        }
         Ok(sp)
+    }
+
+    /// The address [`store::Tx`] knows this engine by.
+    pub(crate) fn addr(&self) -> usize {
+        std::ptr::from_ref(&self.eng).addr()
+    }
+
+    /// Keeps cache entry `c` of table `key`, which left the cache, while
+    /// it has users.
+    fn retire(&self, key: (u64, u32), c: Cached) {
+        let r = Retired {
+            version: c.version,
+            ids: c.ids,
+            id_copies: c.id_copies,
+        };
+        let mut m = self.retired.lock().unwrap_or_else(PoisonError::into_inner);
+        let list = m.entry(key).or_default();
+        list.retain(|r| r.users() > 0);
+        if r.users() > 0 {
+            list.push(r);
+        }
+        if list.is_empty() {
+            m.remove(&key);
+        }
+    }
+
+    /// Statements and transactions of table `object` of `tenant` that use
+    /// a definition the gateway's acknowledgements left behind (one older
+    /// than the version noted, `defdrain::note`): a definition change on
+    /// this node doesn't wait for them, since their commits fail (1412).
+    /// The others count as the table's users.
+    pub(crate) fn retired_users(&self, tenant: u64, object: u32) -> usize {
+        let noted = defdrain::newest(self.addr(), tenant, object).unwrap_or(0);
+        self.retired
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(tenant, object))
+            .map_or(0, |l| {
+                l.iter()
+                    .filter(|r| r.version >= noted)
+                    .map(Retired::users)
+                    .sum()
+            })
+    }
+
+    /// Whether the engine holds a keyspace of one of `tenant`'s tables.
+    pub(crate) fn in_use(&self, tenant: u64) -> bool {
+        self.spaces
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .any(|(t, _)| *t == tenant)
+            || self
+                .retired
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .keys()
+                .any(|(t, _)| *t == tenant)
+    }
+
+    /// Waits until no statement or transaction of `tenant` uses a table
+    /// definition older than `newest` has (object to catalog version), or
+    /// until `bound` passed (SE2535). Cache entries of older definitions
+    /// leave the cache, so statements from now on work the newer one out.
+    /// Returns how many still use one.
+    pub(crate) async fn drain_older(
+        &self,
+        tenant: u64,
+        newest: &HashMap<u32, u64>,
+        bound: Duration,
+    ) -> usize {
+        let deadline = Instant::now() + bound;
+        loop {
+            let left = self.older_users(tenant, newest);
+            if left == 0 || Instant::now() >= deadline {
+                return left;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    /// [`Engine::drain_older`]'s count, once the entries of older
+    /// definitions are retired.
+    fn older_users(&self, tenant: u64, newest: &HashMap<u32, u64>) -> usize {
+        let older = |o: u32, v: u64| newest.get(&o).is_some_and(|n| *n > v);
+        let found: Vec<(u64, u32)> = self
+            .spaces
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|((t, o), c)| *t == tenant && older(*o, c.version))
+            .map(|(k, _)| *k)
+            .collect();
+        if !found.is_empty() {
+            let mut gone: Vec<((u64, u32), Cached)> = Vec::new();
+            {
+                let mut m = self.spaces.write().unwrap_or_else(PoisonError::into_inner);
+                for k in found {
+                    if m.get(&k).is_some_and(|c| older(k.1, c.version))
+                        && let Some(c) = m.remove(&k)
+                    {
+                        gone.push((k, c));
+                    }
+                }
+            }
+            for (k, c) in gone {
+                self.retire(k, c);
+            }
+        }
+        // Users of a definition older than one noted already are left out:
+        // their commits fail (1412), and an earlier drain waited for them.
+        let eng = self.addr();
+        let doomed = |o: u32, v: u64| defdrain::newest(eng, tenant, o).is_some_and(|n| n > v);
+        let mut m = self.retired.lock().unwrap_or_else(PoisonError::into_inner);
+        m.retain(|_, l| {
+            l.retain(|r| r.users() > 0);
+            !l.is_empty()
+        });
+        m.iter()
+            .filter(|((t, _), _)| *t == tenant)
+            .map(|((_, o), l)| {
+                l.iter()
+                    .filter(|r| older(*o, r.version) && !doomed(*o, r.version))
+                    .map(Retired::users)
+                    .sum::<usize>()
+            })
+            .sum()
     }
 
     /// Refuses a table whose rows are in the first (prototype) row format:

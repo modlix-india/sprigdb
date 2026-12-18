@@ -118,6 +118,9 @@ public final class ClusterSession implements Sess, AutoCloseable {
 
     /** Whether e means the session can't be used any more: its socket or channel ended, or the server moved it. */
     static boolean lost(SQLException e) {
+        if (e instanceof Cluster.ClusterClosed) {
+            return false; // closed on purpose: no reopen (review18 #6)
+        }
         if (e instanceof SQLNonTransientConnectionException) {
             return true;
         }
@@ -176,15 +179,33 @@ public final class ClusterSession implements Sess, AutoCloseable {
         }
     }
 
-    /** Whether sql begins or ends a transaction, or turns autocommit on: what may follow a lost transaction. */
+    /**
+     * Whether sql begins or ends a transaction, or turns autocommit on: what may follow a lost transaction. {@code
+     * ROLLBACK [WORK] TO [SAVEPOINT] x} neither ends nor restarts one, so it doesn't lift the guard (review18 #4).
+     */
     static boolean restartsTransaction(String sql) {
         String h = sql.stripLeading().toLowerCase(Locale.ROOT);
-        for (String p : new String[] {"begin", "start transaction", "rollback", "set autocommit"}) {
+        if (h.startsWith("rollback")) {
+            String rest = h.substring("rollback".length());
+            if (!rest.isEmpty() && isWordChar(rest.charAt(0))) {
+                return false; // another word (rollbacks)
+            }
+            rest = rest.stripLeading();
+            if (rest.startsWith("work") && (rest.length() == 4 || !isWordChar(rest.charAt(4)))) {
+                rest = rest.substring(4).stripLeading();
+            }
+            return !(rest.startsWith("to") && (rest.length() == 2 || !isWordChar(rest.charAt(2))));
+        }
+        for (String p : new String[] {"begin", "start transaction", "set autocommit"}) {
             if (h.startsWith(p)) {
                 return true;
             }
         }
         return false;
+    }
+
+    private static boolean isWordChar(char c) {
+        return Character.isLetterOrDigit(c) || c == '_' || c == '$';
     }
 
     static SQLRecoverableException transactionLostError() {
@@ -228,8 +249,11 @@ public final class ClusterSession implements Sess, AutoCloseable {
                 if (l != null && read == null) {
                     cluster.hint(l);
                 }
+                // Only this request's own Error frame is a ServerError (a channel or socket that ended is a
+                // NativeConnection.ChannelEnded or a closed-connection error), so it is the server's answer even when
+                // the channel ended right after it (review18 smartgj 4).
                 ServerError se = e instanceof ServerError s ? s : null;
-                boolean answered = se != null && !c.s().isClosed();
+                boolean answered = se != null;
                 if (isLost) {
                     dropCurrent(c);
                     if (inTxn) {
@@ -330,8 +354,12 @@ public final class ClusterSession implements Sess, AutoCloseable {
         }
     }
 
-    /** Drops the lost-transaction guard: the caller gave the transaction up. */
+    /**
+     * Drops the lost-transaction guard: the caller gave the transaction up (a pool taking the connection back or lending
+     * it). A loss not noticed yet (the socket closed since the last statement) is dropped too.
+     */
     synchronized void resetLostTransaction() {
+        checkLost();
         txnLost = false;
     }
 }

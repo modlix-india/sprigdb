@@ -266,7 +266,11 @@ impl TenantSession {
     async fn reload_after_lapse(&mut self, lapse: u64) -> Result<()> {
         for _ in 0..4 {
             match self.svc.cache.reload_after_miss(self.tenant).await {
-                Ok(Some(_)) => {
+                Ok(Some(cat)) => {
+                    // Older definitions' transactions here fail their
+                    // commits from now on, before the tenant counts as
+                    // reloaded (SE2535).
+                    crate::engine::defdrain::settle(self.tenant.0, &cat, false).await;
                     crate::mongo::publish::reloaded(self.tenant, lapse);
                     tracing::info!(tenant = %self.tenant, lapse, "catalog reloaded after the gateway's lease lapsed");
                     return Ok(());

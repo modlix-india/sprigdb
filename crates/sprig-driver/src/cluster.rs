@@ -41,6 +41,18 @@
 //!   was inside a transaction loses it, as a MySQL connection does: its next
 //!   statement must be `BEGIN`, `START TRANSACTION` or `ROLLBACK`, else it
 //!   fails, so no statement meant for the lost transaction runs on its own.
+//! - **Silent nodes.** A socket that answers nothing, not even a `Ping`,
+//!   for `Config::liveness_timeout` while a request waits is closed (a frozen
+//!   node, or a cut that sends no RST); its node, and a node whose connect
+//!   timed out, is *silent* for 5 s: a refresh skips it while another node
+//!   is left, and it isn't dialed again meanwhile (a redirect to it, a
+//!   session's reopen), so a frozen leader costs one liveness timeout, not a
+//!   connect timeout per try. When one socket to a node closes silent, the
+//!   node's other sockets close too, so its sessions fail over together.
+//! - **Backoff and the cap.** A session open the server refused without
+//!   naming a new leader waits 20 ms, doubling to 200 ms, before the next
+//!   try; no path opens more than `max_sockets_per_node` sockets to a node
+//!   per kind.
 //! - **Session state.** A reopened session starts in the session's database
 //!   with the session's limits and token; variables set with `SET` and
 //!   temporary tables are not carried over. Prepared statements are prepared
@@ -185,6 +197,24 @@ struct State {
     socks: HashMap<Key, Vec<Arc<Sock>>>,
     /// Nodes that refused a connection recently: tried last.
     suspects: HashMap<String, Instant>,
+    /// Nodes that answered nothing (a socket closed by the liveness check,
+    /// or a connect that timed out): skipped while another node is left.
+    silent: HashMap<String, Instant>,
+}
+
+impl State {
+    fn is_silent(&self, addr: &str) -> bool {
+        self.silent
+            .get(addr)
+            .is_some_and(|at| at.elapsed() < SILENT_FOR)
+    }
+
+    /// Open sockets to `addr` of kind `read`.
+    fn open(&self, addr: &str, read: Option<ReadFrom>) -> usize {
+        self.socks
+            .get(&(addr.to_owned(), read))
+            .map_or(0, |v| v.iter().filter(|s| !s.conn.is_closed()).count())
+    }
 }
 
 struct Inner {
@@ -197,12 +227,24 @@ struct Inner {
     /// it once.
     epoch: AtomicU64,
     refreshing: tokio::sync::Mutex<()>,
-    connecting: tokio::sync::Mutex<()>,
+    /// One lock per (node, kind) while a socket to it is made, so a slow
+    /// dial holds up only that node's sessions.
+    connecting: Mutex<HashMap<Key, Arc<tokio::sync::Mutex<()>>>>,
     next_reader: AtomicUsize,
 }
 
 /// A suspect node is tried last for this long.
 const SUSPECT_FOR: Duration = Duration::from_secs(5);
+
+/// A silent node is skipped for this long while another node is left: past
+/// the election that follows a freeze (1-2 s), short enough that a node that
+/// resumes and leads again is used again.
+const SILENT_FOR: Duration = Duration::from_secs(5);
+
+/// The first pause between tries of a refused session open, doubled up to
+/// [`MAX_PAUSE`].
+const FIRST_PAUSE: Duration = Duration::from_millis(20);
+const MAX_PAUSE: Duration = Duration::from_millis(200);
 
 /// Redirects followed per connect.
 const MAX_REDIRECTS: usize = 3;
@@ -279,7 +321,7 @@ impl Cluster {
                 state: Mutex::new(State::default()),
                 epoch: AtomicU64::new(0),
                 refreshing: tokio::sync::Mutex::new(()),
-                connecting: tokio::sync::Mutex::new(()),
+                connecting: Mutex::new(HashMap::new()),
                 next_reader: AtomicUsize::new(0),
             }),
         };
@@ -351,14 +393,27 @@ impl Cluster {
         self.inner.epoch.load(Ordering::Acquire)
     }
 
-    /// The server named `leader` as the tenant's leader now.
-    fn hint(&self, leader: &str) {
+    /// The server named `leader` as the tenant's leader now: whether that
+    /// changed the layout.
+    fn hint(&self, leader: &str) -> bool {
         let mut st = lock(&self.inner.state);
         if st.layout.leader != leader && !st.layout.relayed {
             leader.clone_into(&mut st.layout.leader);
             leader.clone_into(&mut st.layout.leader_name);
             self.inner.epoch.fetch_add(1, Ordering::AcqRel);
+            return true;
         }
+        false
+    }
+
+    fn mark_silent(&self, addr: &str) {
+        lock(&self.inner.state)
+            .silent
+            .insert(addr.to_owned(), Instant::now());
+    }
+
+    fn is_silent(&self, addr: &str) -> bool {
+        lock(&self.inner.state).is_silent(addr)
     }
 
     fn suspect(&self, addr: &str) {
@@ -408,16 +463,27 @@ impl Cluster {
         relay: bool,
     ) -> Result<(Connection, String)> {
         if relay {
-            let c = self.connect_one(self.node_cfg(addr, read, false)).await?;
+            let c = self
+                .connect_one(self.node_cfg(addr, read, false))
+                .await
+                .inspect_err(|e| self.timed_out(addr, e))?;
             return Ok((c, addr.to_owned()));
         }
         let mut at = addr.to_owned();
         for _ in 0..MAX_REDIRECTS {
+            if at != addr && self.is_silent(&at) {
+                // Named by another node, but it answered nothing lately (a
+                // stale name during an election): don't wait for it again.
+                return Err(Error::Timeout(
+                    "the node named as leader answered nothing lately",
+                ));
+            }
             match self.connect_one(self.node_cfg(&at, read, true)).await {
                 Ok(c) => return Ok((c, at)),
                 Err(e) => match named_leader(&e) {
                     Some(next) if next != at => at = next,
                     _ => {
+                        self.timed_out(&at, &e);
                         if at != addr && node_unusable(&e) {
                             // A node named by another that can't be reached
                             // (stopped, or a name stale during an election).
@@ -428,13 +494,24 @@ impl Cluster {
                 },
             }
         }
-        Err(Error::Protocol(format!(
-            "more than {MAX_REDIRECTS} redirects from {addr}"
-        )))
+        // Nodes naming each other in turn: their views are stale (an
+        // election under way), so this node isn't usable yet; Go and Java
+        // treat it the same way.
+        Err(Error::Timeout(
+            "more than 3 redirects between nodes (an election under way)",
+        ))
+    }
+
+    /// A connect to `addr` that timed out makes it silent.
+    fn timed_out(&self, addr: &str, e: &Error) {
+        if matches!(e, Error::Timeout(_)) {
+            self.mark_silent(addr);
+        }
     }
 
     /// The nodes to try when the leader is lost: the last leader, the
-    /// layout's copies, then the seeds; suspects last.
+    /// layout's copies, then the seeds; suspects last; silent nodes only
+    /// when every node is silent.
     fn candidates(&self) -> Vec<String> {
         let st = lock(&self.inner.state);
         let l = &st.layout;
@@ -453,6 +530,9 @@ impl Cluster {
                 .get(a)
                 .is_some_and(|at| at.elapsed() < SUSPECT_FOR)
         };
+        if v.iter().any(|a| !st.is_silent(a)) {
+            v.retain(|a| !st.is_silent(a));
+        }
         let (bad, mut good): (Vec<String>, Vec<String>) = v.into_iter().partition(|a| suspect(a));
         good.extend(bad);
         good
@@ -566,10 +646,15 @@ impl Cluster {
             },
         };
         st.suspects.remove(at);
-        st.socks
-            .entry((at.to_owned(), None))
-            .or_default()
-            .push(Arc::new(Sock::new(Arc::new(conn))));
+        st.silent.remove(at);
+        // Never past the cap: a refresh's socket beyond it closes (dropped:
+        // Goaway) now that its layout is read.
+        if st.open(at, None) < self.inner.opts.max_sockets_per_node.max(1) {
+            st.socks
+                .entry((at.to_owned(), None))
+                .or_default()
+                .push(Arc::new(Sock::new(Arc::new(conn))));
+        }
         st.layout = layout;
         self.inner.epoch.fetch_add(1, Ordering::AcqRel);
     }
@@ -581,15 +666,18 @@ impl Cluster {
         if let Some(s) = self.pick(addr, read, false) {
             return Ok((s, addr.to_owned()));
         }
-        let _one = self.inner.connecting.lock().await;
+        let gate = Arc::clone(
+            lock(&self.inner.connecting)
+                .entry((addr.to_owned(), read))
+                .or_default(),
+        );
+        let _one = gate.lock().await;
         if let Some(s) = self.pick(addr, read, false) {
             return Ok((s, addr.to_owned()));
         }
-        let open = {
+        let (open, silent) = {
             let st = lock(&self.inner.state);
-            st.socks
-                .get(&(addr.to_owned(), read))
-                .map_or(0, |v| v.iter().filter(|s| !s.conn.is_closed()).count())
+            (st.open(addr, read), st.is_silent(addr))
         };
         if open >= self.inner.opts.max_sockets_per_node.max(1) {
             return self
@@ -601,27 +689,70 @@ impl Cluster {
                     ))
                 });
         }
+        if silent {
+            // It answered nothing lately (its last socket, or a dial, maybe
+            // while this caller waited for the lock): find the leader again
+            // instead of waiting out a connect timeout.
+            return Err(Error::Timeout("the node answered nothing lately"));
+        }
         let relay = self.layout().relayed;
         let (conn, at) = self.dial(addr, read, relay).await?;
         if at != addr {
             match read {
                 // The server named another leader.
-                None => self.hint(&at),
+                None => {
+                    self.hint(&at);
+                }
                 // That node serves no reader now (a copy catching up).
                 Some(_) => self.suspect(addr),
             }
         }
         let sock = Arc::new(Sock::new(Arc::new(conn)));
-        lock(&self.inner.state)
-            .socks
-            .entry((at.clone(), read))
-            .or_default()
-            .push(Arc::clone(&sock));
+        {
+            let mut st = lock(&self.inner.state);
+            st.silent.remove(&at);
+            if st.open(&at, read) >= self.inner.opts.max_sockets_per_node.max(1) {
+                // Redirected to a node already at the cap: this socket
+                // closes, and the session joins the least loaded one.
+                drop(st);
+                return self
+                    .pick(&at, read, true)
+                    .map(|s| (s, at.clone()))
+                    .ok_or_else(|| {
+                        Error::Config(format!("every session of the sockets to {at} is open"))
+                    });
+            }
+            st.socks
+                .entry((at.clone(), read))
+                .or_default()
+                .push(Arc::clone(&sock));
+        }
         Ok((sock, at))
     }
 
     fn pick(&self, addr: &str, read: Option<ReadFrom>, any: bool) -> Option<Arc<Sock>> {
         let mut st = lock(&self.inner.state);
+        if st
+            .socks
+            .get(&(addr.to_owned(), read))
+            .is_some_and(|v| v.iter().any(|s| s.conn.is_silent()))
+        {
+            // A socket the liveness check closed: its node answered nothing.
+            st.silent.insert(addr.to_owned(), Instant::now());
+        }
+        if st.is_silent(addr) {
+            // No new session goes to a silent node, and its other sockets
+            // (every kind) close now, so every session on it fails over
+            // together, not each after its own socket's timeout.
+            for ((a, _), v) in &mut st.socks {
+                if a == addr {
+                    for s in v.drain(..) {
+                        s.conn.abandon();
+                    }
+                }
+            }
+            return None;
+        }
         let socks = st.socks.get_mut(&(addr.to_owned(), read))?;
         socks.retain(|s| !s.conn.is_closed());
         let ceiling = self.inner.opts.socket_requests_per_s;
@@ -641,6 +772,7 @@ impl Cluster {
     /// can't be reached. The session and the node it runs on.
     async fn open_leader(&self, database: Option<&str>) -> Result<(Session, String)> {
         let deadline = Instant::now() + self.inner.opts.failover_timeout;
+        let mut pause = FIRST_PAUSE;
         loop {
             let (leader, epoch) = (self.layout().leader, self.epoch());
             let r = async {
@@ -653,13 +785,22 @@ impl Cluster {
                 Ok(x) => return Ok(x),
                 Err(e) if Instant::now() < deadline && (node_unusable(&e) || session_lost(&e)) => {
                     if let Some(l) = named_leader(&e) {
-                        self.hint(&l);
-                        continue;
+                        if self.hint(&l) {
+                            continue;
+                        }
+                    } else {
+                        if matches!(e, Error::Io(_) | Error::Timeout(_)) {
+                            self.suspect(&leader);
+                        }
+                        self.refresh(epoch).await?;
+                        if self.layout().leader != leader {
+                            // Another node leads now: try it at once.
+                            continue;
+                        }
                     }
-                    if matches!(e, Error::Io(_) | Error::Timeout(_)) {
-                        self.suspect(&leader);
-                    }
-                    self.refresh(epoch).await?;
+                    // The same node again (it refused without naming another
+                    // leader): wait before the next try (review18 #5).
+                    pause = backoff(pause, deadline).await;
                 }
                 Err(e) => return Err(e),
             }
@@ -674,6 +815,7 @@ impl Cluster {
         from: ReadFrom,
     ) -> Result<(Session, String)> {
         let deadline = Instant::now() + self.inner.opts.failover_timeout;
+        let mut pause = FIRST_PAUSE;
         loop {
             let l = self.layout();
             let epoch = self.epoch();
@@ -702,12 +844,21 @@ impl Cluster {
                     self.suspect(&addr);
                     if copies.len() == 1 {
                         self.refresh(epoch).await?;
+                        // The only node there is, again: not at once.
+                        pause = backoff(pause, deadline).await;
                     }
                 }
                 Err(e) => return Err(e),
             }
         }
     }
+}
+
+/// Sleeps `pause` (not past `deadline`): the next pause.
+async fn backoff(pause: Duration, deadline: Instant) -> Duration {
+    let left = deadline.saturating_duration_since(Instant::now());
+    tokio::time::sleep(pause.min(left)).await;
+    (pause * 2).min(MAX_PAUSE)
 }
 
 /// A prepared statement of a [`ClusterSession`]: prepared again on the new
@@ -774,19 +925,35 @@ enum Op<'a> {
 enum Done {
     Sets(Vec<ResultSet>),
     Set(ResultSet),
-    Stmt(Statement),
+    /// A statement, and the generation of the session it was prepared on.
+    Stmt(Statement, u64),
 }
 
 /// Whether `sql` begins or ends a transaction, or turns autocommit back on:
 /// what may follow a transaction lost with its session.
+/// `ROLLBACK [WORK] TO [SAVEPOINT] x` doesn't: it stays inside a transaction
+/// that was lost (review18 #4).
 fn restarts_transaction(sql: &str) -> bool {
     let head: String = sql
         .trim_start()
         .chars()
-        .take(24)
+        .take(40)
         .collect::<String>()
         .to_ascii_lowercase();
-    ["begin", "start transaction", "rollback", "set autocommit"]
+    if let Some(rest) = head.strip_prefix("rollback") {
+        let mut words = rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+        let mut next = words.find(|w| !w.is_empty());
+        if next == Some("work") {
+            next = words.find(|w| !w.is_empty());
+        }
+        // `rollback` must end its word (not `rollbacks`), and not go `to`.
+        return rest
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
+            && next != Some("to");
+    }
+    ["begin", "start transaction", "set autocommit"]
         .iter()
         .any(|p| head.starts_with(p))
 }
@@ -941,7 +1108,7 @@ impl ClusterSession {
         Ok(match op {
             Op::Query(sql) => Done::Sets(c.session.query_all(sql).await?),
             Op::QueryParams(sql, p) => Done::Set(c.session.query_params(sql, p).await?),
-            Op::Prepare(sql) => Done::Stmt(c.session.prepare(sql).await?),
+            Op::Prepare(sql) => Done::Stmt(c.session.prepare(sql).await?, c.generation),
             Op::Execute(key, p) => {
                 let s = self.statement(c, *key).await?;
                 Done::Set(c.session.execute(&s, p).await?)
@@ -1072,11 +1239,13 @@ impl ClusterSession {
     /// # Errors
     /// The statement's error.
     pub async fn prepare(&self, sql: &str) -> Result<ClusterStatement> {
-        let Done::Stmt(s) = self.run(Op::Prepare(sql)).await? else {
+        // The generation the statement was prepared on, not the session's
+        // now: another task's call may have reopened it meanwhile
+        // (review18 smartdrv 7).
+        let Done::Stmt(s, generation) = self.run(Op::Prepare(sql)).await? else {
             return Err(Error::Protocol("unexpected answer".into()));
         };
         let key = self.next_key.fetch_add(1, Ordering::Relaxed);
-        let generation = self.live().map_or(0, |c| c.generation);
         let out = ClusterStatement {
             key,
             columns: s.columns.clone(),
@@ -1193,7 +1362,25 @@ mod tests {
         ] {
             assert!(restarts_transaction(ok), "{ok}");
         }
-        for no in ["UPDATE a SET b = 1", "COMMIT", "SELECT 1", ""] {
+        for ok in [
+            "rollback work",
+            "ROLLBACK AND CHAIN",
+            "rollback;",
+            "ROLLBACK AND NO CHAIN",
+        ] {
+            assert!(restarts_transaction(ok), "{ok}");
+        }
+        for no in [
+            "UPDATE a SET b = 1",
+            "COMMIT",
+            "SELECT 1",
+            "",
+            "ROLLBACK TO SAVEPOINT a",
+            "rollback to a",
+            "ROLLBACK WORK TO SAVEPOINT a",
+            "rollback\n  to\tsavepoint a",
+            "rollbacks",
+        ] {
             assert!(!restarts_transaction(no), "{no}");
         }
     }

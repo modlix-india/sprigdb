@@ -40,7 +40,7 @@ cluster.close()
 ```
 
 - `connect(seeds=...)` (or `smart=True`) connections with the same seeds, login and options share one cluster in the process; `close_clusters()` closes them. `connect()` without seeds is today's single connection.
-- Options: `read_from` (`"follower"` or `"nearest"`, with `max_lag_ms`), `max_sockets_per_node` (4), `sessions_per_socket` (16), `failover_timeout` (10 s).
+- Options: `read_from` (`"follower"` or `"nearest"`, with `max_lag_ms`), `max_sockets_per_node` (4), `sessions_per_socket` (16), `failover_timeout` (10 s). A socket that answers nothing, not even a ping, for 2 s while a statement waits is closed and its connections reopen elsewhere (a frozen node or a network cut; the Rust core's `liveness_timeout`).
 - A request the server answered `retryable` outside a transaction runs again. A statement whose socket broke while it waited may have run: its error goes to you. A transaction lost with its node is not begun again by itself: its statements and `commit()` raise `OperationalError` (39502) until `rollback()`.
 - `conn.node()`, `cluster.layout()` and `cluster.sockets()` say where things run.
 

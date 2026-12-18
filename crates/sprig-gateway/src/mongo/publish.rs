@@ -147,6 +147,15 @@ pub fn ack_unloaded(tenant: TenantId, version: u64) -> Option<u64> {
     Some(version)
 }
 
+/// A publisher runs in this process (`Publisher::run`).
+static WATCHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether this process acknowledges catalog versions to the other
+/// gateways (a replicated node): [`stale`] then speaks for its tenants.
+pub(crate) fn watching() -> bool {
+    WATCHING.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// `tenant`'s catalog was reloaded after lapse `seq`.
 pub fn reloaded(tenant: TenantId, seq: u64) {
     fence(|f| {
@@ -286,10 +295,14 @@ impl Publisher {
     }
 
     /// A publication request seen: load `tenant` to `version` if it is
-    /// cached here, then acknowledge the version held.
+    /// cached here (or the engine holds one of its tables), wait for the
+    /// statements and transactions on older table definitions
+    /// (`engine::defdrain`, SE2535), then acknowledge the version held.
     async fn on_request(&self, tenant: u64, version: u64) {
         let t = TenantId(tenant);
-        let held = if self.svc.cache.cached(t).is_some() {
+        let held = if self.svc.cache.cached(t).is_some()
+            || crate::engine::engine_if_open().is_some_and(|e| e.in_use(tenant))
+        {
             match self
                 .svc
                 .cache
@@ -301,7 +314,10 @@ impl Publisher {
                 )
                 .await
             {
-                Ok(c) => c.version.max(version),
+                Ok(c) => {
+                    crate::engine::defdrain::settle(tenant, &c, true).await;
+                    c.version.max(version)
+                }
                 Err(e) => {
                     // Stale since a lapse: the tenant's next statement here
                     // reloads from the writer first, or fails.
@@ -327,6 +343,7 @@ impl Publisher {
         let Some(prefix) = self.key("doc-publish/") else {
             return;
         };
+        WATCHING.store(true, std::sync::atomic::Ordering::Release);
         self.present().await;
         let keeper = {
             let me = Arc::clone(&self);

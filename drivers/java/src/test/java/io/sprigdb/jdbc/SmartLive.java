@@ -23,7 +23,8 @@ import java.util.regex.Pattern;
 
 /**
  * The smart driver (SE2495) through JDBC on a three-node live stack (`stack.sh env` exported, plus SPRIG_LIVE_PORT,
- * SPRIG_LIVE_BIN, SPRIG_OPS_STACK), as crates/sprig-driver/tests/cluster_live.rs. Arguments: d1, d2 or both.
+ * SPRIG_LIVE_BIN, SPRIG_OPS_STACK), as crates/sprig-driver/tests/cluster_live.rs. Arguments: d1, d2, both (d1 and d2)
+ * or d2frozen (D2 with the leader's gateway stopped by SIGSTOP instead of killed; review18 #3).
  *
  * <ul>
  *   <li>D1: seeded with every node (a non-leader first), 16 connections run 50 x (INSERT + SELECT) and no login or
@@ -353,7 +354,12 @@ public final class SmartLive {
         }
     }
 
-    static void d2() throws Exception {
+    /**
+     * D2. With {@code frozen}, the leader's gateway is stopped (SIGSTOP, {@code stack.sh pause}) instead of killed, and
+     * continued after the round: no RST or FIN reaches the driver, so only its liveness check (review18 #3) notices.
+     * The bound is then max(election, 2.0 s liveness timeout) + 0.6 s instead of election + 0.3 s.
+     */
+    static void d2(boolean frozen) throws Exception {
         long unit = tenantUnit();
         StringBuilder rows = new StringBuilder();
         for (int i = 1; i <= 100; i++) {
@@ -396,7 +402,7 @@ public final class SmartLive {
                 System.out.println("round " + round + ": the leader moved from gw" + l + " to gw" + now + " since the connections opened");
                 l = now;
             }
-            stack("kill", "gw" + l);
+            stack(frozen ? "pause" : "kill", "gw" + l);
             long killed = System.nanoTime();
             long elected = 0;
             while (System.nanoTime() - killed < 10_000_000_000L && elected == 0) {
@@ -460,20 +466,28 @@ public final class SmartLive {
             }
             long missing = acked.stream().filter(x -> !present.contains(x)).count();
             String line = String.format(
-                    "D2 round %d: killed gw%d; new leader named after %.3f s; every connection committing again after %.3f s (driver share %.3f s); %d acknowledged, %d missing, sum %d",
-                    round, l, elected / 1e9, back / 1e9, (back - elected) / 1e9, acked.size(), missing, sum);
+                    "D2" + (frozen ? " frozen" : "") + " round %d: " + (frozen ? "froze" : "killed") + " gw%d; new leader named after %.3f s; every connection committing again after %.3f s (driver share %.3f s); %d acknowledged, %d missing, sum %d",
+                    round, l, elected / 1e9, back / 1e9,
+                    // The driver's share: past the election, and for a frozen leader past the liveness timeout too.
+                    (back - (frozen ? Math.max(elected, 2_000_000_000L) : elected)) / 1e9, acked.size(), missing, sum);
             System.out.println(line);
             report.add(line);
             check(sum == 100_000, "round " + round + ": the balances add up to " + sum);
             check(missing == 0, "round " + round + ": acknowledged writes lost");
             check(elected != 0, "round " + round + ": no new leader within 10 s");
-            if (back - elected > 300_000_000L) {
+            long bound = frozen ? Math.max(elected, 2_000_000_000L) + 600_000_000L : elected + 300_000_000L;
+            if (back > bound) {
+                System.out.printf("round %d: back after %.3f s, over the bound %.3f s%n", round, back / 1e9, bound / 1e9);
                 slow = true;
             }
             for (Connection c : conns) {
                 c.close();
             }
-            stack("start", "gw" + l);
+            if (frozen) {
+                stack("cont", "gw" + l);
+            } else {
+                stack("start", "gw" + l);
+            }
             long deadline = System.nanoTime() + 120_000_000_000L;
             while (leaderOf(l, unit) == 0) {
                 check(System.nanoTime() < deadline, "gw" + l + " didn't rejoin");
@@ -482,17 +496,20 @@ public final class SmartLive {
             Thread.sleep(5000);
         }
         report.forEach(System.out::println);
-        check(!slow, "D2: a driver share over 0.3 s");
-        System.out.println("D2 PASS");
+        check(!slow, frozen ? "D2 frozen: a round over max(election, 2.0 s) + 0.6 s" : "D2: a driver share over 0.3 s");
+        System.out.println(frozen ? "D2 FROZEN PASS" : "D2 PASS");
     }
 
     public static void main(String[] a) throws Exception {
         String what = a.length > 0 ? a[0] : "both";
-        if (!what.equals("d2")) {
+        if (what.equals("d1") || what.equals("both")) {
             d1();
         }
-        if (!what.equals("d1")) {
-            d2();
+        if (what.equals("d2") || what.equals("both")) {
+            d2(false);
+        }
+        if (what.equals("d2frozen")) {
+            d2(true);
         }
         SprigDriver.closeClusters();
         System.exit(0);

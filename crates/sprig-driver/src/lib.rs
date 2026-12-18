@@ -63,7 +63,7 @@ pub use cluster::{
     Cluster, ClusterLayout, ClusterOptions, ClusterSession, ClusterStatement, ReadFrom,
     SocketStatus,
 };
-pub use config::{Config, DEFAULT_PORT, Login, Tls};
+pub use config::{Config, DEFAULT_LIVENESS_TIMEOUT, DEFAULT_PORT, Login, Tls};
 pub use connection::{Connection, LoggedIn, ServerInfo};
 pub use error::{Error, Result, ServerError};
 pub use pool::{Pool, PoolConfig, PoolStatus, PooledSession};

@@ -104,15 +104,26 @@ pub struct Config {
     /// (`sprig_read_from = follower` makes the connection's sessions read
     /// from copies, as on 3306).
     pub attributes: Vec<(String, String)>,
+    /// How long a socket may stay silent while a request waits for its
+    /// answer: after half of it the driver sends a `Ping` (the server
+    /// answers one even while a statement runs), and after all of it the
+    /// socket is closed as unanswered, so a frozen or cut-off node fails the
+    /// waiting requests instead of leaving them to the kernel's TCP timeout.
+    /// A socket with nothing waiting sends nothing. `Duration::ZERO` turns
+    /// the check off. 2 s by default.
+    pub liveness_timeout: Duration,
 }
 
 /// The native listener's default port.
 pub const DEFAULT_PORT: u16 = 54726;
 
+/// [`Config::liveness_timeout`]'s default.
+pub const DEFAULT_LIVENESS_TIMEOUT: Duration = Duration::from_secs(2);
+
 impl Config {
     /// A connection to `addr` (`host` or `host:port`, or several separated
     /// by commas) logging in with `login`, with TLS required, lz4 then zstd
-    /// offered, and a 10 s connect timeout.
+    /// offered, a 10 s connect timeout and a 2 s liveness timeout.
     #[must_use]
     pub fn new(addr: &str, login: Login) -> Self {
         let addr = addr
@@ -130,6 +141,7 @@ impl Config {
             application: None,
             connect_timeout: Duration::from_secs(10),
             attributes: Vec::new(),
+            liveness_timeout: DEFAULT_LIVENESS_TIMEOUT,
         }
     }
 

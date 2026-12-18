@@ -11,9 +11,14 @@
 //!                                                     session ended
 //!                                                   else: to route (ch, id)
 //! ```
+//!
+//! A third task watches the socket's liveness (`Config::liveness_timeout`):
+//! while a request waits and nothing has been read for half the timeout it
+//! sends a `Ping`; after the whole timeout with nothing read it closes the
+//! connection as silent (a frozen node, or a network cut that sends no RST).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -90,6 +95,14 @@ pub(crate) struct Shared {
     /// Channels in use; index = channel number.
     channels: Mutex<Vec<bool>>,
     pub(crate) info: ServerInfo,
+    /// When the connection was made: the clock `quiet_since` counts from.
+    born: Instant,
+    /// Milliseconds after `born` of the last bytes read, or of the first
+    /// request sent onto a socket with nothing waiting (a quiet socket's
+    /// silence starts when it is asked something).
+    quiet_since: AtomicU64,
+    /// Closed by the liveness check: the server answered nothing in time.
+    silent: AtomicBool,
 }
 
 /// A connection's state.
@@ -126,7 +139,48 @@ impl Shared {
             next_request: AtomicU32::new(1),
             channels: Mutex::new(channels),
             info,
+            born: Instant::now(),
+            quiet_since: AtomicU64::new(0),
+            silent: AtomicBool::new(false),
         }
+    }
+
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.born.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// The socket answered something (or was just asked something).
+    fn heard(&self) {
+        self.quiet_since.store(self.now_ms(), Ordering::Relaxed);
+    }
+
+    /// How long nothing has been read while a request waited.
+    fn quiet_for(&self) -> Duration {
+        Duration::from_millis(
+            self.now_ms()
+                .saturating_sub(self.quiet_since.load(Ordering::Relaxed)),
+        )
+    }
+
+    /// Whether the liveness check closed the connection.
+    pub(crate) fn is_silent(&self) -> bool {
+        self.silent.load(Ordering::Acquire)
+    }
+
+    /// Closes the connection as silent (2013 `NO_ANSWER`, retryable): its
+    /// waiting requests fail at once.
+    fn close_silent(&self, message: String) {
+        self.silent.store(true, Ordering::Release);
+        self.close(Some(ServerError {
+            code: 2013,
+            name: "NO_ANSWER".into(),
+            sqlstate: "08S01".into(),
+            message,
+            retryable: true,
+            retry_after_ms: 0,
+            leader: String::new(),
+        }));
+        let _ = self.out.send(Out::Close);
     }
 
     /// The error for a request whose route went away.
@@ -166,7 +220,14 @@ impl Shared {
             id = self.next_request.fetch_add(1, Ordering::Relaxed);
         }
         let (tx, rx) = mpsc::unbounded_channel();
-        lock(&self.routes).insert((channel, id), tx);
+        {
+            let mut routes = lock(&self.routes);
+            if routes.is_empty() {
+                // Silence counts from now, not from the last answer.
+                self.heard();
+            }
+            routes.insert((channel, id), tx);
+        }
         if self.is_closed() || lock(&self.ended).contains_key(&channel) {
             lock(&self.routes).remove(&(channel, id));
             return Err(self.why_gone(channel));
@@ -357,6 +418,9 @@ impl Connection {
             Arc::clone(&shared),
             CloseOnDrop(Arc::downgrade(&shared)),
         ));
+        if !cfg.liveness_timeout.is_zero() {
+            tokio::spawn(watch(Arc::downgrade(&shared), cfg.liveness_timeout));
+        }
         Ok(Self {
             shared,
             logged_in,
@@ -436,6 +500,27 @@ impl Connection {
     #[must_use]
     pub fn is_closed(&self) -> bool {
         self.shared.is_closed()
+    }
+
+    /// Whether the connection was closed by the liveness check
+    /// (`Config::liveness_timeout`): the server answered nothing, not even a
+    /// `Ping`, while a request waited.
+    #[must_use]
+    pub fn is_silent(&self) -> bool {
+        self.shared.is_silent()
+    }
+
+    /// Closes the connection as silent because another socket to the same
+    /// node answered nothing: the node is frozen or cut off, so the sessions
+    /// here fail over now instead of after their own liveness timeout.
+    pub(crate) fn abandon(&self) {
+        if !self.shared.is_closed() {
+            self.shared.close_silent(
+                "another socket to this node answered nothing within the liveness timeout: \
+                 the connection is closed"
+                    .into(),
+            );
+        }
     }
 
     /// Why the connection closed, if the server said.
@@ -668,7 +753,10 @@ async fn read_loop(
         let f = match codec.decode(&mut buf) {
             Ok(Some(f)) => f,
             Ok(None) => match rd.read_buf(&mut buf).await {
-                Ok(n) if n > 0 => continue,
+                Ok(n) if n > 0 => {
+                    shared.heard();
+                    continue;
+                }
                 _ => break,
             },
             Err(e) => {
@@ -723,4 +811,41 @@ async fn read_loop(
         }
     }
     shared.close(None);
+}
+
+/// The liveness check (`Config::liveness_timeout`): while a request waits,
+/// a socket that has read nothing for half of `timeout` gets one `Ping`
+/// (request 0: its `Pong` has no route), and one that has read nothing for
+/// all of it is closed as silent. Ends with the connection.
+async fn watch(shared: Weak<Shared>, timeout: Duration) {
+    let tick = (timeout / 8).max(Duration::from_millis(10));
+    let mut pinged = false;
+    loop {
+        tokio::time::sleep(tick).await;
+        let Some(s) = shared.upgrade() else { return };
+        if s.is_closed() {
+            return;
+        }
+        if lock(&s.routes).is_empty() {
+            pinged = false;
+            continue;
+        }
+        let quiet = s.quiet_for();
+        if quiet >= timeout {
+            s.close_silent(format!(
+                "the server sent nothing for {} ms while a request waited, not even a ping's \
+                 answer: the connection is closed",
+                quiet.as_millis()
+            ));
+            return;
+        }
+        if quiet >= timeout / 2 {
+            if !pinged {
+                pinged = true;
+                let _ = s.send(Frame::message(Kind::Ping, 0, 0, &Ping { value: 0 }));
+            }
+        } else {
+            pinged = false;
+        }
+    }
 }

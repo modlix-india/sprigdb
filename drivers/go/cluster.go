@@ -88,7 +88,8 @@ type ClusterOptions struct {
 	// FailoverTimeout bounds finding the tenant's leader again.
 	FailoverTimeout time.Duration
 	// Retries is how often a request answered retryable (outside a
-	// transaction) is run again.
+	// transaction) is run again: 0 takes the default (3), a negative
+	// number none.
 	Retries int
 }
 
@@ -159,16 +160,37 @@ type Cluster struct {
 	layout   ClusterLayout
 	socks    map[sockKey][]*sock
 	suspects map[string]time.Time
-	closed   bool
+	// silent: nodes whose socket answered nothing within the liveness
+	// timeout, or whose dial timed out; skipped while another node is left.
+	silent map[string]time.Time
+	// connecting: one lock per (node, kind), held while a socket is made.
+	connecting map[sockKey]*sync.Mutex
+	closed     bool
 
 	epoch      atomic.Uint64
 	refreshing sync.Mutex
-	connecting sync.Mutex
 	nextReader atomic.Uint64
 }
 
 // A suspect node is tried last for this long.
 const suspectFor = 5 * time.Second
+
+// A silent node is skipped for this long while another node is left: past
+// the election that follows a freeze (1-2 s), short enough that a node that
+// resumes and leads again is used again.
+const silentFor = 5 * time.Second
+
+// ErrClusterClosed is the error of a call on a cluster closed by Close: it
+// isn't a failover, so nothing is retried and no socket is made.
+var ErrClusterClosed = errors.New("sprig: the cluster is closed")
+
+// silentError: the node answered nothing lately (review18 #3), so the
+// driver doesn't dial it again while another node is left.
+type silentError struct{ addr string }
+
+func (e *silentError) Error() string {
+	return "sprig: " + e.addr + " answered nothing lately (silent); not dialled again yet"
+}
 
 // Redirects followed per connect.
 const maxRedirects = 3
@@ -205,6 +227,10 @@ func namedLeader(err error) string {
 
 // sessionLost says whether err means the session can't be used any more.
 func sessionLost(err error) bool {
+	var cfg *configError
+	if errors.Is(err, ErrClusterClosed) || errors.As(err, &cfg) {
+		return false
+	}
 	var e *Error
 	if errors.As(err, &e) {
 		var c *ErrClosed
@@ -222,6 +248,9 @@ func isTimeout(err error) bool {
 // another node may not have: down, unreachable, not serving. A refused
 // login (a server error that isn't retryable) is the same everywhere.
 func nodeUnusable(err error) bool {
+	if errors.Is(err, ErrClusterClosed) {
+		return false
+	}
 	var e *Error
 	if errors.As(err, &e) {
 		var c *ErrClosed
@@ -256,10 +285,13 @@ func NewCluster(ctx context.Context, cfg Config, opts ClusterOptions) (*Cluster,
 	if opts.FailoverTimeout <= 0 {
 		opts.FailoverTimeout = d.FailoverTimeout
 	}
-	if opts.Retries < 0 {
+	if opts.Retries == 0 {
+		opts.Retries = d.Retries
+	} else if opts.Retries < 0 {
 		opts.Retries = 0
 	}
-	c := &Cluster{cfg: cfg, opts: opts, seeds: seeds, socks: map[sockKey][]*sock{}, suspects: map[string]time.Time{}}
+	c := &Cluster{cfg: cfg, opts: opts, seeds: seeds, socks: map[sockKey][]*sock{}, suspects: map[string]time.Time{},
+		silent: map[string]time.Time{}, connecting: map[sockKey]*sync.Mutex{}}
 	if err := c.refresh(ctx, 0); err != nil {
 		return nil, err
 	}
@@ -316,7 +348,8 @@ func (c *Cluster) Reader(ctx context.Context, database string, from ReadFrom) (*
 // after failures).
 func (c *Cluster) RefreshLayout(ctx context.Context) error { return c.refresh(ctx, c.epoch.Load()) }
 
-// Close closes every socket; sessions on them end.
+// Close closes every socket; sessions on them end, and their next calls
+// fail with ErrClusterClosed (no socket is made again).
 func (c *Cluster) Close() error {
 	c.mu.Lock()
 	c.closed = true
@@ -332,14 +365,40 @@ func (c *Cluster) Close() error {
 	return nil
 }
 
-// hint: the server named leader as the tenant's leader now.
-func (c *Cluster) hint(leader string) {
+// hint: the server named leader as the tenant's leader now. Whether the
+// layout changed.
+func (c *Cluster) hint(leader string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.layout.Leader != leader && !c.layout.Relayed {
 		c.layout.Leader, c.layout.LeaderName = leader, leader
 		c.epoch.Add(1)
+		return true
 	}
+	return false
+}
+
+func (c *Cluster) markSilent(addr string) {
+	c.mu.Lock()
+	c.silent[addr] = time.Now()
+	c.mu.Unlock()
+}
+
+func (c *Cluster) isSilent(addr string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.silentLocked(addr)
+}
+
+func (c *Cluster) silentLocked(addr string) bool {
+	at, ok := c.silent[addr]
+	return ok && time.Since(at) < silentFor
+}
+
+func (c *Cluster) isClosed() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.closed
 }
 
 func (c *Cluster) suspect(addr string) {
@@ -384,9 +443,17 @@ func (c *Cluster) dial(ctx context.Context, addr string, read *ReadFrom, relay b
 	}
 	at := addr
 	for i := 0; i < maxRedirects; i++ {
+		if at != addr && c.isSilent(at) {
+			// Named by another node, but it answered nothing lately: don't
+			// wait a connect timeout on it again (review18 smartdrv 6).
+			return nil, "", &silentError{at}
+		}
 		conn, err := Connect(ctx, c.nodeCfg(at, read, true))
 		if err == nil {
 			return conn, at, nil
+		}
+		if ctx.Err() == nil && (isTimeout(err) || errors.Is(err, context.DeadlineExceeded)) {
+			c.markSilent(at)
 		}
 		if next := namedLeader(err); next != "" && next != at {
 			at = next
@@ -403,7 +470,8 @@ func (c *Cluster) dial(ctx context.Context, addr string, read *ReadFrom, relay b
 }
 
 // candidates are the nodes to try when the leader is lost: the last
-// leader, the layout's copies, then the seeds; suspects last.
+// leader, the layout's copies, then the seeds; suspects last, and silent
+// nodes not at all while another is left.
 func (c *Cluster) candidates() []string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -418,13 +486,18 @@ func (c *Cluster) candidates() []string {
 			}
 		}
 	}
-	var good, bad []string
+	var good, bad, silent []string
 	for _, a := range all {
-		if at, ok := c.suspects[a]; ok && time.Since(at) < suspectFor {
+		if c.silentLocked(a) {
+			silent = append(silent, a)
+		} else if at, ok := c.suspects[a]; ok && time.Since(at) < suspectFor {
 			bad = append(bad, a)
 		} else {
 			good = append(good, a)
 		}
+	}
+	if len(good)+len(bad) == 0 {
+		return silent
 	}
 	return append(good, bad...)
 }
@@ -434,6 +507,9 @@ func (c *Cluster) candidates() []string {
 func (c *Cluster) refresh(ctx context.Context, seen uint64) error {
 	c.refreshing.Lock()
 	defer c.refreshing.Unlock()
+	if c.isClosed() {
+		return ErrClusterClosed
+	}
 	if c.epoch.Load() != seen {
 		return nil
 	}
@@ -487,8 +563,7 @@ func (c *Cluster) refreshPass(ctx context.Context, relay bool) error {
 			last = err
 			continue
 		}
-		c.install(l, at, conn, relay)
-		return nil
+		return c.install(l, at, conn, relay)
 	}
 	return last
 }
@@ -510,17 +585,22 @@ func (c *Cluster) relayPass(ctx context.Context) error {
 			continue
 		}
 		relayed := l != nil && len(l.Units) > 0 && l.Units[0].Leader != "" && l.Units[0].Leader != at && l.Node != at
-		c.install(l, at, conn, relayed)
-		return nil
+		return c.install(l, at, conn, relayed)
 	}
 	return last
 }
 
 // install takes l (read over conn, which reached at and is served there
-// unless relayed) as the layout.
-func (c *Cluster) install(l *Layout, at string, conn *Conn, relayed bool) {
+// unless relayed) as the layout. conn joins the node's sockets while under
+// MaxSocketsPerNode; past it, it is closed (review18 #5). After Close,
+// nothing is installed.
+func (c *Cluster) install(l *Layout, at string, conn *Conn, relayed bool) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.closed {
+		conn.Close()
+		return ErrClusterClosed
+	}
 	name := at
 	if l != nil && l.Node != "" && !relayed {
 		name = l.Node
@@ -531,10 +611,27 @@ func (c *Cluster) install(l *Layout, at string, conn *Conn, relayed bool) {
 		nl.Voters, nl.Learners, nl.Placed = u.Voters, u.Learners, true
 	}
 	delete(c.suspects, at)
+	delete(c.silent, at)
 	k := sockKey{at, ""}
-	c.socks[k] = append(c.socks[k], newSock(conn))
+	if c.openLocked(k) < max(c.opts.MaxSocketsPerNode, 1) {
+		c.socks[k] = append(c.socks[k], newSock(conn))
+	} else {
+		conn.Close()
+	}
 	c.layout = nl
 	c.epoch.Add(1)
+	return nil
+}
+
+// openLocked counts k's open sockets (c.mu held).
+func (c *Cluster) openLocked(k sockKey) int {
+	n := 0
+	for _, s := range c.socks[k] {
+		if !s.c.Closed() {
+			n++
+		}
+	}
+	return n
 }
 
 // pick is a socket to addr for sessions of kind read: the open one with
@@ -548,9 +645,25 @@ func (c *Cluster) pick(addr string, read *ReadFrom, any bool) *sock {
 	for _, s := range c.socks[k] {
 		if !s.c.Closed() {
 			ss = append(ss, s)
+		} else if s.c.silentClosed() {
+			c.silent[addr] = time.Now()
 		}
 	}
 	c.socks[k] = ss
+	if c.silentLocked(addr) {
+		// No new session goes to a silent node, and its other sockets
+		// (every kind) close now, so every session on it fails over
+		// together, not each after its own socket's liveness timeout.
+		for key, list := range c.socks {
+			if key.addr == addr {
+				for _, s := range list {
+					s.c.abandon()
+				}
+				delete(c.socks, key)
+			}
+		}
+		return nil
+	}
 	var best *sock
 	bestN := 0
 	for _, s := range ss {
@@ -583,28 +696,38 @@ func (c *Cluster) socket(ctx context.Context, addr string, read *ReadFrom) (*soc
 	if s := c.pick(addr, read, false); s != nil {
 		return s, addr, nil
 	}
-	c.connecting.Lock()
-	defer c.connecting.Unlock()
+	// One socket is made at a time per node and kind; other nodes' sockets
+	// don't wait behind this one's dial (review18 smartdrv 5).
+	k := sockKey{addr, read.key()}
+	c.mu.Lock()
+	lk := c.connecting[k]
+	if lk == nil {
+		lk = &sync.Mutex{}
+		c.connecting[k] = lk
+	}
+	c.mu.Unlock()
+	lk.Lock()
+	defer lk.Unlock()
 	if s := c.pick(addr, read, false); s != nil {
 		return s, addr, nil
 	}
 	c.mu.Lock()
-	open := 0
-	for _, s := range c.socks[sockKey{addr, read.key()}] {
-		if !s.c.Closed() {
-			open++
-		}
-	}
-	closed := c.closed
+	open := c.openLocked(k)
+	closed, silent := c.closed, c.silentLocked(addr)
 	c.mu.Unlock()
 	if closed {
-		return nil, "", &notSentError{&ErrClosed{}}
+		return nil, "", ErrClusterClosed
 	}
 	if open >= max(c.opts.MaxSocketsPerNode, 1) {
 		if s := c.pick(addr, read, true); s != nil {
 			return s, addr, nil
 		}
 		return nil, "", &configError{fmt.Sprintf("every channel of the %d sockets to %s is open", open, addr)}
+	}
+	if silent {
+		// It answered nothing lately (its last socket, or a dial, timed
+		// out): the open goes to a refresh instead of a connect timeout.
+		return nil, "", &silentError{addr}
 	}
 	conn, at, err := c.dial(ctx, addr, read, c.Layout().Relayed)
 	if err != nil {
@@ -620,8 +743,22 @@ func (c *Cluster) socket(ctx context.Context, addr string, read *ReadFrom) (*soc
 	s := newSock(conn)
 	s.reserved = 1
 	c.mu.Lock()
-	k := sockKey{at, read.key()}
-	c.socks[k] = append(c.socks[k], s)
+	if c.closed {
+		c.mu.Unlock()
+		conn.Close()
+		return nil, "", ErrClusterClosed
+	}
+	ka := sockKey{at, read.key()}
+	if at != addr && c.openLocked(ka) >= max(c.opts.MaxSocketsPerNode, 1) {
+		// Redirected to a node already at the cap.
+		c.mu.Unlock()
+		conn.Close()
+		if p := c.pick(at, read, true); p != nil {
+			return p, at, nil
+		}
+		return nil, "", &configError{fmt.Sprintf("every channel of the sockets to %s is open", at)}
+	}
+	c.socks[ka] = append(c.socks[ka], s)
 	c.mu.Unlock()
 	return s, at, nil
 }
@@ -641,8 +778,17 @@ func (c *Cluster) openOn(ctx context.Context, addr string, read *ReadFrom, datab
 // leader can't be reached.
 func (c *Cluster) openLeader(ctx context.Context, database string) (*Session, string, error) {
 	deadline := time.Now().Add(c.opts.FailoverTimeout)
+	b := backoff{}
+	failed := ""
 	for {
 		leader, epoch := c.Layout().Leader, c.epoch.Load()
+		if leader == failed {
+			// The next try goes where the last one failed: wait first
+			// (review18 #5: no login or open loop at full speed).
+			if err := b.wait(ctx); err != nil {
+				return nil, "", err
+			}
+		}
 		s, at, err := c.openOn(ctx, leader, nil, database)
 		if err == nil {
 			return s, at, nil
@@ -650,8 +796,8 @@ func (c *Cluster) openLeader(ctx context.Context, database string) (*Session, st
 		if time.Now().After(deadline) || ctx.Err() != nil || !(nodeUnusable(err) || sessionLost(err)) {
 			return nil, "", err
 		}
-		if l := namedLeader(err); l != "" {
-			c.hint(l)
+		failed = leader
+		if l := namedLeader(err); l != "" && c.hint(l) {
 			continue
 		}
 		var e *Error
@@ -668,6 +814,8 @@ func (c *Cluster) openLeader(ctx context.Context, database string) (*Session, st
 // robin), or on the leader when there is none.
 func (c *Cluster) openReader(ctx context.Context, database string, from *ReadFrom) (*Session, string, error) {
 	deadline := time.Now().Add(c.opts.FailoverTimeout)
+	b := backoff{}
+	failed := ""
 	for {
 		l, epoch := c.Layout(), c.epoch.Load()
 		var copies []string
@@ -680,6 +828,11 @@ func (c *Cluster) openReader(ctx context.Context, database string, from *ReadFro
 			copies = []string{l.Leader}
 		}
 		addr := copies[c.nextReader.Add(1)%uint64(len(copies))]
+		if addr == failed {
+			if err := b.wait(ctx); err != nil {
+				return nil, "", err
+			}
+		}
 		s, at, err := c.openOn(ctx, addr, from, database)
 		if err == nil {
 			return s, at, nil
@@ -687,12 +840,32 @@ func (c *Cluster) openReader(ctx context.Context, database string, from *ReadFro
 		if time.Now().After(deadline) || ctx.Err() != nil || !(nodeUnusable(err) || sessionLost(err)) {
 			return nil, "", err
 		}
+		failed = addr
 		c.suspect(addr)
 		if len(copies) == 1 {
 			if err := c.refresh(ctx, epoch); err != nil {
 				return nil, "", err
 			}
 		}
+	}
+}
+
+// backoff is the pause before trying a node again that just failed: 20 ms,
+// doubling to 200 ms (as refresh).
+type backoff struct{ pause time.Duration }
+
+func (b *backoff) wait(ctx context.Context) error {
+	if b.pause == 0 {
+		b.pause = 20 * time.Millisecond
+	}
+	t := time.NewTimer(b.pause)
+	defer t.Stop()
+	b.pause = min(b.pause*2, 200*time.Millisecond)
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
@@ -879,17 +1052,30 @@ func (s *ClusterSession) checkLost() {
 // restartsTransaction says whether sql begins or ends a transaction, or
 // turns autocommit back on: what may follow a transaction lost with its
 // session.
+// ROLLBACK [WORK] TO [SAVEPOINT] x neither ends nor restarts a
+// transaction, so it doesn't (review18 #4).
 func restartsTransaction(sql string) bool {
 	h := strings.ToLower(strings.TrimLeft(sql, " \t\r\n"))
+	if rest, ok := strings.CutPrefix(h, "rollback"); ok {
+		words := strings.FieldsFunc(rest, func(r rune) bool { return !(r >= 'a' && r <= 'z' || r == '_') })
+		if len(words) > 0 && words[0] == "work" {
+			words = words[1:]
+		}
+		return len(rest) == 0 || !isWordByte(rest[0]) && (len(words) == 0 || words[0] != "to")
+	}
 	if len(h) > 24 {
 		h = h[:24]
 	}
-	for _, p := range []string{"begin", "start transaction", "rollback", "set autocommit"} {
+	for _, p := range []string{"begin", "start transaction", "set autocommit"} {
 		if strings.HasPrefix(h, p) {
 			return true
 		}
 	}
 	return false
+}
+
+func isWordByte(b byte) bool {
+	return b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '_'
 }
 
 // errTransactionLost is the error of a statement refused because the

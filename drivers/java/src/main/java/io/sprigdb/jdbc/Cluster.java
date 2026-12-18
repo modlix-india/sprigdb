@@ -2,6 +2,7 @@ package io.sprigdb.jdbc;
 
 import java.sql.SQLException;
 import java.sql.SQLNonTransientConnectionException;
+import java.sql.SQLTransientConnectionException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -25,7 +26,14 @@ import java.util.concurrent.locks.ReentrantLock;
  *       {@code sessionsPerSocket} sessions, when its channels are full, or when its request rate passes
  *       {@code socketRequestsPerS}, up to {@code maxSocketsPerNode}; past the cap a session joins the socket with the
  *       fewest.
- *   <li><b>Failover.</b> See {@link ClusterSession}.
+ *   <li><b>Failover.</b> See {@link ClusterSession}. A failed session open that the server refused (no new leader
+ *       named) waits 20 ms, doubling to 200 ms, before the next try; sockets never pass the cap, a refresh's included.
+ *   <li><b>Silent nodes.</b> A node whose socket closed for answering nothing within the liveness timeout, or whose
+ *       connect or login timed out, is silent for 5 s: refreshes skip it while another candidate exists, and it isn't
+ *       dialed again (a redirect to it, or a session's reopen), so a frozen node costs one liveness timeout, not a
+ *       connect timeout per try (review18 #3, smartdrv 5 and 6).
+ *   <li><b>Close.</b> After {@link #close()} no socket is dialed or kept: sessions in use fail with
+ *       {@link ClusterClosed} (review18 #6).
  * </ul>
  */
 public final class Cluster implements AutoCloseable {
@@ -89,7 +97,21 @@ public final class Cluster implements AutoCloseable {
     }
 
     private static final long SUSPECT_FOR_NS = 5_000_000_000L;
+    /**
+     * A silent node (it answered nothing within the liveness timeout, or a connect timed out) is left alone this long:
+     * past the election that follows a freeze (1-2 s), short enough that a node that resumes and leads again is used.
+     */
+    private static final long SILENT_FOR_NS = 5_000_000_000L;
     private static final int MAX_REDIRECTS = 3;
+
+    /** The cluster was closed: no failover, no new socket; neither a lost session nor an unusable node. */
+    static final class ClusterClosed extends SQLNonTransientConnectionException {
+        private static final long serialVersionUID = 1L;
+
+        ClusterClosed() {
+            super("the cluster is closed", "08003");
+        }
+    }
 
     final NativeConnection.Options base;
     final Options opts;
@@ -98,11 +120,13 @@ public final class Cluster implements AutoCloseable {
     private ClusterLayout layout = ClusterLayout.NONE;
     private final Map<String, List<Sock>> socks = new HashMap<>();
     private final Map<String, Long> suspects = new HashMap<>();
+    private final Map<String, Long> silent = new HashMap<>();
     private boolean closed;
 
     private final AtomicLong epoch = new AtomicLong();
     private final ReentrantLock refreshing = new ReentrantLock();
-    private final ReentrantLock connecting = new ReentrantLock();
+    /** One lock per socket key: a dial to one node doesn't hold up sockets to the others (review18 smartdrv 5). */
+    private final Map<String, ReentrantLock> connecting = new HashMap<>();
     private final AtomicLong nextReader = new AtomicLong();
 
     /**
@@ -201,6 +225,25 @@ public final class Cluster implements AutoCloseable {
         return at != null && System.nanoTime() - at < SUSPECT_FOR_NS;
     }
 
+    synchronized void markSilent(String addr) {
+        silent.put(addr, System.nanoTime());
+    }
+
+    synchronized boolean isSilent(String addr) {
+        Long at = silent.get(addr);
+        return at != null && System.nanoTime() - at < SILENT_FOR_NS;
+    }
+
+    synchronized boolean isClosed() {
+        return closed;
+    }
+
+    /** The error of a node not dialed because it is silent. */
+    static SQLTransientConnectionException silentError(String addr) {
+        return new SQLTransientConnectionException(
+                "node " + addr + " answered nothing lately (silent); it isn't dialed again for now", "08001");
+    }
+
     /** The leader named in e (39502: the tenant is served there; 39110: the unit moved there), or null. */
     static String namedLeader(Throwable e) {
         ServerError s = serverError(e);
@@ -225,6 +268,9 @@ public final class Cluster implements AutoCloseable {
      * refused login (a server error that isn't retryable) is the same everywhere.
      */
     static boolean nodeUnusable(SQLException e) {
+        if (e instanceof ClusterClosed) {
+            return false;
+        }
         if (e instanceof ServerError s) {
             return s.retryable;
         }
@@ -251,13 +297,28 @@ public final class Cluster implements AutoCloseable {
 
     Dialed dial(String addr, ReadFrom read, boolean relay) throws SQLException {
         if (relay) {
-            return new Dialed(new NativeConnection(nodeOptions(addr, read, false)), addr);
+            try {
+                return new Dialed(new NativeConnection(nodeOptions(addr, read, false)), addr);
+            } catch (SQLException e) {
+                if (NativeConnection.timedOut(e)) {
+                    markSilent(addr);
+                }
+                throw e;
+            }
         }
         String at = addr;
         for (int i = 0; i < MAX_REDIRECTS; i++) {
+            if (!at.equals(addr) && isSilent(at)) {
+                // A redirect to a node that answered nothing lately (a stale name during an election): not dialed again,
+                // so it costs no connect timeout per seed (review18 smartdrv 6).
+                throw silentError(at);
+            }
             try {
                 return new Dialed(new NativeConnection(nodeOptions(at, read, true)), at);
             } catch (SQLException e) {
+                if (NativeConnection.timedOut(e)) {
+                    markSilent(at);
+                }
                 String next = namedLeader(e);
                 if (next != null && !next.equals(at)) {
                     at = next;
@@ -294,6 +355,9 @@ public final class Cluster implements AutoCloseable {
     void refresh(long seen) throws SQLException {
         refreshing.lock();
         try {
+            if (isClosed()) {
+                throw new ClusterClosed();
+            }
             if (epoch.get() != seen) {
                 return;
             }
@@ -339,7 +403,12 @@ public final class Cluster implements AutoCloseable {
     /** One try of every candidate: the first that logs in (following redirects) and answers the layout wins. */
     private SQLException refreshPass(boolean relay) {
         SQLException last = new SQLNonTransientConnectionException("no node answered", "08001");
-        for (String addr : candidates()) {
+        List<String> all = candidates();
+        boolean allSilent = all.stream().allMatch(this::isSilent);
+        for (String addr : all) {
+            if (!allSilent && isSilent(addr)) {
+                continue; // a frozen node would cost a connect timeout; it's tried only when nothing else is left
+            }
             Dialed d;
             try {
                 d = dial(addr, null, relay);
@@ -358,6 +427,9 @@ public final class Cluster implements AutoCloseable {
                 return null;
             } catch (SQLException e) {
                 d.conn().close();
+                if (e instanceof ClusterClosed) {
+                    return e;
+                }
                 last = e;
             }
         }
@@ -382,24 +454,50 @@ public final class Cluster implements AutoCloseable {
                 install(l, d.at(), d.conn(), relayed);
                 return null;
             } catch (SQLException e) {
+                if (e instanceof ClusterClosed) {
+                    return e;
+                }
                 last = e;
             }
         }
         return last;
     }
 
-    /** Takes l (read over conn, which reached at and is served there unless relayed) as the layout. */
-    private synchronized void install(Layout l, String at, NativeConnection conn, boolean relayed) {
-        String name = l != null && !l.node().isEmpty() && !relayed ? l.node() : at;
-        if (l != null && !l.units().isEmpty()) {
-            Layout.UnitLayout u = l.units().get(0);
-            layout = new ClusterLayout(at, name, List.copyOf(u.voters()), List.copyOf(u.learners()), true, relayed);
-        } else {
-            layout = new ClusterLayout(at, name, List.of(), List.of(), false, relayed);
+    /**
+     * Takes l (read over conn, which reached at and is served there unless relayed) as the layout. The socket is kept
+     * only under the cap (review18 #5); after {@link #close()} it is closed and nothing is taken.
+     */
+    private void install(Layout l, String at, NativeConnection conn, boolean relayed) throws SQLException {
+        boolean keep;
+        synchronized (this) {
+            if (closed) {
+                keep = false;
+            } else {
+                String name = l != null && !l.node().isEmpty() && !relayed ? l.node() : at;
+                if (l != null && !l.units().isEmpty()) {
+                    Layout.UnitLayout u = l.units().get(0);
+                    layout = new ClusterLayout(at, name, List.copyOf(u.voters()), List.copyOf(u.learners()), true, relayed);
+                } else {
+                    layout = new ClusterLayout(at, name, List.of(), List.of(), false, relayed);
+                }
+                suspects.remove(at);
+                silent.remove(at);
+                List<Sock> ss = socks.computeIfAbsent(key(at, null), k -> new ArrayList<>());
+                ss.removeIf(s -> s.c.isClosed());
+                keep = ss.size() < Math.max(opts.maxSocketsPerNode(), 1);
+                if (keep) {
+                    ss.add(new Sock(conn));
+                }
+                epoch.incrementAndGet();
+                if (keep) {
+                    return;
+                }
+            }
         }
-        suspects.remove(at);
-        socks.computeIfAbsent(key(at, null), k -> new ArrayList<>()).add(new Sock(conn));
-        epoch.incrementAndGet();
+        conn.close();
+        if (isClosed()) {
+            throw new ClusterClosed();
+        }
     }
 
     /**
@@ -411,7 +509,24 @@ public final class Cluster implements AutoCloseable {
         if (ss == null) {
             return null;
         }
+        for (Sock s : ss) {
+            if (s.c.isClosed() && s.c.silent()) {
+                silent.put(addr, System.nanoTime()); // its socket answered nothing within the liveness timeout
+            }
+        }
         ss.removeIf(s -> s.c.isClosed());
+        if (isSilent(addr)) {
+            // No new session goes to a silent node, and its other sockets (every kind) close now, so every session on
+            // it fails over together, not each after its own socket's liveness timeout.
+            socks.entrySet().removeIf(e -> {
+                if (!e.getKey().startsWith(addr + "|")) {
+                    return false;
+                }
+                e.getValue().forEach(x -> x.c.abandon());
+                return true;
+            });
+            return null;
+        }
         Sock best = null;
         int bestN = 0;
         for (Sock s : ss) {
@@ -445,7 +560,11 @@ public final class Cluster implements AutoCloseable {
         if (s != null) {
             return new Picked(s, addr);
         }
-        connecting.lock();
+        ReentrantLock one;
+        synchronized (this) {
+            one = connecting.computeIfAbsent(key(addr, read), k -> new ReentrantLock());
+        }
+        one.lock();
         try {
             s = pick(addr, read, false);
             if (s != null) {
@@ -462,7 +581,7 @@ public final class Cluster implements AutoCloseable {
                 shut = closed;
             }
             if (shut) {
-                throw new NativeConnection.NotSent(new SQLNonTransientConnectionException("the cluster is closed", "08003"));
+                throw new ClusterClosed();
             }
             if (open >= Math.max(opts.maxSocketsPerNode(), 1)) {
                 s = pick(addr, read, true);
@@ -470,6 +589,11 @@ public final class Cluster implements AutoCloseable {
                     return new Picked(s, addr);
                 }
                 throw new SQLException("every channel of the " + open + " sockets to " + addr + " is open", "08004");
+            }
+            if (isSilent(addr)) {
+                // Its socket answered nothing within the liveness timeout (or a connect timed out), perhaps while this
+                // thread waited for the lock: fail now, so the open goes to a refresh instead of a connect timeout.
+                throw silentError(addr);
             }
             Dialed d = dial(addr, read, layout().relayed());
             if (!d.at().equals(addr)) {
@@ -480,13 +604,35 @@ public final class Cluster implements AutoCloseable {
                 }
             }
             Sock n = new Sock(d.conn());
+            boolean shutNow, full = false;
             synchronized (this) {
-                n.reserved = 1;
-                socks.computeIfAbsent(key(d.at(), read), k -> new ArrayList<>()).add(n);
+                shutNow = closed;
+                if (!shutNow) {
+                    List<Sock> ss = socks.computeIfAbsent(key(d.at(), read), k -> new ArrayList<>());
+                    ss.removeIf(x -> x.c.isClosed());
+                    full = ss.size() >= Math.max(opts.maxSocketsPerNode(), 1);
+                    if (!full) {
+                        n.reserved = 1;
+                        ss.add(n);
+                    }
+                }
+            }
+            if (shutNow) {
+                d.conn().close();
+                throw new ClusterClosed();
+            }
+            if (full) {
+                // Redirected to a node whose sockets are at the cap: no socket past it (review18 #5).
+                d.conn().close();
+                Sock p = pick(d.at(), read, true);
+                if (p == null) {
+                    throw new SQLException("every channel of the sockets to " + d.at() + " is open", "08004");
+                }
+                return new Picked(p, d.at());
             }
             return new Picked(n, d.at());
         } finally {
-            connecting.unlock();
+            one.unlock();
         }
     }
 
@@ -502,6 +648,7 @@ public final class Cluster implements AutoCloseable {
     /** Opens a session on the leader, refreshing the layout when the leader can't be reached. */
     Opened openLeader(String database) throws SQLException {
         long deadline = System.nanoTime() + opts.failoverTimeoutMs() * 1_000_000L;
+        long pause = 20;
         while (true) {
             String leader = layout().leader();
             long seen = epoch.get();
@@ -512,14 +659,22 @@ public final class Cluster implements AutoCloseable {
                     throw e;
                 }
                 String l = namedLeader(e);
-                if (l != null) {
+                if (l != null && !l.equals(leader)) {
                     hint(l);
                     continue;
                 }
-                if (serverError(e) == null) {
-                    suspect(leader);
+                if (l == null) {
+                    if (serverError(e) == null) {
+                        suspect(leader);
+                    }
+                    refresh(seen);
                 }
-                refresh(seen);
+                if (serverError(e) != null) {
+                    // The node answered and refused, naming no other leader: wait before the next try, so a refusal
+                    // isn't met by a login per millisecond (review18 #5).
+                    sleep(pause);
+                    pause = Math.min(pause * 2, 200);
+                }
             }
         }
     }
@@ -527,6 +682,7 @@ public final class Cluster implements AutoCloseable {
     /** Opens a reader session on a copy the layout names (round robin), or on the leader when there is none. */
     Opened openReader(String database, ReadFrom from) throws SQLException {
         long deadline = System.nanoTime() + opts.failoverTimeoutMs() * 1_000_000L;
+        long pause = 20;
         while (true) {
             ClusterLayout l = layout();
             long seen = epoch.get();
@@ -552,6 +708,10 @@ public final class Cluster implements AutoCloseable {
                 suspect(addr);
                 if (copies.size() == 1) {
                     refresh(seen);
+                }
+                if (serverError(e) != null) {
+                    sleep(pause); // refused, as in openLeader (review18 #5)
+                    pause = Math.min(pause * 2, 200);
                 }
             }
         }

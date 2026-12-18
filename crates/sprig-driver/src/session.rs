@@ -212,8 +212,17 @@ impl Session {
             })),
             ..Request::default()
         };
+        // Until the open's answer is read, a caller that stops waiting (the
+        // future dropped) leaves the server opening the channel: the guard
+        // then closes it behind the open and frees the number (review18 #1).
+        let mut guard = OpenGuard {
+            shared: &shared,
+            channel,
+            sent: false,
+        };
         let answer = async {
             let (_, mut rx) = shared.request(0, Kind::Request, &open)?;
+            guard.sent = true;
             let f = rx.recv().await.ok_or_else(|| shared.why_gone(0))?;
             match f.kind {
                 Kind::Done => Ok(()),
@@ -227,6 +236,8 @@ impl Session {
             }
         }
         .await;
+        guard.sent = false;
+        drop(guard);
         if let Err(e) = answer {
             shared.free_channel(channel);
             return Err(e);
@@ -598,24 +609,50 @@ impl Session {
     }
 }
 
+/// A session open in flight: dropped before its answer was read, it sends
+/// `CloseChannel` behind the `OpenChannel` (the server reads a socket's
+/// frames in order, so it opens the channel, then closes it) and frees the
+/// number, so a later open of that number on this socket isn't refused.
+struct OpenGuard<'a> {
+    shared: &'a Arc<Shared>,
+    channel: u16,
+    /// The open is on the socket and its answer not read yet.
+    sent: bool,
+}
+
+impl Drop for OpenGuard<'_> {
+    fn drop(&mut self) {
+        if !self.sent {
+            return;
+        }
+        send_close(self.shared, self.channel);
+        self.shared.free_channel(self.channel);
+    }
+}
+
+/// Queues `CloseChannel` for `channel`; nobody waits for its answer (a
+/// frame without a route is dropped).
+fn send_close(shared: &Shared, channel: u16) {
+    let close = Request {
+        body: Some(request::Body::CloseChannel(CloseChannel {
+            channel: u32::from(channel),
+        })),
+        ..Request::default()
+    };
+    let _ = shared.send(Frame::message(
+        Kind::Request,
+        0,
+        u32::MAX - u32::from(channel),
+        &close,
+    ));
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         if self.closed {
             return;
         }
-        let close = Request {
-            body: Some(request::Body::CloseChannel(CloseChannel {
-                channel: u32::from(self.channel),
-            })),
-            ..Request::default()
-        };
-        // Nobody waits for the answer; a frame without a route is dropped.
-        let _ = self.shared.send(Frame::message(
-            Kind::Request,
-            0,
-            u32::MAX - u32::from(self.channel),
-            &close,
-        ));
+        send_close(&self.shared, self.channel);
         self.shared.free_channel(self.channel);
     }
 }

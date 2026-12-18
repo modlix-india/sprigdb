@@ -17,9 +17,11 @@ import java.sql.SQLTransientConnectionException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -50,6 +52,20 @@ public final class ClusterTest {
         final List<Map<String, String>> hellos = new ArrayList<>();
         final List<String> sqls = new ArrayList<>();
         final Map<Integer, Boolean> prepared = new HashMap<>();
+        /** Frozen (as SIGSTOP): sockets stay open, nothing is answered, a new connection is accepted and never served. */
+        volatile boolean frozen;
+        /** Answers to OpenChannel wait this long. */
+        volatile int openDelayMs;
+        /** OpenChannel is answered with this error. */
+        volatile ServerError refuseOpens;
+        /** OpenChannel requests seen; CloseChannel requests seen (their channels). */
+        int opens;
+        final List<Integer> closes = new ArrayList<>();
+        /** A refused login's socket: watched for the client's close (1 s), counted closed or leaked. */
+        volatile boolean watchLeak;
+        int clientClosed, leaked;
+        /** SQL answered, the first time, with a retryable error and the channel's end in one write. */
+        final Set<String> endAfterError = new HashSet<>();
 
         Node() throws IOException {
             ss = new ServerSocket(0, 128, InetAddress.getLoopbackAddress());
@@ -131,7 +147,42 @@ public final class ClusterTest {
             return w.toBytes();
         }
 
+        /** Holds a frozen node's socket (answering nothing) until the node closes. */
+        void hold() {
+            while (!ss.isClosed()) {
+                try {
+                    Thread.sleep(20);
+                } catch (InterruptedException e) {
+                    return;
+                }
+            }
+        }
+
+        static byte[] frame(int kind, int flags, int channel, int request, byte[] body) {
+            ByteBuffer h = ByteBuffer.allocate(12 + body.length).order(ByteOrder.LITTLE_ENDIAN);
+            h.putInt(body.length).put((byte) kind).put((byte) flags).putShort((short) channel).putInt(request).put(body);
+            return h.array();
+        }
+
+        static int channelOf(byte[] body) {
+            for (Proto.Field y : Proto.fields(body)) {
+                if (y.num == 1) {
+                    return (int) y.u;
+                }
+            }
+            return 0;
+        }
+
         void serve(Socket s) {
+            if (frozen) {
+                hold();
+                try {
+                    s.close();
+                } catch (IOException ignored) {
+                    // closing
+                }
+                return;
+            }
             try (s) {
                 DataInputStream in = new DataInputStream(new BufferedInputStream(s.getInputStream()));
                 OutputStream out = s.getOutputStream();
@@ -162,6 +213,22 @@ public final class ClusterTest {
                         redirected++;
                     }
                     write(out, NativeConnection.ERROR, NativeConnection.FLAG_LAST, 0, f.request(), error(39502, true, to));
+                    if (watchLeak) {
+                        s.setSoTimeout(1000);
+                        boolean eof;
+                        try {
+                            eof = in.read() < 0;
+                        } catch (java.net.SocketTimeoutException e) {
+                            eof = false;
+                        }
+                        synchronized (this) {
+                            if (eof) {
+                                clientClosed++;
+                            } else {
+                                leaked++;
+                            }
+                        }
+                    }
                     return;
                 }
                 synchronized (this) {
@@ -169,16 +236,56 @@ public final class ClusterTest {
                 }
                 write(out, NativeConnection.AUTH_OK, 0, 0, f.request(), new Proto.Writer().str(2, "acme").str(3, "app").toBytes());
                 Map<Integer, Boolean> inTxn = new HashMap<>();
+                Set<Integer> open = new HashSet<>();
                 while (true) {
                     f = read(in);
+                    if (frozen) {
+                        hold();
+                        return;
+                    }
                     if (f.kind() == NativeConnection.PING) {
                         write(out, NativeConnection.PONG, 0, f.channel(), f.request(), f.body());
                     } else if (f.kind() == NativeConnection.GOAWAY) {
                         return;
                     } else if (f.kind() == NativeConnection.REQUEST) {
                         for (Proto.Field x : Proto.fields(f.body())) {
-                            if (x.num == 1 || x.num == 2) {
-                                done(out, 0, f.request(), 0, false);
+                            if (x.num == 1) {
+                                int ch = channelOf(x.bytes);
+                                synchronized (this) {
+                                    opens++;
+                                }
+                                int d = openDelayMs;
+                                if (d > 0) {
+                                    try {
+                                        Thread.sleep(d);
+                                    } catch (InterruptedException e) {
+                                        return;
+                                    }
+                                }
+                                ServerError r = refuseOpens;
+                                if (r != null) {
+                                    write(out, NativeConnection.ERROR, NativeConnection.FLAG_LAST, 0, f.request(),
+                                            error(r.getErrorCode(), r.retryable, r.leader));
+                                } else if (!open.add(ch)) {
+                                    // As the gateway (native/conn.rs): a channel open already is refused.
+                                    write(out, NativeConnection.ERROR, NativeConnection.FLAG_LAST, 0, f.request(),
+                                            new Proto.Writer().uint(1, 39150).str(3, "HY000")
+                                                    .str(4, "channel " + ch + " is open already").toBytes());
+                                } else {
+                                    done(out, 0, f.request(), 0, false);
+                                }
+                            } else if (x.num == 2) {
+                                int ch = channelOf(x.bytes);
+                                synchronized (this) {
+                                    closes.add(ch);
+                                }
+                                if (open.remove(ch)) {
+                                    done(out, 0, f.request(), 0, false);
+                                } else {
+                                    write(out, NativeConnection.ERROR, NativeConnection.FLAG_LAST, 0, f.request(),
+                                            new Proto.Writer().uint(1, 39150).str(3, "HY000")
+                                                    .str(4, "channel " + ch + " isn't open").toBytes());
+                                }
                             } else if (x.num == 4) {
                                 Layout l = layout;
                                 if (l == null) {
@@ -186,7 +293,7 @@ public final class ClusterTest {
                                 } else {
                                     write(out, NativeConnection.LAYOUT, NativeConnection.FLAG_LAST, 0, f.request(), layoutBody(l));
                                 }
-                            } else if (x.num == 3 && sql(s, out, f, x.bytes, inTxn)) {
+                            } else if (x.num == 3 && sql(s, out, f, x.bytes, inTxn, open)) {
                                 return;
                             }
                         }
@@ -203,19 +310,52 @@ public final class ClusterTest {
         }
 
         /** Answers one SqlRequest; true when the socket was closed. */
-        boolean sql(Socket s, OutputStream out, NativeConnection.Frame f, byte[] body, Map<Integer, Boolean> inTxn)
-                throws IOException {
+        boolean sql(Socket s, OutputStream out, NativeConnection.Frame f, byte[] body, Map<Integer, Boolean> inTxn,
+                Set<Integer> open) throws IOException {
             for (Proto.Field x : Proto.fields(body)) {
                 int ch = f.channel();
                 switch (x.num) {
                     case 1 -> {
                         String q = x.str();
                         ServerError e;
-                        boolean hang;
+                        boolean hang, endAfter;
                         synchronized (this) {
                             sqls.add(q);
                             e = errs.get(q);
                             hang = q.equals(hangOn);
+                            endAfter = endAfterError.remove(q);
+                        }
+                        if (q.equals("SELECT SLEEP4")) {
+                            // A long statement: answered later, while this connection's frames (pings) are still read.
+                            int id = f.request();
+                            boolean tx = inTxn.getOrDefault(ch, false);
+                            Thread t = new Thread(() -> {
+                                try {
+                                    Thread.sleep(4000);
+                                    done(out, ch, id, 0, tx);
+                                } catch (Exception ignored) {
+                                    // the connection went
+                                }
+                            });
+                            t.setDaemon(true);
+                            t.start();
+                            return false;
+                        }
+                        if (endAfter) {
+                            // The request's own retryable answer, then the channel's end (Error on (ch, 0)), in one
+                            // write: the client reads both before the waiting thread runs.
+                            byte[] a = frame(NativeConnection.ERROR, NativeConnection.FLAG_LAST, ch, f.request(),
+                                    error(1213, true, ""));
+                            byte[] b = frame(NativeConnection.ERROR, NativeConnection.FLAG_LAST, ch, 0, error(39502, true, ""));
+                            byte[] both = new byte[a.length + b.length];
+                            System.arraycopy(a, 0, both, 0, a.length);
+                            System.arraycopy(b, 0, both, a.length, b.length);
+                            synchronized (out) {
+                                out.write(both);
+                                out.flush();
+                            }
+                            open.remove(ch);
+                            return false;
                         }
                         if (hang) {
                             s.close();
@@ -554,10 +694,414 @@ public final class ClusterTest {
         }
     }
 
+    // ---- review18 part B (driverfix) ----
+
+    /** #1: an open stopped by an interrupt closes its channel behind it, so the number can be opened again. */
+    static void cancelledOpenClosesItsChannel() throws Exception {
+        try (Node n = new Node()) {
+            NativeConnection c = new NativeConnection(base().at(n.addr, Map.of()));
+            n.openDelayMs = 400;
+            AtomicReference<Object> got = new AtomicReference<>("nothing");
+            Thread t = new Thread(() -> {
+                try {
+                    got.set(c.session(null));
+                } catch (SQLException e) {
+                    got.set(e);
+                }
+            });
+            t.start();
+            Thread.sleep(100);
+            t.interrupt();
+            t.join(3000);
+            check(got.get() instanceof SQLException, "the open wasn't interrupted: " + got.get());
+            n.openDelayMs = 0;
+            for (int i = 0; i < 3; i++) {
+                try {
+                    c.session(null);
+                } catch (SQLException e) {
+                    check(false, "an open after the interrupted one was refused: " + e.getMessage());
+                }
+            }
+            synchronized (n) {
+                check(n.closes.contains(1), "no CloseChannel for the interrupted open's channel: " + n.closes);
+            }
+            c.close();
+        }
+    }
+
+    /** #3: a leader that freezes (no RST, no FIN) is left within the liveness timeout; sessions serve on the new one. */
+    static void frozenLeaderIsLeft() throws Exception {
+        try (Two t = new Two(); Cluster cl = new Cluster(t.n1.addr + "," + t.n2.addr, base(), opts())) {
+            List<ClusterSession> ss = new ArrayList<>();
+            for (int i = 0; i < 8; i++) {
+                ClusterSession s = cl.session(null);
+                s.query("SELECT 1", null, 0);
+                check(t.n1.addr.equals(s.node()), "on " + s.node());
+                ss.add(s);
+            }
+            t.n1.frozen = true;
+            long t0 = System.nanoTime();
+            Thread elect = new Thread(() -> {
+                try {
+                    Thread.sleep(300);
+                } catch (InterruptedException e) {
+                    return;
+                }
+                t.n2.redirectTo = null;
+                t.n2.layout = placed(t.n2.addr, t.voters, List.of());
+            });
+            elect.start();
+            long[] back = new long[8];
+            List<Thread> ws = new ArrayList<>();
+            for (int i = 0; i < 8; i++) {
+                int k = i;
+                ClusterSession s = ss.get(i);
+                Thread w = new Thread(() -> {
+                    while (System.nanoTime() - t0 < 8_000_000_000L) {
+                        try {
+                            s.query("SELECT 1", null, 0);
+                            if (t.n2.addr.equals(s.node())) {
+                                back[k] = System.nanoTime() - t0;
+                                return;
+                            }
+                        } catch (SQLException e) {
+                            // the application tries again
+                        }
+                    }
+                });
+                w.setDaemon(true);
+                w.start();
+                ws.add(w);
+            }
+            for (Thread w : ws) {
+                w.join(Math.max(1, 9000 - (System.nanoTime() - t0) / 1_000_000));
+            }
+            List<Long> ms = new ArrayList<>();
+            long max = 0;
+            for (long b : back) {
+                ms.add(b / 1_000_000);
+                max = b == 0 ? Long.MAX_VALUE : Math.max(max, b);
+            }
+            System.out.println("  back on the new leader after (ms) " + ms);
+            check(max <= 3_500_000_000L, "sessions not back on the new leader within 3.5 s of the freeze (ms, 0 = never): " + ms);
+        }
+    }
+
+    /**
+     * #3: when one socket to a frozen node closes silent, the node's other sockets close too: sessions on a socket idle
+     * at the freeze don't wait for their own liveness timeout (live D2 frozen, Go round 2: 4.3 s).
+     */
+    static void silentNodesIdleSocketsClose() throws Exception {
+        Cluster.Options d = Cluster.Options.defaults();
+        Cluster.Options o = new Cluster.Options(d.maxSocketsPerNode(), 4, d.socketRequestsPerS(), 3000, d.retries());
+        try (Two t = new Two(); Cluster cl = new Cluster(t.n1.addr + "," + t.n2.addr, base(), o)) {
+            List<ClusterSession> ss = new ArrayList<>();
+            for (int i = 0; i < 8; i++) {
+                ClusterSession s = cl.session(null);
+                s.query("SELECT 1", null, 0);
+                check(t.n1.addr.equals(s.node()), "on " + s.node());
+                ss.add(s);
+            }
+            check(cl.sockets().size() == 2, "want 2 sockets of 4: " + cl.sockets());
+            t.n2.redirectTo = null;
+            t.n2.layout = placed(t.n2.addr, t.voters, List.of());
+            t.n1.frozen = true;
+            long t0 = System.nanoTime();
+            java.util.concurrent.atomic.AtomicLong seen = new java.util.concurrent.atomic.AtomicLong();
+            long[] back = new long[8];
+            List<Thread> ws = new ArrayList<>();
+            for (int i = 0; i < 8; i++) {
+                int k = i;
+                ClusterSession s = ss.get(i);
+                Thread w = new Thread(() -> {
+                    // Sessions 4-7 (the second socket) stay idle until the node is found silent.
+                    while (k >= 4 && seen.get() == 0 && System.nanoTime() - t0 < 8_000_000_000L) {
+                        Thread.onSpinWait();
+                    }
+                    while (System.nanoTime() - t0 < 8_000_000_000L) {
+                        try {
+                            s.query("SELECT 1", null, 0);
+                            if (t.n2.addr.equals(s.node())) {
+                                back[k] = System.nanoTime() - t0;
+                                return;
+                            }
+                        } catch (SQLException e) {
+                            seen.compareAndSet(0, System.nanoTime() - t0);
+                        }
+                    }
+                });
+                w.setDaemon(true);
+                w.start();
+                ws.add(w);
+            }
+            for (Thread w : ws) {
+                w.join(Math.max(1, 9000 - (System.nanoTime() - t0) / 1_000_000));
+            }
+            List<Long> ms = new ArrayList<>();
+            long max = 0;
+            for (long b : back) {
+                ms.add(b / 1_000_000);
+                max = b == 0 ? Long.MAX_VALUE : Math.max(max, b);
+            }
+            System.out.println("  silent after " + seen.get() / 1_000_000 + " ms; back after (ms) " + ms);
+            check(seen.get() > 0 && max <= seen.get() + 1_000_000_000L,
+                    "sessions not back within 1 s of the node found silent (" + seen.get() / 1_000_000 + " ms): " + ms);
+        }
+    }
+
+    /** #3: a statement running 4 s on a node that answers pings isn't cut by the liveness check. */
+    static void longStatementIsNotCut() throws Exception {
+        try (Node n = new Node()) {
+            n.layout = placed(n.addr, List.of(n.addr), List.of());
+            try (Cluster cl = new Cluster(n.addr, base(), opts())) {
+                ClusterSession s = cl.session(null);
+                long t0 = System.nanoTime();
+                s.query("SELECT SLEEP4", null, 0);
+                long ms = (System.nanoTime() - t0) / 1_000_000;
+                check(ms >= 3900 && n.logins == 1 && cl.sockets().size() == 1, "long statement: " + ms + " ms, "
+                        + n.logins + " logins, sockets " + cl.sockets());
+            }
+        }
+    }
+
+    /** #4: ROLLBACK TO SAVEPOINT after a loss is refused and leaves the guard up. */
+    static void savepointRollbackKeepsTheGuard() throws Exception {
+        try (Two t = new Two(); Cluster cl = new Cluster(t.n1.addr + "," + t.n2.addr, base(), opts())) {
+            ClusterSession s = cl.session(null);
+            s.query("BEGIN", null, 0);
+            s.query("SAVEPOINT a", null, 0);
+            s.query("UPDATE a", null, 0);
+            t.promote();
+            try {
+                s.query("ROLLBACK TO SAVEPOINT a", null, 0);
+                check(false, "ROLLBACK TO SAVEPOINT ran after the loss (it lifted the guard)");
+            } catch (SQLRecoverableException e) {
+                check(e.getErrorCode() == 39502 && t.n2.count("ROLLBACK TO SAVEPOINT a") == 0, "guard " + e);
+            }
+            try {
+                s.query("UPDATE b", null, 0);
+                check(false, "UPDATE b ran alone after the lost transaction");
+            } catch (SQLRecoverableException e) {
+                check(t.n2.count("UPDATE b") == 0, "guard " + e);
+            }
+            check(ClusterSession.restartsTransaction("ROLLBACK") && ClusterSession.restartsTransaction("rollback work")
+                    && ClusterSession.restartsTransaction("ROLLBACK AND NO CHAIN")
+                    && !ClusterSession.restartsTransaction("ROLLBACK WORK TO a")
+                    && !ClusterSession.restartsTransaction("rollback to savepoint x")
+                    && !ClusterSession.restartsTransaction("rollback\tTO x"), "the matcher");
+            s.query("ROLLBACK", null, 0);
+            s.query("UPDATE c", null, 0);
+            check(t.n2.count("UPDATE c") == 1, "after ROLLBACK");
+        }
+    }
+
+    /** #5: a leader refusing opens (no new leader named) costs a few logins with a backoff, and no socket past the cap. */
+    static void refusedOpensBackOffUnderTheCap() throws Exception {
+        try (Node n = new Node()) {
+            n.layout = placed(n.addr, List.of(n.addr), List.of());
+            try (Cluster cl = new Cluster(n.addr, base(), new Cluster.Options(4, 16, 100_000, 1000, 3))) {
+                int logins0 = n.logins;
+                n.refuseOpens = new ServerError("draining", "HY000", 39000, "", true, 0, "");
+                long t0 = System.nanoTime();
+                try {
+                    cl.session(null);
+                    check(false, "a refused open passed");
+                } catch (SQLException expected) {
+                    // refused until failoverTimeout
+                }
+                long ms = (System.nanoTime() - t0) / 1_000_000;
+                int logins = n.logins - logins0, socks = cl.sockets().size();
+                System.out.println("  refused (no leader): " + logins + " logins, " + socks + " sockets in " + ms + " ms");
+                check(logins <= 15 && socks <= 4, "a refused open: " + logins + " logins and " + socks + " sockets in " + ms + " ms");
+                // A refusal naming the current leader: no tight loop either.
+                n.refuseOpens = new ServerError("moved", "HY000", 39502, "", true, 0, n.addr);
+                int opens0 = n.opens;
+                t0 = System.nanoTime();
+                try {
+                    cl.session(null);
+                    check(false, "a refused open passed");
+                } catch (SQLException expected) {
+                    // refused until failoverTimeout
+                }
+                ms = (System.nanoTime() - t0) / 1_000_000;
+                int opens = n.opens - opens0;
+                System.out.println("  refused (the leader itself named): " + opens + " opens in " + ms + " ms");
+                check(opens <= 30, "a refusal naming the current leader: " + opens + " opens in " + ms + " ms");
+            }
+        }
+    }
+
+    /** #6: after close() a session in use fails; nothing logs in again or opens a socket. */
+    static void closeStopsReopening() throws Exception {
+        try (Node n = new Node()) {
+            n.layout = placed(n.addr, List.of(n.addr), List.of());
+            Cluster cl = new Cluster(n.addr, base(), opts());
+            ClusterSession s = cl.session(null);
+            s.query("SELECT 1", null, 0);
+            int logins = n.logins;
+            cl.close();
+            Thread.sleep(50);
+            try {
+                s.query("SELECT 2", null, 0);
+                check(false, "a session ran after its cluster closed (on a new socket)");
+            } catch (SQLException e) {
+                check(!(e instanceof SQLTransientConnectionException), "closed, not a failover: " + e);
+            }
+            check(n.count("SELECT 2") == 0 && n.logins == logins && cl.sockets().isEmpty(),
+                    "after close: " + (n.logins - logins) + " logins, sockets " + cl.sockets());
+        }
+    }
+
+    /** smartgj 3: a pool's beginRequest/endRequest (JDBC 4.3) drop a lost-transaction guard left by the last borrower. */
+    static void poolHooksDropTheGuard() throws Exception {
+        try (Two t = new Two()) {
+            String url = "jdbc:sprig://" + t.n1.addr + "," + t.n2.addr + "/db?tls=off&token=t&user=acme&failoverTimeout=3000";
+            Connection c = DriverManager.getConnection(url);
+            try (Statement st = c.createStatement()) {
+                st.execute("BEGIN");
+                st.executeUpdate("UPDATE a");
+                t.promote();
+                // The borrower gives up; the pool takes the connection back and lends it again.
+                c.endRequest();
+                c.beginRequest();
+                try {
+                    st.executeUpdate("UPDATE fresh");
+                } catch (SQLException e) {
+                    check(false, "a new borrower's statement was refused for the last borrower's lost transaction: " + e);
+                }
+                check(t.n2.count("UPDATE fresh") == 1, "UPDATE fresh on n2");
+            }
+            c.close();
+            SprigDriver.closeClusters();
+        }
+    }
+
+    /** smartgj 4: a retryable answer followed at once by the channel's end is an answer (retried), not "unknown". */
+    static void anAnswerBeforeTheChannelEndIsAnAnswer() throws Exception {
+        try (Node n = new Node()) {
+            n.layout = placed(n.addr, List.of(n.addr), List.of());
+            n.endAfterError.add("SELECT flaky");
+            try (Cluster cl = new Cluster(n.addr, base(), opts())) {
+                ClusterSession s = cl.session(null);
+                try {
+                    s.query("SELECT flaky", null, 0);
+                } catch (SQLException e) {
+                    check(false, "the server's retryable answer was reported as an unknown outcome: " + e);
+                }
+                check(n.count("SELECT flaky") == 2, "retried once: ran " + n.count("SELECT flaky"));
+            }
+        }
+    }
+
+    /** smartgj 6: a refused (redirected) login closes its socket at once. */
+    static void aRefusedLoginClosesItsSocket() throws Exception {
+        try (Node n = new Node()) {
+            n.redirectTo = "127.0.0.1:1";
+            n.watchLeak = true;
+            try {
+                new NativeConnection(base().at(n.addr, Map.of("sprig_redirect", "1")));
+                check(false, "the redirect wasn't an error");
+            } catch (ServerError e) {
+                check(e.getErrorCode() == 39502, "redirect " + e);
+            }
+            long t0 = System.nanoTime();
+            while (System.nanoTime() - t0 < 2_000_000_000L) {
+                synchronized (n) {
+                    if (n.clientClosed + n.leaked > 0) {
+                        break;
+                    }
+                }
+                Thread.sleep(20);
+            }
+            synchronized (n) {
+                check(n.clientClosed == 1 && n.leaked == 0, "the refused login's socket was left open (closed "
+                        + n.clientClosed + ", left open " + n.leaked + ")");
+            }
+        }
+    }
+
+    /** smarttp 1: a slow first connect for one URL doesn't hold up the first connect of another. */
+    static void aSlowClusterDoesntBlockOthers() throws Exception {
+        try (Node frozen = new Node(); Node good = new Node()) {
+            frozen.frozen = true;
+            good.layout = placed(good.addr, List.of(good.addr), List.of());
+            String slow = "jdbc:sprig://" + frozen.addr + "/db?tls=off&token=t&user=acme&connectTimeout=1500&failoverTimeout=1500";
+            String fast = "jdbc:sprig://" + good.addr + "/db?tls=off&token=t&user=acme";
+            Thread a = new Thread(() -> {
+                try {
+                    DriverManager.getConnection(slow).close();
+                } catch (SQLException expected) {
+                    // the frozen node never answers
+                }
+            });
+            a.setDaemon(true);
+            a.start();
+            Thread.sleep(200);
+            long t0 = System.nanoTime();
+            Connection c = DriverManager.getConnection(fast);
+            long ms = (System.nanoTime() - t0) / 1_000_000;
+            c.close();
+            check(ms < 1000, "a connection of another URL waited " + ms + " ms for a slow first connect");
+            a.join(15000);
+            SprigDriver.closeClusters();
+        }
+    }
+
+    /** smartdrv 6: seeds that all redirect to a node that never answers cost one connect timeout, not one per seed. */
+    static void redirectsToASilentNodeCostOneTimeout() throws Exception {
+        try (Node frozen = new Node(); Node n1 = new Node(); Node n2 = new Node(); Node n3 = new Node()) {
+            frozen.frozen = true;
+            Layout l = new Layout(frozen.addr, List.of(new Layout.UnitLayout(9, frozen.addr, List.of(frozen.addr), List.of())));
+            for (Node n : List.of(n1, n2, n3)) {
+                n.redirectTo = frozen.addr;
+                n.layout = l;
+            }
+            long t0 = System.nanoTime();
+            try (Cluster cl = new Cluster(n1.addr + "," + n2.addr + "," + n3.addr, base(), opts())) {
+                long ms = (System.nanoTime() - t0) / 1_000_000;
+                System.out.println("  relayed after " + ms + " ms");
+                check(cl.layout().relayed() && ms < 3500, "connected after " + ms + " ms (connect timeout 2000 per try)");
+            }
+        }
+    }
+
+    /** smartdrv 5: a dial to a node that never answers doesn't hold up a new socket to another node. */
+    static void aSlowDialHoldsUpOnlyItsNode() throws Exception {
+        try (Node frozen = new Node(); Node n = new Node()) {
+            frozen.frozen = true;
+            n.layout = placed(n.addr, List.of(n.addr), List.of(frozen.addr));
+            try (Cluster cl = new Cluster(n.addr, base(), new Cluster.Options(4, 1, 100_000, 3000, 3))) {
+                cl.session(null);
+                Thread a = new Thread(() -> {
+                    try {
+                        cl.reader(null, new Cluster.ReadFrom("follower", 0));
+                    } catch (SQLException ignored) {
+                        // the copy never answers
+                    }
+                });
+                a.setDaemon(true);
+                a.start();
+                Thread.sleep(200);
+                long t0 = System.nanoTime();
+                cl.session(null); // one session per socket: a new socket to the leader
+                long ms = (System.nanoTime() - t0) / 1_000_000;
+                check(ms < 1000, "a new socket to the leader waited " + ms + " ms behind a dial to another node");
+                a.join(10000);
+            }
+        }
+    }
+
     public static void main(String[] a) throws Exception {
         Class.forName("io.sprigdb.jdbc.SprigDriver");
         String[] names = {"urlSeedsAndOptions", "layoutRequest", "redirectFollowed", "relayFallback", "socketsSpread",
-            "reopenAndPrepareAgain", "retryRules", "lostTransaction", "readersOnACopy", "jdbcConnections"};
+            "reopenAndPrepareAgain", "retryRules", "lostTransaction", "readersOnACopy", "jdbcConnections",
+            "cancelledOpenClosesItsChannel", "frozenLeaderIsLeft", "longStatementIsNotCut", "savepointRollbackKeepsTheGuard",
+            "refusedOpensBackOffUnderTheCap", "closeStopsReopening", "poolHooksDropTheGuard",
+            "anAnswerBeforeTheChannelEndIsAnAnswer", "aRefusedLoginClosesItsSocket", "aSlowClusterDoesntBlockOthers",
+            "redirectsToASilentNodeCostOneTimeout", "aSlowDialHoldsUpOnlyItsNode", "silentNodesIdleSocketsClose"};
+        if (a.length > 0) {
+            names = a;
+        }
         int failed = 0;
         for (String n : names) {
             try {

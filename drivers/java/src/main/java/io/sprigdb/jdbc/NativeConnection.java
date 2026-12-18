@@ -6,6 +6,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.sql.SQLException;
@@ -15,6 +16,10 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.LockSupport;
 import javax.net.ssl.SSLParameters;
@@ -29,6 +34,12 @@ import javax.net.ssl.SSLSocketFactory;
  * they return); the reader thread hands each answer frame to its request's {@link Pending} and wakes the waiting thread
  * once per read from the socket, not once per frame; a result is credited once half the window is read, as the Rust
  * driver does, so a small result costs no extra frame.
+ *
+ * <p>Liveness (review18 #3): while a request waits for its answer and nothing has been read from the socket for half
+ * of {@code livenessTimeoutMs} (2000 by default), one PING goes out on channel 0 (the server answers it on its reader,
+ * even while a statement runs); when nothing at all was read for the whole timeout, the socket is closed as silent, so
+ * a frozen or unreachable node fails its requests (as a closed socket) instead of waiting for the kernel. Idle sockets
+ * send nothing. The request path pays one timestamp per socket read.
  */
 public final class NativeConnection implements AutoCloseable {
     static final int HELLO = 1, WELCOME = 2, AUTH_START = 3, AUTH_CHALLENGE = 4, AUTH_RESPONSE = 5, AUTH_OK = 6,
@@ -72,23 +83,53 @@ public final class NativeConnection implements AutoCloseable {
     /** Bytes of a result the server sends before the first Credit (Welcome's initial_window_bytes). */
     final int window;
     private volatile SQLException closed;
+    /** When the reader last read bytes from the socket (System.nanoTime). */
+    private volatile long lastRead = System.nanoTime();
+    /** The liveness timeout in ns, 0: off. */
+    private final long livenessNs;
+    /** Liveness: when the watch last saw no request waiting, and whether it pinged in this silence (watch only). */
+    private long idleSeen = System.nanoTime();
+    private boolean pinged;
+    private ScheduledFuture<?> watch;
+    /** Closed because the server answered nothing within the liveness timeout. */
+    private volatile boolean silent;
+    /** One daemon thread checks every connection's liveness. */
+    private static final ScheduledExecutorService WATCH = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "sprigdb-liveness");
+        t.setDaemon(true);
+        return t;
+    });
+    /** The request id of frames nobody waits for (a liveness PING). */
+    static final int UNROUTED = -1;
     final long connectionId;
     final String tenant;
     /** The address this connection reached, host:port. */
     final String addr;
 
-    /** How to connect; {@code attributes} go in Hello beside the application (the smart driver's). */
+    /** The default liveness timeout (ms). */
+    public static final int LIVENESS_MS = 2000;
+
+    /**
+     * How to connect; {@code attributes} go in Hello beside the application (the smart driver's). {@code livenessMs}:
+     * a socket with a request waiting that reads nothing for this long (a PING sent at half of it) is closed; 0: off.
+     */
     public record Options(String host, int port, String user, String password, String token, boolean tls,
-            String application, int timeoutMs, Map<String, String> attributes) {
+            String application, int timeoutMs, Map<String, String> attributes, int livenessMs) {
         public Options(String host, int port, String user, String password, String token, boolean tls,
                 String application, int timeoutMs) {
-            this(host, port, user, password, token, tls, application, timeoutMs, Map.of());
+            this(host, port, user, password, token, tls, application, timeoutMs, Map.of(), LIVENESS_MS);
+        }
+
+        public Options(String host, int port, String user, String password, String token, boolean tls,
+                String application, int timeoutMs, Map<String, String> attributes) {
+            this(host, port, user, password, token, tls, application, timeoutMs, attributes, LIVENESS_MS);
         }
 
         /** The same options for another address and attributes. */
         Options at(String hostPort, Map<String, String> attrs) {
             HostPort hp = HostPort.parse(hostPort);
-            return new Options(hp.host(), hp.port(), user, password, token, tls, application, timeoutMs, attrs);
+            return new Options(hp.host(), hp.port(), user, password, token, tls, application, timeoutMs, attrs,
+                    livenessMs);
         }
     }
 
@@ -121,9 +162,35 @@ public final class NativeConnection implements AutoCloseable {
         }
     }
 
+    /**
+     * The server ended a channel's session (an Error on the channel with request 0): the session can't be used, and a
+     * request waiting on it got no answer of its own. Carries the server's error as its cause, with its message,
+     * SQLState and code (review18 smartgj 4).
+     */
+    static final class ChannelEnded extends SQLNonTransientConnectionException {
+        private static final long serialVersionUID = 1L;
+
+        ChannelEnded(ServerError cause) {
+            super(cause.getMessage(), cause.getSQLState(), cause.getErrorCode(), cause);
+        }
+    }
+
+    /** Whether e (or a cause) is a socket timeout: a connect or a login the node didn't answer in time. */
+    static boolean timedOut(Throwable e) {
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            if (t instanceof SocketTimeoutException) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public NativeConnection(Options o) throws SQLException {
+        livenessNs = Math.max(0, o.livenessMs()) * 1_000_000L;
+        Socket raw = null;
         try {
             Socket s = new Socket();
+            raw = s;
             s.connect(new InetSocketAddress(o.host(), o.port()), o.timeoutMs());
             s.setTcpNoDelay(true);
             s.setSoTimeout(o.timeoutMs());
@@ -134,6 +201,7 @@ public final class NativeConnection implements AutoCloseable {
                 p.setApplicationProtocols(new String[] {"sprig/1"});
                 p.setEndpointIdentificationAlgorithm("HTTPS");
                 t.setSSLParameters(p);
+                raw = t;
                 t.startHandshake();
                 s = t;
             }
@@ -200,12 +268,103 @@ public final class NativeConnection implements AutoCloseable {
             tenant = t;
             addr = new HostPort(o.host(), o.port()).toString();
             s.setSoTimeout(0);
-        } catch (IOException | GeneralSecurityException e) {
+        } catch (IOException | GeneralSecurityException | SQLException | RuntimeException e) {
+            // A refused or redirected login (or any failure) closes its socket at once, not at GC (review18 smartgj 6).
+            if (raw != null) {
+                try {
+                    raw.close();
+                } catch (IOException ignored) {
+                    // closing anyway
+                }
+            }
+            if (e instanceof SQLException x) {
+                throw x;
+            }
+            if (e instanceof RuntimeException x) {
+                throw x;
+            }
             throw new SQLNonTransientConnectionException("sprig: can't connect: " + e.getMessage(), "08001", e);
         }
+        lastRead = System.nanoTime();
         Thread r = new Thread(this::readLoop, "sprigdb-reader-" + connectionId);
         r.setDaemon(true);
         r.start();
+        if (livenessNs > 0) {
+            long period = Math.max(livenessNs / 8, 10_000_000L);
+            synchronized (this) {
+                watch = WATCH.scheduleAtFixedRate(this::check, period, period, TimeUnit.NANOSECONDS);
+            }
+            if (closed != null) {
+                stopWatch();
+            }
+        }
+    }
+
+    /**
+     * The liveness check (the shared watch thread, every timeout/8): with a request waiting and nothing read for half
+     * the timeout, one PING; with nothing read for the whole timeout, the socket closes as silent. Silence is counted
+     * from the last read or from the last check that saw no request waiting, whichever is later.
+     */
+    private void check() {
+        if (closed != null) {
+            stopWatch();
+            return;
+        }
+        long now = System.nanoTime();
+        if (routes.isEmpty()) {
+            idleSeen = now;
+            pinged = false;
+            return;
+        }
+        long quiet = now - Math.max(lastRead, idleSeen);
+        if (quiet < livenessNs / 2) {
+            pinged = false;
+            return;
+        }
+        if (quiet >= livenessNs) {
+            silent = true;
+            shut(new SQLNonTransientConnectionException("the server sent nothing for " + livenessNs / 1_000_000
+                    + " ms while a request waited (not even a ping's answer): the connection is closed", "08S01"));
+            return;
+        }
+        if (!pinged) {
+            pinged = true;
+            // Off the watch thread: a socket whose peer stopped reading may block the write until it closes.
+            Thread t = new Thread(() -> {
+                try {
+                    write(PING, 0, 0, UNROUTED, new Proto.Writer().uint(1, 1).toBytes());
+                } catch (IOException ignored) {
+                    // the write failed: the connection closed
+                }
+            }, "sprigdb-ping-" + connectionId);
+            t.setDaemon(true);
+            t.start();
+        }
+    }
+
+    private synchronized void stopWatch() {
+        if (watch != null) {
+            watch.cancel(false);
+        }
+    }
+
+    /** Whether the connection was closed because the server answered nothing within the liveness timeout. */
+    boolean silent() {
+        return silent;
+    }
+
+    /**
+     * Closes the connection as silent because another socket to the same node answered nothing: its waiting requests
+     * fail now, not after their own liveness timeout.
+     */
+    void abandon() {
+        if (closed != null) {
+            return;
+        }
+        silent = true;
+        shut(new SQLNonTransientConnectionException(
+                "another socket to this node answered nothing within the liveness timeout: the connection is closed",
+                "08S01"));
     }
 
     private static byte[] payload(byte[] body) {
@@ -232,6 +391,7 @@ public final class NativeConnection implements AutoCloseable {
         if (n < 0) {
             throw new EOFException("the server closed the connection");
         }
+        lastRead = System.nanoTime();
         rlen += n;
     }
 
@@ -268,6 +428,7 @@ public final class NativeConnection implements AutoCloseable {
             if (n < 0) {
                 throw new EOFException("the server closed the connection");
             }
+            lastRead = System.nanoTime();
             got += n;
         }
         if ((flags & FLAG_COMPRESSED) != 0) {
@@ -391,7 +552,9 @@ public final class NativeConnection implements AutoCloseable {
                             reason = ServerError.decode(x.bytes);
                         }
                     }
-                    shut(reason);
+                    shut(reason == null ? null
+                            : new SQLNonTransientConnectionException("the connection is closed: " + reason.getMessage(),
+                                    "08S01", reason));
                     return;
                 }
                 if (f.kind() == PING) {
@@ -426,12 +589,14 @@ public final class NativeConnection implements AutoCloseable {
         }
     }
 
-    private void shut(ServerError reason) {
-        if (closed == null) {
-            closed = reason != null
-                    ? new SQLNonTransientConnectionException("the connection is closed: " + reason.getMessage(), "08S01", reason)
-                    : new SQLNonTransientConnectionException("the connection is closed", "08S01");
+    /** Closes the connection; reason (null: a plain close) is what later requests fail with. */
+    private void shut(SQLException reason) {
+        synchronized (this) {
+            if (closed == null) {
+                closed = reason != null ? reason : new SQLNonTransientConnectionException("the connection is closed", "08S01");
+            }
         }
+        stopWatch();
         routes.forEach((k, q) -> {
             routes.remove(k);
             Pending.wakeNow(q.offer(GONE));
@@ -447,7 +612,7 @@ public final class NativeConnection implements AutoCloseable {
     SQLException gone(int channel) {
         ServerError e = ended.get(channel);
         if (e != null) {
-            return e;
+            return new ChannelEnded(e);
         }
         return closed != null ? closed : new SQLNonTransientConnectionException("the connection is closed", "08S01");
     }
@@ -527,11 +692,19 @@ public final class NativeConnection implements AutoCloseable {
         }
         ServerError e = ended.get(channel);
         if (e != null) {
-            throw e;
+            throw new NotSent(new ChannelEnded(e));
         }
         int id = nextId.incrementAndGet();
         Pending q = new Pending(id);
-        routes.put(key(channel, id), q);
+        long k = key(channel, id);
+        routes.put(k, q);
+        // shut() sets closed before it sweeps the routes: a route put after the sweep sees closed here, so no request
+        // waits forever for a GONE nobody sends (review18 smartgj 5).
+        SQLException c = closed;
+        if (c != null) {
+            routes.remove(k);
+            throw new NotSent(c);
+        }
         try {
             write(kind, 0, channel, id, body);
         } catch (IOException x) {
@@ -613,15 +786,29 @@ public final class NativeConnection implements AutoCloseable {
                 taken.run();
             }
         }
+        boolean sent = false, answered = false;
         try {
             Proto.Writer o = new Proto.Writer().uint(1, ch).str(2, database);
             Pending p = send(0, REQUEST, new Proto.Writer().message(1, o.toBytes()).toBytes());
+            sent = true;
             Frame f = take(p, 0);
+            answered = true;
             if (f.kind() == ERROR) {
                 throw ServerError.decode(f.body());
             }
             return new NativeSession(this, ch);
         } catch (SQLException e) {
+            if (sent && !answered && closed == null) {
+                // The open is on the socket and the server may open ch anyway (an interrupt stopped the wait): close it
+                // right behind the open before the number is free again, so a later open of ch on this socket isn't
+                // refused as open already (review18 #1). The server reads a socket's frames in order.
+                try {
+                    write(REQUEST, 0, 0, UNROUTED - ch,
+                            new Proto.Writer().message(2, new Proto.Writer().uint(1, ch).toBytes()).toBytes());
+                } catch (IOException ignored) {
+                    // the connection closed: the server's channels went with it
+                }
+            }
             freeChannel(ch);
             throw e;
         }

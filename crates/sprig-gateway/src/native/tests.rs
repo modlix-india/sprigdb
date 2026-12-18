@@ -375,6 +375,35 @@ async fn a_capped_result_ends_truncated() {
     assert!(d.decode::<Done>().unwrap().truncated && d.last);
 }
 
+/// review18 np2 1: the row past the cap isn't converted, so a value in it
+/// that wouldn't convert doesn't replace the truncated `Done` and 1317.
+#[tokio::test]
+async fn a_row_past_the_cap_is_not_converted() {
+    let (tx, rx) = mpsc::channel(16);
+    let mut rx = Frames::new(rx);
+    let window = Arc::new(Window::default());
+    window.start(1, 1 << 20);
+    let mut sink = NativeSink::new(Out(tx), 1, 1, window, 500).with_caps(2, 0);
+    sink.begin_rows(&[int_def()], RowFormat::Text)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        sink.row(RowValues::Text(&[Some(b"1")])).await.unwrap();
+    }
+    // Not an integer: converting it would fail.
+    let e = sink
+        .row(RowValues::Text(&[Some(b"not a number")]))
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("1317"), "{e}");
+    assert!(sink.capped() && sink.finished());
+    assert_eq!(rx.next().await.kind, Kind::ResultHeader);
+    let b = rx.next().await;
+    assert_eq!(decode_batch(&[WireType::Int64], &b.body).unwrap().len(), 2);
+    let d = rx.next().await;
+    assert!(d.decode::<Done>().unwrap().truncated && d.last);
+}
+
 #[tokio::test]
 async fn a_small_answer_reaches_the_writer_as_one_message() {
     let (tx, mut rx) = mpsc::channel(16);

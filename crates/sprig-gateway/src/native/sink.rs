@@ -437,7 +437,13 @@ impl NativeSink {
         if n > self.cols.len() {
             return Err(SprigError::internal("a row with more values than columns"));
         }
-        {
+        if self.rows.is_none() {
+            return Err(SprigError::internal("a row outside a result"));
+        }
+        // A row past the cap isn't converted: it never goes out, and a value
+        // that wouldn't convert must not replace the cap's truncated `Done`
+        // (review18 np2 1).
+        if !over_cap {
             let Self { cols, rows, .. } = self;
             let enc = rows
                 .as_mut()
@@ -449,12 +455,7 @@ impl NativeSink {
                     Misfit::Encode(e) => Self::unencoded(&e),
                 })?;
             }
-            if over_cap {
-                // Dropped unfinished: the row leaves the batch.
-                drop(w);
-            } else {
-                w.finish().map_err(|e| Self::unencoded(&e))?;
-            }
+            w.finish().map_err(|e| Self::unencoded(&e))?;
         }
         if over_cap {
             // The cap: what was kept goes out, then a `Done` marked
