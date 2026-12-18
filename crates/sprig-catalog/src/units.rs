@@ -103,6 +103,13 @@ pub struct UnitDescriptor {
     /// tenant's catalog (39110).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub with_tenant: bool,
+    /// The tenant's reference unit (SE2466): the unit its reference tables
+    /// live in, one per tenant, with a descriptor of its own. Its leader
+    /// keeps a learner of it on every node leading one of the tenant's shard
+    /// units that holds no voter of it (`read_copies`), so a join there
+    /// reads the reference rows on its own node.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reference: bool,
 }
 
 /// A replica outside the home DC: its node and that node's DC.
@@ -120,6 +127,13 @@ impl UnitDescriptor {
     #[must_use]
     pub fn holds(&self, node: u64) -> bool {
         self.voters.contains(&node) || self.learners.contains(&node) || self.is_standby(node)
+    }
+
+    /// Whether the unit is its tenant's reference unit
+    /// ([`UnitDescriptor::reference`], SE2466).
+    #[must_use]
+    pub fn is_reference(&self) -> bool {
+        self.reference
     }
 
     /// Whether `node` is one of the unit's standby learners.
@@ -1192,6 +1206,31 @@ impl UnitDirectory {
             .collect()
     }
 
+    /// `tenant`'s reference unit's descriptor (a descriptor of its own
+    /// marked [`UnitDescriptor::reference`], SE2466), if it has one.
+    #[must_use]
+    pub fn reference_of(&self, tenant: u64) -> Option<UnitDescriptor> {
+        self.units
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .find(|d| d.tenant == tenant && d.reference)
+            .cloned()
+    }
+
+    /// The descriptors of `tenant`'s units with a descriptor of their own
+    /// (its own unit's included).
+    #[must_use]
+    pub fn of_tenant(&self, tenant: u64) -> Vec<UnitDescriptor> {
+        self.units
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .filter(|d| d.tenant == tenant)
+            .cloned()
+            .collect()
+    }
+
     /// Per node id: how many units it holds a copy of (voters and learners:
     /// a read copy stores the whole unit and applies every change, as a
     /// voter that doesn't lead does; SE2185) and how many it is home to.
@@ -2257,6 +2296,45 @@ mod tests {
             ..shard
         };
         assert!(check_with_tenant(&far, &[with_copy], 7, 5).is_ok());
+    }
+
+    /// SE2466 (rt2): the reference unit's marker. A descriptor written
+    /// before it reads unmarked; an unmarked one is written without the
+    /// field (byte for byte as before); a marked one keeps it, and the
+    /// directory finds the tenant's reference unit by it.
+    #[test]
+    fn the_reference_marker_reads_and_writes_compatibly() {
+        let old = serde_json::json!({
+            "tenant": 50, "unit": 51, "voters": [1, 2, 3], "home": 1, "generation": 2,
+        });
+        let d: UnitDescriptor = serde_json::from_value(old).unwrap();
+        assert!(!d.is_reference(), "an old descriptor is no reference unit");
+        let plain = serde_json::to_value(&d).unwrap();
+        assert!(plain.get("reference").is_none(), "{plain}");
+        let marked = UnitDescriptor {
+            reference: true,
+            ..d.clone()
+        };
+        let v = serde_json::to_value(&marked).unwrap();
+        assert_eq!(v["reference"].as_bool(), Some(true));
+        let back: UnitDescriptor = serde_json::from_value(v).unwrap();
+        assert!(back.is_reference());
+        let dir = UnitDirectory::new();
+        dir.put(desc(50, &[1, 2, 3]));
+        dir.put(d);
+        assert!(dir.reference_of(50).is_none());
+        dir.put(marked);
+        dir.put(UnitDescriptor {
+            unit: 61,
+            reference: true,
+            ..desc(60, &[1, 2, 3])
+        });
+        assert_eq!(dir.reference_of(50).map(|d| d.unit), Some(51));
+        assert_eq!(dir.reference_of(60).map(|d| d.unit), Some(61));
+        assert!(dir.reference_of(70).is_none());
+        let mut of: Vec<u64> = dir.of_tenant(50).iter().map(|d| d.unit).collect();
+        of.sort_unstable();
+        assert_eq!(of, vec![50, 51]);
     }
 
     #[tokio::test]

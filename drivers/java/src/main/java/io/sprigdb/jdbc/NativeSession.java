@@ -110,6 +110,10 @@ public final class NativeSession implements AutoCloseable, Sess {
         r.uint(11, maxRows).uint(12, maxBytes).uint(13, deadlineMs);
         NativeConnection.Pending p = conn.send(channel, NativeConnection.REQUEST, r.toBytes());
         running = p.id();
+        // Credit goes out once half the window is read, as in the Rust driver: a small result costs no extra frame
+        // and a large one never waits for the window (SE2504).
+        int creditAt = Math.max(conn.window / 2, 1);
+        long unread = 0;
         try {
             Outcome o = new Outcome();
             Result cur = new Result();
@@ -129,11 +133,16 @@ public final class NativeSession implements AutoCloseable, Sess {
                     }
                     case NativeConnection.ROW_BATCH -> {
                         cur.rows.addAll(Rows.decode(cur.columns, f.body()));
-                        try {
-                            conn.write(new NativeConnection.Frame(NativeConnection.CREDIT, 0, channel, p.id(),
-                                    new Proto.Writer().uint(1, f.body().length).toBytes()));
-                        } catch (IOException e) {
-                            throw conn.gone(channel);
+                        unread += f.body().length;
+                        if (unread >= creditAt) {
+                            long bytes = Math.min(unread, 0xFFFFFFFFL);
+                            unread = 0;
+                            try {
+                                conn.write(NativeConnection.CREDIT, 0, channel, p.id(),
+                                        new Proto.Writer().uint(1, bytes).toBytes());
+                            } catch (IOException e) {
+                                throw conn.gone(channel);
+                            }
                         }
                     }
                     case NativeConnection.DONE -> {

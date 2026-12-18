@@ -6,17 +6,23 @@
 //!   a reader session reads on a copy that isn't the leader. The current
 //!   driver's single connection through the same non-leader seed is the
 //!   control: its login is forwarded.
-//! - **d2**: 16 sessions run bank transfers while the leader's gateway is
-//!   killed (`kill -9`), three times: every session commits again within
-//!   2 s of the kill, the balances still add up, and no acknowledged
+//! - **d2**: 16 sessions run bank transfers while the unit's leader (as the
+//!   nodes report it just before the kill) is killed (`kill -9`), three
+//!   times: every session commits a transfer begun after the kill within
+//!   0.3 s of a survivor naming the new leader (the driver's share; SE2503,
+//!   the Go and Java rule), the balances still add up, and no acknowledged
 //!   transfer is missing.
 //!
 //! ```sh
 //! tools/live/stack.sh up 3 && tools/live/stack.sh tenant acme
 //! eval "$(tools/live/stack.sh env acme | grep -v -- --endpoint | sed 's/^/export /')"
 //! export SPRIG_LIVE_BIN=<target>/debug SPRIG_LIVE_PORT=<base port> SPRIG_OPS_STACK=$PWD/tools/live/stack.sh
-//! cargo test -p sprig-driver --test cluster_live -- --ignored --nocapture --test-threads 1
+//! cargo test --release -p sprig-driver --test cluster_live -- --ignored --nocapture --test-threads 1
 //! ```
+//!
+//! Run it with `--release`: d2 times the driver's reopen, and a debug build
+//! of the driver (its logins unoptimised) added 0.2-0.3 s to it (javasock,
+//! SE2549), as the Go and Java runs don't.
 
 #![allow(
     clippy::unwrap_used,
@@ -168,6 +174,19 @@ fn gw_of(addr: &str) -> u64 {
         .unwrap_or_else(|| panic!("{addr} is none of the 3 gateways"))
 }
 
+/// The gateway leading the unit as the nodes report it (its Raft id is its
+/// number), if any node answers.
+async fn raft_leader(unit: u64) -> Option<u64> {
+    for n in 1..=3u64 {
+        if let Some(x) = leader_of(n, unit).await
+            && (1..=3).contains(&x)
+        {
+            return Some(x);
+        }
+    }
+    None
+}
+
 /// The tenant's unit leader as node `n` knows it (`/admin/v1/engine/units`
 /// at B+100n+1), by Raft id.
 async fn leader_of(n: u64, unit: u64) -> Option<u64> {
@@ -310,6 +329,8 @@ async fn d1_no_request_crosses_a_node_to_node_hop() {
 #[derive(Default)]
 struct Worker {
     acked: Vec<i64>,
+    /// When each acknowledged transfer began, beside its commit.
+    starts: Vec<Instant>,
     commits: Vec<Instant>,
     errors: Vec<(Instant, String)>,
 }
@@ -353,10 +374,12 @@ async fn worker(s: ClusterSession, w: u64, stop: Arc<AtomicBool>, rec: Arc<Mutex
         }
         seq += 1;
         let uid = i64::try_from(w).unwrap() * 100_000_000 + seq;
+        let began = Instant::now();
         match transfer(&s, uid, a, b, 1 + i64::try_from(r % 7).unwrap()).await {
             Ok(()) => {
                 let mut g = rec.lock().unwrap();
                 g.acked.push(uid);
+                g.starts.push(began);
                 g.commits.push(Instant::now());
             }
             Err(e) => {
@@ -374,7 +397,7 @@ async fn worker(s: ClusterSession, w: u64, stop: Arc<AtomicBool>, rec: Arc<Mutex
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "live: needs `stack.sh up 3` and its env (see the file's header)"]
-async fn d2_sessions_serve_again_within_2s_of_a_leader_kill_and_lose_no_acknowledged_write() {
+async fn d2_sessions_serve_again_after_a_leader_kill_and_lose_no_acknowledged_write() {
     let unit = tenant_id();
     let c = all_seeds_cluster().await;
     let s = c.session(None).await.unwrap();
@@ -392,10 +415,11 @@ async fn d2_sessions_serve_again_within_2s_of_a_leader_kill_and_lose_no_acknowle
         .await
         .unwrap();
     drop(s);
-    let mut worst = Vec::new();
+    let mut report = Vec::new();
+    let mut late = Vec::new();
     for round in 1..=3 {
         let leader = c.layout().leader;
-        let l = gw_of(&leader);
+        let mut l = gw_of(&leader);
         let stop = Arc::new(AtomicBool::new(false));
         let recs: Vec<Arc<Mutex<Worker>>> = (0..16)
             .map(|_| Arc::new(Mutex::new(Worker::default())))
@@ -412,6 +436,17 @@ async fn d2_sessions_serve_again_within_2s_of_a_leader_kill_and_lose_no_acknowle
             )));
         }
         tokio::time::sleep(Duration::from_secs(3)).await;
+        // Kill the unit's leader now, as the nodes report it: it may have
+        // moved since the sessions opened (a restarted node takes its
+        // preferred leadership back; SE2503).
+        if let Some(now) = raft_leader(unit).await
+            && now != l
+        {
+            println!(
+                "round {round}: the leader moved from gw{l} to gw{now} since the sessions opened"
+            );
+            l = now;
+        }
         stack(&["kill", &format!("gw{l}")]);
         let killed = Instant::now();
         // The election's share: until a survivor names another leader.
@@ -431,7 +466,7 @@ async fn d2_sessions_serve_again_within_2s_of_a_leader_kill_and_lose_no_acknowle
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         // The old driver's path: connect again to the same address.
-        let old = Connection::connect(&cfg(std::slice::from_ref(&leader))).await;
+        let old = Connection::connect(&cfg(&[native(l)])).await;
         println!(
             "round {round}: the current driver through the killed address: {:?}",
             old.err()
@@ -445,7 +480,14 @@ async fn d2_sessions_serve_again_within_2s_of_a_leader_kill_and_lose_no_acknowle
         let mut acked = Vec::new();
         for (w, rec) in recs.iter().enumerate() {
             let g = rec.lock().unwrap();
-            let after = g.commits.iter().find(|t| **t > killed).copied();
+            // Back: the first transfer begun after the kill commits (an
+            // answer already on its way at the kill doesn't count; SE2503).
+            let after = g
+                .starts
+                .iter()
+                .zip(&g.commits)
+                .find(|(s, _)| **s > killed)
+                .map(|(_, c)| *c);
             let took = after.map(|t| t - killed);
             back.push(took);
             acked.extend(g.acked.iter().copied());
@@ -466,12 +508,12 @@ async fn d2_sessions_serve_again_within_2s_of_a_leader_kill_and_lose_no_acknowle
             .map(|t| t.unwrap_or(Duration::MAX))
             .max()
             .unwrap();
+        let share = elected.map(|e| max.saturating_sub(e));
         println!(
             "round {round}: killed gw{l}; new leader named after {elected:?}; \
-             every session committing again after {max:?}; new layout {:?}",
+             every session committing again after {max:?} (driver share {share:?}); new layout {:?}",
             c.layout()
         );
-        worst.push(max);
         // Nothing acknowledged is lost, and the money adds up.
         let check = c.session(Some(DB)).await.unwrap();
         let sum = check
@@ -496,11 +538,23 @@ async fn d2_sessions_serve_again_within_2s_of_a_leader_kill_and_lose_no_acknowle
             present.extend(r.rows.iter().map(|r| num(&r[0])));
         }
         let missing = acked.iter().filter(|u| !present.contains(*u)).count();
-        println!(
-            "round {round}: {} acknowledged transfers, {missing} missing",
+        let line = format!(
+            "D2 round {round}: killed gw{l}; new leader named after {elected:?}; every session \
+             committing again after {max:?} (driver share {share:?}); {} acknowledged, {missing} missing",
             acked.len()
         );
+        println!("{line}");
+        report.push(line);
         assert_eq!(missing, 0, "round {round}: acknowledged writes lost");
+        // The bound is checked after the three rounds, so a slow round
+        // still shows the others' numbers.
+        match share {
+            None => late.push(format!("round {round}: no new leader named within 10 s")),
+            Some(d) if d > Duration::from_millis(300) => late.push(format!(
+                "round {round}: driver share {d:?} over 0.3 s (back after {max:?}, election {elected:?})"
+            )),
+            Some(_) => {}
+        }
         drop(check);
         stack(&["start", &format!("gw{l}")]);
         // The node rejoins before the next round.
@@ -511,12 +565,8 @@ async fn d2_sessions_serve_again_within_2s_of_a_leader_kill_and_lose_no_acknowle
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
     }
-    println!("D2 worst per round: {worst:?}");
-    for (i, w) in worst.iter().enumerate() {
-        assert!(
-            *w <= Duration::from_secs(2),
-            "D2 round {}: every session serving again took {w:?}",
-            i + 1
-        );
+    for line in &report {
+        println!("{line}");
     }
+    assert!(late.is_empty(), "D2: {late:?}");
 }

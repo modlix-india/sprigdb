@@ -112,6 +112,22 @@ pub fn shard_of_unit(unit: UnitId) -> Option<(u64, u32)> {
     })
 }
 
+/// The shard of a tenant's reference unit (SE2466): the unit its reference
+/// tables live in, one per tenant, the last shard number.
+pub const REFERENCE_SHARD: u32 = (1 << SHARD_BITS) - 1;
+
+/// `tenant`'s reference unit; `None` for a tenant too large to number.
+#[must_use]
+pub fn reference_unit(tenant: u64) -> Option<UnitId> {
+    shard_unit(tenant, REFERENCE_SHARD)
+}
+
+/// Whether `unit` is a tenant's reference unit (by its id alone).
+#[must_use]
+pub fn is_reference_unit(unit: UnitId) -> bool {
+    shard_of_unit(unit).is_some_and(|(_, s)| s == REFERENCE_SHARD)
+}
+
 /// The tenant a tenant's or shard's unit belongs to (a unit that is neither
 /// is returned as it is).
 #[must_use]

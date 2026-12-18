@@ -35,6 +35,14 @@
 //! (`ops::dcs::allows`), and is listed in `learner_dcs`. Each such DC gets a
 //! copy of the descriptor (`standby-units/`), so its nodes keep the replica
 //! and can find the unit (`ops::dcs::copy_to_dcs`).
+//!
+//! **Reference units (SE2466).** A tenant's reference unit also keeps a
+//! learner on each node of a target set (the nodes leading the tenant's
+//! shard units, or those holding a copy of the tenant's unit) that holds no
+//! voter of it, listed after its read copies ([`reference`]). Only with
+//! shards placed on their own: otherwise it follows its tenant's descriptor.
+
+pub mod reference;
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -180,7 +188,14 @@ async fn apply_settings(dir: &UnitDirectory, store_arc: &Arc<dyn MetaStore>) {
             continue;
         };
         let dcs = wanted_dcs(d.tenant, store).await;
-        if dcs.is_empty() && d.learners.len() == want && d.learner_dcs.is_empty() {
+        // The tenant's reference unit also keeps a learner on each node of
+        // its target set (SE2466, SE2565).
+        let targets = reference::is_reference(&d).then(|| reference::wanted(&node, dir, &d));
+        if targets.is_none()
+            && dcs.is_empty()
+            && d.learners.len() == want
+            && d.learner_dcs.is_empty()
+        {
             continue;
         }
         if nodes.is_none() {
@@ -199,11 +214,14 @@ async fn apply_settings(dir: &UnitDirectory, store_arc: &Arc<dyn MetaStore>) {
         let global = crate::ops::dcs::global_nodes();
         let was: Vec<String> = d.learner_dcs.iter().map(|r| r.dc.clone()).collect();
         let r = set_learners(store, d.tenant, d.unit, |d| {
-            let (next, in_dcs) = if dcs.is_empty() {
+            let (mut next, in_dcs) = if dcs.is_empty() {
                 (choose(d, want, all, &counts), Vec::new())
             } else {
                 choose_in_dcs(d, want, &dcs, &allowed, &here, all, &global, &counts)
             };
+            if let Some(t) = &targets {
+                next = reference::with_reference(d, next, t, all);
+            }
             if next == d.learners && in_dcs == d.learner_dcs {
                 return false;
             }
@@ -215,6 +233,9 @@ async fn apply_settings(dir: &UnitDirectory, store_arc: &Arc<dyn MetaStore>) {
         match r {
             Ok(Some(d)) => {
                 dir.put(d.clone());
+                if let Some(t) = &targets {
+                    tracing::info!(tenant = d.tenant, unit = d.unit, learners = ?d.learners, targets = ?t, set = ?reference::TARGETS, read_copies = want, "reference unit: a learner on each target node holding no voter");
+                }
                 tracing::info!(tenant = d.tenant, unit = d.unit, learners = ?d.learners, in_dcs = ?d.learner_dcs, "read copies: the unit's descriptor follows placement.read_copies");
                 if !d.learner_dcs.is_empty() || !was.is_empty() {
                     crate::ops::dcs::copy_to_dcs(store_arc, &d, &was).await;

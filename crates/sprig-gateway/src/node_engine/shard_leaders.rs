@@ -114,7 +114,7 @@ fn hold_base() -> Duration {
 /// The voter that should lead shard unit `unit` when shard leaders spread:
 /// `voters` (sorted by id) at `(tenant + shard) mod n`. `None` for a unit
 /// that isn't a shard's, or no voters.
-pub(super) fn spread_leader(voters: &[u64], unit: u64) -> Option<u64> {
+pub(crate) fn spread_leader(voters: &[u64], unit: u64) -> Option<u64> {
     let (tenant, shard) = shard_of_unit(UnitId(unit))?;
     let n = u64::try_from(voters.len()).ok().filter(|n| *n > 0)?;
     let at = (tenant % n + u64::from(shard) % n) % n;
