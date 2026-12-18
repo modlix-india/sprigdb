@@ -599,5 +599,7 @@ if __name__ == "__main__":
         opts = dict(zip(args[::2], args[1::2]))
         move(int(opts["--to"]) if "--to" in opts else None, int(opts["--from"]) if "--from" in opts else None,
              int(opts.get("--secs-before", 10)))
+    elif cmd == "home":   # (m10e) the unit's home (its leader), as movetest_next.py's
+        print(body(desc(tenant_id(T)))["home"])
     else:
         print(__doc__)

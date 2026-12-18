@@ -7,7 +7,7 @@
 //! | Text | Answer |
 //! |---|---|
 //! | one of the statements below the engine doesn't run (`HELP`, `HANDLER`, `SIGNAL`, `INSTALL PLUGIN`, `PURGE BINARY LOGS`, replication, ...), on the port whose server has it | 39960 naming it |
-//! | a construct below inside a statement (`INTO OUTFILE`, `INTO @v`, `SOUNDS LIKE`, `WEIGHT_STRING`, the `MOD` operator, `LOW_PRIORITY` and the like; 3307: `PROCEDURE ANALYSE`, `FOR SYSTEM_TIME`, `LIMIT ROWS EXAMINED`, `WAIT n`) | 39960 naming it |
+//! | a construct below inside a statement (`INTO OUTFILE`, `INTO @v`, `SOUNDS LIKE`, `WEIGHT_STRING`, `LOW_PRIORITY` and the like; 3307: `PROCEDURE ANALYSE`, `FOR SYSTEM_TIME`, `LIMIT ROWS EXAMINED`, `WAIT n`) | 39960 naming it |
 //! | anything else the parser stops on | 1064, "near '<the text from where it stopped>' at line <n>" (`''` and the last line at the end of the text) |
 //! | text the parser reads but the server doesn't: `SHOW` without a word the server knows after it, `DEALLOCATE` without `PREPARE`, `BEGIN` followed by anything but `WORK` (3307: or `NOT ATOMIC`) | 1064 near that word |
 //!
@@ -231,8 +231,6 @@ fn not_yet(text: &[u8], persona: Persona) -> Option<&'static str> {
             }
             "SOUNDS" if next == "LIKE" => Some("SOUNDS LIKE"),
             "WEIGHT_STRING" if next_open => Some("WEIGHT_STRING"),
-            // `a MOD b`; `MOD(a, b)` is a function.
-            "MOD" if i > 0 && !next_open => Some("the MOD operator"),
             "LOW_PRIORITY" | "HIGH_PRIORITY" | "DELAYED" | "QUICK" if modifiers && i <= 3 => {
                 Some("LOW_PRIORITY, HIGH_PRIORITY, DELAYED and QUICK")
             }
@@ -1796,7 +1794,6 @@ mod tests {
             "SELECT a FROM t LIMIT 1 INTO @v",
             "SELECT 'a' SOUNDS LIKE 'a'",
             "SELECT WEIGHT_STRING('ab' AS CHAR(3))",
-            "SELECT a MOD 2 FROM t",
             "DELETE QUICK FROM t WHERE id = 1",
             "EXPLAIN FOR CONNECTION 1",
         ] {
@@ -1839,6 +1836,11 @@ mod tests {
         );
         assert!(maria("SHOW MASTER STATUS").is_none());
         assert!(mysql("SHOW TABLES").is_none());
+        // The `MOD` operator: the dialect reads it (SE2526), as both servers do.
+        for text in ["SELECT a MOD 2 FROM t", "SELECT 7 mod (1 + 2)"] {
+            assert!(mysql(text).is_none(), "{text}");
+            assert!(maria(text).is_none(), "{text}");
+        }
         assert!(mysql("SHOW COUNT(*) WARNINGS").is_none());
         assert_eq!(near(&mysql("DEALLOCATE s").unwrap()), "s' at line 1");
         assert!(mysql("DEALLOCATE PREPARE s").is_none());

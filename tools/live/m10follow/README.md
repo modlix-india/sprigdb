@@ -9,6 +9,9 @@ Linux only, with sudo. Run every script from the repo root.
   - It loads `<MB>` of 256 KB values and moves the unit.
   - It reports the move, the writers' max gap and p99, missing writes, slow turns, and snapshots built and restored.
   - Logs go to `<state dir>/../out/<tag>/`.
+  - `MS_DRAIN=1` measures M10 as Kiran's SE2492 (e) has it: after the load, `drain.py` waits until the unit's home has
+    drained (its volume <= `DRAIN_MBPS` 5 MB/s for `DRAIN_HOLD` 10 s, no RocksDB flush or compaction in flight, at most
+    `DRAIN_MAX` 900 s; SE2541), then the writers start and the move follows `MS_SECS_BEFORE` s later. Trace: `drain.txt`.
 - **`vol.sh up|down|devs`**: one ext4 volume per gateway, on a RAM-backed loop device behind dm-delay (`VOL_DELAY_MS`,
   default 1).
   - `move.sh` caps each gateway's I/O on its volume with cgroup v2 `io.max`: `VOL_MBPS` 120, `VOL_IOPS` 15000.

@@ -298,6 +298,11 @@ const CASES: &[Case] = &[
         maria: (1064, "near '?' at line 1"),
     },
     Case {
+        sql: "SELECT 7 MOD",
+        mysql: (1064, "near '' at line 1"),
+        maria: (1064, "near '' at line 1"),
+    },
+    Case {
         sql: "SELECT NOW(1, 2)",
         mysql: (1064, "near ', 2)' at line 1"),
         maria: (1064, "near ' 2)' at line 1"),
@@ -369,7 +374,15 @@ async fn cast_forms(c: &mut Conn, mysql: bool) -> Option<String> {
         "latin1_swedish_ci".to_owned(),
         "18446744073709551615".to_owned(),
     );
-    (got.as_ref() != Some(&want)).then(|| format!("cast forms: {got:?}"))
+    if got.as_ref() != Some(&want) {
+        return Some(format!("cast forms: {got:?}"));
+    }
+    // The `MOD` operator at `*`'s precedence (SE2526).
+    let got: Option<(i64, i64, i64, String)> = c
+        .query_first("SELECT 7 MOD 3, 1 + 7 MOD 3 * 2, -7 MOD 3, 7.5 mod 2")
+        .await
+        .unwrap();
+    (got != Some((1, 3, -1, "1.5".to_owned()))).then(|| format!("MOD: {got:?}"))
 }
 
 async fn port(addr: &str, mysql: bool) {

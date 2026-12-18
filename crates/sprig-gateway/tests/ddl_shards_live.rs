@@ -52,7 +52,7 @@
     missing_docs
 )]
 
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -233,6 +233,50 @@ impl Drop for StopOnDrop {
     }
 }
 
+/// How long a `run` may last past its `--time` before the test stops it:
+/// sysbench waits for its statements in flight, and a statement the server
+/// never answers would hold the load, and with it the test, until its
+/// timeout (a failed step stops the loads only between runs).
+const RUN_GRACE: Duration = Duration::from_secs(120);
+
+/// The output of sysbench `child` running `cmd` (`--time` `secs`): read as
+/// it goes, and the run killed (the test fails, naming the hang) once it
+/// lasts `RUN_GRACE` past its time. `prepare` is never cut.
+fn finish_within(mut child: std::process::Child, cmd: &str, secs: u64) -> std::process::Output {
+    use std::io::Read;
+    let drain = |mut r: Box<dyn Read + Send>| {
+        std::thread::spawn(move || {
+            let mut b = Vec::new();
+            let _ = r.read_to_end(&mut b);
+            b
+        })
+    };
+    let out_r = drain(Box::new(child.stdout.take().expect("piped stdout")));
+    let err_r = drain(Box::new(child.stderr.take().expect("piped stderr")));
+    let limit = (cmd == "run").then(|| Duration::from_secs(secs) + RUN_GRACE);
+    let t0 = Instant::now();
+    let status = loop {
+        if let Some(st) = child.try_wait().expect("sysbench waits") {
+            break st;
+        }
+        if limit.is_some_and(|l| t0.elapsed() > l) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let text = String::from_utf8_lossy(&out_r.join().unwrap_or_default()).into_owned();
+            panic!(
+                "sysbench {cmd} still running {:?} after its {secs} s: the server didn't answer its statements\n{text}",
+                t0.elapsed()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    std::process::Output {
+        status,
+        stdout: out_r.join().unwrap_or_default(),
+        stderr: err_r.join().unwrap_or_default(),
+    }
+}
+
 /// One sysbench command (`prepare` or `run`) through gateway `addr`.
 fn sysbench(addr: &str, cmd: &str, rows: u64, threads: u64, secs: u64) -> Bench {
     sysbench_report(addr, cmd, rows, threads, secs).0
@@ -274,8 +318,11 @@ fn sysbench_report(
             format!("--report-interval={}", u8::from(report)),
             cmd.to_owned(),
         ])
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .expect("sysbench runs");
+    let out = finish_within(out, cmd, secs);
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(

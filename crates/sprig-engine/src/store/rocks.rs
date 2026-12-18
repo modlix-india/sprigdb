@@ -59,12 +59,47 @@ const COMPACTION_MBPS_VAR: &str = "SPRIGDB_ENGINE_COMPACTION_MBPS";
 /// shows it helps.
 const STRICT_WRITEBACK_VAR: &str = "SPRIGDB_ENGINE_STRICT_WRITEBACK";
 
+/// Compactions' I/O in the idle class (SE2540, SE2492 (a)): `on` lowers
+/// the I/O priority of RocksDB's low-priority thread pool (where compactions
+/// run), so on a volume whose I/O scheduler honours priorities (mq-deadline,
+/// BFQ) the Raft log's syncs go ahead of compaction writes. Unset or `off`:
+/// as before. Off by default until an OCI window shows it helps.
+const COMPACTION_IO_IDLE_VAR: &str = "SPRIGDB_ENGINE_COMPACTION_IO_IDLE";
+
 /// Whether [`STRICT_WRITEBACK_VAR`]'s value turns strict write-back on.
 fn strict_writeback(v: Option<&str>) -> bool {
     matches!(
         v.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
         Some("on" | "1" | "true")
     )
+}
+
+/// The store's RocksDB environment: encrypted when there is a keyring, and
+/// with compactions' I/O in the idle class when [`COMPACTION_IO_IDLE_VAR`] is
+/// on. `None`: RocksDB's default.
+fn store_env(
+    keyring: Option<&Arc<crate::crypt::Keyring>>,
+    path: &Path,
+) -> Result<Option<rust_rocksdb::Env>> {
+    let mut env = match keyring {
+        Some(k) => Some(super::encenv::encrypted_env(k)?),
+        None => None,
+    };
+    if compaction_io_idle(std::env::var(COMPACTION_IO_IDLE_VAR).ok().as_deref()) {
+        let mut e = match env.take() {
+            Some(e) => e,
+            None => rust_rocksdb::Env::new().map_err(|e| rocks_err(&e, "env"))?,
+        };
+        e.lower_thread_pool_io_priority();
+        env = Some(e);
+        tracing::info!(path = %path.display(), "engine: compaction I/O at idle priority ({COMPACTION_IO_IDLE_VAR})");
+    }
+    Ok(env)
+}
+
+/// Whether [`COMPACTION_IO_IDLE_VAR`]'s value turns idle compaction I/O on.
+fn compaction_io_idle(v: Option<&str>) -> bool {
+    strict_writeback(v)
 }
 
 /// A cap on RocksDB's flush and compaction writes ([`COMPACTION_MBPS_VAR`]).
@@ -673,10 +708,7 @@ impl RocksStore {
 
         // Encryption at rest (SE2023): every file through RocksDB's encrypted
         // environment, sealed with the node key.
-        let env = match &opts.keyring {
-            Some(k) => Some(super::encenv::encrypted_env(k)?),
-            None => None,
-        };
+        let env = store_env(opts.keyring.as_ref(), path)?;
         let mut db_opts = Options::default();
         if let Some(env) = &env {
             db_opts.set_env(env);
@@ -1270,6 +1302,15 @@ mod pacing_tests {
     use super::*;
 
     /// SE2125: strict write-back is off unless set to on, 1 or true.
+    #[test]
+    fn compaction_io_idle_is_off_unless_set() {
+        assert!(!compaction_io_idle(None));
+        assert!(!compaction_io_idle(Some("off")));
+        assert!(!compaction_io_idle(Some("idle please")));
+        assert!(compaction_io_idle(Some("on")));
+        assert!(compaction_io_idle(Some(" TRUE ")));
+    }
+
     #[test]
     fn strict_writeback_is_off_unless_set() {
         assert!(!strict_writeback(None));

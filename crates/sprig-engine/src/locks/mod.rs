@@ -387,6 +387,11 @@ type PathStep = (TxnId, Vec<(TxnId, TxnId)>, usize);
 /// How many stripes the record locks are split into (SE2176). A power of
 /// two, at most 32 (a transaction's stripes are bits of one word).
 const STRIPES: usize = 16;
+
+/// The longest a request that doesn't wait waits for holders that have
+/// ended to finish giving their locks back (SE2403): a release takes
+/// microseconds; past this the request is refused as before.
+const ENDING_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
 const _: () = assert!(STRIPES.is_power_of_two() && STRIPES <= 32);
 
 /// The top bits of a 64-bit hash that pick one of [`STRIPES`].
@@ -444,6 +449,12 @@ struct Core {
     stripes: AtomicU32,
     /// Whether the hub holds an entry of it (a wait, or gap locks).
     in_hub: AtomicBool,
+    /// Set when [`LockTable::release_all`] starts giving its locks back a
+    /// stripe at a time, and `released` when every stripe is done: a
+    /// request that doesn't wait waits for that instead of failing on a
+    /// transaction that has ended (SE2403).
+    releasing: AtomicBool,
+    released: AtomicBool,
 }
 
 impl Core {
@@ -455,6 +466,8 @@ impl Core {
             held: AtomicUsize::new(0),
             stripes: AtomicU32::new(0),
             in_hub: AtomicBool::new(false),
+            releasing: AtomicBool::new(false),
+            released: AtomicBool::new(false),
         }
     }
 
@@ -839,20 +852,29 @@ impl LockTable {
         detect_deadlocks: bool,
     ) -> Acquire {
         let si = stripe_of(key);
-        {
-            let mut s = latch(&self.stripes[si]);
-            let mut hub = HubLatch::new(&self.hub);
-            match self.try_grant(&mut s, si, &mut hub, txn, writes, key, mode) {
-                TryGrant::Granted { fresh, upgrade } => {
-                    return Acquire::Granted { fresh, upgrade };
+        let until = std::time::Instant::now() + ENDING_WAIT;
+        loop {
+            let ending = {
+                let mut s = latch(&self.stripes[si]);
+                let mut hub = HubLatch::new(&self.hub);
+                match self.try_grant(&mut s, si, &mut hub, txn, writes, key, mode) {
+                    TryGrant::Granted { fresh, upgrade } => {
+                        return Acquire::Granted { fresh, upgrade };
+                    }
+                    TryGrant::Full => return Acquire::TableFull,
+                    TryGrant::Closed => return Acquire::Closed,
+                    TryGrant::Blocked(_) if !enqueue => {
+                        let Some(ending) = Self::ending_holders(&s, txn, key, mode) else {
+                            Self::drop_if_empty(&mut s, key);
+                            return Acquire::WouldWait;
+                        };
+                        ending
+                    }
+                    TryGrant::Blocked(_) => break,
                 }
-                TryGrant::Full => return Acquire::TableFull,
-                TryGrant::Closed => return Acquire::Closed,
-                TryGrant::Blocked(_) if !enqueue => {
-                    Self::drop_if_empty(&mut s, key);
-                    return Acquire::WouldWait;
-                }
-                TryGrant::Blocked(_) => {}
+            };
+            if !Self::wait_released(&ending, until) {
+                return Acquire::WouldWait;
             }
         }
         // It must wait: asked again with every stripe and the hub held.
@@ -888,27 +910,85 @@ impl LockTable {
             }
         };
         let si = stripe_of(key);
-        {
-            let mut s = latch(&self.stripes[si]);
-            let mode = probe(&s);
-            let mut hub = HubLatch::new(&self.hub);
-            match self.try_grant(&mut s, si, &mut hub, txn, writes, key, mode) {
-                TryGrant::Granted { fresh, upgrade } => {
-                    return (Acquire::Granted { fresh, upgrade }, mode);
+        let until = std::time::Instant::now() + ENDING_WAIT;
+        loop {
+            let ending = {
+                let mut s = latch(&self.stripes[si]);
+                let mode = probe(&s);
+                let mut hub = HubLatch::new(&self.hub);
+                match self.try_grant(&mut s, si, &mut hub, txn, writes, key, mode) {
+                    TryGrant::Granted { fresh, upgrade } => {
+                        return (Acquire::Granted { fresh, upgrade }, mode);
+                    }
+                    TryGrant::Full => return (Acquire::TableFull, mode),
+                    TryGrant::Closed => return (Acquire::Closed, mode),
+                    TryGrant::Blocked(_) if !enqueue => {
+                        let Some(ending) = Self::ending_holders(&s, txn, key, mode) else {
+                            Self::drop_if_empty(&mut s, key);
+                            return (Acquire::WouldWait, mode);
+                        };
+                        ending
+                    }
+                    TryGrant::Blocked(_) => break,
                 }
-                TryGrant::Full => return (Acquire::TableFull, mode),
-                TryGrant::Closed => return (Acquire::Closed, mode),
-                TryGrant::Blocked(_) if !enqueue => {
-                    Self::drop_if_empty(&mut s, key);
-                    return (Acquire::WouldWait, mode);
-                }
-                TryGrant::Blocked(_) => {}
+            };
+            if !Self::wait_released(&ending, until) {
+                let mode = probe(&latch(&self.stripes[si]));
+                return (Acquire::WouldWait, mode);
             }
         }
         let mut g = self.all();
         let mode = probe(&g.s[si]);
         let got = self.acquire_in(&mut g, txn, writes, key, mode, enqueue, detect_deadlocks);
         (got, mode)
+    }
+
+    /// The holders in the way of `txn`'s `mode` on `key`, when every one
+    /// of them is in [`LockTable::release_all`] (it has ended and is
+    /// giving its locks back a stripe at a time) and no waiter is in the
+    /// way: a request that doesn't wait waits for those releases instead of
+    /// failing on transactions that have ended, as it never did with one
+    /// latch (SE2403). `None` otherwise.
+    fn ending_holders(
+        s: &Stripe,
+        txn: TxnId,
+        key: &Bytes,
+        mode: LockMode,
+    ) -> Option<Vec<Arc<Core>>> {
+        let entry = s.keys.get(key)?;
+        if entry
+            .waiters
+            .iter()
+            .any(|w| w.txn != txn && !w.mode.compatible(mode))
+        {
+            return None;
+        }
+        let mut out = Vec::new();
+        for (t, m) in &entry.granted {
+            if *t == txn || m.compatible(mode) {
+                continue;
+            }
+            let core = s.txns.get(t).map(|x| Arc::clone(&x.core))?;
+            if !core.releasing.load(Ordering::Acquire) {
+                return None;
+            }
+            out.push(core);
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
+    /// Waits, holding no latch, until each of `ending` has given every lock
+    /// back; `false` if `until` came first.
+    fn wait_released(ending: &[Arc<Core>], until: std::time::Instant) -> bool {
+        for core in ending {
+            while !core.released.load(Ordering::Acquire) {
+                if std::time::Instant::now() >= until {
+                    return false;
+                }
+                std::thread::yield_now();
+            }
+        }
+        true
     }
 
     /// Grants `mode` on `key` to `txn` if nothing is in the way. Leaves no
@@ -1808,7 +1888,9 @@ impl LockTable {
 
     /// Releases every lock `txn` holds and withdraws any request it has
     /// queued (commit, rollback, deadlock victim). Without a wait queued,
-    /// its keys go a stripe at a time.
+    /// its keys go a stripe at a time; a request that doesn't wait and
+    /// meets it on a stripe not freed yet waits for the rest ([`Core`]'s
+    /// `releasing`, SE2403).
     pub fn release_all(&self, txn: TxnId) {
         let Some(core) = self.core_if(txn) else {
             self.forget(txn);
@@ -1829,6 +1911,7 @@ impl LockTable {
             }
         }
         let mask = core.stripes.swap(0, Ordering::AcqRel);
+        core.releasing.store(true, Ordering::Release);
         for (si, stripe) in self.stripes.iter().enumerate() {
             if mask & (1 << si) == 0 {
                 continue;
@@ -1842,6 +1925,7 @@ impl LockTable {
                 Self::ungrant(&mut s, &mut hub, txn, key);
             }
         }
+        core.released.store(true, Ordering::Release);
         if had_gaps {
             Self::recheck_inserters(&mut latch(&self.hub));
         }

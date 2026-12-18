@@ -147,6 +147,18 @@ echo "$(ts) loaded"
 # housekeeping (raft-engine purge rewrites on every node, SE1524) can be told apart from the move's.
 if (( ${MS_SETTLE:-0} > 0 )); then sleep "$MS_SETTLE"; echo "$(ts) settled ${MS_SETTLE} s"; fi
 O=$W/out/$3; mkdir -p "$O"
+# MS_DRAIN=1 (m10e, SE2492 (e)): before the writers start, wait until the unit's home (its leader) has drained after the
+# load: its volume's writes <= DRAIN_MBPS (5) MB/s in each of DRAIN_HOLD (10) consecutive seconds with no RocksDB flush
+# or compaction in flight, at most DRAIN_MAX (900) s (drain.py; per-second trace in $O/drain.txt).
+if [[ ${MS_DRAIN:-0} == 1 ]]; then
+  h=$(python3 "$M/movetest.py" home 2>/dev/null | tail -1)
+  dv=$( ((VOL)) && bash "$M/vol.sh" devs | awk -v n="$h" '$1 == n {print $2}')
+  if [[ $h =~ ^[0-9]+$ && -n $dv ]]; then
+    DR=$(python3 "$M/drain.py" --dev "$dv" --logs "$S/engine-$h/" --mbps "${DRAIN_MBPS:-5}" --hold "${DRAIN_HOLD:-10}" \
+      --max "${DRAIN_MAX:-900}" --out "$O/drain.txt" | tail -1)
+  else DR="NOHOME home '$h' dev '$dv'"; fi
+  echo "$(ts) drain on gw$h ($dv): $DR" | tee -a "$O/drain.txt"
+fi
 # par2 (13 Dec, r9 throughput check): the load's start, end (epoch s), MB and its own last line, per run.
 echo "load_t0 $LOAD_T0 load_t1 $LOAD_T1 mb $2 secs $(awk -v a="$LOAD_T0" -v b="$LOAD_T1" 'BEGIN{printf "%.1f", b-a}') last ${LOAD_LAST:-}" > "$O/load.txt"
 # io sampler: per gateway, its cgroup's io.stat (bytes, ios) and io.pressure (some/full avg10 and total us)

@@ -1148,3 +1148,67 @@ fn the_detector_across_nodes_finds_the_proxy_that_waits() {
     assert!(matches!(t.abort_cross_node(&r), CrossAbort::WaitEnded));
     assert!(!t.confirm_wait(&r, &holder), "the wait ended");
 }
+
+/// `n` keys that land in stripe `si`.
+fn keys_in(si: usize, n: usize) -> Vec<Bytes> {
+    (0..)
+        .map(|i| Bytes::from(format!("s{si}-{i}/x")))
+        .filter(|k| stripe_of(k) == si)
+        .take(n)
+        .collect()
+}
+
+/// SE2403: a transaction's locks go back all at once. A NOWAIT request
+/// that is granted one of a finished transaction's keys never meets that
+/// transaction on another of its keys (with the release a stripe at a
+/// time it did, while the stripes between the two were freed, and callers
+/// that take a NOWAIT conflict as a hard error failed for nothing).
+#[test]
+fn a_nowait_request_sees_a_release_whole() {
+    let first = keys_in(0, 1).remove(0);
+    let last = keys_in(STRIPES - 1, 1).remove(0);
+    let middle = keys_in(STRIPES / 2, 2_000);
+    let mut refused = 0;
+    for _ in 0..50 {
+        let t = table();
+        let (holder, other) = (1, 2);
+        let hw = w();
+        for k in std::iter::once(&first)
+            .chain(&middle)
+            .chain(std::iter::once(&last))
+        {
+            assert!(granted(&t.acquire(
+                holder,
+                &hw,
+                k,
+                LockMode::Exclusive,
+                false,
+                true
+            )));
+        }
+        let t2 = Arc::clone(&t);
+        let release = std::thread::spawn(move || t2.release_all(holder));
+        // The first key until it is granted (the holder let it go), then
+        // the last one, without waiting.
+        let ow = w();
+        loop {
+            let a = t.acquire(other, &ow, &first, LockMode::Exclusive, false, true);
+            if granted(&a) {
+                break;
+            }
+            assert!(matches!(a, Acquire::WouldWait), "{a:?}");
+            std::hint::spin_loop();
+        }
+        if !granted(&t.acquire(other, &ow, &last, LockMode::Exclusive, false, true)) {
+            refused += 1;
+        }
+        release
+            .join()
+            .unwrap_or_else(|_| panic!("the release panicked"));
+        t.release_all(other);
+    }
+    assert_eq!(
+        refused, 0,
+        "a NOWAIT request met a released transaction on its last key"
+    );
+}

@@ -29,7 +29,9 @@
 //!   `UNSIGNED INT`; `NCHAR [(n)]` (`utf8mb3`); `CHAR [(n)]` with `ASCII`,
 //!   `UNICODE` or `BYTE` (`latin1`, `ucs2`, `binary`) or with `COLLATE c`
 //!   (MariaDB's), read as `CONVERT(x USING cs)` as SE1861 reads `CHARACTER
-//!   SET cs`.
+//!   SET cs`;
+//! - the `MOD` operator: `a MOD b` is `a % b`, at `*`'s precedence, as
+//!   both servers read it (the parser took `MOD` only as a function).
 //!
 //! Everything else is [`MySqlDialect`]'s: the dialect reports itself as
 //! that dialect, so the parser's MySQL rules all still apply.
@@ -48,6 +50,11 @@ const CONCAT: u8 = 43;
 const UNARY: u8 = 44;
 /// `XOR`: below `AND` (10), above `OR` (5).
 const XOR: u8 = 7;
+
+/// The `MOD` operator's word: unquoted (`` `mod` `` is a name).
+fn is_mod(w: &sqlparser::tokenizer::Word) -> bool {
+    w.keyword == Keyword::MOD && w.quote_style.is_none()
+}
 
 /// `CONCAT(left, right)`: what `PIPES_AS_CONCAT`'s `||` means.
 fn concat(left: Expr, right: Expr) -> Expr {
@@ -884,6 +891,19 @@ impl Dialect for SprigMySql {
                         .map(|right| concat(expr.clone(), right)),
                 )
             }
+            // `a MOD b`: `a % b`, left to right at `*`'s precedence.
+            Token::Word(ref w) if is_mod(w) => {
+                parser.advance_token();
+                Some(
+                    parser
+                        .parse_subexpr(precedence)
+                        .map(|right| Expr::BinaryOp {
+                            left: Box::new(expr.clone()),
+                            op: ast::BinaryOperator::Modulo,
+                            right: Box::new(right),
+                        }),
+                )
+            }
             _ => M.parse_infix(parser, expr, precedence),
         }
     }
@@ -894,6 +914,9 @@ impl Dialect for SprigMySql {
             Token::PGSquareRoot => Some(Ok(CONCAT)),
             Token::Caret => Some(Ok(CARET)),
             Token::Word(ref w) if w.keyword == Keyword::XOR => Some(Ok(XOR)),
+            Token::Word(ref w) if is_mod(w) => Some(Ok(
+                self.prec_value(sqlparser::dialect::Precedence::MulDivModOp)
+            )),
             // `a == 1`: both servers' syntax error, there.
             Token::DoubleEq => Some(Err(refused_here(parser, "an expression"))),
             _ => M.get_next_precedence(parser),
@@ -1069,7 +1092,47 @@ mod tests {
         assert!(one("SELECT INTERVAL (1) DAY + d FROM t").contains("DAY"));
         // MySQL's own rules still apply.
         assert!(one("SELECT 7 DIV 2").contains("DIV"));
+        assert!(one("SELECT 7 DIV 2 MOD 2").contains("7 DIV 2 % 2"));
         assert!(one("SELECT a FROM t LIMIT 1, 2").contains("LIMIT"));
+    }
+
+    /// `a MOD b` is `a % b` at `*`'s level, left to right; `MOD(a, b)`
+    /// stays a call and a quoted `` `mod` `` a name.
+    #[test]
+    fn the_mod_operator_parses() {
+        assert_eq!(one("SELECT 7 MOD 3"), "SELECT 7 % 3");
+        assert_eq!(one("SELECT 7 mod (1 + 2)"), "SELECT 7 % (1 + 2)");
+        fn grouped(e: &Expr) -> String {
+            match e {
+                Expr::BinaryOp { left, op, right } => {
+                    format!("({} {op} {})", grouped(left), grouped(right))
+                }
+                Expr::UnaryOp { op, expr } => format!("({op}{})", grouped(expr)),
+                Expr::Nested(e) => grouped(e),
+                e => e.to_string(),
+            }
+        }
+        let tree = |sql: &str| {
+            let s = &Parser::parse_sql(&SprigMySql, sql).unwrap()[0];
+            let ast::Statement::Query(q) = s else {
+                panic!("{s}")
+            };
+            let ast::SetExpr::Select(sel) = q.body.as_ref() else {
+                panic!("{q}")
+            };
+            let ast::SelectItem::UnnamedExpr(e) = &sel.projection[0] else {
+                panic!("{sel}")
+            };
+            grouped(e)
+        };
+        assert_eq!(tree("SELECT 1 + 7 MOD 3 * 2"), "(1 + ((7 % 3) * 2))");
+        assert_eq!(tree("SELECT 7 MOD 3 MOD 2"), "((7 % 3) % 2)");
+        assert_eq!(tree("SELECT 2 * 7 MOD 4"), "((2 * 7) % 4)");
+        assert_eq!(tree("SELECT 7 MOD 3 = 1"), "((7 % 3) = 1)");
+        assert_eq!(tree("SELECT - 7 MOD 3"), "((-7) % 3)");
+        assert_eq!(one("SELECT MOD(7, 3)"), "SELECT MOD(7, 3)");
+        assert_eq!(one("SELECT `mod` FROM t"), "SELECT `mod` FROM t");
+        assert!(Parser::parse_sql(&SprigMySql, "SELECT 7 MOD").is_err());
     }
 
     /// MySQL's precedence (SE1176): `||` is `OR` at `OR`'s level; `^` above
