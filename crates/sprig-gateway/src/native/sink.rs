@@ -20,7 +20,7 @@ use sprig_proto_mysql::resultset::decode_text_row;
 use sprig_proto_mysql::{ColumnDef, Persona, StatusFlags};
 use sprig_proto_native::frame::{Frame, Kind};
 use sprig_proto_native::messages::{Done, ResultHeader};
-use sprig_proto_native::rows::{RowEncoder, Value};
+use sprig_proto_native::rows::{RowEncoder, RowWriter, WireType};
 use tokio::sync::{Notify, mpsc};
 
 use super::convert::{self, ColumnWire};
@@ -33,6 +33,78 @@ pub(super) const BATCH_BYTES: usize = 1 << 20;
 /// Frames of a response a sink holds before handing them to the writer:
 /// a small answer (header, rows, `Done`) goes out as one write.
 const PENDING_BYTES: usize = 256 << 10;
+
+/// A result's header as sent: the executor's columns, the encoded
+/// `ResultHeader` and how each column travels. A prepared statement keeps
+/// the one its execute sent, and its next execute sends it again while the
+/// executor describes the same columns (SE2485 c).
+#[derive(Debug)]
+pub(super) struct SentHeader {
+    defs: Vec<ColumnDef>,
+    body: Bytes,
+    cols: Vec<ColumnWire>,
+}
+
+impl SentHeader {
+    fn new(columns: &[ColumnDef]) -> Self {
+        let header = ResultHeader {
+            columns: columns.iter().map(convert::column).collect(),
+            params: Vec::new(),
+        };
+        Self {
+            defs: columns.to_vec(),
+            body: Bytes::from(prost::Message::encode_to_vec(&header)),
+            cols: columns.iter().map(convert::column_wire).collect(),
+        }
+    }
+}
+
+/// Why a value didn't go into its row.
+enum Misfit {
+    /// It doesn't read as its column's type.
+    Convert(String),
+    /// Row format v1 refused it.
+    Encode(sprig_proto_native::ProtocolError),
+}
+
+/// A text value (`None`: NULL) of column `c`, written into its row: text
+/// and bytes as they are; other types through [`convert::from_text`].
+fn put_text(row: &mut RowWriter<'_>, col: ColumnWire, v: Option<&[u8]>) -> Result<(), Misfit> {
+    let Some(bytes) = v else {
+        return row.null().map_err(Misfit::Encode);
+    };
+    match col.wire {
+        WireType::String | WireType::Json => match std::str::from_utf8(bytes) {
+            Ok(text) => row.text(text),
+            Err(_) => row.text(&String::from_utf8_lossy(bytes)),
+        }
+        .map_err(Misfit::Encode),
+        WireType::Bytes | WireType::Bit | WireType::Geometry | WireType::Document => {
+            row.bytes(bytes).map_err(Misfit::Encode)
+        }
+        _ => {
+            let value = convert::from_text(col, Some(bytes)).map_err(Misfit::Convert)?;
+            row.value(&value).map_err(Misfit::Encode)
+        }
+    }
+}
+
+/// A binary value of column `c`, written into its row: as
+/// [`convert::from_binary`] reads it.
+fn put_binary(
+    w: &mut RowWriter<'_>,
+    c: ColumnWire,
+    v: &sprig_proto_mysql::Value,
+) -> Result<(), Misfit> {
+    match v {
+        sprig_proto_mysql::Value::Null => w.null().map_err(Misfit::Encode),
+        sprig_proto_mysql::Value::Bytes(b) => put_text(w, c, Some(b)),
+        _ => {
+            let x = convert::from_binary(c, v).map_err(Misfit::Convert)?;
+            w.value(&x).map_err(Misfit::Encode)
+        }
+    }
+}
 
 /// What the connection's writer task takes.
 #[derive(Debug)]
@@ -177,6 +249,16 @@ pub(super) struct NativeSink {
     token_set: bool,
     /// The session's tenant, for the leader hint of an error.
     tenant: Option<u64>,
+    /// The header the running statement sent last time, to send again
+    /// while its columns are the same.
+    known: Option<Arc<SentHeader>>,
+    /// The header this response's first result built, for the statement
+    /// to keep.
+    pub(super) built: Option<Arc<SentHeader>>,
+    /// Results begun in this response.
+    results: u32,
+    /// Headers built (not sent again from `known`).
+    pub(super) headers_built: u32,
 }
 
 impl NativeSink {
@@ -211,7 +293,17 @@ impl NativeSink {
             token_seen: 0,
             token_set: false,
             tenant: None,
+            known: None,
+            built: None,
+            results: 0,
+            headers_built: 0,
         }
+    }
+
+    /// The header the running prepared statement sent last time: its
+    /// execute sends it again while the columns are the same.
+    pub(super) fn set_header(&mut self, known: Option<Arc<SentHeader>>) {
+        self.known = known;
     }
 
     /// With the session's tenant: an error that names the unit's leader
@@ -248,11 +340,6 @@ impl NativeSink {
     /// should be stopped.
     pub(super) fn capped(&self) -> bool {
         self.capped
-    }
-
-    /// Resolves when the connection is gone.
-    pub(super) fn reader_gone(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
-        self.out.closed()
     }
 
     /// Holds `frame` with the response's others; the response's last frame,
@@ -338,11 +425,38 @@ impl NativeSink {
             .await
     }
 
-    async fn push(&mut self, row: Vec<Value>, bytes: usize) -> Result<()> {
+    /// Writes one row straight into the batch, value by value (`put` writes
+    /// column `i`'s value); `bytes` counts toward `Request.max_bytes`.
+    async fn push_with<F>(&mut self, n: usize, bytes: usize, mut put: F) -> Result<()>
+    where
+        F: FnMut(&mut RowWriter<'_>, ColumnWire, usize) -> std::result::Result<(), Misfit>,
+    {
         let bytes64 = bytes as u64;
-        if (self.cap_rows > 0 && self.rows_in_result >= self.cap_rows)
-            || (self.cap_bytes > 0 && self.bytes_in_result + bytes64 > self.cap_bytes)
+        let over_cap = (self.cap_rows > 0 && self.rows_in_result >= self.cap_rows)
+            || (self.cap_bytes > 0 && self.bytes_in_result + bytes64 > self.cap_bytes);
+        if n > self.cols.len() {
+            return Err(SprigError::internal("a row with more values than columns"));
+        }
         {
+            let Self { cols, rows, .. } = self;
+            let enc = rows
+                .as_mut()
+                .ok_or_else(|| SprigError::internal("a row outside a result"))?;
+            let mut w = enc.row();
+            for (i, c) in cols.iter().take(n).enumerate() {
+                put(&mut w, *c, i).map_err(|m| match m {
+                    Misfit::Convert(m) => Self::misfit(i, &m),
+                    Misfit::Encode(e) => Self::unencoded(&e),
+                })?;
+            }
+            if over_cap {
+                // Dropped unfinished: the row leaves the batch.
+                drop(w);
+            } else {
+                w.finish().map_err(|e| Self::unencoded(&e))?;
+            }
+        }
+        if over_cap {
             // The cap: what was kept goes out, then a `Done` marked
             // truncated; the caller stops the statement.
             self.flush_batch().await?;
@@ -361,16 +475,9 @@ impl NativeSink {
         }
         self.rows_in_result += 1;
         self.bytes_in_result += bytes64;
-        let enc = self
-            .rows
-            .as_mut()
-            .ok_or_else(|| SprigError::internal("a row outside a result"))?;
-        enc.push(&row).map_err(|e| {
-            SprigError::new(
-                SprigCode::NativeProtocol,
-                format!("a row didn't encode: {e}"),
-            )
-        })?;
+        let Some(enc) = self.rows.as_ref() else {
+            return Ok(());
+        };
         let batch_bytes = BATCH_BYTES.min(self.max_frame / 2).max(1);
         if usize::try_from(enc.rows()).unwrap_or(usize::MAX) >= self.batch_rows
             || enc.len() >= batch_bytes
@@ -380,22 +487,17 @@ impl NativeSink {
         Ok(())
     }
 
-    fn text_row(&self, vals: &[Option<&[u8]>]) -> Result<(Vec<Value>, usize)> {
-        let mut bytes = 0;
-        let mut row = Vec::with_capacity(vals.len());
-        for (i, v) in vals.iter().enumerate() {
-            bytes += v.map_or(0, <[u8]>::len);
-            let c = self.col(i)?;
-            row.push(convert::from_text(c, *v).map_err(|m| Self::misfit(i, &m))?);
-        }
-        Ok((row, bytes))
+    /// A text row: as [`convert::from_text`] reads each value.
+    async fn push_text(&mut self, vals: &[Option<&[u8]>], bytes: usize) -> Result<()> {
+        self.push_with(vals.len(), bytes, |w, c, i| put_text(w, c, vals[i]))
+            .await
     }
 
-    fn col(&self, i: usize) -> Result<ColumnWire> {
-        self.cols
-            .get(i)
-            .copied()
-            .ok_or_else(|| SprigError::internal("a row with more values than columns"))
+    fn unencoded(e: &sprig_proto_native::ProtocolError) -> SprigError {
+        SprigError::new(
+            SprigCode::NativeProtocol,
+            format!("a row didn't encode: {e}"),
+        )
     }
 
     fn misfit(i: usize, m: &str) -> SprigError {
@@ -431,43 +533,55 @@ impl ResultSink for NativeSink {
     }
 
     async fn begin_rows(&mut self, columns: &[ColumnDef], _format: RowFormat) -> Result<()> {
-        self.cols = columns.iter().map(convert::column_wire).collect();
-        self.rows = Some(RowEncoder::new(self.cols.iter().map(|c| c.wire).collect()));
+        self.results += 1;
+        let h = if let Some(h) = self.known.as_ref().filter(|h| h.defs.as_slice() == columns) {
+            Arc::clone(h)
+        } else {
+            self.headers_built += 1;
+            let h = Arc::new(SentHeader::new(columns));
+            if self.results == 1 {
+                self.built = Some(Arc::clone(&h));
+            }
+            h
+        };
+        self.cols.clear();
+        self.cols.extend_from_slice(&h.cols);
+        self.rows = Some(RowEncoder::new(h.cols.iter().map(|c| c.wire).collect()));
         self.rows_in_result = 0;
         self.bytes_in_result = 0;
-        let header = ResultHeader {
-            columns: columns.iter().map(convert::column).collect(),
-            params: Vec::new(),
-        };
-        self.header(&header).await
+        self.frame(Frame::new(
+            Kind::ResultHeader,
+            self.channel,
+            self.request,
+            h.body.clone(),
+        ))
+        .await
     }
 
     async fn row(&mut self, values: RowValues<'_>) -> Result<()> {
-        let (row, bytes) = match values {
-            RowValues::Text(vals) => self.text_row(vals)?,
-            RowValues::Binary(vals) => {
-                let mut bytes = 0;
-                let mut row = Vec::with_capacity(vals.len());
-                for (i, v) in vals.iter().enumerate() {
-                    if let sprig_proto_mysql::Value::Bytes(b) = v {
-                        bytes += b.len();
-                    } else {
-                        bytes += 8;
-                    }
-                    let c = self.col(i)?;
-                    row.push(convert::from_binary(c, v).map_err(|m| Self::misfit(i, &m))?);
-                }
-                (row, bytes)
+        match values {
+            RowValues::Text(vals) => {
+                let bytes = vals.iter().map(|v| v.map_or(0, <[u8]>::len)).sum();
+                self.push_text(vals, bytes).await
             }
-        };
-        self.push(row, bytes).await
+            RowValues::Binary(vals) => {
+                let bytes = vals
+                    .iter()
+                    .map(|v| match v {
+                        sprig_proto_mysql::Value::Bytes(b) => b.len(),
+                        _ => 8,
+                    })
+                    .sum();
+                self.push_with(vals.len(), bytes, |w, c, i| put_binary(w, c, &vals[i]))
+                    .await
+            }
+        }
     }
 
     async fn raw_row(&mut self, payload: Bytes) -> Result<()> {
         let vals = decode_text_row(&payload, self.cols.len())
             .map_err(|e| SprigError::internal(format!("a backend row didn't decode: {e}")))?;
-        let (row, _) = self.text_row(&vals)?;
-        self.push(row, payload.len()).await
+        self.push_text(&vals, payload.len()).await
     }
 
     async fn end_rows(&mut self, end: EndOfRows) -> Result<()> {

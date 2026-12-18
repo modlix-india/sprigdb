@@ -7,13 +7,14 @@ import (
 	"testing"
 )
 
-// A smoke test against a live stack (SPRIG_LIVE_GW1_NATIVE, SPRIG_LIVE_USER, SPRIG_LIVE_PASSWORD).
+// A smoke test against a live stack (SPRIG_LIVE_GW1_NATIVE, SPRIG_LIVE_USER, SPRIG_LIVE_PASSWORD;
+// SPRIG_LIVE_DSN_PARAMS is appended to the DSN, e.g. &smart=off).
 func TestLive(t *testing.T) {
 	addr := os.Getenv("SPRIG_LIVE_GW1_NATIVE")
 	if addr == "" {
 		t.Skip("no live stack")
 	}
-	dsn := "sprig://" + url.UserPassword(os.Getenv("SPRIG_LIVE_USER"), os.Getenv("SPRIG_LIVE_PASSWORD")).String() + "@" + addr + "/?tls=off&application=go-live"
+	dsn := "sprig://" + url.UserPassword(os.Getenv("SPRIG_LIVE_USER"), os.Getenv("SPRIG_LIVE_PASSWORD")).String() + "@" + addr + "/?tls=off&application=go-live" + os.Getenv("SPRIG_LIVE_DSN_PARAMS")
 	db, err := sql.Open("sprig", dsn)
 	if err != nil {
 		t.Fatal(err)

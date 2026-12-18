@@ -1120,3 +1120,252 @@ async fn a_layout_request_answers_where_the_tenant_is_served() {
     drop(c);
     served.task.await.unwrap().unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// SE2485 (c): a prepared statement's header kept, rows written straight
+// ---------------------------------------------------------------------------
+
+/// A sink's whole answer to one response: its frames in order.
+async fn answer(
+    sink: &mut NativeSink,
+    rx: &mut mpsc::Receiver<Outbound>,
+    columns: &[ColumnDef],
+    rows: &[Vec<Option<&[u8]>>],
+) -> Vec<Frame> {
+    sink.begin_rows(columns, RowFormat::Binary).await.unwrap();
+    for r in rows {
+        sink.row(RowValues::Text(r)).await.unwrap();
+    }
+    sink.end_rows(EndOfRows::default()).await.unwrap();
+    match rx.try_recv() {
+        Ok(Outbound::Frames(fs)) => fs,
+        other => panic!("expected one Frames message: {other:?}"),
+    }
+}
+
+fn started() -> Arc<Window> {
+    let w = Arc::new(Window::default());
+    w.start(1, 1 << 20);
+    w
+}
+
+#[tokio::test]
+async fn an_execute_sends_its_statements_kept_header_until_the_columns_change() {
+    let (tx, mut rx) = mpsc::channel(16);
+    let cols = [int_def(), def(ct::VAR_STRING, ColumnFlags::empty(), 255, 0)];
+    let row: Vec<Option<&[u8]>> = vec![Some(b"7"), Some(b"seven")];
+    // The first execute builds the header, for the statement to keep.
+    let mut first = NativeSink::new(Out(tx.clone()), 1, 1, started(), 10);
+    let sent1 = answer(&mut first, &mut rx, &cols, std::slice::from_ref(&row)).await;
+    assert_eq!(first.headers_built, 1);
+    let kept = first.built.take().expect("a header to keep");
+    // The next sends the same bytes and builds none.
+    let mut next = NativeSink::new(Out(tx.clone()), 1, 2, started(), 10);
+    next.set_header(Some(Arc::clone(&kept)));
+    let sent2 = answer(&mut next, &mut rx, &cols, std::slice::from_ref(&row)).await;
+    assert_eq!(next.headers_built, 0);
+    assert!(next.built.is_none());
+    assert_eq!(sent1.len(), sent2.len());
+    for (one, two) in sent1.iter().zip(&sent2) {
+        assert_eq!((one.kind, &one.body), (two.kind, &two.body));
+    }
+    assert_eq!(sent2[0].request, 2);
+    // Other columns (a renamed one): built again, and kept anew.
+    let mut renamed = cols.clone();
+    renamed[1].name = Bytes::from_static(b"d");
+    let mut changed = NativeSink::new(Out(tx), 1, 3, started(), 10);
+    changed.set_header(Some(kept));
+    let sent3 = answer(&mut changed, &mut rx, &renamed, &[row]).await;
+    assert_eq!(changed.headers_built, 1);
+    assert!(changed.built.is_some());
+    let header: ResultHeader = sent3[0].decode().unwrap();
+    assert_eq!(header.columns[1].name, "d");
+    assert_eq!(
+        decode_batch(&[WireType::Int64, WireType::String], &sent3[1].body).unwrap(),
+        vec![vec![Value::Int(7), Value::Text("seven".into())]]
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // a value per column type, three ways
+async fn rows_written_straight_match_the_value_conversion_for_every_type() {
+    use sprig_proto_mysql::Value as M;
+    use sprig_proto_mysql::resultset::{DateTime as MDateTime, Time as MTime};
+    let none = ColumnFlags::empty();
+    let defs = vec![
+        def(ct::TINY, none, 63, 0),
+        def(ct::LONGLONG, ColumnFlags::UNSIGNED, 63, 0),
+        def(ct::FLOAT, none, 63, 0),
+        def(ct::DOUBLE, none, 63, 0),
+        def(ct::NEWDECIMAL, none, 63, 2),
+        def(ct::DATE, none, 63, 0),
+        def(ct::TIME, none, 63, 0),
+        def(ct::DATETIME, none, 63, 6),
+        def(ct::TIMESTAMP, none, 63, 0),
+        def(ct::YEAR, none, 63, 0),
+        def(ct::VAR_STRING, none, 255, 0),
+        def(ct::VAR_STRING, none, 255, 0),
+        def(ct::BLOB, none, 63, 0),
+        def(ct::JSON, none, 63, 0),
+        def(ct::BIT, none, 63, 0),
+        def(ct::GEOMETRY, none, 63, 0),
+        def(ct::VECTOR, none, 63, 0),
+        def(ct::NEWDECIMAL, none, 63, 31),
+    ];
+    let wires: Vec<ColumnWire> = defs.iter().map(convert::column_wire).collect();
+    let text: Vec<Option<&[u8]>> = vec![
+        Some(b"-7"),
+        Some(b"18446744073709551615"),
+        Some(b"1.5"),
+        Some(b"1e300"),
+        Some(b"-12.3"),
+        Some(b"2026-12-04"),
+        Some(b"-838:59:59"),
+        Some(b"2026-12-04 19:10:05.5"),
+        Some(b"2026-12-04 19:10:05"),
+        Some(b"2026"),
+        Some("héllo".as_bytes()),
+        Some(b"bad \xff utf-8"),
+        Some(b"\x00\x01\xfe\xff"),
+        Some(br#"{"a":1}"#),
+        Some(b"\x01"),
+        Some(b"\x00\x00\x00\x00\x01"),
+        Some(b"\x00\x00\x80\x3f\x00\x00\x00\x40"),
+        Some(b"1.0000000000000000000000000000000001"),
+    ];
+    let nulls: Vec<Option<&[u8]>> = vec![None; defs.len()];
+    let dt = MDateTime {
+        year: 2026,
+        month: 12,
+        day: 4,
+        hour: 19,
+        minute: 10,
+        second: 5,
+        micro: 500_000,
+    };
+    let binary = vec![
+        M::Int(-7),
+        M::UInt(u64::MAX),
+        M::Float(1.5),
+        M::Double(1e300),
+        M::Bytes(Bytes::from_static(b"-12.30")),
+        M::DateTime(dt),
+        M::Time(MTime {
+            negative: true,
+            days: 34,
+            hour: 22,
+            minute: 59,
+            second: 59,
+            micro: 0,
+        }),
+        M::DateTime(dt),
+        M::Null,
+        M::Int(2026),
+        M::Bytes(Bytes::from_static("wörld".as_bytes())),
+        M::Null,
+        M::Bytes(Bytes::from_static(b"\xff")),
+        M::Bytes(Bytes::from_static(b"[]")),
+        M::Bytes(Bytes::from_static(b"\x03")),
+        M::Null,
+        M::Bytes(Bytes::from_static(b"\x00\x00\x80\x3f")),
+        M::Bytes(Bytes::from_static(b"2.5")),
+    ];
+    // The oracle: the old way, a `Value` per value, then `push`.
+    let mut oracle = RowEncoder::new(wires.iter().map(|c| c.wire).collect());
+    for r in [&text, &nulls] {
+        let row: Vec<Value> = wires
+            .iter()
+            .zip(r)
+            .map(|(c, v)| convert::from_text(*c, *v).unwrap())
+            .collect();
+        oracle.push(&row).unwrap();
+    }
+    let row: Vec<Value> = wires
+        .iter()
+        .zip(&binary)
+        .map(|(c, v)| convert::from_binary(*c, v).unwrap())
+        .collect();
+    oracle.push(&row).unwrap();
+
+    let (tx, mut rx) = mpsc::channel(16);
+    let mut sink = NativeSink::new(Out(tx), 1, 1, started(), 10);
+    sink.begin_rows(&defs, RowFormat::Binary).await.unwrap();
+    sink.row(RowValues::Text(&text)).await.unwrap();
+    sink.row(RowValues::Text(&nulls)).await.unwrap();
+    sink.row(RowValues::Binary(&binary)).await.unwrap();
+    sink.end_rows(EndOfRows::default()).await.unwrap();
+    let fs = match rx.try_recv() {
+        Ok(Outbound::Frames(fs)) => fs,
+        other => panic!("expected one Frames message: {other:?}"),
+    };
+    assert_eq!(fs[1].kind, Kind::RowBatch);
+    assert_eq!(fs[1].body, oracle.finish());
+
+    // A value that doesn't read as its column's type fails the row, as before.
+    let (tx, _rx) = mpsc::channel(16);
+    let mut sink = NativeSink::new(Out(tx), 1, 1, started(), 10);
+    sink.begin_rows(&[int_def(), int_def()], RowFormat::Text)
+        .await
+        .unwrap();
+    let e = sink
+        .row(RowValues::Text(&[Some(b"1"), Some(b"x")]))
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("column 2 of the result"), "{e}");
+    let e = sink
+        .row(RowValues::Binary(&[M::Int(1), M::Double(1.5)]))
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("column 2 of the result"), "{e}");
+    // Too few values: refused, the batch unchanged; then a good row passes.
+    assert!(sink.row(RowValues::Text(&[Some(b"1")])).await.is_err());
+    sink.row(RowValues::Text(&[Some(b"1"), Some(b"2")]))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_prepared_statement_executed_twice_answers_alike() {
+    let served = serve(Limits::default()).await;
+    let mut c = Client::new(served.client);
+    assert_eq!(c.login("acme.ann", PASSWORD).await.1.kind, Kind::AuthOk);
+    assert_eq!(c.open(1, 1).await.kind, Kind::Done);
+    let prep = Request {
+        body: Some(request::Body::Sql(SqlRequest {
+            op: Some(sql_request::Op::Prepare("SELECT ?".into())),
+            ..SqlRequest::default()
+        })),
+        ..Request::default()
+    };
+    c.request(1, 1, &prep).await;
+    let _header = c.frame().await;
+    let id = c.frame().await.decode::<Done>().unwrap().statement_id;
+    let exec = |text: &str| {
+        let mut enc = RowEncoder::new(vec![WireType::String]);
+        enc.push(&[Value::Text(text.into())]).unwrap();
+        Request {
+            body: Some(request::Body::Sql(SqlRequest {
+                op: Some(sql_request::Op::Execute(id)),
+                param_types: vec![i32::from(ColumnType::String)],
+                params: enc.finish().to_vec(),
+                ..SqlRequest::default()
+            })),
+            ..Request::default()
+        }
+    };
+    let mut headers = Vec::new();
+    for (n, text) in [(2u32, "one"), (3, "two"), (4, "three")] {
+        c.request(1, n, &exec(text)).await;
+        let h = c.frame().await;
+        assert_eq!((h.kind, h.request), (Kind::ResultHeader, n));
+        headers.push(h.body.clone());
+        let b = c.frame().await;
+        assert_eq!(
+            decode_batch(&[WireType::String], &b.body).unwrap(),
+            vec![vec![Value::Text(text.into())]]
+        );
+        let d = c.frame().await;
+        assert!(d.kind == Kind::Done && d.last);
+    }
+    assert!(headers.windows(2).all(|w| w[0] == w[1]));
+}

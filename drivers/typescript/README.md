@@ -24,10 +24,29 @@ await pool.end()
 - Errors are `SprigError` with `errno`, `sqlState`, `retryable`, `retryAfterMs` and `leader`.
 - TLS is required unless `tls: 'off'`; `caFile` adds a CA.
 
+## The smart driver (several nodes)
+
+`createCluster` takes several seed addresses, reads where the tenant's data is served, and opens each session as a channel on a few sockets to the node leading the tenant's unit: no hop between nodes, and after a node failure or a leader move a session reopens on the new leader at its next call.
+
+```js
+const cluster = sprig.createCluster({ seeds: ['h1:54726', 'h2:54726', 'h3:54726'], user: 'acme.app', password: '...', database: 'shop' })
+const [rows] = await cluster.query('SELECT COUNT(*) AS n FROM orders')   // a session per call, as a pool
+const s = await cluster.getSession()                                    // a session of your own
+await s.beginTransaction(); /* ... */ await s.commit(); await s.release()
+const r = await cluster.reader('shop', 'follower')                       // read-only, on a copy
+await cluster.end()
+```
+
+- Options beside the login: `readFrom` (`'follower'` or `'nearest'`, with `maxLagMs`) makes `getSession` hand out reader sessions; the second argument sets `maxSocketsPerNode` (4), `sessionsPerSocket` (16), `socketRequestsPerS`, `failoverTimeoutMs` (10,000) and `retries` (3).
+- A request the server answered `retryable` outside a transaction runs again. A request whose socket broke while it waited may have run: its error goes to you (`retryable` says you may run it again). A transaction lost with its node refuses every statement until `BEGIN` or `ROLLBACK` (`session.transactionLost()`).
+- `session.node()`, `cluster.layout()` and `cluster.sockets()` say where things run. `end()` stops new sessions; the sockets close when the open sessions end.
+
 ## Build and test
 
 ```sh
 . /build/drivers-tools/env.sh          # see ../README.md
 npm install && npx napi build --platform --release
 SPRIG_CONFORMANCE_SERVER=<path to the conformance_server example> node --test test/
+# the smart driver on a 3-node live stack (stack.sh env exported, SPRIG_LIVE_PORT, SPRIG_LIVE_BIN, SPRIG_OPS_STACK):
+SPRIG_SMART_LIVE=1 node --test test/smart_live.test.js
 ```

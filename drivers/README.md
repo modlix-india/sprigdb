@@ -5,11 +5,11 @@ Drivers for SprigDB's native protocol on port 54726, one folder per language. Th
 | Folder | Language | Interface | How it reaches the protocol | State |
 |---|---|---|---|---|
 | `../crates/sprig-driver` | Rust | `Connection`, `Session`, `Pool` | the core implementation | ships |
-| `typescript/` | TypeScript, Node.js | a promise API like `mysql2`'s | the Rust core through napi-rs | conformance 3/3, live smoke |
-| `python/` | Python | DB-API 2.0 | the Rust core through PyO3, built with maturin | conformance 3/3, live smoke |
-| `java/` | Java | JDBC 4.2 | its own implementation of the protocol | conformance 3/3, live smoke |
-| `go/` | Go | `database/sql` | its own implementation of the protocol | conformance 3/3, live smoke |
-| `conformance/` | any | recorded cases every driver runs | | 3 cases |
+| `typescript/` | TypeScript, Node.js | a promise API like `mysql2`'s | the Rust core through napi-rs | conformance 5/5, the smart driver (SE2495), live smoke |
+| `python/` | Python | DB-API 2.0 | the Rust core through PyO3, built with maturin | conformance 5/5, the smart driver (SE2495), live smoke |
+| `java/` | Java | JDBC 4.2 | its own implementation of the protocol | conformance 5/5, the smart driver (SE2495), live smoke |
+| `go/` | Go | `database/sql` | its own implementation of the protocol | conformance 5/5, the smart driver (SE2495), live smoke |
+| `conformance/` | any | recorded cases every driver runs | | 5 cases |
 
 None is published to a package registry yet; build them from here.
 

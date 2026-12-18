@@ -582,6 +582,32 @@ struct Prepared {
 }
 
 impl Group {
+    /// Whether the driver should take this group's next ready now. A group
+    /// held back (SE1092) whose ready would carry nothing but more
+    /// committed entries waits for a frame, a tick, a proposal, or its
+    /// apply thread getting back under the bound (SE2505, SE1238). Each of
+    /// those readies carries one entry (SE1114), so the apply queue grows
+    /// by at most one entry for each of them. Before, the group was taken
+    /// again at once, turn after turn, and its queue grew by one entry for
+    /// each read of the log the driver could make: with reads faster than
+    /// the applies, the whole stretch reached the queue (SE1236); with
+    /// slower ones, the apply thread, which publishes under the group's
+    /// lock, waited out each read and never got back under the bound
+    /// (SE2417).
+    fn wants_ready(&self) -> bool {
+        if !self.raw.has_ready() {
+            return false;
+        }
+        if self.held_persist.is_none() {
+            return true;
+        }
+        let r = &self.raw.raft;
+        !r.msgs.is_empty()
+            || !r.read_states.is_empty()
+            || !r.raft_log.unstable_entries().is_empty()
+            || self.raw.snap().is_some_and(|s| !s.is_empty())
+    }
+
     /// The lease is given up (a leader transfer) or gone (the role or the
     /// membership changed): nobody may read under what was published.
     fn unpublish_lease(&self) {
@@ -3573,7 +3599,7 @@ impl Node {
                     g.barrier_wait = false;
                     dirty = true;
                 }
-                dirty |= (g.held_persist.is_some() && below) || g.raw.has_ready();
+                dirty |= (g.held_persist.is_some() && below) || g.wants_ready();
             }
         }
         if !writes.is_empty() {
@@ -7158,7 +7184,7 @@ impl Node {
             return Ok(());
         }
         let g = lock(&c.cell.g);
-        if g.raw.has_ready() || (!g.deferred.is_empty() && !g.barrier_wait) {
+        if g.wants_ready() || (!g.deferred.is_empty() && !g.barrier_wait) {
             dirty.insert(g.id);
         }
         Ok(())

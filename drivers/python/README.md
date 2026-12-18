@@ -25,10 +25,31 @@ pool.close()
 - Errors map to PEP 249's classes by SQLSTATE; each has `errno`, `sqlstate`, `retryable`, `retry_after_ms` and `leader`.
 - TLS is required unless `tls="off"`; `ca_file` adds a CA.
 
+## The smart driver (several nodes)
+
+Give several seed addresses and each connection becomes a channel on a few sockets to the node leading the tenant's unit: no hop between nodes, and after a node failure or a leader move it reopens on the new leader at its next call.
+
+```python
+conn = sprigdb.connect(seeds=["h1:54726", "h2:54726", "h3:54726"], user="acme.app", password="...", database="shop")
+reader = sprigdb.connect(seeds=[...], user="acme.app", password="...", read_from="follower")   # read-only, on a copy
+
+cluster = sprigdb.Cluster(seeds=["h1:54726", "h2:54726"], user="acme.app", password="...", database="shop")
+with cluster.connection() as c:
+    c.cursor().execute("SELECT 1")
+cluster.close()
+```
+
+- `connect(seeds=...)` (or `smart=True`) connections with the same seeds, login and options share one cluster in the process; `close_clusters()` closes them. `connect()` without seeds is today's single connection.
+- Options: `read_from` (`"follower"` or `"nearest"`, with `max_lag_ms`), `max_sockets_per_node` (4), `sessions_per_socket` (16), `failover_timeout` (10 s).
+- A request the server answered `retryable` outside a transaction runs again. A statement whose socket broke while it waited may have run: its error goes to you. A transaction lost with its node is not begun again by itself: its statements and `commit()` raise `OperationalError` (39502) until `rollback()`.
+- `conn.node()`, `cluster.layout()` and `cluster.sockets()` say where things run.
+
 ## Build and test
 
 ```sh
 . /build/drivers-tools/env.sh          # see ../README.md
 maturin build --release -o dist && pip install dist/*.whl
 SPRIG_CONFORMANCE_SERVER=<path to the conformance_server example> python -m unittest discover -s tests
+# the smart driver on a 3-node live stack (stack.sh env exported, SPRIG_LIVE_PORT, SPRIG_LIVE_BIN, SPRIG_OPS_STACK):
+SPRIG_SMART_LIVE=1 python -m unittest -v tests.test_smart_live
 ```

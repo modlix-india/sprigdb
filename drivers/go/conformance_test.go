@@ -27,6 +27,9 @@ type caseFile struct {
 	Login struct {
 		User     string `json:"user"`
 		Password string `json:"password"`
+		// Redirect: the login asks for redirects (SE2497); the case's
+		// first step is "login".
+		Redirect bool `json:"redirect"`
 	} `json:"login"`
 	Steps   []map[string]any `json:"steps"`
 	Results []any            `json:"results"`
@@ -78,7 +81,11 @@ func resultJSON(r Result) map[string]any {
 func errorJSON(err error) map[string]any {
 	var e *Error
 	if errors.As(err, &e) {
-		return map[string]any{"error": map[string]any{"code": e.Code, "sqlstate": e.SQLState, "message": e.Message, "retryable": e.Retryable}}
+		m := map[string]any{"code": e.Code, "sqlstate": e.SQLState, "message": e.Message, "retryable": e.Retryable}
+		if e.Leader != "" {
+			m["leader"] = e.Leader
+		}
+		return map[string]any{"error": m}
 	}
 	var c *ErrClosed
 	if errors.As(err, &c) && c.Reason != nil {
@@ -110,6 +117,23 @@ func runSteps(ctx context.Context, c *Conn, steps []map[string]any) []any {
 		sess := sessions[name]
 		var got any
 		switch s["op"] {
+		case "login":
+			got = map[string]any{"ok": true}
+		case "layout":
+			l, err := c.Layout(ctx)
+			switch {
+			case err != nil:
+				got = errorJSON(err)
+			case l == nil:
+				got = map[string]any{"layout": nil}
+			default:
+				units := []any{}
+				for _, u := range l.Units {
+					units = append(units, map[string]any{"unit": u.Unit, "leader": u.Leader,
+						"voters": append([]string{}, u.Voters...), "learners": append([]string{}, u.Learners...)})
+				}
+				got = map[string]any{"layout": map[string]any{"node": l.Node, "units": units}}
+			}
 		case "open":
 			db, _ := s["database"].(string)
 			ns, err := c.Session(ctx, db)
@@ -219,13 +243,23 @@ func TestConformance(t *testing.T) {
 			if !ok {
 				t.Fatalf("the replay server said %q", sc.Text())
 			}
-			conn, err := Connect(ctx, Config{Addr: addr, User: c.Login.User, Password: c.Login.Password, NoTLS: true})
-			if err != nil {
-				t.Fatal(err)
+			cfg := Config{Addr: addr, User: c.Login.User, Password: c.Login.Password, NoTLS: true}
+			if c.Login.Redirect {
+				cfg.Attributes = map[string]string{"sprig_redirect": "1"}
 			}
-			// No deadline on the steps: a deadline travels as Request.deadline_ms.
-			results := runSteps(context.Background(), conn, c.Steps)
-			conn.Close()
+			var results []any
+			conn, err := Connect(ctx, cfg)
+			switch {
+			case err != nil && c.Login.Redirect:
+				// A refused login: the login step's result.
+				results = []any{errorJSON(err)}
+			case err != nil:
+				t.Fatal(err)
+			default:
+				// No deadline on the steps: a deadline travels as Request.deadline_ms.
+				results = runSteps(context.Background(), conn, c.Steps)
+				conn.Close()
+			}
 			var rest []string
 			for sc.Scan() {
 				rest = append(rest, sc.Text())

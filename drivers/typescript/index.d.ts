@@ -9,12 +9,44 @@
  */
 export declare const __napiBindingTarget: 'native' | 'wasm32-wasi' | 'wasm32-wasip1'
 
+/**
+ * The smart driver (SE2495): the tenant's data on a few sockets per node,
+ * sessions as channels on them, failover inside the driver.
+ */
+export declare class NativeCluster {
+  /**
+   * Logs in through the first seed that answers (`host`: one address or
+   * several separated by commas) and reads the tenant's layout.
+   */
+  static connect(options: ConnectOptions, cluster?: ClusterOptions | undefined | null): Promise<NativeCluster>
+  /** A session on the node leading the tenant's unit. */
+  session(database?: string | undefined | null): Promise<NativeSession>
+  /**
+   * A read-only session on a copy (`follower`: as fresh as the leader;
+   * `nearest`: at most `maxLagMs` behind).
+   */
+  reader(database: string | undefined | null, readFromName: string, maxLagMs?: number | undefined | null): Promise<NativeSession>
+  /** The layout as the driver knows it now. */
+  layout(): ClusterLayout
+  /** The open sockets. */
+  sockets(): Array<SocketStatus>
+  /** Reads the layout again (the driver does so by itself after failures). */
+  refreshLayout(): Promise<void>
+  /** No new sessions; the sockets close when the sessions open now end. */
+  close(): void
+}
+
 /** A connection: sessions run side by side over it. */
 export declare class NativeConnection {
   /** Connects and logs in. */
   static connect(options: ConnectOptions): Promise<NativeConnection>
   /** Opens a session, in `database` when given. */
   session(database?: string | undefined | null): Promise<NativeSession>
+  /**
+   * Where the tenant's data is served (the layout request, SE2496);
+   * `null` from a server that doesn't answer it.
+   */
+  layout(): Promise<Layout | null>
   /** The server's connection id. */
   connectionId(): Promise<bigint>
   /** Says goodbye and closes. */
@@ -51,6 +83,17 @@ export declare class NativeSession {
   readAfter(token: Buffer): Promise<void>
   /** Whether the session is inside a transaction. */
   inTransaction(): Promise<boolean>
+  /**
+   * The node a cluster's session runs on now (`null` for other
+   * sessions, and between a failure and the next call).
+   */
+  node(): Promise<string | null>
+  /**
+   * Whether a cluster's session lost a transaction with its node: every
+   * statement is refused until `BEGIN`, `START TRANSACTION`, `ROLLBACK`
+   * or `SET autocommit`.
+   */
+  transactionLost(): Promise<boolean>
   /** Ends the session (a pooled one goes back to its pool). */
   close(): Promise<void>
 }
@@ -61,6 +104,34 @@ export declare class PreparedStatement {
   get paramCount(): number
   /** Its result's columns. */
   get columns(): Array<Column>
+}
+
+/** The tenant's layout as a cluster last read it. */
+export interface ClusterLayout {
+  /** The address sessions open on: the node leading the tenant's unit. */
+  leader: string
+  /** The server's name for that node. */
+  leaderName: string
+  voters: Array<string>
+  learners: Array<string>
+  /** `false`: any node serves the tenant; sessions stay where they logged in. */
+  placed: boolean
+  /** The leader is reached through a seed that relays. */
+  relayed: boolean
+}
+
+/** How a cluster uses its sockets (the Rust driver's defaults when unset). */
+export interface ClusterOptions {
+  /** Sockets to one node, at most, per kind (4). */
+  maxSocketsPerNode?: number
+  /** Sessions a socket takes before the next opens another (16). */
+  sessionsPerSocket?: number
+  /** A socket past this many requests a second is busy (100,000). */
+  socketRequestsPerS?: number
+  /** How long finding the leader again may take after a failure (10 s). */
+  failoverTimeoutMs?: number
+  /** Runs of a request answered `retryable` outside a transaction (3). */
+  retries?: number
 }
 
 /** A result column. */
@@ -102,6 +173,19 @@ export interface ConnectOptions {
   /** Body codecs to offer: `lz4`, `zstd`; `[]` for none. */
   compression?: Array<string>
   connectTimeoutMs?: number
+  /**
+   * More connection attributes for `Hello` (`sprig_redirect`,
+   * `sprig_read_from`, ...).
+   */
+  attributes?: Record<string, string>
+}
+
+/** Where the tenant's data is served, as the answering node knows it. */
+export interface Layout {
+  /** The answering node. */
+  node: string
+  /** The tenant's unit first; empty: any node serves the tenant. */
+  units: Array<UnitLayout>
 }
 
 /** Pool sizes. */
@@ -125,4 +209,24 @@ export interface RawResult {
   commitTs: bigint
   /** The session's read-your-writes token after the statement. */
   rywToken: Buffer
+}
+
+/** One socket a cluster holds. */
+export interface SocketStatus {
+  addr: string
+  /** `follower` or `nearest` for reader sessions' sockets, else `null`. */
+  readFrom?: string
+  sessions: number
+}
+
+/** One unit of a tenant's layout (SE2496). */
+export interface UnitLayout {
+  unit: number
+  /**
+   * The node leading it (`host:port` of its native listener); empty
+   * during an election.
+   */
+  leader: string
+  voters: Array<string>
+  learners: Array<string>
 }

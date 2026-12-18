@@ -13,9 +13,24 @@ DB-API asks, a connection starts outside autocommit: statements run in a
 transaction until ``commit()`` or ``rollback()``. Pass ``autocommit=True``
 for one transaction per statement. ``Pool`` lends sessions over a few
 connections.
+
+The smart driver (SE2495): give several seed addresses and every connection
+becomes a channel on a few sockets to the node that serves the tenant, with
+no hop between nodes; after a node failure or a leader move it reopens on
+the new leader at its next call::
+
+    conn = sprigdb.connect(seeds=["h1:54726", "h2:54726", "h3:54726"], user="acme.app", password="...")
+
+Connections with the same seeds, login and options share one ``Cluster``
+in the process (``close_clusters()`` closes them). ``read_from="follower"``
+(or ``"nearest"`` with ``max_lag_ms``) opens a read-only connection on a
+copy. A transaction lost with its node is not begun again by itself: its
+statements and ``commit()`` raise ``OperationalError`` (39502) until
+``rollback()``.
 """
 
 import datetime as _dt
+import threading as _threading
 
 from . import _native
 
@@ -249,11 +264,12 @@ class Cursor:
 class Connection:
     """PEP 249's connection: one native connection with one session."""
 
-    def __init__(self, native_conn, session, autocommit=False, pool_session=False):
+    def __init__(self, native_conn, session, autocommit=False, pool_session=False, smart=False):
         self._conn = native_conn
         self._s = session
         self._autocommit = autocommit
         self._pooled = pool_session
+        self._smart = smart
         for e in (Warning, Error, InterfaceError, DatabaseError, DataError, OperationalError, IntegrityError, InternalError, ProgrammingError, NotSupportedError):
             setattr(self, e.__name__, e)
 
@@ -262,8 +278,15 @@ class Connection:
             raise InterfaceError("the connection is closed")
         return self._s
 
+    def _lost(self):
+        # A cluster's session that lost its transaction with its node.
+        return self._smart and _call(self._session().transaction_lost)
+
     def _begin(self):
-        if not self._autocommit and not _call(self._session().in_transaction):
+        # After a lost transaction no BEGIN is sent by itself: the statement
+        # is refused (39502) until rollback(), so nothing meant for the lost
+        # transaction commits on its own.
+        if not self._autocommit and not self._lost() and not _call(self._session().in_transaction):
             _call(self._session().query, "BEGIN", None)
 
     @property
@@ -272,7 +295,7 @@ class Connection:
 
     @autocommit.setter
     def autocommit(self, on):
-        if on and not self._autocommit and _call(self._session().in_transaction):
+        if on and not self._autocommit and (self._lost() or _call(self._session().in_transaction)):
             _call(self._session().query, "COMMIT", None)
         self._autocommit = bool(on)
 
@@ -280,12 +303,18 @@ class Connection:
         return Cursor(self)
 
     def commit(self):
-        if _call(self._session().in_transaction):
+        # A lost transaction's COMMIT is refused (39502) rather than
+        # committing nothing in silence.
+        if self._lost() or _call(self._session().in_transaction):
             _call(self._session().query, "COMMIT", None)
 
     def rollback(self):
-        if _call(self._session().in_transaction):
+        if self._lost() or _call(self._session().in_transaction):
             _call(self._session().query, "ROLLBACK", None)
+
+    def node(self):
+        """The node a smart connection's session runs on now (None otherwise)."""
+        return _call(self._session().node)
 
     def ryw_token(self):
         """The session's read-your-writes token."""
@@ -318,10 +347,92 @@ class Connection:
         self.close()
 
 
+def _seeds(host, seeds):
+    if seeds is None:
+        return host
+    return seeds if isinstance(seeds, str) else ",".join(seeds)
+
+
+class Cluster:
+    """The smart driver (SE2495): seed addresses, the tenant's layout, sessions as channels on a few sockets per
+    node, failover inside the driver. ``connection()`` hands out a PEP 249 connection on the tenant's leader,
+    ``reader()`` one on a copy."""
+
+    def __init__(self, seeds=None, host="127.0.0.1", port=None, user=None, password=None, database=None, token=None,
+                 tls=None, ca_file=None, server_name=None, application=None, compression=None, connect_timeout=None,
+                 max_sockets_per_node=None, sessions_per_socket=None, socket_requests_per_s=None, failover_timeout=None,
+                 retries=None, autocommit=False):
+        self._c = _call(_native.Cluster, _seeds(host, seeds), port, user, password, token, tls, ca_file, server_name,
+                        application, compression, connect_timeout, max_sockets_per_node, sessions_per_socket,
+                        socket_requests_per_s, failover_timeout, retries)
+        self._database = database
+        self._autocommit = autocommit
+
+    def connection(self, database=None, autocommit=None):
+        """A connection (a channel on the tenant's leader); ``close()`` ends it."""
+        s = _call(self._c.session, database or self._database)
+        return Connection(None, s, self._autocommit if autocommit is None else autocommit, smart=True)
+
+    def reader(self, database=None, read_from="follower", max_lag_ms=None, autocommit=None):
+        """A read-only connection on a copy: ``follower`` (as fresh as the leader) or ``nearest``."""
+        s = _call(self._c.reader, database or self._database, read_from, max_lag_ms)
+        return Connection(None, s, self._autocommit if autocommit is None else autocommit, smart=True)
+
+    def layout(self):
+        """The layout as the driver knows it now (``leader``, ``voters``, ``learners``, ...)."""
+        return self._c.layout()
+
+    def sockets(self):
+        """The open sockets: ``(addr, read_from, sessions)`` each."""
+        return self._c.sockets()
+
+    def refresh_layout(self):
+        _call(self._c.refresh_layout)
+
+    def close(self):
+        """No new connections; the sockets close when the connections open now end."""
+        self._c.close()
+
+
+_clusters = {}
+_clusters_lock = _threading.Lock()
+
+
+def close_clusters():
+    """Closes the clusters ``connect(seeds=...)`` opened (their sockets close when their connections end)."""
+    with _clusters_lock:
+        cs = list(_clusters.values())
+        _clusters.clear()
+    for c in cs:
+        c.close()
+
+
 def connect(host="127.0.0.1", port=None, user=None, password=None, database=None, token=None, tls=None,
-            ca_file=None, server_name=None, application=None, compression=None, connect_timeout=None, autocommit=False):
-    """Connects and logs in: a PEP 249 connection with one session, in ``database`` when given."""
-    c = _call(_native.Connection, host, port, user, password, token, tls, ca_file, server_name, application, compression, connect_timeout)
+            ca_file=None, server_name=None, application=None, compression=None, connect_timeout=None, autocommit=False,
+            seeds=None, smart=None, read_from=None, max_lag_ms=None, max_sockets_per_node=None,
+            sessions_per_socket=None, failover_timeout=None):
+    """Connects and logs in: a PEP 249 connection with one session, in ``database`` when given.
+
+    With ``seeds`` (or ``smart=True``) the connection is a channel of the process's cluster for these seeds, login
+    and options (the smart driver, SE2495); ``read_from`` makes it a read-only connection on a copy."""
+    if smart is None:
+        smart = seeds is not None
+    if smart:
+        key = (_seeds(host, seeds), port, user, password, token, tls, ca_file, server_name, application,
+               tuple(compression) if compression is not None else None, connect_timeout, max_sockets_per_node,
+               sessions_per_socket, failover_timeout)
+        with _clusters_lock:
+            cl = _clusters.get(key)
+            if cl is None:
+                cl = Cluster(seeds, host, port, user, password, None, token, tls, ca_file, server_name, application,
+                             compression, connect_timeout, max_sockets_per_node, sessions_per_socket, None,
+                             failover_timeout)
+                _clusters[key] = cl
+        if read_from:
+            return cl.reader(database, read_from, max_lag_ms, autocommit)
+        return cl.connection(database, autocommit)
+    c = _call(_native.Connection, _seeds(host, seeds), port, user, password, token, tls, ca_file, server_name,
+              application, compression, connect_timeout)
     try:
         s = _call(c.session, database)
     except Error:
@@ -349,7 +460,7 @@ class Pool:
 
 
 __all__ = [
-    "apilevel", "threadsafety", "paramstyle", "connect", "Pool", "Connection", "Cursor",
+    "apilevel", "threadsafety", "paramstyle", "connect", "Pool", "Cluster", "close_clusters", "Connection", "Cursor",
     "Warning", "Error", "InterfaceError", "DatabaseError", "DataError", "OperationalError", "IntegrityError",
     "InternalError", "ProgrammingError", "NotSupportedError", "Date", "Time", "Timestamp", "Binary",
     "DateFromTicks", "TimeFromTicks", "TimestampFromTicks", "STRING", "BINARY", "NUMBER", "DATETIME", "ROWID",

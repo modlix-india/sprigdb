@@ -1,13 +1,22 @@
 package sprig
 
-// database/sql: the "sprig" driver. Each database/sql connection is one
-// native connection with one session; database/sql pools them.
+// database/sql: the "sprig" driver.
 //
-//	db, err := sql.Open("sprig", "sprig://acme.app:secret@db.example.com:54726/shop?tls=off&application=billing")
+//	db, err := sql.Open("sprig", "sprig://acme.app:secret@db1:54726,db2:54726/shop?tls=off&application=billing")
+//
+// By default (the smart driver, SE2495) each database/sql connection is a
+// channel on one of a few sockets per node that the sql.DB's Cluster
+// keeps: the hosts are seeds, the driver asks the server where the tenant
+// is served and connects there itself, and a node failure or leader move is
+// handled inside the driver (SE2499). smart=off keeps one native connection
+// with one session per database/sql connection, to the first host.
 //
 // DSN parameters: tls=off|required (default required), ca=<PEM file>,
 // server_name=<name>, token=<API key or token> (BEARER; the user names the
-// tenant), application=<name>, timeout=<duration>.
+// tenant), application=<name>, timeout=<duration>; smart=on|off (default
+// on), readFrom=follower|nearest (every connection a read-only reader on a
+// copy), maxLagMs=<ms> (nearest), maxSocketsPerNode=<n> (4),
+// sessionsPerSocket=<n> (16), failoverTimeout=<duration> (10s).
 
 import (
 	"context"
@@ -18,7 +27,9 @@ import (
 	"io"
 	"net/url"
 	"reflect"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -29,16 +40,44 @@ func init() {
 // Driver is the database/sql driver.
 type Driver struct{}
 
+// DSN is a parsed DSN.
+type DSN struct {
+	Config   Config
+	Database string
+	// Smart: connections are channels of a Cluster (the default).
+	Smart    bool
+	Options  ClusterOptions
+	ReadFrom *ReadFrom
+}
+
 // ParseDSN reads a DSN into a Config and a database.
 func ParseDSN(dsn string) (Config, string, error) {
-	u, err := url.Parse(dsn)
+	d, err := ParseDSNFull(dsn)
+	return d.Config, d.Database, err
+}
+
+// ParseDSNFull reads every part of a DSN. The host part may list several
+// host:port seeds separated by commas.
+func ParseDSNFull(dsn string) (DSN, error) {
+	rest, ok := strings.CutPrefix(dsn, "sprig://")
+	if !ok {
+		scheme, _, _ := strings.Cut(dsn, "://")
+		return DSN{}, fmt.Errorf("sprig: a DSN starts with sprig://, not %s://", scheme)
+	}
+	// The authority ends at the first / or ?; its hosts are read here
+	// (url.Parse takes one host only). User info is percent-encoded.
+	end := len(rest)
+	if i := strings.IndexAny(rest, "/?"); i >= 0 {
+		end = i
+	}
+	auth := rest[:end]
+	from := strings.LastIndex(auth, "@") + 1
+	hosts := auth[from:]
+	u, err := url.Parse("sprig://" + auth[:from] + "seeds" + rest[end:])
 	if err != nil {
-		return Config{}, "", err
+		return DSN{}, err
 	}
-	if u.Scheme != "sprig" {
-		return Config{}, "", fmt.Errorf("sprig: a DSN starts with sprig://, not %s://", u.Scheme)
-	}
-	cfg := Config{Addr: u.Host, User: u.User.Username()}
+	cfg := Config{Addr: hosts, User: u.User.Username()}
 	cfg.Password, _ = u.User.Password()
 	q := u.Query()
 	switch q.Get("tls") {
@@ -46,11 +85,11 @@ func ParseDSN(dsn string) (Config, string, error) {
 		cfg.NoTLS = true
 	case "", "required":
 	default:
-		return Config{}, "", fmt.Errorf("sprig: tls=%s", q.Get("tls"))
+		return DSN{}, fmt.Errorf("sprig: tls=%s", q.Get("tls"))
 	}
 	if ca := q.Get("ca"); ca != "" {
 		if cfg.TLS, err = LoadCAFile(ca); err != nil {
-			return Config{}, "", err
+			return DSN{}, err
 		}
 	}
 	if sn := q.Get("server_name"); sn != "" {
@@ -63,10 +102,61 @@ func ParseDSN(dsn string) (Config, string, error) {
 	cfg.Application = q.Get("application")
 	if t := q.Get("timeout"); t != "" {
 		if cfg.Timeout, err = time.ParseDuration(t); err != nil {
-			return Config{}, "", err
+			return DSN{}, err
 		}
 	}
-	return cfg, strings.TrimPrefix(u.Path, "/"), nil
+	d := DSN{Config: cfg, Database: strings.TrimPrefix(u.Path, "/"), Smart: true, Options: DefaultClusterOptions()}
+	switch q.Get("smart") {
+	case "", "on", "1", "true":
+	case "off", "0", "false":
+		d.Smart = false
+	default:
+		return DSN{}, fmt.Errorf("sprig: smart=%s", q.Get("smart"))
+	}
+	num := func(name string, into *int) error {
+		if v := q.Get(name); v != "" {
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 1 {
+				return fmt.Errorf("sprig: %s=%s", name, v)
+			}
+			*into = n
+		}
+		return nil
+	}
+	if err := num("maxSocketsPerNode", &d.Options.MaxSocketsPerNode); err != nil {
+		return DSN{}, err
+	}
+	if err := num("sessionsPerSocket", &d.Options.SessionsPerSocket); err != nil {
+		return DSN{}, err
+	}
+	if t := q.Get("failoverTimeout"); t != "" {
+		if d.Options.FailoverTimeout, err = time.ParseDuration(t); err != nil {
+			return DSN{}, err
+		}
+	}
+	switch rf := q.Get("readFrom"); rf {
+	case "", "leader":
+	case "follower", "nearest":
+		d.ReadFrom = &ReadFrom{Kind: rf}
+		lag := 0
+		if err := num("maxLagMs", &lag); err != nil {
+			return DSN{}, err
+		}
+		d.ReadFrom.MaxLag = time.Duration(lag) * time.Millisecond
+	default:
+		return DSN{}, fmt.Errorf("sprig: readFrom=%s", rf)
+	}
+	if len(Seeds(cfg.Addr)) == 0 {
+		return DSN{}, errors.New("sprig: a DSN names at least one host")
+	}
+	if !d.Smart {
+		// Today's driver: the first host.
+		d.Config.Addr = Seeds(cfg.Addr)[0]
+		if d.ReadFrom != nil {
+			return DSN{}, errors.New("sprig: readFrom needs the smart driver (smart=on)")
+		}
+	}
+	return d, nil
 }
 
 // Open opens a connection.
@@ -78,23 +168,68 @@ func (d *Driver) Open(dsn string) (driver.Conn, error) {
 	return c.Connect(context.Background())
 }
 
-// OpenConnector parses dsn once.
+// OpenConnector parses dsn once; sql.OpenDB / sql.Open keep one connector
+// (and with the smart driver, one Cluster) per sql.DB.
 func (d *Driver) OpenConnector(dsn string) (driver.Connector, error) {
-	cfg, db, err := ParseDSN(dsn)
+	p, err := ParseDSNFull(dsn)
 	if err != nil {
 		return nil, err
 	}
-	return &Connector{Config: cfg, Database: db}, nil
+	return &Connector{Config: p.Config, Database: p.Database, Smart: p.Smart, Options: p.Options, ReadFrom: p.ReadFrom}, nil
 }
 
-// Connector connects with a Config.
+// Connector connects with a Config. With Smart, its connections are
+// channels of one Cluster, made at the first Connect.
 type Connector struct {
 	Config   Config
 	Database string
+	Smart    bool
+	Options  ClusterOptions
+	ReadFrom *ReadFrom
+
+	mu      sync.Mutex
+	cluster *Cluster
 }
 
-// Connect opens one native connection and its session.
+// Cluster is the connector's cluster (nil before the first smart connect).
+func (k *Connector) Cluster() *Cluster {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.cluster
+}
+
+func (k *Connector) getCluster(ctx context.Context) (*Cluster, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.cluster == nil {
+		c, err := NewCluster(ctx, k.Config, k.Options)
+		if err != nil {
+			return nil, err
+		}
+		k.cluster = c
+	}
+	return k.cluster, nil
+}
+
+// Connect opens a database/sql connection: a channel of the cluster, or
+// (not Smart) one native connection and its session.
 func (k *Connector) Connect(ctx context.Context) (driver.Conn, error) {
+	if k.Smart {
+		cl, err := k.getCluster(ctx)
+		if err != nil {
+			return nil, err
+		}
+		var cs *ClusterSession
+		if k.ReadFrom != nil {
+			cs, err = cl.Reader(ctx, k.Database, *k.ReadFrom)
+		} else {
+			cs, err = cl.Session(ctx, k.Database)
+		}
+		if err != nil {
+			return nil, err
+		}
+		return &sqlConn{s: &smartSession{s: cs}}, nil
+	}
 	c, err := Connect(ctx, k.Config)
 	if err != nil {
 		return nil, err
@@ -104,18 +239,175 @@ func (k *Connector) Connect(ctx context.Context) (driver.Conn, error) {
 		c.Close()
 		return nil, err
 	}
-	return &sqlConn{c: c, s: s}, nil
+	return &sqlConn{s: &plainSession{c: c, s: s}}, nil
 }
 
 // Driver is the connector's driver.
 func (k *Connector) Driver() driver.Driver { return &Driver{} }
 
-type sqlConn struct {
+// Close closes the cluster's sockets (sql.DB.Close calls it).
+func (k *Connector) Close() error {
+	k.mu.Lock()
+	c := k.cluster
+	k.cluster = nil
+	k.mu.Unlock()
+	if c != nil {
+		return c.Close()
+	}
+	return nil
+}
+
+// sqlSession is what a database/sql connection runs on: one native
+// connection's session, or a cluster session.
+type sqlSession interface {
+	query(ctx context.Context, sql string, args []any) (Result, error)
+	prepare(ctx context.Context, sql string) (sqlPrepared, error)
+	inTransaction() bool
+	ping(ctx context.Context) error
+	valid() bool
+	reset() error
+	close() error
+	// err maps an error onto database/sql's rules.
+	err(error) error
+}
+
+type sqlPrepared interface {
+	numInput() int
+	execute(ctx context.Context, args []any) (Result, error)
+	close(ctx context.Context) error
+}
+
+type plainSession struct {
 	c *Conn
 	s *Session
 }
 
-func (c *sqlConn) Session() *Session { return c.s }
+func (p *plainSession) query(ctx context.Context, sql string, args []any) (Result, error) {
+	return p.s.Query(ctx, sql, args...)
+}
+
+func (p *plainSession) prepare(ctx context.Context, sql string) (sqlPrepared, error) {
+	st, err := p.s.Prepare(ctx, sql)
+	if err != nil {
+		return nil, err
+	}
+	return &plainPrepared{s: p.s, st: st}, nil
+}
+
+func (p *plainSession) inTransaction() bool            { return p.s.InTransaction() }
+func (p *plainSession) ping(ctx context.Context) error { return p.c.Ping(ctx) }
+func (p *plainSession) valid() bool                    { return !p.c.Closed() }
+func (p *plainSession) close() error                   { return p.c.Close() }
+func (p *plainSession) err(err error) error            { return badConn(err) }
+
+func (p *plainSession) reset() error {
+	if p.c.Closed() || p.s.InTransaction() {
+		return driver.ErrBadConn
+	}
+	return nil
+}
+
+type plainPrepared struct {
+	s  *Session
+	st *Statement
+}
+
+func (p *plainPrepared) numInput() int { return len(p.st.Params) }
+func (p *plainPrepared) execute(ctx context.Context, args []any) (Result, error) {
+	return p.s.Execute(ctx, p.st, args...)
+}
+func (p *plainPrepared) close(ctx context.Context) error { return p.s.CloseStatement(ctx, p.st) }
+
+type smartSession struct {
+	s      *ClusterSession
+	closed bool
+}
+
+func (p *smartSession) query(ctx context.Context, sql string, args []any) (Result, error) {
+	return p.s.Query(ctx, sql, args...)
+}
+
+func (p *smartSession) prepare(ctx context.Context, sql string) (sqlPrepared, error) {
+	st, err := p.s.Prepare(ctx, sql)
+	if err != nil {
+		return nil, err
+	}
+	return &smartPrepared{s: p.s, st: st}, nil
+}
+
+func (p *smartSession) inTransaction() bool            { return p.s.InTransaction() }
+func (p *smartSession) ping(ctx context.Context) error { return p.s.Ping(ctx) }
+func (p *smartSession) valid() bool                    { return !p.closed }
+
+func (p *smartSession) close() error {
+	p.closed = true
+	return p.s.Close(context.Background())
+}
+
+// reset: a pool reusing the connection has given up any transaction it
+// lost; one left inside a live transaction (an abandoned Tx) isn't reused.
+func (p *smartSession) reset() error {
+	p.s.ResetLostTransaction()
+	if p.closed || p.s.InTransaction() {
+		return driver.ErrBadConn
+	}
+	return nil
+}
+
+// err: SE2499 in database/sql. driver.ErrBadConn (database/sql then runs
+// the call again on another connection) only when the request certainly
+// wasn't sent; a request whose socket broke while it waited may have run,
+// so its error goes to the caller; the lost-transaction guard's refusal
+// goes to the caller as is.
+func (p *smartSession) err(err error) error {
+	if err == nil {
+		return nil
+	}
+	var t *txnLostError
+	if errors.As(err, &t) {
+		return t
+	}
+	var n *notSentError
+	if errors.As(err, &n) {
+		if isClosedErr(n.err) {
+			return driver.ErrBadConn
+		}
+		return n.err
+	}
+	return err
+}
+
+type smartPrepared struct {
+	s  *ClusterSession
+	st *ClusterStatement
+}
+
+func (p *smartPrepared) numInput() int { return len(p.st.Params) }
+func (p *smartPrepared) execute(ctx context.Context, args []any) (Result, error) {
+	return p.s.Execute(ctx, p.st, args...)
+}
+func (p *smartPrepared) close(ctx context.Context) error { return p.s.CloseStatement(ctx, p.st) }
+
+type sqlConn struct {
+	s sqlSession
+}
+
+// Session is the connection's native session (nil with the smart driver:
+// see ClusterSession).
+func (c *sqlConn) Session() *Session {
+	if p, ok := c.s.(*plainSession); ok {
+		return p.s
+	}
+	return nil
+}
+
+// ClusterSession is the connection's cluster session (nil with smart=off).
+func (c *sqlConn) ClusterSession() *ClusterSession {
+	if p, ok := c.s.(*smartSession); ok {
+		return p.s
+	}
+	return nil
+}
 
 func badConn(err error) error {
 	var closed *ErrClosed
@@ -146,14 +438,14 @@ func (c *sqlConn) Prepare(query string) (driver.Stmt, error) {
 }
 
 func (c *sqlConn) PrepareContext(ctx context.Context, query string) (driver.Stmt, error) {
-	st, err := c.s.Prepare(ctx, query)
+	st, err := c.s.prepare(ctx, query)
 	if err != nil {
-		return nil, badConn(err)
+		return nil, c.s.err(err)
 	}
 	return &sqlStmt{c: c, st: st}, nil
 }
 
-func (c *sqlConn) Close() error { return c.c.Close() }
+func (c *sqlConn) Close() error { return c.s.close() }
 
 func (c *sqlConn) Begin() (driver.Tx, error) {
 	return c.BeginTx(context.Background(), driver.TxOptions{})
@@ -171,12 +463,12 @@ func (c *sqlConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx
 		if !ok {
 			return nil, fmt.Errorf("sprig: isolation level %v isn't supported", lvl)
 		}
-		if _, err := c.s.Query(ctx, "SET TRANSACTION ISOLATION LEVEL "+n); err != nil {
-			return nil, badConn(err)
+		if _, err := c.s.query(ctx, "SET TRANSACTION ISOLATION LEVEL "+n, nil); err != nil {
+			return nil, c.s.err(err)
 		}
 	}
-	if _, err := c.s.Query(ctx, start); err != nil {
-		return nil, badConn(err)
+	if _, err := c.s.query(ctx, start, nil); err != nil {
+		return nil, c.s.err(err)
 	}
 	return &sqlTx{c: c}, nil
 }
@@ -186,9 +478,9 @@ func (c *sqlConn) ExecContext(ctx context.Context, query string, args []driver.N
 	if err != nil {
 		return nil, err
 	}
-	r, err := c.s.Query(ctx, query, v...)
+	r, err := c.s.query(ctx, query, v)
 	if err != nil {
-		return nil, badConn(err)
+		return nil, c.s.err(err)
 	}
 	return sqlResult(r), nil
 }
@@ -198,25 +490,20 @@ func (c *sqlConn) QueryContext(ctx context.Context, query string, args []driver.
 	if err != nil {
 		return nil, err
 	}
-	r, err := c.s.Query(ctx, query, v...)
+	r, err := c.s.query(ctx, query, v)
 	if err != nil {
-		return nil, badConn(err)
+		return nil, c.s.err(err)
 	}
 	return &sqlRows{r: r}, nil
 }
 
-func (c *sqlConn) Ping(ctx context.Context) error { return badConn(c.c.Ping(ctx)) }
+func (c *sqlConn) Ping(ctx context.Context) error { return c.s.err(c.s.ping(ctx)) }
 
 // ResetSession runs before a pooled connection is reused: one left inside
 // a transaction (an abandoned Tx) is not reused.
-func (c *sqlConn) ResetSession(context.Context) error {
-	if c.c.Closed() || c.s.InTransaction() {
-		return driver.ErrBadConn
-	}
-	return nil
-}
+func (c *sqlConn) ResetSession(context.Context) error { return c.s.reset() }
 
-func (c *sqlConn) IsValid() bool { return !c.c.Closed() }
+func (c *sqlConn) IsValid() bool { return c.s.valid() }
 
 // CheckNamedValue keeps the driver's own types (uint64, []byte) as they are.
 func (c *sqlConn) CheckNamedValue(nv *driver.NamedValue) error {
@@ -246,25 +533,25 @@ func (c *sqlConn) CheckNamedValue(nv *driver.NamedValue) error {
 type sqlTx struct{ c *sqlConn }
 
 func (t *sqlTx) Commit() error {
-	_, err := t.c.s.Query(context.Background(), "COMMIT")
-	return badConn(err)
+	_, err := t.c.s.query(context.Background(), "COMMIT", nil)
+	return t.c.s.err(err)
 }
 
 func (t *sqlTx) Rollback() error {
-	_, err := t.c.s.Query(context.Background(), "ROLLBACK")
-	return badConn(err)
+	_, err := t.c.s.query(context.Background(), "ROLLBACK", nil)
+	return t.c.s.err(err)
 }
 
 type sqlStmt struct {
 	c  *sqlConn
-	st *Statement
+	st sqlPrepared
 }
 
 func (s *sqlStmt) Close() error {
-	return badConn(s.c.s.CloseStatement(context.Background(), s.st))
+	return s.c.s.err(s.st.close(context.Background()))
 }
 
-func (s *sqlStmt) NumInput() int { return len(s.st.Params) }
+func (s *sqlStmt) NumInput() int { return s.st.numInput() }
 
 func (s *sqlStmt) Exec(args []driver.Value) (driver.Result, error) {
 	return nil, errors.New("sprig: use ExecContext")
@@ -279,9 +566,9 @@ func (s *sqlStmt) ExecContext(ctx context.Context, args []driver.NamedValue) (dr
 	if err != nil {
 		return nil, err
 	}
-	r, err := s.c.s.Execute(ctx, s.st, v...)
+	r, err := s.st.execute(ctx, v)
 	if err != nil {
-		return nil, badConn(err)
+		return nil, s.c.s.err(err)
 	}
 	return sqlResult(r), nil
 }
@@ -291,9 +578,9 @@ func (s *sqlStmt) QueryContext(ctx context.Context, args []driver.NamedValue) (d
 	if err != nil {
 		return nil, err
 	}
-	r, err := s.c.s.Execute(ctx, s.st, v...)
+	r, err := s.st.execute(ctx, v)
 	if err != nil {
-		return nil, badConn(err)
+		return nil, s.c.s.err(err)
 	}
 	return &sqlRows{r: r}, nil
 }

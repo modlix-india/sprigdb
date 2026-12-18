@@ -7,16 +7,19 @@ import java.sql.SQLException;
 import java.sql.SQLWarning;
 import java.sql.Statement;
 
-/** A JDBC connection: one native connection and one session. */
+/**
+ * A JDBC connection: a channel of a {@link Cluster} (the smart driver; {@code conn} is null), or one native connection
+ * and one session ({@code smart=off}).
+ */
 final class SprigConnection extends BaseConnection {
     final NativeConnection conn;
-    final NativeSession session;
+    final Sess session;
     final String url;
     private boolean autoCommit = true;
     private boolean readOnly;
     private int isolation = TRANSACTION_REPEATABLE_READ;
 
-    SprigConnection(NativeConnection conn, NativeSession session, String url) {
+    SprigConnection(NativeConnection conn, Sess session, String url) {
         this.conn = conn;
         this.session = session;
         this.url = url;
@@ -31,7 +34,8 @@ final class SprigConnection extends BaseConnection {
     /** Starts a transaction before a statement when autocommit is off. */
     void begin() throws SQLException {
         check();
-        if (!autoCommit && !session.inTransaction()) {
+        // After a lost transaction no new one starts by itself: the statement meets the guard (SE2499).
+        if (!autoCommit && !session.inTransaction() && !session.transactionLost()) {
             session.query("BEGIN", null, 0);
         }
     }
@@ -84,6 +88,9 @@ final class SprigConnection extends BaseConnection {
     @Override
     public void setAutoCommit(boolean on) throws SQLException {
         check();
+        if (on && !autoCommit && session.transactionLost()) {
+            throw ClusterSession.transactionLostError();
+        }
         if (on && !autoCommit && session.inTransaction()) {
             session.query("COMMIT", null, 0);
         }
@@ -98,6 +105,9 @@ final class SprigConnection extends BaseConnection {
     @Override
     public void commit() throws SQLException {
         check();
+        if (session.transactionLost()) {
+            throw ClusterSession.transactionLostError();
+        }
         if (session.inTransaction()) {
             session.query("COMMIT", null, 0);
         }
@@ -106,7 +116,7 @@ final class SprigConnection extends BaseConnection {
     @Override
     public void rollback() throws SQLException {
         check();
-        if (session.inTransaction()) {
+        if (session.inTransaction() || session.transactionLost()) {
             session.query("ROLLBACK", null, 0);
         }
     }
@@ -118,7 +128,9 @@ final class SprigConnection extends BaseConnection {
                 session.close();
             }
         } finally {
-            conn.close();
+            if (conn != null) {
+                conn.close();
+            }
         }
     }
 
@@ -230,8 +242,12 @@ final class SprigConnection extends BaseConnection {
     }
 
     @Override
-    public void abort(java.util.concurrent.Executor e) {
-        conn.close();
+    public void abort(java.util.concurrent.Executor e) throws SQLException {
+        if (conn != null) {
+            conn.close();
+        } else {
+            session.close();
+        }
     }
 
     @Override

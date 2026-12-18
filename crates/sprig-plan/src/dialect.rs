@@ -24,7 +24,12 @@
 //!   type as a column); `0b101`, a bit literal (the parser read it as a
 //!   name; `0B101` is a name on both servers too) (SE2093);
 //! - what both servers refuse and the parser took (SE2090): `==` (a syntax
-//!   error where it stands), `PROCEDURE` and `INTO` as an alias.
+//!   error where it stands), `PROCEDURE` and `INTO` as an alias;
+//! - cast types the parser didn't take (SE2526): `SIGNED INT` and
+//!   `UNSIGNED INT`; `NCHAR [(n)]` (`utf8mb3`); `CHAR [(n)]` with `ASCII`,
+//!   `UNICODE` or `BYTE` (`latin1`, `ucs2`, `binary`) or with `COLLATE c`
+//!   (MariaDB's), read as `CONVERT(x USING cs)` as SE1861 reads `CHARACTER
+//!   SET cs`.
 //!
 //! Everything else is [`MySqlDialect`]'s: the dialect reports itself as
 //! that dialect, so the parser's MySQL rules all still apply.
@@ -147,6 +152,69 @@ fn explain_extended(parser: &mut Parser<'_>) -> Option<Result<ast::Statement, Pa
                 statement: Box::new(statement),
                 format: None,
                 options: None,
+            }),
+    )
+}
+
+/// The option an `EXPLAIN` carries for MariaDB's `EXPLAIN PARTITIONS`
+/// ([`explain_partitions`]).
+pub const PARTITIONS_OPTION: &str = "PARTITIONS";
+
+/// Whether an `EXPLAIN`'s `options` are MariaDB's `EXPLAIN PARTITIONS`
+/// ([`PARTITIONS_OPTION`] alone).
+#[must_use]
+pub fn asks_partitions(options: Option<&[ast::UtilityOption]>) -> bool {
+    matches!(options, Some([o]) if o.arg.is_none() && o.name.value == PARTITIONS_OPTION)
+}
+
+/// The words a statement `EXPLAIN` describes starts with.
+const EXPLAINED: &[&str] = &[
+    "SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "REPLACE", "VALUES", "TABLE",
+];
+
+/// MariaDB's `EXPLAIN PARTITIONS <statement>` (also `DESCRIBE` / `DESC`):
+/// the plain `EXPLAIN` with the [`PARTITIONS_OPTION`] option, which asks
+/// for the `partitions` column. Only when a statement follows: `EXPLAIN
+/// PARTITIONS t` describes a table named `PARTITIONS`. `None` (nothing
+/// consumed) otherwise. The MySQL port refuses it (MySQL has no such form).
+fn explain_partitions(parser: &mut Parser<'_>) -> Option<Result<ast::Statement, ParserError>> {
+    let word = |t: &Token, w: &str| matches!(t, Token::Word(x) if x.quote_style.is_none() && x.value.eq_ignore_ascii_case(w));
+    let head = &parser.peek_nth_token(0).token;
+    if !["EXPLAIN", "DESCRIBE", "DESC"]
+        .iter()
+        .any(|w| word(head, w))
+        || !word(&parser.peek_nth_token(1).token, PARTITIONS_OPTION)
+    {
+        return None;
+    }
+    let next = &parser.peek_nth_token(2).token;
+    if !(EXPLAINED.iter().any(|w| word(next, w)) || matches!(next, Token::LParen)) {
+        return None;
+    }
+    let alias = if word(head, "EXPLAIN") {
+        ast::DescribeAlias::Explain
+    } else if word(head, "DESC") {
+        ast::DescribeAlias::Desc
+    } else {
+        ast::DescribeAlias::Describe
+    };
+    parser.advance_token();
+    parser.advance_token();
+    Some(
+        parser
+            .parse_statement()
+            .map(|statement| ast::Statement::Explain {
+                describe_alias: alias,
+                analyze: false,
+                verbose: false,
+                query_plan: false,
+                estimate: false,
+                statement: Box::new(statement),
+                format: None,
+                options: Some(vec![ast::UtilityOption {
+                    name: ast::Ident::new(PARTITIONS_OPTION),
+                    arg: None,
+                }]),
             }),
     )
 }
@@ -342,10 +410,68 @@ fn char_using(parser: &mut Parser<'_>) -> Option<Result<Expr, ParserError>> {
     )
 }
 
-/// `CAST(x AS CHAR [(n)] {CHARACTER SET | CHARSET} cs)` and `CONVERT(x,
-/// CHAR [(n)] ... cs)` at the parser's place (the parser takes no
-/// character set in a cast): `CONVERT(x USING cs)`, `LEFT(CONVERT(x USING
-/// cs), n)` with a length (SE1861). `None` (nothing consumed) otherwise.
+/// What follows a cast's `CHAR [(n)]` that the parser doesn't read, as
+/// [`cast_charset`] found it: the character set (`None`: the session's),
+/// the collation, and how many tokens they take.
+struct CharTail {
+    charset: Option<String>,
+    collate: Option<String>,
+    tokens: usize,
+}
+
+/// The tail of a character cast type at token `j` (after its name and
+/// length): `{CHARACTER SET | CHARSET} cs`, or `ASCII` (`latin1`), `UNICODE`
+/// (`ucs2`) or `BYTE` (`binary`), then maybe `COLLATE c` (MariaDB's; the
+/// gateway refuses it on MySQL's port), then the cast's `)`. `None` when
+/// something else follows (except after a named character set, where the
+/// parse then stops).
+fn char_tail(parser: &Parser<'_>, j: usize) -> Option<CharTail> {
+    let word = |t: &Token, w: &str| matches!(t, Token::Word(x) if x.quote_style.is_none() && x.value.eq_ignore_ascii_case(w));
+    let name = |t: &Token| match t {
+        Token::Word(x) => Some(x.value.clone()),
+        _ => None,
+    };
+    let at = |k: usize| parser.peek_nth_token(k).token;
+    let mut k = j;
+    let mut charset = None;
+    let mut named = false;
+    if word(&at(k), "CHARSET") {
+        charset = Some(name(&at(k + 1))?);
+        k += 2;
+        named = true;
+    } else if word(&at(k), "CHARACTER") && word(&at(k + 1), "SET") {
+        charset = Some(name(&at(k + 2))?);
+        k += 3;
+        named = true;
+    } else {
+        for (w, cs) in [("ASCII", "latin1"), ("UNICODE", "ucs2"), ("BYTE", "binary")] {
+            if word(&at(k), w) {
+                charset = Some(cs.to_owned());
+                k += 1;
+                break;
+            }
+        }
+    }
+    let mut collate = None;
+    if word(&at(k), "COLLATE") {
+        collate = Some(name(&at(k + 1))?);
+        k += 2;
+    }
+    // A named character set followed by anything else: the parse stops
+    // there, as it always has.
+    (at(k) == Token::RParen || named).then_some(CharTail {
+        charset,
+        collate,
+        tokens: k - j,
+    })
+}
+
+/// `CAST(x AS CHAR [(n)] <tail>)` and `CONVERT(x, CHAR [(n)] <tail>)` with
+/// a character set or collation the parser takes no part of (see
+/// [`char_tail`]), and `NCHAR [(n)]` (`utf8mb3`), at the parser's place:
+/// `CONVERT(x USING cs)`, `LEFT(CONVERT(x USING cs), n)` with a length
+/// (SE1861), then `COLLATE c` (its character set when none is named).
+/// `None` (nothing consumed) otherwise.
 fn cast_charset(parser: &mut Parser<'_>) -> Option<Result<Expr, ParserError>> {
     let word = |t: &Token, w: &str| matches!(t, Token::Word(x) if x.quote_style.is_none() && x.value.eq_ignore_ascii_case(w));
     let first = parser.peek_nth_token(0).token;
@@ -354,10 +480,10 @@ fn cast_charset(parser: &mut Parser<'_>) -> Option<Result<Expr, ParserError>> {
         return None;
     }
     // At the call's depth: `AS` (`,` for CONVERT), a character type, maybe
-    // a length, then `CHARACTER SET` or `CHARSET` and a name, then `)`.
+    // a length, then its tail, then `)`.
     let mut depth = 0usize;
     let mut k = 1;
-    let mut found = false;
+    let mut found = None;
     loop {
         let t = parser.peek_nth_token(k).token;
         match t {
@@ -379,27 +505,32 @@ fn cast_charset(parser: &mut Parser<'_>) -> Option<Result<Expr, ParserError>> {
             {
                 let mut j = k + 1;
                 let ty = parser.peek_nth_token(j).token;
-                if !(word(&ty, "CHAR") || word(&ty, "CHARACTER") || word(&ty, "VARCHAR")) {
+                let national = word(&ty, "NCHAR");
+                if !(national
+                    || word(&ty, "CHAR")
+                    || word(&ty, "CHARACTER")
+                    || word(&ty, "VARCHAR"))
+                {
                     return None;
                 }
                 j += 1;
                 if parser.peek_nth_token(j).token == Token::LParen {
                     j += 3;
                 }
-                let a = parser.peek_nth_token(j).token;
-                found = word(&a, "CHARSET")
-                    || (word(&a, "CHARACTER") && word(&parser.peek_nth_token(j + 1).token, "SET"));
-                if !found {
+                let tail = char_tail(parser, j)?;
+                if national && tail.charset.is_some() {
                     return None;
                 }
+                if !national && tail.charset.is_none() && tail.collate.is_none() {
+                    return None;
+                }
+                found = Some((national, tail));
             }
             _ => {}
         }
         k += 1;
     }
-    if !found {
-        return None;
-    }
+    let (national, tail) = found?;
     parser.advance_token();
     parser.advance_token();
     let expr = match parser.parse_expr() {
@@ -424,34 +555,137 @@ fn cast_charset(parser: &mut Parser<'_>) -> Option<Result<Expr, ParserError>> {
             return Some(Err(e));
         }
     }
-    if !parser.parse_keyword(Keyword::CHARSET)
-        && !parser.parse_keywords(&[Keyword::CHARACTER, Keyword::SET])
-    {
-        return Some(Err(ParserError::ParserError(
-            "expected CHARACTER SET".into(),
-        )));
+    for _ in 0..tail.tokens {
+        parser.advance_token();
     }
-    let cs = match parser.parse_identifier() {
-        Ok(i) => i,
-        Err(e) => return Some(Err(e)),
-    };
     if let Err(e) = parser.expect_token(&Token::RParen) {
         return Some(Err(e));
     }
+    let charset = if national {
+        "utf8mb3".to_owned()
+    } else {
+        match (&tail.charset, &tail.collate) {
+            (Some(cs), _) => cs.clone(),
+            // `utf8mb4_bin`'s character set.
+            (None, Some(c)) => c.split('_').next().unwrap_or(c).to_owned(),
+            (None, None) => return None,
+        }
+    };
     let conv = Expr::Convert {
         is_try: false,
         expr: Box::new(expr),
         data_type: None,
-        charset: Some(ast::ObjectName::from(vec![cs])),
+        charset: Some(ast::ObjectName::from(vec![ast::Ident::new(charset)])),
         target_before_value: false,
         styles: Vec::new(),
     };
-    Some(Ok(match len {
+    let sized = match len {
         None => conv,
         Some(n) => call(
             "LEFT",
             vec![conv, Expr::value(ast::Value::Number(n.to_string(), false))],
         ),
+    };
+    Some(Ok(match tail.collate {
+        None => sized,
+        Some(c) => Expr::Collate {
+            expr: Box::new(sized),
+            collation: ast::ObjectName::from(vec![ast::Ident::new(c)]),
+        },
+    }))
+}
+
+/// `CAST(x AS SIGNED INT)` and `UNSIGNED INT` (and as `CONVERT(x, ...)`),
+/// which both servers read as `SIGNED INTEGER` (the parser takes only
+/// `INTEGER` there). `None` (nothing consumed) otherwise.
+fn cast_int(parser: &mut Parser<'_>) -> Option<Result<Expr, ParserError>> {
+    let word = |t: &Token, w: &str| matches!(t, Token::Word(x) if x.quote_style.is_none() && x.value.eq_ignore_ascii_case(w));
+    let first = parser.peek_nth_token(0).token;
+    let convert = word(&first, "CONVERT");
+    if !(word(&first, "CAST") || convert) || parser.peek_nth_token(1).token != Token::LParen {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut k = 1;
+    let mut signed = None;
+    loop {
+        let t = parser.peek_nth_token(k).token;
+        match t {
+            Token::LParen => depth += 1,
+            Token::RParen => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            Token::EOF => return None,
+            ref t
+                if depth == 1
+                    && (if convert {
+                        *t == Token::Comma
+                    } else {
+                        word(t, "AS")
+                    }) =>
+            {
+                let ty = parser.peek_nth_token(k + 1).token;
+                let s = if word(&ty, "SIGNED") {
+                    true
+                } else if word(&ty, "UNSIGNED") {
+                    false
+                } else {
+                    return None;
+                };
+                if !word(&parser.peek_nth_token(k + 2).token, "INT")
+                    || parser.peek_nth_token(k + 3).token != Token::RParen
+                {
+                    return None;
+                }
+                signed = Some(s);
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+    let signed = signed?;
+    parser.advance_token();
+    parser.advance_token();
+    let expr = match parser.parse_expr() {
+        Ok(e) => e,
+        Err(e) => return Some(Err(e)),
+    };
+    if convert {
+        if let Err(e) = parser.expect_token(&Token::Comma) {
+            return Some(Err(e));
+        }
+    } else if !parser.parse_keyword(Keyword::AS) {
+        return Some(Err(ParserError::ParserError("expected AS".into())));
+    }
+    parser.advance_token();
+    parser.advance_token();
+    if let Err(e) = parser.expect_token(&Token::RParen) {
+        return Some(Err(e));
+    }
+    let data_type = if signed {
+        ast::DataType::SignedInteger
+    } else {
+        ast::DataType::UnsignedInteger
+    };
+    Some(Ok(if convert {
+        Expr::Convert {
+            is_try: false,
+            expr: Box::new(expr),
+            data_type: Some(data_type),
+            charset: None,
+            target_before_value: false,
+            styles: Vec::new(),
+        }
+    } else {
+        Expr::Cast {
+            kind: ast::CastKind::Cast,
+            expr: Box::new(expr),
+            data_type,
+            format: None,
+        }
     }))
 }
 
@@ -581,6 +815,9 @@ impl Dialect for SprigMySql {
         if let Some(f) = cast_charset(parser) {
             return Some(f);
         }
+        if let Some(f) = cast_int(parser) {
+            return Some(f);
+        }
         if let Some(f) = get_format(parser) {
             return Some(f);
         }
@@ -667,6 +904,9 @@ impl Dialect for SprigMySql {
         parser: &mut Parser<'_>,
     ) -> Option<Result<ast::Statement, ParserError>> {
         if let Some(r) = explain_extended(parser) {
+            return Some(r);
+        }
+        if let Some(r) = explain_partitions(parser) {
             return Some(r);
         }
         M.parse_statement(parser)
@@ -890,6 +1130,60 @@ mod tests {
         );
     }
 
+    /// Cast types both servers take that the parser didn't (black-box,
+    /// 18 Dec 2026; SE2526).
+    #[test]
+    fn cast_type_spellings_parse() {
+        assert_eq!(
+            one("SELECT CAST(1 AS SIGNED INT), CAST(-1 AS unsigned int)"),
+            "SELECT CAST(1 AS SIGNED INTEGER), CAST(-1 AS UNSIGNED INTEGER)"
+        );
+        assert_eq!(
+            one("SELECT CONVERT('7', SIGNED INT)"),
+            "SELECT CONVERT('7', SIGNED INTEGER)"
+        );
+        assert_eq!(
+            one("SELECT CAST('abc' AS NCHAR(2)), CONVERT('a', NCHAR)"),
+            "SELECT LEFT(CONVERT('abc' USING utf8mb3), 2), CONVERT('a' USING utf8mb3)"
+        );
+        assert_eq!(
+            one("SELECT CAST('a' AS CHAR ASCII), CAST('a' AS CHAR(3) UNICODE)"),
+            "SELECT CONVERT('a' USING latin1), LEFT(CONVERT('a' USING ucs2), 3)"
+        );
+        assert_eq!(
+            one("SELECT CAST('a' AS CHAR BYTE)"),
+            "SELECT CONVERT('a' USING binary)"
+        );
+        assert_eq!(
+            one("SELECT CAST('abcd' AS CHAR(2) COLLATE utf8mb4_bin)"),
+            "SELECT LEFT(CONVERT('abcd' USING utf8mb4), 2) COLLATE utf8mb4_bin"
+        );
+        assert_eq!(
+            one("SELECT CAST(a AS CHAR CHARACTER SET latin1 COLLATE latin1_bin) FROM t"),
+            "SELECT CONVERT(a USING latin1) COLLATE latin1_bin FROM t"
+        );
+        // The forms before stay as they were.
+        assert_eq!(
+            one("SELECT CAST(a AS CHAR(3) CHARACTER SET latin1) FROM t"),
+            "SELECT LEFT(CONVERT(a USING latin1), 3) FROM t"
+        );
+        assert_eq!(
+            one("SELECT CAST(a AS CHAR(3)) FROM t"),
+            "SELECT CAST(a AS CHAR(3)) FROM t"
+        );
+        assert_eq!(
+            one("SELECT CAST(a AS SIGNED) FROM t"),
+            "SELECT CAST(a AS SIGNED) FROM t"
+        );
+        assert!(
+            Parser::parse_sql(
+                &SprigMySql,
+                "SELECT CAST(1 AS CHAR CHARACTER SET latin1 BINARY)"
+            )
+            .is_err()
+        );
+    }
+
     /// `GET_FORMAT`'s type argument and `0b..` bit literals (SE2093).
     #[test]
     fn get_format_and_bit_literals_parse() {
@@ -938,6 +1232,59 @@ mod tests {
             "SELECT a AS `procedure` FROM t AS `into`"
         );
         assert_eq!(one("SELECT a b FROM t c"), "SELECT a AS b FROM t c");
+    }
+
+    #[test]
+    fn explain_partitions_asks_for_the_partitions_column() {
+        for (text, alias) in [
+            (
+                "EXPLAIN PARTITIONS SELECT * FROM t WHERE a = 1",
+                ast::DescribeAlias::Explain,
+            ),
+            ("explain partitions (SELECT 1)", ast::DescribeAlias::Explain),
+            (
+                "DESCRIBE PARTITIONS SELECT * FROM t",
+                ast::DescribeAlias::Describe,
+            ),
+            (
+                "DESC PARTITIONS DELETE FROM t WHERE a = 1",
+                ast::DescribeAlias::Desc,
+            ),
+        ] {
+            let parsed = Parser::parse_sql(&SprigMySql, text).unwrap();
+            let [
+                ast::Statement::Explain {
+                    describe_alias,
+                    verbose: false,
+                    analyze: false,
+                    format: None,
+                    options,
+                    ..
+                },
+            ] = &parsed[..]
+            else {
+                panic!("{text}: {parsed:?}");
+            };
+            assert_eq!(*describe_alias, alias, "{text}");
+            assert!(asks_partitions(options.as_deref()), "{text}");
+        }
+        // Not combined with another form, as on MariaDB (1064 there).
+        for text in [
+            "EXPLAIN EXTENDED PARTITIONS SELECT 1",
+            "EXPLAIN PARTITIONS EXTENDED SELECT 1",
+            "EXPLAIN PARTITIONS FORMAT=JSON SELECT 1",
+            "EXPLAIN FORMAT=JSON PARTITIONS SELECT 1",
+        ] {
+            let asked = Parser::parse_sql(&SprigMySql, text).is_ok_and(|v| {
+                matches!(&v[..], [ast::Statement::Explain { options, .. }] if asks_partitions(options.as_deref()))
+            });
+            assert!(!asked, "{text}");
+        }
+        // A plain EXPLAIN asks for nothing.
+        assert!(matches!(
+            &Parser::parse_sql(&SprigMySql, "EXPLAIN SELECT 1").unwrap()[..],
+            [ast::Statement::Explain { options: None, .. }]
+        ));
     }
 
     #[test]

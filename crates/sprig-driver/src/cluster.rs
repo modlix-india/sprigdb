@@ -823,6 +823,17 @@ impl ClusterSession {
             .is_some_and(|c| c.session.in_transaction())
     }
 
+    /// Whether the session lost a transaction with its node: until
+    /// `BEGIN`, `START TRANSACTION`, `ROLLBACK` or `SET autocommit`, every
+    /// statement is refused. APIs that begin transactions by themselves
+    /// (DB-API, JDBC with autocommit off) read it so as not to begin a new
+    /// one over the loss.
+    #[must_use]
+    pub fn transaction_lost(&self) -> bool {
+        self.check_lost();
+        self.txn_lost.load(Ordering::Acquire)
+    }
+
     /// The session's read-your-writes token (see
     /// [`Session::ryw_token`]), kept across a reopen.
     #[must_use]

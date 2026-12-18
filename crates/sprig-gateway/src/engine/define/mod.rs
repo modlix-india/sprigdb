@@ -35,6 +35,7 @@ mod alter;
 pub(crate) mod expr;
 pub(crate) mod fkcheck;
 pub(crate) mod lex;
+mod partexpr;
 pub(crate) mod partition;
 mod types;
 
@@ -402,13 +403,22 @@ impl P<'_> {
     }
     /// An expression (in a definition).
     pub(crate) fn expr(&mut self, charset: &str) -> Result<E, Fail> {
+        self.expr_with(charset, false)
+    }
+    /// An expression binding tighter than every comparison
+    /// ([`expr::Reader::arith`]).
+    pub(crate) fn arith_expr(&mut self, charset: &str) -> Result<E, Fail> {
+        self.expr_with(charset, true)
+    }
+    fn expr_with(&mut self, charset: &str, arith: bool) -> Result<E, Fail> {
         let mut r = expr::Reader {
             t: self.t,
             i: self.i,
             charset,
             depth: 0,
         };
-        let e = r.expr().map_err(|b| match b {
+        let read = if arith { r.arith() } else { r.expr() };
+        let e = read.map_err(|b| match b {
             expr::Bad::Syntax(at) => Fail::Syntax(at),
             expr::Bad::Subquery => err(
                 1970,

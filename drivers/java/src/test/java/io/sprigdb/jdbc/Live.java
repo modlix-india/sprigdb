@@ -20,7 +20,8 @@ public final class Live {
 
     public static void main(String[] a) throws Exception {
         String addr = System.getenv("SPRIG_LIVE_GW1_NATIVE");
-        String url = "jdbc:sprig://" + addr + "/?tls=off&application=java-live";
+        String extra = System.getenv("SPRIG_LIVE_URL_PARAMS");
+        String url = "jdbc:sprig://" + addr + "/?tls=off&application=java-live" + (extra == null ? "" : extra);
         try (Connection c = DriverManager.getConnection(url, System.getenv("SPRIG_LIVE_USER"), System.getenv("SPRIG_LIVE_PASSWORD"));
              Statement s = c.createStatement()) {
             s.execute("CREATE DATABASE IF NOT EXISTS drv_java");
@@ -58,5 +59,6 @@ public final class Live {
             s.execute("DROP DATABASE drv_java");
         }
         System.out.println("JAVA_LIVE PASS");
+        SprigDriver.closeClusters();
     }
 }

@@ -25,6 +25,16 @@
 //! | a cast (`CAST`, `CONVERT`) to a type the port's server doesn't cast to (MySQL: `INT`, `VARCHAR`, `TEXT`; MariaDB: `JSON`, `YEAR`, `REAL`, `FLOAT(n)`) | 1064 near where its grammar stops; MariaDB: 4161 "Unknown data type" for a name that isn't a keyword |
 //! | 3307: `TABLE t`, `VALUES ROW(..)`, `MEMBER OF`, `EXPLAIN ANALYZE` | 1064 near `TABLE`, `ROW`, `OF`, `ANALYZE` |
 //! | 3307: `EXPLAIN FORMAT=TREE` | 1791 |
+//! | 3306: MariaDB's `EXPLAIN PARTITIONS` (also `DESCRIBE`) | 1064 near the statement after it |
+//! | a call whose argument count the server reads as grammar outside its bounds (`NOW(1, 2)`, `CURDATE(1)`, `DAY()`; SE2525) | 1064 near where its grammar stops |
+//! | a reserved word as an alias after `AS` (`SELECT 1 AS select`, `FROM t AS order`; each server's list; SE2525) | 1064 near the word |
+//! | 3306: a cast to `... ARRAY` in a query or a write | 1235 |
+//!
+//! Also (SE2525): a client's text statement with a `?` placeholder is
+//! 1064 near it ([`placeholder`]); the engine's 1582 names the function
+//! as the client wrote it ([`written_function`]); `db.t.c` of a database
+//! the tenant doesn't have is 1054 naming the clause, 1109 or 1051
+//! ([`unknown_database`]).
 
 use sprig_common::{SprigCode, SprigError};
 use sprig_proto_mysql::Persona;
@@ -60,9 +70,32 @@ pub(crate) fn answer(text: &[u8], persona: Persona) -> Option<SprigError> {
         // server's answer (the parser reads few of the refused types).
         let t = t.as_bytes();
         let end = |a: Option<usize>| a.unwrap_or(usize::MAX);
-        return Some(match cast_stop(&tokens(t, persona), t, mysql) {
+        let toks = tokens(t, persona);
+        // MariaDB stops at a query's `TABLE` (`(TABLE t)`), where the
+        // parser read on to the name.
+        let at = match at.and_then(|a| toks.iter().position(|x| x.start as usize == a)) {
+            Some(k) if !mysql && k > 0 && word(&toks, t, k - 1) == "TABLE" => {
+                if table_query(&toks, t, k - 1) {
+                    Some(toks[k - 1].start as usize)
+                } else {
+                    at
+                }
+            }
+            _ => at,
+        };
+        return Some(match cast_stop(&toks, t, mysql) {
             Some(CastBad::Stop(c)) if end(c) <= end(at) => near_error(t, c, mysql),
             Some(CastBad::Unknown(name, c)) if c <= end(at) => unknown_type(&name),
+            Some(CastBad::Array(c))
+                if c <= end(at)
+                    && (is_punct(&toks, t, 0, b"(")
+                        || matches!(
+                            word(&toks, t, 0).as_str(),
+                            "SELECT" | "WITH" | "INSERT" | "REPLACE" | "UPDATE" | "DELETE"
+                        )) =>
+            {
+                cast_array()
+            }
             _ => near_error(t, at, mysql),
         });
     }
@@ -424,6 +457,76 @@ pub(crate) fn no_such_function(
     ))
 }
 
+/// The servers' 1064 for a client's text statement holding a `?`
+/// placeholder outside a string or comment, near it: only a prepared
+/// statement takes one. `None` for anything else, and for SprigDB's own
+/// statements.
+pub(crate) fn placeholder(text: &[u8], persona: Persona) -> Option<SprigError> {
+    if !text.contains(&b'?') {
+        return None;
+    }
+    let t = tokens(text, persona);
+    let q = t.iter().find(|x| x.kind == TokenKind::Param)?;
+    if sprig_statement(text, persona) {
+        return None;
+    }
+    Some(near_error(
+        text,
+        Some(q.start as usize),
+        persona == Persona::MySql84,
+    ))
+}
+
+/// The servers' 1064 for a text that starts with a word only a clause
+/// starts with (`WHERE t.id = 1`, `FROM t`), near it; `None` otherwise.
+pub(crate) fn clause_first(text: &[u8], persona: Persona) -> Option<SprigError> {
+    let t = tokens(text, persona);
+    matches!(
+        word(&t, text, 0).as_str(),
+        "WHERE"
+            | "FROM"
+            | "ORDER"
+            | "GROUP"
+            | "HAVING"
+            | "LIMIT"
+            | "ON"
+            | "USING"
+            | "JOIN"
+            | "UNION"
+            | "INTO"
+            | "AND"
+            | "OR"
+    )
+    .then(|| near_error(text, Some(t[0].start as usize), persona == Persona::MySql84))
+}
+
+/// The engine's 1582 ("Incorrect parameter count in the call to native
+/// function 'NAME'") with the name as the client wrote it, as both servers
+/// show it (`'abs'`, `'Date_Format'`); `None`: `e` stands (another error,
+/// an aggregate, or no call of that name in `client`).
+pub(crate) fn written_function(
+    e: &SprigError,
+    client: &[u8],
+    persona: Persona,
+) -> Option<SprigError> {
+    const HEAD: &str = "Incorrect parameter count in the call to native function '";
+    if e.protocol().mysql_errno != 1582 {
+        return None;
+    }
+    let name = e.message.strip_prefix(HEAD)?.strip_suffix('\'')?;
+    if AGGREGATES.iter().any(|a| a.eq_ignore_ascii_case(name)) {
+        return None;
+    }
+    let t = tokens(client, persona);
+    let i = (0..t.len()).find(|&i| {
+        t[i].kind == TokenKind::Word
+            && t[i].bytes(client).eq_ignore_ascii_case(name.as_bytes())
+            && is_punct(&t, client, i + 1, b"(")
+    })?;
+    let written = String::from_utf8_lossy(t[i].bytes(client));
+    (written != name).then(|| SprigError::standard(1582, *b"42000", format!("{HEAD}{written}'")))
+}
+
 /// The servers' answer, in place of 1049, for a statement naming `db.x`
 /// where the tenant has no database `db` (SE2092): 1305 "FUNCTION db.f
 /// does not exist" for a call `db.f(..)` (both servers), and on MariaDB
@@ -471,7 +574,12 @@ pub(crate) fn unknown_database(text: &[u8], db: &str, persona: Persona) -> Optio
             format!("FUNCTION {q}.{name} does not exist"),
         ));
     }
-    if persona != Persona::MariaDb || is_punct(&t, text, i + 3, b".") {
+    // `db.t.c` (`db.t.*`): a column (table) of a table the statement
+    // doesn't name.
+    if is_punct(&t, text, i + 3, b".") {
+        return column_of_unknown_database(&t, text, i, persona == Persona::MySql84);
+    }
+    if persona != Persona::MariaDb {
         return None;
     }
     let reads = match word(&t, text, 0).as_str() {
@@ -488,6 +596,98 @@ pub(crate) fn unknown_database(text: &[u8], db: &str, persona: Persona) -> Optio
     };
     reads
         .then(|| SprigError::standard(1146, *b"42S02", format!("Table '{q}.{name}' doesn't exist")))
+}
+
+/// [`unknown_database`] for `db.t.c` at token `i`: 1054 "Unknown column
+/// 'db.t.c' in '<clause>'" with each server's name of the clause it is in,
+/// 1109 in a `SELECT` without `FROM`, 1051 "Unknown table 'db.t'" for
+/// `db.t.*` (black-box, 18 Dec 2026). `None` in another clause.
+fn column_of_unknown_database(
+    t: &[Token],
+    text: &[u8],
+    i: usize,
+    mysql: bool,
+) -> Option<SprigError> {
+    let value =
+        |k: usize| String::from_utf8_lossy(&lex::ident_value(t[k].bytes(text))).into_owned();
+    let (q, table) = (value(i), value(i + 2));
+    if t.get(i + 4).is_some_and(|x| x.bytes(text) == b"*") {
+        return Some(SprigError::standard(
+            1051,
+            *b"42S02",
+            format!("Unknown table '{q}.{table}'"),
+        ));
+    }
+    if !t.get(i + 4).is_some_and(|x| x.kind.is_ident_like()) {
+        return None;
+    }
+    let column = value(i + 4);
+    // The clause: the nearest clause word before it at its depth.
+    let mut depth = 0usize;
+    let mut clause = None;
+    let mut start = 0;
+    for k in (0..i).rev() {
+        if is_punct(t, text, k, b")") {
+            depth += 1;
+        } else if is_punct(t, text, k, b"(") {
+            if depth == 0 {
+                // A subquery's own clauses end at its `(`.
+                if clause.is_some() {
+                    break;
+                }
+                continue;
+            }
+            depth -= 1;
+        } else if depth == 0 && clause.is_none() {
+            let w = word(t, text, k);
+            let by = word(t, text, k + 1) == "BY";
+            clause = match w.as_str() {
+                // An `UPDATE`'s `SET` values: as a select list.
+                "SELECT" | "SET" => Some(("field list", "SELECT")),
+                "WHERE" => Some(("where clause", "WHERE")),
+                "HAVING" => Some(("having clause", "HAVING")),
+                "ORDER" if by => Some(("order clause", "ORDER BY")),
+                "GROUP" if by => Some(("group statement", "GROUP BY")),
+                "VALUES" => Some(("field list", "VALUES")),
+                "ON" | "USING" | "LIMIT" | "INTO" | "FROM" | "JOIN" => return None,
+                _ => None,
+            };
+            if clause.is_some() {
+                start = k;
+            }
+        }
+    }
+    let (my, ma) = clause?;
+    // A `SELECT` with no `FROM` after it: no table to look in.
+    if my == "field list" && word(t, text, start) == "SELECT" {
+        let mut depth = 0usize;
+        let from = t.iter().enumerate().skip(start + 1).any(|(k, _)| {
+            if is_punct(t, text, k, b"(") {
+                depth += 1;
+            } else if is_punct(t, text, k, b")") {
+                depth = depth.saturating_sub(1);
+            }
+            depth == 0 && word(t, text, k) == "FROM"
+        });
+        if !from {
+            return Some(SprigError::standard(
+                1109,
+                *b"42S02",
+                format!(
+                    "Unknown table '{q}.{table}' in {}",
+                    if mysql { "field list" } else { "SELECT" }
+                ),
+            ));
+        }
+    }
+    Some(SprigError::standard(
+        1054,
+        *b"42S22",
+        format!(
+            "Unknown column '{q}.{table}.{column}' in '{}'",
+            if mysql { my } else { ma }
+        ),
+    ))
 }
 
 /// MariaDB's variable and status tables, which MySQL 8.4's
@@ -696,6 +896,16 @@ struct Marks {
     tree: bool,
     /// `EXPLAIN ANALYZE` (MariaDB's `ANALYZE <query>` reads so too).
     analyze: bool,
+    /// MariaDB's `EXPLAIN PARTITIONS`.
+    partitions: bool,
+    /// A call whose argument count the port's server reads as grammar
+    /// ([`GRAMMAR_ARGS`]) with a count its grammar doesn't take.
+    arity: bool,
+    /// The unquoted aliases written after `AS`, upper-case, and whether
+    /// each names a table.
+    aliases: Vec<(String, bool)>,
+    /// Judging for MySQL's port (else MariaDB's).
+    mysql: bool,
 }
 
 /// The aggregates both servers read as grammar: `f()` is their 1064.
@@ -719,6 +929,71 @@ const AGGREGATES: &[&str] = &[
     "VAR_POP",
     "VAR_SAMP",
 ];
+
+/// Calls whose arguments the servers read as grammar (black-box, 18 Dec
+/// 2026: each name called with 0 to 3 arguments on `mysql:8.4` and
+/// `mariadb:11.8`): `(name, fewest, most, MySQL's, MariaDB's)`. A call
+/// outside the bounds is that server's 1064: near its `)` with too few,
+/// near the first argument too many when it takes none, and else near the
+/// comma before the first argument too many (MySQL) or the byte after it
+/// (MariaDB). The other server answers 1582 or runs it: unchanged.
+const GRAMMAR_ARGS: &[(&str, usize, usize, bool, bool)] = &[
+    // An optional fractional-seconds precision.
+    ("NOW", 0, 1, true, true),
+    ("CURRENT_TIMESTAMP", 0, 1, true, true),
+    ("LOCALTIME", 0, 1, true, true),
+    ("LOCALTIMESTAMP", 0, 1, true, true),
+    ("SYSDATE", 0, 1, true, true),
+    ("CURTIME", 0, 1, true, true),
+    ("CURRENT_TIME", 0, 1, true, true),
+    ("UTC_TIME", 0, 1, true, true),
+    ("UTC_TIMESTAMP", 0, 1, true, true),
+    // No arguments.
+    ("CURDATE", 0, 0, true, true),
+    ("CURRENT_DATE", 0, 0, true, true),
+    ("UTC_DATE", 0, 0, true, true),
+    ("CURRENT_USER", 0, 0, true, true),
+    ("SESSION_USER", 0, 0, true, true),
+    ("SYSTEM_USER", 0, 0, true, true),
+    ("USER", 0, 0, true, true),
+    ("DATABASE", 0, 0, true, false),
+    ("SCHEMA", 0, 0, true, false),
+    ("ROW_COUNT", 0, 0, true, false),
+    ("CURRENT_ROLE", 0, 0, false, true),
+    // At least one.
+    ("ASCII", 1, usize::MAX, true, true),
+    ("CHAR", 1, usize::MAX, true, true),
+    ("CHARSET", 1, usize::MAX, true, true),
+    ("DATE", 1, usize::MAX, true, true),
+    ("DAY", 1, usize::MAX, true, true),
+    ("HOUR", 1, usize::MAX, true, true),
+    ("MINUTE", 1, usize::MAX, true, true),
+    ("MONTH", 1, usize::MAX, true, true),
+    ("SECOND", 1, usize::MAX, true, true),
+    ("TIME", 1, usize::MAX, true, true),
+    ("TIMESTAMP", 1, usize::MAX, true, true),
+    ("WEIGHT_STRING", 1, usize::MAX, true, true),
+    ("YEAR", 1, usize::MAX, true, true),
+    ("LAST_VALUE", 1, usize::MAX, true, true),
+    ("COALESCE", 1, usize::MAX, true, false),
+    ("COLLATION", 1, usize::MAX, true, false),
+    ("LOG", 1, usize::MAX, true, false),
+    ("REVERSE", 1, usize::MAX, true, false),
+    ("WEEK", 1, usize::MAX, true, false),
+    ("MICROSECOND", 1, usize::MAX, true, false),
+    ("QUARTER", 1, usize::MAX, true, false),
+    // JSON aggregates (MariaDB's `JSON_ARRAYAGG(a, b)` is its 1582).
+    ("JSON_ARRAYAGG", 1, 1, true, false),
+    ("JSON_OBJECTAGG", 2, 2, true, true),
+];
+
+/// [`GRAMMAR_ARGS`]' bounds for `name` on the port's server.
+fn grammar_args(name: &str, mysql: bool) -> Option<(usize, usize)> {
+    GRAMMAR_ARGS
+        .iter()
+        .find(|(n, _, _, my, ma)| n.eq_ignore_ascii_case(name) && if mysql { *my } else { *ma })
+        .map(|&(_, lo, hi, _, _)| (lo, hi))
+}
 
 fn loose_join(joins: &[ast::Join]) -> bool {
     use ast::{JoinConstraint as C, JoinOperator as J};
@@ -751,15 +1026,28 @@ impl Visitor for Marks {
 
     fn pre_visit_select(&mut self, s: &ast::Select) -> ControlFlow<()> {
         self.join |= s.from.iter().any(|t| loose_join(&t.joins));
+        for item in &s.projection {
+            if let ast::SelectItem::ExprWithAlias { alias, .. } = item
+                && alias.quote_style.is_none()
+            {
+                self.aliases.push((alias.value.to_ascii_uppercase(), false));
+            }
+        }
         ControlFlow::Continue(())
     }
 
     fn pre_visit_table_factor(&mut self, t: &ast::TableFactor) -> ControlFlow<()> {
-        if let ast::TableFactor::NestedJoin {
-            table_with_joins, ..
-        } = t
-        {
-            self.join |= loose_join(&table_with_joins.joins);
+        match t {
+            ast::TableFactor::NestedJoin {
+                table_with_joins, ..
+            } => self.join |= loose_join(&table_with_joins.joins),
+            ast::TableFactor::Table { alias: Some(a), .. }
+            | ast::TableFactor::Derived { alias: Some(a), .. }
+                if a.explicit && a.name.quote_style.is_none() =>
+            {
+                self.aliases.push((a.name.value.to_ascii_uppercase(), true));
+            }
+            _ => {}
         }
         ControlFlow::Continue(())
     }
@@ -784,6 +1072,14 @@ impl Visitor for Marks {
             {
                 self.empty_aggregate = true;
             }
+            Expr::Function(f) if f.name.0.len() == 1 => {
+                if let ast::FunctionArguments::List(l) = &f.args
+                    && let Some((lo, hi)) = grammar_args(&f.name.to_string(), self.mysql)
+                    && !(lo..=hi).contains(&l.args.len())
+                {
+                    self.arity = true;
+                }
+            }
             _ => {}
         }
         ControlFlow::Continue(())
@@ -800,6 +1096,11 @@ impl Visitor for Marks {
                 ..
             } => self.tree = true,
             Statement::Explain { analyze: true, .. } => self.analyze = true,
+            Statement::Explain { options, .. }
+                if sprig_plan::dialect::asks_partitions(options.as_deref()) =>
+            {
+                self.partitions = true;
+            }
             Statement::Update(u) => self.join |= loose_join(&u.table.joins),
             Statement::Delete(d) => {
                 let (ast::FromTable::WithFromKeyword(f) | ast::FromTable::WithoutKeyword(f)) =
@@ -818,12 +1119,20 @@ impl Visitor for Marks {
 /// the text: a syntax error before a server's later check.
 pub(super) fn refused(stmt: &Statement, text: &[u8], persona: Persona) -> Option<SprigError> {
     let maria = persona == Persona::MariaDb;
-    let mut m = Marks::default();
+    let mut m = Marks {
+        mysql: !maria,
+        ..Marks::default()
+    };
     let _ = stmt.visit(&mut m);
+    m.aliases
+        .retain(|(a, table)| super::builtins::is_reserved(a, persona, *table));
     if !(m.join
         || m.empty_aggregate
         || m.cast
-        || (maria && (m.table || m.values_row || m.member_of || m.tree || m.analyze)))
+        || m.arity
+        || !m.aliases.is_empty()
+        || (maria && (m.table || m.values_row || m.member_of || m.tree || m.analyze))
+        || (!maria && m.partitions))
     {
         return None;
     }
@@ -834,18 +1143,39 @@ pub(super) fn refused(stmt: &Statement, text: &[u8], persona: Persona) -> Option
     let mysql = !maria;
     let mut stops: Vec<Option<usize>> = Vec::new();
     let mut unknown = None;
+    let mut array = false;
     if m.join {
         stops.extend(join_stop(&t, text));
     }
     if m.empty_aggregate {
         stops.extend(empty_aggregate_stop(&t, text));
     }
+    if m.arity {
+        stops.extend(arity_stop(&t, text, mysql));
+    }
+    stops.extend(alias_stop(&t, text, &m.aliases));
     if m.cast {
         match cast_stop(&t, text, mysql) {
             Some(CastBad::Stop(at)) => stops.push(at),
             Some(CastBad::Unknown(name, _)) => unknown = Some(name),
+            // MySQL's `CAST(x AS UNSIGNED ARRAY)`: only a functional
+            // index's key part takes it.
+            Some(CastBad::Array(_)) => {
+                array = matches!(
+                    stmt,
+                    Statement::Query(_)
+                        | Statement::Insert(_)
+                        | Statement::Update(_)
+                        | Statement::Delete(_)
+                );
+            }
             None => {}
         }
+    }
+    // MariaDB's `EXPLAIN PARTITIONS`: MySQL stops at the statement after
+    // `PARTITIONS` (MySQL 8.4 dropped the form).
+    if mysql && m.partitions && word(&t, text, 1) == "PARTITIONS" {
+        stops.push(t.get(2).map(|x| x.start as usize));
     }
     if maria {
         let at_word = |w: &str, ok: &dyn Fn(usize) -> bool| {
@@ -878,6 +1208,9 @@ pub(super) fn refused(stmt: &Statement, text: &[u8], persona: Persona) -> Option
     if let Some(name) = unknown {
         return Some(unknown_type(&name));
     }
+    if array {
+        return Some(cast_array());
+    }
     if maria && m.tree {
         let f = (0..t.len()).find(|&i| word(&t, text, i) == "FORMAT")?;
         let name = t.get(f + 2)?;
@@ -892,6 +1225,65 @@ pub(super) fn refused(stmt: &Statement, text: &[u8], persona: Persona) -> Option
 /// MariaDB's 4161 for a cast to a type name it doesn't know.
 fn unknown_type(name: &str) -> SprigError {
     SprigError::standard(4161, *b"HY000", format!("Unknown data type: '{name}'"))
+}
+
+/// Where the server stops on the first reserved word among `aliases`
+/// written after `AS` (`SELECT 1 AS select`, `FROM t AS order`).
+#[allow(clippy::option_option)] // as `join_stop`
+fn alias_stop(t: &[Token], text: &[u8], aliases: &[(String, bool)]) -> Option<Option<usize>> {
+    (1..t.len())
+        .find(|&i| {
+            t[i].kind == TokenKind::Word
+                && word(t, text, i - 1) == "AS"
+                && aliases.iter().any(|(a, _)| *a == word(t, text, i))
+        })
+        .map(|i| Some(t[i].start as usize))
+}
+
+/// MySQL's 1235 for a cast to `... ARRAY` outside a functional index.
+fn cast_array() -> SprigError {
+    SprigError::standard(
+        1235,
+        *b"42000",
+        "This version of MySQL doesn't yet support 'Use of CAST( .. AS .. ARRAY) outside of \
+         functional index in CREATE(non-SELECT)/ALTER TABLE or in general expressions'",
+    )
+}
+
+/// Where the port's server stops on the first call of [`GRAMMAR_ARGS`]
+/// outside its bounds (see there).
+#[allow(clippy::option_option)] // as `join_stop`
+fn arity_stop(t: &[Token], text: &[u8], mysql: bool) -> Option<Option<usize>> {
+    (0..t.len()).find_map(|i| {
+        let (lo, hi) = grammar_args(&word(t, text, i), mysql)?;
+        if !is_punct(t, text, i + 1, b"(") || (i > 0 && is_punct(t, text, i - 1, b".")) {
+            return None;
+        }
+        let close = past_group(t, text, i + 1).checked_sub(1)?;
+        let mut depth = 0usize;
+        let mut commas = Vec::new();
+        for k in i + 1..close {
+            if is_punct(t, text, k, b"(") {
+                depth += 1;
+            } else if is_punct(t, text, k, b")") {
+                depth = depth.saturating_sub(1);
+            } else if depth == 1 && is_punct(t, text, k, b",") {
+                commas.push(k);
+            }
+        }
+        let n = if close == i + 2 { 0 } else { commas.len() + 1 };
+        let at = |k: usize| Some(t.get(k).map(|x| x.start as usize));
+        if n < lo {
+            at(close)
+        } else if n > hi && hi == 0 {
+            at(i + 2)
+        } else if n > hi {
+            let c = t[commas[hi - 1]].start as usize;
+            Some(Some(if mysql { c } else { c + 1 }))
+        } else {
+            None
+        }
+    })
 }
 
 fn is_punct(t: &[Token], text: &[u8], i: usize, p: &[u8]) -> bool {
@@ -1050,6 +1442,9 @@ enum CastBad {
     /// MariaDB's 4161: a type name that isn't one of its keywords (and
     /// the byte it starts at).
     Unknown(String, usize),
+    /// MySQL's `<type> ARRAY` (its 1235 outside a functional index), and
+    /// the byte `ARRAY` starts at.
+    Array(usize),
 }
 
 /// What a cast's type takes after its name.
@@ -1077,8 +1472,7 @@ enum Tail {
     Int,
     /// `PRECISION` (after MySQL's `DOUBLE`).
     Precision,
-    /// Anything: the engine decides (MySQL's `CHAR(n) ARRAY`, MariaDB's
-    /// spatial types).
+    /// Anything: the engine decides (MariaDB's spatial types).
     Any,
 }
 
@@ -1202,6 +1596,9 @@ fn cast_type_stop(
     if j >= close {
         return None;
     }
+    if mysql && w(j) == "ARRAY" && j + 1 >= close {
+        return Some(CastBad::Array(t[j].start as usize));
+    }
     let ok = match tail {
         Tail::None => false,
         Tail::Any => true,
@@ -1213,8 +1610,6 @@ fn cast_type_stop(
                 first.as_str(),
                 "CHARACTER" | "CHARSET" | "ASCII" | "UNICODE" | "BINARY" | "BYTE"
             ) || (first == "COLLATE" && !mysql)
-                // MySQL's `CAST(x AS CHAR(n) ARRAY)`: the engine's to judge.
-                || (first == "ARRAY" && mysql)
         }
     };
     (!ok).then(|| at(j))
@@ -1619,6 +2014,17 @@ mod tests {
             ("nosuch", "nosuch)", "4161 nosuch"),
             ("GEOMCOLLECTION", "ok", "4161 GEOMCOLLECTION"),
             ("POINT", "ok", "ok"),
+            // SE2526: read by the dialect now.
+            ("SIGNED INT", "ok", "ok"),
+            ("UNSIGNED INT", "ok", "ok"),
+            ("NCHAR(2)", "ok", "ok"),
+            ("CHAR(3) ASCII", "ok", "ok"),
+            ("CHAR BYTE", "ok", "ok"),
+            ("CHAR(3) COLLATE utf8mb4_bin", "COLLATE utf8mb4_bin)", "ok"),
+            // SE2525: MySQL's 1235.
+            ("UNSIGNED ARRAY", "1235", "ARRAY)"),
+            ("CHAR(3) ARRAY", "1235", "ARRAY)"),
+            ("DATE ARRAY", "1235", "ARRAY)"),
         ] {
             for (text, form) in [
                 (format!("SELECT CAST(1 AS {ty})"), "CAST"),
@@ -1635,6 +2041,7 @@ mod tests {
                                 .trim_start_matches("Unknown data type: '")
                                 .trim_end_matches('\'')
                         ),
+                        Some(e) if code(e) == 1235 => "1235".to_owned(),
                         Some(e) => {
                             assert_eq!(code(e), 1064, "{text} ({server}): {e:?}");
                             near(e)
@@ -1654,6 +2061,164 @@ mod tests {
         assert!(
             mysql("SELECT CONVERT(CONCAT(a, b) USING utf8mb4), CAST(a AS CHAR) FROM t").is_none()
         );
+    }
+
+    /// Calls whose argument counts the servers read as grammar, reserved
+    /// words as aliases, `?` in a text statement (SE2525; black-box, 18 Dec
+    /// 2026): `(text, MySQL's near text, MariaDB's)`, `-` where that server
+    /// answers otherwise (its 1582, or it runs it).
+    #[test]
+    fn grammar_counts_and_reserved_aliases_are_the_servers_1064() {
+        for (text, my, ma) in [
+            ("SELECT NOW(1, 2)", ", 2)", " 2)"),
+            ("SELECT now(1,2,3)", ",2,3)", "2,3)"),
+            ("SELECT NOW(1,2) FROM t", ",2) FROM t", "2) FROM t"),
+            ("SELECT CURRENT_TIMESTAMP(1, 2)", ", 2)", " 2)"),
+            ("SELECT UTC_TIME(1, 2)", ", 2)", " 2)"),
+            ("SELECT CURDATE(1)", "1)", "1)"),
+            ("SELECT UTC_DATE(1, 2)", "1, 2)", "1, 2)"),
+            ("SELECT CURRENT_USER(1)", "1)", "1)"),
+            ("SELECT DATABASE(1)", "1)", "-"),
+            ("SELECT CURRENT_ROLE(1)", "-", "1)"),
+            ("SELECT DAY()", ")", ")"),
+            ("SELECT Day(), 1", "), 1", "), 1"),
+            ("SELECT DATE()", ")", ")"),
+            ("SELECT COALESCE()", ")", "-"),
+            ("SELECT QUARTER()", ")", "-"),
+            ("SELECT JSON_ARRAYAGG(a, b) FROM t", ", b) FROM t", "-"),
+            ("SELECT JSON_OBJECTAGG(a) FROM t", ") FROM t", ") FROM t"),
+            (
+                "SELECT JSON_OBJECTAGG(a, b, 1) FROM t",
+                ", 1) FROM t",
+                " 1) FROM t",
+            ),
+            ("SELECT 1 AS select", "select", "select"),
+            ("SELECT a AS key FROM t", "key FROM t", "key FROM t"),
+            ("SELECT * FROM t AS order", "order", "order"),
+            (
+                "SELECT x.a FROM (SELECT a FROM t) AS select",
+                "select",
+                "select",
+            ),
+            (
+                "WITH x AS (SELECT 1 AS key) SELECT * FROM x",
+                "key) SELECT * FROM x",
+                "key) SELECT * FROM x",
+            ),
+            (
+                "SELECT 1 AS Select, 2 AS from",
+                "Select, 2 AS from",
+                "Select, 2 AS from",
+            ),
+            (
+                "SELECT * FROM t JOIN u AS order ON 1",
+                "order ON 1",
+                "order ON 1",
+            ),
+            (
+                "SELECT a AS `key`, b AS key FROM t",
+                "key FROM t",
+                "key FROM t",
+            ),
+            ("SELECT 1 AS row", "row", "-"),
+            ("SELECT 1 AS window", "window", "-"),
+            ("SELECT a FROM t AS window", "window", "window"),
+            ("SELECT 1 AS offset", "-", "offset"),
+            ("SELECT 1 AS returning", "-", "returning"),
+        ] {
+            for (e, want, server) in [(mysql(text), my, "MySQL"), (maria(text), ma, "MariaDB")] {
+                if want == "-" {
+                    assert!(e.is_none(), "{text} ({server}): {e:?}");
+                    continue;
+                }
+                let e = e.unwrap_or_else(|| panic!("{text} ({server}): no answer"));
+                assert_eq!(code(&e), 1064, "{text} ({server}): {e:?}");
+                assert_eq!(
+                    near(&e).rsplit_once("' at line").map_or("", |x| x.0),
+                    want,
+                    "{text} ({server})"
+                );
+            }
+        }
+        // Valid on both: the engine's answer stands.
+        for text in [
+            "SELECT 1 AS `select`",
+            "SELECT a AS 'key' FROM t",
+            "SELECT 1 AS sounds",
+            "SELECT 1 AS name, a AS b FROM t AS x",
+            "SELECT NOW(), CURRENT_TIMESTAMP(3), NOW(6), CURDATE()",
+            "SELECT DAY(d), DATE(d), JSON_OBJECTAGG(a, b) FROM t",
+            "SELECT x.now(1, 2)",
+            "SELECT CAST(a AS CHAR) FROM t",
+        ] {
+            assert!(mysql(text).is_none(), "{text}: {:?}", mysql(text));
+            assert!(maria(text).is_none(), "{text}: {:?}", maria(text));
+        }
+    }
+
+    /// A text with `?`, or starting with a clause, and 3307's `(TABLE t)`:
+    /// the servers' 1064 (SE2525).
+    #[test]
+    fn a_placeholder_or_a_clause_first_is_the_servers_1064() {
+        // 3307: a query's `TABLE`, where the parser read on to the name.
+        let e = maria("SELECT * FROM (TABLE t) AS x").unwrap();
+        assert_eq!(near(&e), "TABLE t) AS x' at line 1");
+        // A text that starts with a clause: near it.
+        for p in [Persona::MySql84, Persona::MariaDb] {
+            let e = clause_first(b"WHERE t.id = 1", p).unwrap();
+            assert_eq!(near(&e), "WHERE t.id = 1' at line 1");
+            assert!(clause_first(b"SELECT 1 WHERE 1", p).is_none());
+            assert!(clause_first(b"SET a = 1", p).is_none());
+        }
+        // `?` outside a prepared statement: near it.
+        for p in [Persona::MySql84, Persona::MariaDb] {
+            for (text, at) in [
+                ("SELECT * FROM t LIMIT ?", "?"),
+                ("SELECT * FROM t LIMIT ?, 1", "?, 1"),
+                ("SELECT * FROM t WHERE a = ?", "?"),
+                ("SELECT ?", "?"),
+            ] {
+                let e = placeholder(text.as_bytes(), p).unwrap_or_else(|| panic!("{text}"));
+                assert_eq!(code(&e), 1064, "{text}");
+                assert_eq!(near(&e), format!("{at}' at line 1"), "{text}");
+            }
+            for text in [
+                "SELECT '?'",
+                "SELECT 1 -- ?",
+                "SELECT `a?` FROM t",
+                "PREPARE s FROM 'SELECT ?'",
+                "SELECT 1",
+            ] {
+                assert!(placeholder(text.as_bytes(), p).is_none(), "{text}");
+            }
+        }
+    }
+
+    /// The engine's 1582 names the function as the client wrote it.
+    #[test]
+    fn a_wrong_argument_count_names_the_function_as_written() {
+        let e = |name: &str| {
+            SprigError::standard(
+                1582,
+                *b"42000",
+                format!("Incorrect parameter count in the call to native function '{name}'"),
+            )
+        };
+        for p in [Persona::MySql84, Persona::MariaDb] {
+            let got = written_function(&e("ABS"), b"SELECT abs()", p).unwrap();
+            assert_eq!(
+                got.message,
+                "Incorrect parameter count in the call to native function 'abs'"
+            );
+            let got = written_function(&e("DATE_FORMAT"), b"SELECT 1, Date_Format(1)", p).unwrap();
+            assert!(got.message.ends_with("'Date_Format'"), "{}", got.message);
+            assert!(written_function(&e("ABS"), b"SELECT ABS()", p).is_none());
+            assert!(
+                written_function(&e("JSON_ARRAYAGG"), b"SELECT json_arrayagg(a, b) FROM t", p)
+                    .is_none()
+            );
+            assert!(written_function(&e("ABS"), b"SELECT 1", p).is_none());
+        }
     }
 
     /// 3307: MySQL's own syntax is MariaDB's 1064 (or 1791); 3306 runs it.
@@ -1696,6 +2261,17 @@ mod tests {
         let e = mysql("EXPLAIN FORMAT=foo SELECT * FROM t").unwrap();
         assert_eq!(e.message, "Unknown EXPLAIN format name: 'foo'");
         assert!(maria("EXPLAIN FORMAT=JSON SELECT * FROM t").is_none());
+        // MariaDB's `EXPLAIN PARTITIONS`: MySQL 8.4's 1064 near the
+        // statement after it (mysql:8.4.11); MariaDB reads it.
+        for text in [
+            "EXPLAIN PARTITIONS SELECT * FROM t",
+            "DESCRIBE PARTITIONS SELECT * FROM t",
+        ] {
+            let e = mysql(text).unwrap_or_else(|| panic!("{text}: no answer"));
+            assert_eq!(code(&e), 1064, "{text}");
+            assert_eq!(near(&e), "SELECT * FROM t' at line 1", "{text}");
+            assert!(maria(text).is_none(), "{text}");
+        }
     }
 
     #[test]
@@ -1792,6 +2368,115 @@ mod tests {
             one("CREATE TABLE nosuchdb.t (a INT)", Persona::MariaDb),
             None
         );
+    }
+
+    /// `db.t.c`: a column of a table the statement doesn't name (SE2525).
+    #[test]
+    fn a_column_of_a_missing_database_as_each_server_names_it() {
+        let one = |text: &str, p: Persona| {
+            unknown_database(text.as_bytes(), "nosuchdb", p).map(|e| (code(&e), e.message))
+        };
+        for (text, my, ma) in [
+            (
+                "SELECT nosuchdb.t.a FROM t WHERE a = 1",
+                "Unknown column 'nosuchdb.t.a' in 'field list'",
+                "Unknown column 'nosuchdb.t.a' in 'SELECT'",
+            ),
+            (
+                "SELECT a FROM t WHERE nosuchdb.t.a = 1",
+                "Unknown column 'nosuchdb.t.a' in 'where clause'",
+                "Unknown column 'nosuchdb.t.a' in 'WHERE'",
+            ),
+            (
+                "SELECT a FROM t ORDER BY nosuchdb.t.a",
+                "Unknown column 'nosuchdb.t.a' in 'order clause'",
+                "Unknown column 'nosuchdb.t.a' in 'ORDER BY'",
+            ),
+            (
+                "SELECT a FROM t GROUP BY nosuchdb.t.a",
+                "Unknown column 'nosuchdb.t.a' in 'group statement'",
+                "Unknown column 'nosuchdb.t.a' in 'GROUP BY'",
+            ),
+            (
+                "SELECT a FROM t HAVING nosuchdb.t.a = 1",
+                "Unknown column 'nosuchdb.t.a' in 'having clause'",
+                "Unknown column 'nosuchdb.t.a' in 'HAVING'",
+            ),
+            (
+                "UPDATE t SET a = nosuchdb.t.a WHERE id = 0",
+                "Unknown column 'nosuchdb.t.a' in 'field list'",
+                "Unknown column 'nosuchdb.t.a' in 'SELECT'",
+            ),
+            (
+                "DELETE FROM t WHERE nosuchdb.t.a = 1",
+                "Unknown column 'nosuchdb.t.a' in 'where clause'",
+                "Unknown column 'nosuchdb.t.a' in 'WHERE'",
+            ),
+            (
+                "INSERT INTO t (id) VALUES (nosuchdb.t.a)",
+                "Unknown column 'nosuchdb.t.a' in 'field list'",
+                "Unknown column 'nosuchdb.t.a' in 'VALUES'",
+            ),
+            (
+                "SELECT 1 + nosuchdb.t.a FROM t",
+                "Unknown column 'nosuchdb.t.a' in 'field list'",
+                "Unknown column 'nosuchdb.t.a' in 'SELECT'",
+            ),
+            (
+                "SELECT a FROM t WHERE id IN (SELECT nosuchdb.t.a FROM u)",
+                "Unknown column 'nosuchdb.t.a' in 'field list'",
+                "Unknown column 'nosuchdb.t.a' in 'SELECT'",
+            ),
+            (
+                "SELECT `nosuchdb`.`t`.`a` FROM t",
+                "Unknown column 'nosuchdb.t.a' in 'field list'",
+                "Unknown column 'nosuchdb.t.a' in 'SELECT'",
+            ),
+            (
+                "SELECT nosuchdb.t.a",
+                "Unknown table 'nosuchdb.t' in field list",
+                "Unknown table 'nosuchdb.t' in SELECT",
+            ),
+            (
+                "SELECT nosuchdb.t.* FROM t",
+                "Unknown table 'nosuchdb.t'",
+                "Unknown table 'nosuchdb.t'",
+            ),
+        ] {
+            let code_of = |m: &str| {
+                if m.starts_with("Unknown column") {
+                    1054
+                } else if m.ends_with("'nosuchdb.t'") {
+                    1051
+                } else {
+                    1109
+                }
+            };
+            assert_eq!(
+                one(text, Persona::MySql84),
+                Some((code_of(my), my.into())),
+                "{text}"
+            );
+            assert_eq!(
+                one(text, Persona::MariaDb),
+                Some((code_of(ma), ma.into())),
+                "{text}"
+            );
+        }
+    }
+
+    /// `db.t.c` as written; in a join's `ON` (not probed alone) 1049
+    /// stands.
+    #[test]
+    fn a_column_of_a_missing_database_is_named_as_written() {
+        let one = |text: &str| {
+            unknown_database(text.as_bytes(), "nosuchdb", Persona::MySql84).map(|e| e.message)
+        };
+        assert_eq!(
+            one("SELECT NOSUCHDB.T.A FROM t"),
+            Some("Unknown column 'NOSUCHDB.T.A' in 'field list'".into())
+        );
+        assert_eq!(one("SELECT t.a FROM t JOIN u ON nosuchdb.t.a = 1"), None);
     }
 
     #[test]

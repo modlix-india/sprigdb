@@ -30,7 +30,7 @@ use sprig_exec::{
 use sqlparser::ast;
 
 use crate::access::{Counters, Fetch, KeyRange, Storage, key_holds};
-use crate::catalog::{Catalog, KeyId, TableDef};
+use crate::catalog::{Catalog, IndexPart, KeyId, TableDef};
 use crate::explain::{ExplainRow, key_len, part_names};
 use crate::exprs::{self, slot_ref};
 use crate::keyval::{key_usable, lookup_exact};
@@ -123,6 +123,11 @@ pub struct PlanOptions {
     /// bound by row-level security, whose predicate the gateway writes
     /// first, so nothing the client wrote runs on a row it hides.
     pub ordered_conditions: bool,
+    /// Steps ask storage where they read, as an `EXPLAIN`'s do (split
+    /// tables' shards, partitioned tables' partitions): set for `ANALYZE
+    /// FORMAT=JSON`, whose document lists them. Costs a read of the shard
+    /// map per step of a split table.
+    pub describe: bool,
 }
 
 impl PlanOptions {
@@ -137,6 +142,7 @@ impl PlanOptions {
             memory_limit: None,
             max_recursion: 1000,
             ordered_conditions: false,
+            describe: false,
         }
     }
 }
@@ -358,6 +364,7 @@ impl<'a> Planner<'a> {
             describing: false,
         };
         let mut json = false;
+        let mut partitions = false;
         let (query, explain, extended) = match &statement {
             ast::Statement::Query(q) => (q, false, false),
             ast::Statement::Explain {
@@ -365,8 +372,13 @@ impl<'a> Planner<'a> {
                 analyze,
                 verbose,
                 format,
+                options,
                 ..
             } => {
+                partitions = crate::dialect::asks_partitions(options.as_deref());
+                if options.is_some() && !partitions {
+                    return Err(unsupported("EXPLAIN with these options"));
+                }
                 use ast::{AnalyzeFormat as F, AnalyzeFormatKind as K};
                 json = match format {
                     None | Some(K::Keyword(F::TRADITIONAL) | K::Assignment(F::TRADITIONAL)) => {
@@ -382,7 +394,10 @@ impl<'a> Planner<'a> {
             }
             _ => return Err(unsupported("this statement")),
         };
-        cx.describing = explain;
+        // A described plan's steps say where they read (a split table's
+        // shards, a partitioned table's partitions); so does `ANALYZE`'s
+        // when asked ([`PlanOptions::describe`]).
+        cx.describing = explain || self.options.describe;
         let calc = calc_found_rows(query)? && !explain;
         let stripped;
         let query = if calc && query.limit_clause.is_some() {
@@ -424,7 +439,7 @@ impl<'a> Planner<'a> {
             let (source, columns) = if json {
                 crate::explain::as_json(&rows, &cx.session)
             } else {
-                crate::explain::as_rows(&rows, &cx.session, extended)
+                crate::explain::as_rows(&rows, &cx.session, extended, partitions)
             };
             return Ok(Plan {
                 source,
@@ -1415,6 +1430,42 @@ impl<'a> Cx<'a> {
     }
 
     /// The access paths of a stored table under its local conditions.
+    /// For a described plan: the partitions of a partitioned `table` (its
+    /// `PARTITION BY`) its step reads, pruned by the table's own conditions
+    /// `local` (its columns at slots from `base`), as both servers prune:
+    /// by the conditions, whichever key the step reads. `None` for a table
+    /// that isn't partitioned.
+    pub(crate) fn described_parts(
+        &self,
+        table: &TableDef,
+        base: usize,
+        local: &[Expr],
+    ) -> Option<Vec<String>> {
+        let cols = self.storage.partitioning(table)?;
+        if cols.is_empty() {
+            return Some(self.storage.partitions(table, None));
+        }
+        let parts: Vec<IndexPart> = cols.iter().map(|&c| IndexPart::asc(c)).collect();
+        let eval = |e: &Expr| self.eval_const(e);
+        let ctx = KeyCtx {
+            table,
+            parts: &parts,
+            base,
+            eval: &eval,
+            paths: &[],
+            ty_of: None,
+        };
+        let tree = local
+            .iter()
+            .map(|c| ctx.tree(c))
+            .fold(None, |acc, t| ctx.and(acc, t));
+        let set = tree.as_ref().and_then(|t| ctx.ranges(t));
+        Some(
+            self.storage
+                .partitions(table, set.as_ref().map(|s| s.ranges.as_slice())),
+        )
+    }
+
     fn table_paths(
         &self,
         base: usize,
@@ -2599,6 +2650,7 @@ impl<'a> Cx<'a> {
                         }
                         if cx.describing {
                             row.placement = cx.storage.placement(table, path.key, &path.ranges);
+                            row.parts = cx.described_parts(table, base, &info.local);
                         }
                         let scan = ScanSource {
                             storage: cx.storage.clone(),
@@ -2753,6 +2805,7 @@ impl<'a> Cx<'a> {
                         row.placement =
                             self.storage
                                 .placement(table, lookup.key, &[KeyRange::all()]);
+                        row.parts = self.described_parts(table, base, &info.local);
                     }
                     let inner: Box<dyn InnerSource> = Box::new(LookupInner {
                         storage: self.storage.clone(),

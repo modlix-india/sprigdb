@@ -66,7 +66,16 @@ function error(e) {
   if (!m) return { error: { driver: e.message } }
   const j = JSON.parse(m[1])
   if (j.kind === 'driver') return { error: { driver: j.message } }
-  return { error: { code: j.code, sqlstate: j.sqlstate, message: j.message, retryable: j.retryable } }
+  const out = { code: j.code, sqlstate: j.sqlstate, message: j.message, retryable: j.retryable }
+  // `leader` only when the server named one (39110, 39502).
+  if (j.leader) out.leader = j.leader
+  return { error: out }
+}
+
+// The layout step's result (SE2496).
+function layoutJson(l) {
+  if (!l) return { layout: null }
+  return { layout: { node: l.node, units: l.units.map((u) => ({ unit: u.unit, leader: u.leader, voters: u.voters, learners: u.learners })) } }
 }
 
 function param(p) {
@@ -118,6 +127,13 @@ async function runSteps(conn, steps) {
           await sess.close()
           return { ok: true }
         }))
+        break
+      case 'login':
+        // The login already succeeded (a redirect case's login step).
+        out.push({ ok: true })
+        break
+      case 'layout':
+        out.push(await attempt(async () => layoutJson(await conn.layout())))
         break
       case 'limits':
         await sess.setLimits(s.max_rows || 0, s.max_bytes || 0)
@@ -178,12 +194,26 @@ const files = fs.readdirSync(CASES).filter((f) => f.endsWith('.json')).sort()
 for (const f of files) {
   const file = path.join(CASES, f)
   const c = JSON.parse(fs.readFileSync(file, 'utf8'))
-  test(`conformance ${c.name}`, { skip: c.frames.length === 0 && 'not recorded' }, async () => {
+  const skip = c.frames.length === 0 && 'not recorded'
+  test(`conformance ${c.name}`, { skip }, async () => {
     const server = await replayServer(file)
     const [host, port] = [server.addr.slice(0, server.addr.lastIndexOf(':')), Number(server.addr.slice(server.addr.lastIndexOf(':') + 1))]
-    const conn = await native.NativeConnection.connect({ host, port, user: c.login.user, password: c.login.password, tls: 'off' })
-    const results = await runSteps(conn, c.steps)
-    await conn.close()
+    const o = { host, port, user: c.login.user, password: c.login.password, tls: 'off' }
+    // A login that asks to be told where the tenant is served (SE2497).
+    if (c.login.redirect) o.attributes = { sprig_redirect: '1' }
+    let conn = null
+    let results
+    try {
+      conn = await native.NativeConnection.connect(o)
+    } catch (e) {
+      // A refused login is the login step's result.
+      if (!c.login.redirect) throw e
+      results = [error(e)]
+    }
+    if (conn) {
+      results = await runSteps(conn, c.steps)
+      await conn.close()
+    }
     const { code, lines } = await server.done
     assert.strictEqual(code, 0, lines.join('\n'))
     assert.strictEqual(results.length, c.results.length)

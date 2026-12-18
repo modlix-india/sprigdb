@@ -1,5 +1,5 @@
 //! The error codes clients key on, on both SQL ports of an engine tenant
-//! (SE2010–SE2013, SE2090–SE2094): text that isn't SQL is the server's
+//! (SE2010–SE2013, SE2090–SE2094, SE2525–SE2527): text that isn't SQL is the server's
 //! syntax error (1064, near where it stops), also when the parser reads it
 //! (`==`, `LEFT JOIN` without `ON`, a cast type the server doesn't have,
 //! one server's syntax on the other's port); SQL the engine doesn't run
@@ -290,7 +290,87 @@ const CASES: &[Case] = &[
         ),
         maria: (0, ""),
     },
+    // Grammar argument counts, reserved aliases, `?` in a text statement,
+    // names as written, `db.t.c` (SE2525).
+    Case {
+        sql: "SELECT * FROM t LIMIT ?",
+        mysql: (1064, "near '?' at line 1"),
+        maria: (1064, "near '?' at line 1"),
+    },
+    Case {
+        sql: "SELECT NOW(1, 2)",
+        mysql: (1064, "near ', 2)' at line 1"),
+        maria: (1064, "near ' 2)' at line 1"),
+    },
+    Case {
+        sql: "SELECT 1 AS select",
+        mysql: (1064, "near 'select' at line 1"),
+        maria: (1064, "near 'select' at line 1"),
+    },
+    Case {
+        sql: "SELECT abs()",
+        mysql: (1582, "native function 'abs'"),
+        maria: (1582, "native function 'abs'"),
+    },
+    Case {
+        sql: "SELECT nosuchdb.t.a FROM t",
+        mysql: (1054, "Unknown column 'nosuchdb.t.a' in 'field list'"),
+        maria: (1054, "Unknown column 'nosuchdb.t.a' in 'SELECT'"),
+    },
+    // Cast types (SE2526, SE2527).
+    Case {
+        sql: "SELECT CAST(1 AS SIGNED INT), CAST('a' AS NCHAR(2)), CAST('a' AS CHAR ASCII)",
+        mysql: (0, ""),
+        maria: (0, ""),
+    },
+    Case {
+        sql: "SELECT CAST(1 AS UNSIGNED ARRAY)",
+        mysql: (1235, "CAST( .. AS .. ARRAY)"),
+        maria: (1064, "near 'ARRAY)' at line 1"),
+    },
+    Case {
+        sql: "SELECT CAST(a AS DATETIME(7)) FROM t",
+        mysql: (
+            1426,
+            "Too-big precision 7 specified for 'CAST'. Maximum is 6.",
+        ),
+        maria: (1426, "Too big precision specified for 'a'. Maximum is 6"),
+    },
+    Case {
+        sql: "SELECT CAST(1.5 AS DOUBLE PRECISION)",
+        mysql: (0, ""),
+        maria: (1064, "near 'PRECISION)' at line 1"),
+    },
+    Case {
+        sql: "SELECT CAST('abcd' AS CHAR(2) COLLATE utf8mb4_bin)",
+        mysql: (1064, "near 'COLLATE utf8mb4_bin)' at line 1"),
+        maria: (0, ""),
+    },
 ];
+
+/// What the cast forms the dialect reads give (SE2526), when it isn't what
+/// the port's server gives.
+async fn cast_forms(c: &mut Conn, mysql: bool) -> Option<String> {
+    let got: Option<(String, String, String, String)> = c
+        .query_first(
+            "SELECT COLLATION(CAST('a' AS NCHAR)), CAST('abc' AS NCHAR(2)), \
+             COLLATION(CAST('a' AS CHAR(3) ASCII)), CAST(-1 AS UNSIGNED INT)",
+        )
+        .await
+        .unwrap();
+    let nchar = if mysql {
+        "utf8mb3_general_ci"
+    } else {
+        "utf8mb3_uca1400_ai_ci"
+    };
+    let want = (
+        nchar.to_owned(),
+        "ab".to_owned(),
+        "latin1_swedish_ci".to_owned(),
+        "18446744073709551615".to_owned(),
+    );
+    (got.as_ref() != Some(&want)).then(|| format!("cast forms: {got:?}"))
+}
 
 async fn port(addr: &str, mysql: bool) {
     // One database per port: the two tests run at once.
@@ -353,6 +433,10 @@ async fn port(addr: &str, mysql: bool) {
         .unwrap();
     if got != Some(("%m.%d.%Y".into(), "03".into(), 5)) {
         wrong.push(format!("GET_FORMAT / 0b: {got:?}"));
+    }
+    // The cast forms' values and character sets, as each server's (SE2526).
+    if let Some(w) = cast_forms(&mut c, mysql).await {
+        wrong.push(w);
     }
     // A prepared statement too (SE2090).
     match c.prep("SELECT * FROM t LEFT JOIN u").await {

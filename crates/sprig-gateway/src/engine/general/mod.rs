@@ -366,7 +366,11 @@ fn bind_in(
                     Some(K::Keyword(F::JSON) | K::Assignment(F::JSON))
                 ));
             }
-            if !planner_form || *query_plan || *estimate || options.is_some() {
+            // MariaDB's `EXPLAIN PARTITIONS` is the tabular form with one
+            // more column (the MySQL port refused it before here).
+            let other_options =
+                options.is_some() && !sprig_plan::dialect::asks_partitions(options.as_deref());
+            if !planner_form || *query_plan || *estimate || other_options {
                 // The tabular and JSON forms are the planner's; the other
                 // forms would be answered from MariaDB's empty copy.
                 return match names::analyze(cx, stmt, None, false)? {
@@ -1007,6 +1011,13 @@ impl Engine {
                     } else {
                         Vec::new()
                     })
+                    .named_parts(if g.explain {
+                        crate::engine::partition::explained(
+                            u32::try_from(t.def.object.0).unwrap_or(u32::MAX),
+                        )
+                    } else {
+                        None
+                    })
             })
             .collect();
         let interrupt = lock
@@ -1049,6 +1060,9 @@ impl Engine {
                 memory_limit: Some(MEMORY_LIMIT),
                 max_recursion: a.seed.max_recursion,
                 ordered_conditions: a.seed.ordered_conditions,
+                // `ANALYZE FORMAT=JSON` lists each table's partitions, as
+                // `EXPLAIN FORMAT=JSON` does.
+                describe: g.analyze == Some(true),
                 ..PlanOptions::for_persona(session.persona)
             };
             let started = std::time::Instant::now();

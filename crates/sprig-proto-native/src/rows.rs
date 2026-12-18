@@ -449,6 +449,21 @@ impl RowEncoder {
         Ok(())
     }
 
+    /// Starts a row written value by value, in column order, straight into
+    /// the batch: no [`Value`] per value, and text and bytes are copied once.
+    /// The row counts once [`RowWriter::finish`] accepts it; a writer dropped
+    /// before that (after an error, say) leaves the batch unchanged.
+    pub fn row(&mut self) -> RowWriter<'_> {
+        let start = self.body.len();
+        self.body.put_bytes(0, self.types.len().div_ceil(8));
+        RowWriter {
+            enc: self,
+            start,
+            col: 0,
+            done: false,
+        }
+    }
+
     /// The batch: the row count, then the rows. The encoder starts again
     /// empty, for the next batch.
     pub fn finish(&mut self) -> Bytes {
@@ -458,6 +473,125 @@ impl RowEncoder {
         self.body.clear();
         self.rows = 0;
         out.freeze()
+    }
+}
+
+/// One row of a [`RowEncoder`], written value by value ([`RowEncoder::row`]).
+/// Its bytes are the ones [`RowEncoder::push`] writes for the same values.
+#[derive(Debug)]
+pub struct RowWriter<'a> {
+    enc: &'a mut RowEncoder,
+    /// Where the row's NULL bitmap starts in the batch.
+    start: usize,
+    /// The next column.
+    col: usize,
+    done: bool,
+}
+
+impl RowWriter<'_> {
+    fn next_type(&self) -> Result<WireType, ProtocolError> {
+        self.enc.types.get(self.col).copied().ok_or_else(|| {
+            ProtocolError::BadRows(format!(
+                "a row of more than {} values for {} columns",
+                self.col,
+                self.enc.types.len()
+            ))
+        })
+    }
+
+    /// The next column is NULL.
+    ///
+    /// # Errors
+    ///
+    /// [`ProtocolError::BadRows`] when every column has its value already.
+    pub fn null(&mut self) -> Result<(), ProtocolError> {
+        self.next_type()?;
+        let c = self.col;
+        self.enc.body[self.start + c / 8] |= 1 << (c % 8);
+        self.col += 1;
+        Ok(())
+    }
+
+    /// The next column's value, checked as [`RowEncoder::push`] checks it.
+    ///
+    /// # Errors
+    ///
+    /// [`ProtocolError::BadRows`] when the value doesn't fit the column's
+    /// type, or every column has its value already.
+    pub fn value(&mut self, v: &Value) -> Result<(), ProtocolError> {
+        if matches!(v, Value::Null) {
+            return self.null();
+        }
+        let t = self.next_type()?;
+        encode_value(&mut self.enc.body, t, v)?;
+        self.col += 1;
+        Ok(())
+    }
+
+    /// The next column's text, for a `String` or `Json` column (as
+    /// [`Value::Text`], without the `String`).
+    ///
+    /// # Errors
+    ///
+    /// [`ProtocolError::BadRows`] for a column of another type, or when
+    /// every column has its value already.
+    pub fn text(&mut self, s: &str) -> Result<(), ProtocolError> {
+        let t = self.next_type()?;
+        if !matches!(t, WireType::String | WireType::Json) {
+            return Err(mismatch(t, &Value::Text(s.to_owned())));
+        }
+        put_len(&mut self.enc.body, s.len());
+        self.enc.body.put_slice(s.as_bytes());
+        self.col += 1;
+        Ok(())
+    }
+
+    /// The next column's bytes, for a `Bytes`, `Bit`, `Geometry` or
+    /// `Document` column (as [`Value::Bytes`], without the copy).
+    ///
+    /// # Errors
+    ///
+    /// [`ProtocolError::BadRows`] for a column of another type, or when
+    /// every column has its value already.
+    pub fn bytes(&mut self, b: &[u8]) -> Result<(), ProtocolError> {
+        let t = self.next_type()?;
+        if !matches!(
+            t,
+            WireType::Bytes | WireType::Bit | WireType::Geometry | WireType::Document
+        ) {
+            return Err(mismatch(t, &Value::Bytes(Bytes::copy_from_slice(b))));
+        }
+        put_len(&mut self.enc.body, b.len());
+        self.enc.body.put_slice(b);
+        self.col += 1;
+        Ok(())
+    }
+
+    /// Ends the row: it counts in the batch.
+    ///
+    /// # Errors
+    ///
+    /// [`ProtocolError::BadRows`] when a column has no value; the batch is
+    /// unchanged then.
+    pub fn finish(mut self) -> Result<(), ProtocolError> {
+        if self.col != self.enc.types.len() {
+            return Err(ProtocolError::BadRows(format!(
+                "a row of {} values for {} columns",
+                self.col,
+                self.enc.types.len()
+            )));
+        }
+        self.done = true;
+        self.enc.rows += 1;
+        Ok(())
+    }
+}
+
+impl Drop for RowWriter<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            self.enc.body.truncate(self.start);
+        }
     }
 }
 

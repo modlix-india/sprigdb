@@ -1,17 +1,22 @@
 //! Node.js bindings of the Rust driver (`sprig-driver`) for SprigDB's
 //! native protocol. `driver.js` wraps them in a promise API like
-//! `mysql2`'s; this layer moves results as arrays.
+//! `mysql2`'s; this layer moves results as arrays. `NativeCluster` is the
+//! smart driver (seed addresses, the tenant's layout, sessions as channels
+//! on a few sockets per node, failover inside the driver).
 
 #![deny(clippy::all)]
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, PoisonError};
+use std::time::Duration;
 
 use napi::bindgen_prelude::{BigInt, Buffer, Either5, FromNapiValue, Null, ToNapiValue};
 use napi::{Error, Result, Status, sys};
 use napi_derive::napi;
 use sprig_driver::{
-    Column as DColumn, Config, Login, Pool as DPool, PoolConfig, PooledSession, ResultSet,
-    Session as DSession, Statement as DStatement, Tls, Value,
+    Cluster as DCluster, ClusterOptions as DClusterOptions, ClusterSession, ClusterStatement,
+    Column as DColumn, Config, Login, Pool as DPool, PoolConfig, PooledSession, ReadFrom,
+    ResultSet, Session as DSession, Statement as DStatement, Tls, Value,
 };
 
 fn json_str(s: &str) -> String {
@@ -82,6 +87,9 @@ pub struct ConnectOptions {
     /// Body codecs to offer: `lz4`, `zstd`; `[]` for none.
     pub compression: Option<Vec<String>>,
     pub connect_timeout_ms: Option<u32>,
+    /// More connection attributes for `Hello` (`sprig_redirect`,
+    /// `sprig_read_from`, ...).
+    pub attributes: Option<HashMap<String, String>>,
 }
 
 fn config(o: &ConnectOptions) -> Result<Config> {
@@ -123,7 +131,12 @@ fn config(o: &ConnectOptions) -> Result<Config> {
             .collect();
     }
     if let Some(ms) = o.connect_timeout_ms {
-        cfg.connect_timeout = std::time::Duration::from_millis(u64::from(ms));
+        cfg.connect_timeout = Duration::from_millis(u64::from(ms));
+    }
+    if let Some(a) = &o.attributes {
+        let mut a: Vec<(String, String)> = a.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        a.sort();
+        cfg.attributes = a;
     }
     Ok(cfg)
 }
@@ -306,10 +319,17 @@ fn param(p: Param) -> Value {
     }
 }
 
+/// A statement of a plain or pooled session, or of a cluster's session.
+#[derive(Clone)]
+enum Stmt {
+    Plain(DStatement),
+    Cluster(ClusterStatement),
+}
+
 /// A prepared statement.
 #[napi]
 pub struct PreparedStatement {
-    inner: DStatement,
+    inner: Stmt,
 }
 
 #[napi]
@@ -317,27 +337,98 @@ impl PreparedStatement {
     /// Its parameters' count.
     #[napi(getter)]
     pub fn param_count(&self) -> u32 {
-        u32::try_from(self.inner.params.len()).unwrap_or(u32::MAX)
+        let n = match &self.inner {
+            Stmt::Plain(s) => s.params.len(),
+            Stmt::Cluster(s) => s.params.len(),
+        };
+        u32::try_from(n).unwrap_or(u32::MAX)
     }
 
     /// Its result's columns.
     #[napi(getter)]
     pub fn columns(&self) -> Vec<Column> {
-        self.inner.columns.iter().map(column).collect()
+        match &self.inner {
+            Stmt::Plain(s) => s.columns.iter().map(column).collect(),
+            Stmt::Cluster(s) => s.columns.iter().map(column).collect(),
+        }
     }
 }
 
-/// What a session and a pooled session both are.
+/// What a session, a pooled session and a cluster's session all are.
 enum Holder {
     Plain(DSession),
     Pooled(PooledSession),
+    Cluster(ClusterSession),
+}
+
+fn other_session() -> sprig_driver::Error {
+    sprig_driver::Error::Config("a statement of another kind of session".into())
 }
 
 impl Holder {
-    fn get(&self) -> &DSession {
+    fn plain(&self) -> Option<&DSession> {
         match self {
-            Holder::Plain(s) => s,
-            Holder::Pooled(p) => p,
+            Holder::Plain(s) => Some(s),
+            Holder::Pooled(p) => Some(p),
+            Holder::Cluster(_) => None,
+        }
+    }
+
+    async fn query(&self, sql: &str, p: &[Value]) -> sprig_driver::Result<ResultSet> {
+        match (self, self.plain()) {
+            (_, Some(s)) if p.is_empty() => s.query(sql).await,
+            (_, Some(s)) => s.query_params(sql, p).await,
+            (Holder::Cluster(c), _) if p.is_empty() => c.query(sql).await,
+            (Holder::Cluster(c), _) => c.query_params(sql, p).await,
+            _ => Err(other_session()),
+        }
+    }
+
+    async fn prepare(&self, sql: &str) -> sprig_driver::Result<Stmt> {
+        match (self, self.plain()) {
+            (_, Some(s)) => s.prepare(sql).await.map(Stmt::Plain),
+            (Holder::Cluster(c), _) => c.prepare(sql).await.map(Stmt::Cluster),
+            _ => Err(other_session()),
+        }
+    }
+
+    async fn execute(&self, st: &Stmt, p: &[Value]) -> sprig_driver::Result<ResultSet> {
+        match (self, self.plain(), st) {
+            (_, Some(s), Stmt::Plain(st)) => s.execute(st, p).await,
+            (Holder::Cluster(c), _, Stmt::Cluster(st)) => c.execute(st, p).await,
+            _ => Err(other_session()),
+        }
+    }
+
+    async fn close_statement(&self, st: &Stmt) -> sprig_driver::Result<()> {
+        match (self, self.plain(), st) {
+            (_, Some(s), Stmt::Plain(st)) => s.close_statement(st).await,
+            (Holder::Cluster(c), _, Stmt::Cluster(st)) => c.close_statement(st).await,
+            _ => Err(other_session()),
+        }
+    }
+
+    fn ryw_token(&self) -> Vec<u8> {
+        match (self, self.plain()) {
+            (_, Some(s)) => s.ryw_token(),
+            (Holder::Cluster(c), _) => c.ryw_token(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn read_after(&self, token: &[u8]) {
+        match (self, self.plain()) {
+            (_, Some(s)) => s.read_after(token),
+            (Holder::Cluster(c), _) => c.read_after(token),
+            _ => {}
+        }
+    }
+
+    fn in_transaction(&self) -> bool {
+        match (self, self.plain()) {
+            (_, Some(s)) => s.in_transaction(),
+            (Holder::Cluster(c), _) => c.in_transaction(),
+            _ => false,
         }
     }
 }
@@ -356,8 +447,7 @@ fn closed() -> Error {
 macro_rules! with {
     ($self:ident, $s:ident => $body:expr) => {{
         let g = $self.inner.lock().await;
-        let h = g.as_ref().ok_or_else(closed)?;
-        let $s = h.get();
+        let $s = g.as_ref().ok_or_else(closed)?;
         $body
     }};
 }
@@ -367,16 +457,8 @@ impl NativeSession {
     /// Runs `sql`, with `params` bound to its `?` markers when given.
     #[napi]
     pub async fn query(&self, sql: String, params: Option<Vec<Param>>) -> Result<RawResult> {
-        with!(self, s => {
-            let r = match params {
-                Some(p) if !p.is_empty() => {
-                    let p: Vec<Value> = p.into_iter().map(param).collect();
-                    s.query_params(&sql, &p).await
-                }
-                _ => s.query(&sql).await,
-            };
-            r.map(raw).map_err(err)
-        })
+        let p: Vec<Value> = params.unwrap_or_default().into_iter().map(param).collect();
+        with!(self, s => s.query(&sql, &p).await.map(raw).map_err(err))
     }
 
     /// Prepares `sql`.
@@ -411,6 +493,7 @@ impl NativeSession {
         };
         match g.as_mut().ok_or_else(closed)? {
             Holder::Plain(s) => s.set_limits(limits),
+            Holder::Cluster(c) => c.set_limits(limits),
             Holder::Pooled(_) => {
                 return Err(Error::new(
                     Status::InvalidArg,
@@ -439,6 +522,24 @@ impl NativeSession {
         with!(self, s => Ok(s.in_transaction()))
     }
 
+    /// The node a cluster's session runs on now (`null` for other
+    /// sessions, and between a failure and the next call).
+    #[napi]
+    pub async fn node(&self) -> Result<Option<String>> {
+        with!(self, s => Ok(match s {
+            Holder::Cluster(c) => c.node(),
+            _ => None,
+        }))
+    }
+
+    /// Whether a cluster's session lost a transaction with its node: every
+    /// statement is refused until `BEGIN`, `START TRANSACTION`, `ROLLBACK`
+    /// or `SET autocommit`.
+    #[napi]
+    pub async fn transaction_lost(&self) -> Result<bool> {
+        with!(self, s => Ok(matches!(s, Holder::Cluster(c) if c.transaction_lost())))
+    }
+
     /// Ends the session (a pooled one goes back to its pool).
     #[napi]
     pub async fn close(&self) -> Result<()> {
@@ -449,8 +550,45 @@ impl NativeSession {
                 drop(p);
                 Ok(())
             }
+            Some(Holder::Cluster(c)) => c.close().await.map_err(err),
             None => Ok(()),
         }
+    }
+}
+
+/// One unit of a tenant's layout (SE2496).
+#[napi(object)]
+pub struct UnitLayout {
+    pub unit: i64,
+    /// The node leading it (`host:port` of its native listener); empty
+    /// during an election.
+    pub leader: String,
+    pub voters: Vec<String>,
+    pub learners: Vec<String>,
+}
+
+/// Where the tenant's data is served, as the answering node knows it.
+#[napi(object)]
+pub struct Layout {
+    /// The answering node.
+    pub node: String,
+    /// The tenant's unit first; empty: any node serves the tenant.
+    pub units: Vec<UnitLayout>,
+}
+
+fn layout(l: sprig_driver::Layout) -> Layout {
+    Layout {
+        node: l.node,
+        units: l
+            .units
+            .into_iter()
+            .map(|u| UnitLayout {
+                unit: i64::try_from(u.unit).unwrap_or(i64::MAX),
+                leader: u.leader,
+                voters: u.voters,
+                learners: u.learners,
+            })
+            .collect(),
     }
 }
 
@@ -481,6 +619,15 @@ impl NativeConnection {
         Ok(NativeSession {
             inner: Arc::new(tokio::sync::Mutex::new(Some(Holder::Plain(s)))),
         })
+    }
+
+    /// Where the tenant's data is served (the layout request, SE2496);
+    /// `null` from a server that doesn't answer it.
+    #[napi]
+    pub async fn layout(&self) -> Result<Option<Layout>> {
+        let g = self.inner.lock().await;
+        let c = g.as_ref().ok_or_else(closed)?;
+        Ok(c.layout().await.map_err(err)?.map(layout))
     }
 
     /// The server's connection id.
@@ -548,6 +695,190 @@ impl NativePool {
     #[napi]
     pub fn close(&self) {
         self.inner.close();
+    }
+}
+
+/// How a cluster uses its sockets (the Rust driver's defaults when unset).
+#[napi(object)]
+pub struct ClusterOptions {
+    /// Sockets to one node, at most, per kind (4).
+    pub max_sockets_per_node: Option<u32>,
+    /// Sessions a socket takes before the next opens another (16).
+    pub sessions_per_socket: Option<u32>,
+    /// A socket past this many requests a second is busy (100,000).
+    pub socket_requests_per_s: Option<u32>,
+    /// How long finding the leader again may take after a failure (10 s).
+    pub failover_timeout_ms: Option<u32>,
+    /// Runs of a request answered `retryable` outside a transaction (3).
+    pub retries: Option<u32>,
+}
+
+/// The tenant's layout as a cluster last read it.
+#[napi(object)]
+pub struct ClusterLayout {
+    /// The address sessions open on: the node leading the tenant's unit.
+    pub leader: String,
+    /// The server's name for that node.
+    pub leader_name: String,
+    pub voters: Vec<String>,
+    pub learners: Vec<String>,
+    /// `false`: any node serves the tenant; sessions stay where they logged in.
+    pub placed: bool,
+    /// The leader is reached through a seed that relays.
+    pub relayed: bool,
+}
+
+/// One socket a cluster holds.
+#[napi(object)]
+pub struct SocketStatus {
+    pub addr: String,
+    /// `follower` or `nearest` for reader sessions' sockets, else `null`.
+    pub read_from: Option<String>,
+    pub sessions: u32,
+}
+
+fn read_from(name: &str, max_lag_ms: Option<u32>) -> Result<ReadFrom> {
+    match name {
+        "follower" => Ok(ReadFrom::Follower),
+        "nearest" => Ok(ReadFrom::Nearest(
+            max_lag_ms.map(|ms| Duration::from_millis(u64::from(ms))),
+        )),
+        other => Err(Error::new(
+            Status::InvalidArg,
+            format!("readFrom {other}: follower or nearest"),
+        )),
+    }
+}
+
+/// The smart driver (SE2495): the tenant's data on a few sockets per node,
+/// sessions as channels on them, failover inside the driver.
+#[napi]
+pub struct NativeCluster {
+    inner: std::sync::Mutex<Option<DCluster>>,
+}
+
+impl NativeCluster {
+    fn get(&self) -> Result<DCluster> {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .ok_or_else(closed)
+    }
+}
+
+fn session_of(c: ClusterSession) -> NativeSession {
+    NativeSession {
+        inner: Arc::new(tokio::sync::Mutex::new(Some(Holder::Cluster(c)))),
+    }
+}
+
+#[napi]
+impl NativeCluster {
+    /// Logs in through the first seed that answers (`host`: one address or
+    /// several separated by commas) and reads the tenant's layout.
+    #[napi(factory)]
+    pub async fn connect(
+        options: ConnectOptions,
+        cluster: Option<ClusterOptions>,
+    ) -> Result<NativeCluster> {
+        let cfg = config(&options)?;
+        let d = DClusterOptions::default();
+        let o = match cluster {
+            Some(c) => DClusterOptions {
+                max_sockets_per_node: c
+                    .max_sockets_per_node
+                    .map_or(d.max_sockets_per_node, |n| n.max(1) as usize),
+                sessions_per_socket: c
+                    .sessions_per_socket
+                    .map_or(d.sessions_per_socket, |n| n.max(1) as usize),
+                socket_requests_per_s: c
+                    .socket_requests_per_s
+                    .map_or(d.socket_requests_per_s, u64::from),
+                failover_timeout: c.failover_timeout_ms.map_or(d.failover_timeout, |ms| {
+                    Duration::from_millis(u64::from(ms))
+                }),
+                retries: c.retries.unwrap_or(d.retries),
+            },
+            None => d,
+        };
+        let c = DCluster::connect(&cfg, o).await.map_err(err)?;
+        Ok(NativeCluster {
+            inner: std::sync::Mutex::new(Some(c)),
+        })
+    }
+
+    /// A session on the node leading the tenant's unit.
+    #[napi]
+    pub async fn session(&self, database: Option<String>) -> Result<NativeSession> {
+        let c = self.get()?;
+        let s = c.session(database.as_deref()).await.map_err(err)?;
+        Ok(session_of(s))
+    }
+
+    /// A read-only session on a copy (`follower`: as fresh as the leader;
+    /// `nearest`: at most `maxLagMs` behind).
+    #[napi]
+    pub async fn reader(
+        &self,
+        database: Option<String>,
+        read_from_name: String,
+        max_lag_ms: Option<u32>,
+    ) -> Result<NativeSession> {
+        let from = read_from(&read_from_name, max_lag_ms)?;
+        let c = self.get()?;
+        let s = c.reader(database.as_deref(), from).await.map_err(err)?;
+        Ok(session_of(s))
+    }
+
+    /// The layout as the driver knows it now.
+    #[napi]
+    pub fn layout(&self) -> Result<ClusterLayout> {
+        let l = self.get()?.layout();
+        Ok(ClusterLayout {
+            leader: l.leader,
+            leader_name: l.leader_name,
+            voters: l.voters,
+            learners: l.learners,
+            placed: l.placed,
+            relayed: l.relayed,
+        })
+    }
+
+    /// The open sockets.
+    #[napi]
+    pub fn sockets(&self) -> Result<Vec<SocketStatus>> {
+        Ok(self
+            .get()?
+            .sockets()
+            .into_iter()
+            .map(|s| SocketStatus {
+                addr: s.addr,
+                read_from: s.read_from.map(|r| {
+                    match r {
+                        ReadFrom::Follower => "follower",
+                        ReadFrom::Nearest(_) => "nearest",
+                    }
+                    .to_owned()
+                }),
+                sessions: u32::try_from(s.sessions).unwrap_or(u32::MAX),
+            })
+            .collect())
+    }
+
+    /// Reads the layout again (the driver does so by itself after failures).
+    #[napi]
+    pub async fn refresh_layout(&self) -> Result<()> {
+        self.get()?.refresh_layout().await.map_err(err)
+    }
+
+    /// No new sessions; the sockets close when the sessions open now end.
+    #[napi]
+    pub fn close(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
     }
 }
 

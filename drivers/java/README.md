@@ -12,8 +12,11 @@ try (Connection c = DriverManager.getConnection("jdbc:sprig://db.example.com:547
 }
 ```
 
-- URL: `jdbc:sprig://host[:port][/database][?tls=off&application=name&connectTimeout=ms]`, with `user` and `password` (or `token`) as properties or URL parameters.
-- Each JDBC connection is one native connection with one session. Use your usual pool (HikariCP and others).
+- URL: `jdbc:sprig://host[:port][,host[:port]...][/database][?tls=off&application=name&connectTimeout=ms]`, with `user` and `password` (or `token`) as properties or URL parameters.
+- **The smart driver (default).** The hosts are seeds: the driver logs in through any that answers, asks where the tenant's data is served, and connects there itself (no hop between nodes). Each JDBC connection is a channel on one of a few sockets per node, shared by every connection with the same URL and login in the process (16 connections per socket, at most 4 sockets per node), so your pool (HikariCP and others) works as before with far fewer sockets. After a node failure or a leader move a connection reopens on the new leader at its next statement; a statement the server answered as retryable is run again outside a transaction; a statement whose socket broke while it waited throws `SQLTransientConnectionException` (it may or may not have run); a transaction lost with its node throws `SQLRecoverableException` (39502) for every statement and for `commit()` until `rollback()`. Variables set with `SET` and temporary tables don't survive a reopen, as with a MySQL reconnect. `SprigDriver.closeClusters()` closes the shared sockets.
+  - `readFrom=follower|nearest` (and `maxLagMs=`): read-only reader connections on a copy of the tenant's data (`setReadOnly` doesn't move a connection);
+  - `maxSocketsPerNode=` (4), `sessionsPerSocket=` (16), `failoverTimeout=` (ms, 10000);
+  - `smart=off`: one native connection with one session per JDBC connection, to the first host (the driver before SE2495).
 - Statements: `Statement`, `PreparedStatement` (prepared on the server once), batches, generated keys (`LAST_INSERT_ID`), transactions with `setAutoCommit(false)`.
 - Values: `getObject` gives `Long`/`Integer`, `BigDecimal`, `Double`/`Float`, `java.sql.Date`, `Timestamp`, `String` (and TIME as text), `byte[]`.
 - Errors are `ServerError` (a `SQLException`) with `name`, `retryable`, `retryAfterMs` and `leader`; retryable ones come as `SQLTransientException`.
@@ -25,4 +28,7 @@ try (Connection c = DriverManager.getConnection("jdbc:sprig://db.example.com:547
 . /build/drivers-tools/env.sh          # see ../README.md
 mvn -q -o package -DskipTests || mvn -q package -DskipTests
 SPRIG_CONFORMANCE_SERVER=<path to the conformance_server example> java -cp target/classes:target/test-classes io.sprigdb.jdbc.Conformance ../conformance/cases
+java -cp target/classes:target/test-classes io.sprigdb.jdbc.ClusterTest     # the smart driver against scripted nodes
 ```
+
+Live checks against a `tools/live/stack.sh up 3` stack with `stack.sh env` exported: `io.sprigdb.jdbc.Live` (the smoke; `SPRIG_LIVE_URL_PARAMS=&smart=off` for the plain driver), `io.sprigdb.jdbc.SmartLive d1|d2` (no hop between nodes; failover after `kill -9` of the leader) and `io.sprigdb.jdbc.Bench` (throughput).

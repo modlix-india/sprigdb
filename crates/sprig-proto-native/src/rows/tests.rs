@@ -239,3 +239,85 @@ fn varints() {
         assert!(s.is_empty());
     }
 }
+
+/// Writes `row` value by value, text and bytes through their own calls.
+fn write_row(enc: &mut RowEncoder, row: &[Value]) -> Result<(), ProtocolError> {
+    let mut w = enc.row();
+    for v in row {
+        match v {
+            Value::Text(s) => w.text(s)?,
+            Value::Bytes(b) => w.bytes(b)?,
+            Value::Null => w.null()?,
+            v => w.value(v)?,
+        }
+    }
+    w.finish()
+}
+
+#[test]
+fn rows_written_value_by_value_match_push_byte_for_byte() {
+    let full: Vec<Value> = ALL.iter().map(|t| sample(*t)).collect();
+    let nulls: Vec<Value> = ALL
+        .iter()
+        .enumerate()
+        .map(|(i, t)| if i % 3 == 1 { Value::Null } else { sample(*t) })
+        .collect();
+    let rows = [full, nulls, vec![Value::Null; ALL.len()]];
+    let mut pushed = RowEncoder::new(ALL.to_vec());
+    let mut written = RowEncoder::new(ALL.to_vec());
+    for r in &rows {
+        pushed.push(r).unwrap();
+        write_row(&mut written, r).unwrap();
+        assert_eq!(written.len(), pushed.len());
+    }
+    assert_eq!(written.rows(), 3);
+    assert_eq!(written.finish(), pushed.finish());
+    // Each type alone, and through `value` for text and bytes too.
+    for t in ALL {
+        let mut a = RowEncoder::new(vec![t]);
+        let mut b = RowEncoder::new(vec![t]);
+        a.push(&[sample(t)]).unwrap();
+        let mut w = b.row();
+        w.value(&sample(t)).unwrap();
+        w.finish().unwrap();
+        assert_eq!(a.finish(), b.finish(), "{t:?}");
+    }
+}
+
+#[test]
+fn a_refused_or_short_row_written_value_by_value_leaves_the_batch_unchanged() {
+    let types = vec![WireType::Int8, WireType::String, WireType::Bytes];
+    let mut enc = RowEncoder::new(types.clone());
+    write_row(
+        &mut enc,
+        &[Value::Int(1), Value::Text("a".into()), Value::Null],
+    )
+    .unwrap();
+    let before = enc.len();
+    // Out of range, the wrong type, text for bytes, bytes for text.
+    for bad in [
+        vec![Value::Int(128), Value::Null, Value::Null],
+        vec![Value::UInt(1), Value::Null, Value::Null],
+        vec![Value::Int(1), Value::Null, Value::Text("x".into())],
+        vec![
+            Value::Int(1),
+            Value::Bytes(Bytes::from_static(b"x")),
+            Value::Null,
+        ],
+        vec![Value::Int(1), Value::Null],
+        vec![Value::Int(1), Value::Null, Value::Null, Value::Null],
+    ] {
+        assert!(write_row(&mut enc, &bad).is_err(), "{bad:?}");
+        assert_eq!(enc.len(), before, "{bad:?}");
+    }
+    // A writer dropped part way leaves nothing either.
+    {
+        let mut w = enc.row();
+        w.value(&Value::Int(2)).unwrap();
+    }
+    assert_eq!((enc.len(), enc.rows()), (before, 1));
+    assert_eq!(
+        decode_batch(&types, &enc.finish()).unwrap(),
+        vec![vec![Value::Int(1), Value::Text("a".into()), Value::Null]]
+    );
+}

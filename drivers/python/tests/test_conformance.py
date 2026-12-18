@@ -77,8 +77,12 @@ def error(e):
     a = e.args[0] if len(e.args) == 1 else e.args
     if not (isinstance(a, tuple) and len(a) == 7) or a[0] in ("driver", "config"):
         return {"error": {"driver": str(a[3] if isinstance(a, tuple) else e)}}
-    kind, code, sqlstate, message, retryable, _after, _leader = a
-    return {"error": {"code": code, "sqlstate": sqlstate, "message": message, "retryable": retryable}}
+    kind, code, sqlstate, message, retryable, _after, leader = a
+    out = {"code": code, "sqlstate": sqlstate, "message": message, "retryable": retryable}
+    # `leader` only when the server named one (39110, 39502).
+    if leader:
+        out["leader"] = leader
+    return {"error": out}
 
 
 def param(p):
@@ -121,6 +125,11 @@ def run_steps(conn, steps):
                 sess.close()
                 return {"ok": True}
             out.append(attempt(f))
+        elif op == "login":
+            # The login already succeeded (a redirect case's login step).
+            out.append({"ok": True})
+        elif op == "layout":
+            out.append(attempt(lambda: {"layout": conn.layout()}))
         elif op == "limits":
             sess.set_limits(s.get("max_rows", 0), s.get("max_bytes", 0))
             out.append({"ok": True})
@@ -161,15 +170,27 @@ class Conformance(unittest.TestCase):
                 self.assertTrue(line.startswith("listening "), line)
                 host, port = line.split(" ", 1)[1].rsplit(":", 1)
                 login = case["login"]
-                conn = _native.Connection(host, int(port), login["user"], login["password"], tls="off")
-                results = run_steps(conn, case["steps"])
-                conn.close()
+                # A login that asks to be told where the tenant is served (SE2497).
+                redirect = bool(login.get("redirect"))
+                attributes = [("sprig_redirect", "1")] if redirect else None
+                try:
+                    conn = _native.Connection(host, int(port), login["user"], login["password"], tls="off",
+                                              attributes=attributes)
+                except RuntimeError as e:
+                    # A refused login is the login step's result.
+                    if not redirect:
+                        raise
+                    conn, results = None, [error(e)]
+                if conn is not None:
+                    results = run_steps(conn, case["steps"])
+                    conn.close()
                 rest = p.stdout.read()
                 self.assertEqual(p.wait(timeout=10), 0, rest)
                 self.assertEqual(len(results), len(case["results"]))
                 for i, (got, want) in enumerate(zip(results, case["results"])):
                     self.assertEqual(got, want, f"{case['name']} step {i}: {case['steps'][i]}")
                 ran += 1
+        print(f"{ran} cases", flush=True)
         self.assertGreater(ran, 0, "no recorded cases")
 
 

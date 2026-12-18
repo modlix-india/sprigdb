@@ -158,6 +158,12 @@ impl Reader<'_> {
         self.binary(0)
     }
 
+    /// One expression binding tighter than every comparison (a
+    /// partitioning expression: the servers read nothing looser there).
+    pub(crate) fn arith(&mut self) -> Result<E, Bad> {
+        self.binary(P_BITOR)
+    }
+
     fn binary(&mut self, min: u8) -> Result<E, Bad> {
         if self.depth >= MAX_DEPTH {
             return Err(Bad::Syntax(self.i));

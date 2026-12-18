@@ -1,0 +1,59 @@
+{
+  "name": "05-redirect",
+  "about": "A login that asks to be told where the tenant is served (Hello attribute sprig_redirect = 1, SE2497) reaches a node that doesn't serve it: AuthStart is answered with 39502, retryable, whose leader names the serving node's native host:port, and the connection ends. Recorded through a non-leading gateway of a 3-gateway stack.",
+  "login": {
+    "user": "acme.app",
+    "password": "sprig-dev-app",
+    "redirect": true
+  },
+  "steps": [
+    {
+      "op": "login"
+    }
+  ],
+  "results": [
+    {
+      "error": {
+        "code": 39502,
+        "sqlstate": "08S01",
+        "message": "this tenant is served on another node: connect to 127.0.0.1:15110",
+        "retryable": true,
+        "leader": "127.0.0.1:15110"
+      }
+    }
+  ],
+  "frames": [
+    {
+      "dir": ">",
+      "kind": "Hello",
+      "channel": 0,
+      "request": 1,
+      "last": false,
+      "body": "08011001221173707269672d6472697665722d727573742a05302e302e3132130a0e73707269675f7265646972656374120131"
+    },
+    {
+      "dir": "<",
+      "kind": "Welcome",
+      "channel": 0,
+      "request": 1,
+      "last": false,
+      "body": "08011a0d5370726967444220302e302e31220d534352414d2d5348412d323536220642454152455228013080808008384040800148808040"
+    },
+    {
+      "dir": ">",
+      "kind": "AuthStart",
+      "channel": 0,
+      "request": 2,
+      "last": false,
+      "body": "0a0d534352414d2d5348412d323536120861636d652e6170701a286e2c2c6e3d61636d652e6170702c723d30764574323848326e567a75575a34514d713173626a795f"
+    },
+    {
+      "dir": "<",
+      "kind": "Error",
+      "channel": 0,
+      "request": 2,
+      "last": true,
+      "body": "08ceb402121645525f53505249475f53455353494f4e5f4d4f5645441a0530385330312241746869732074656e616e7420697320736572766564206f6e20616e6f74686572206e6f64653a20636f6e6e65637420746f203132372e302e302e313a313531313028013a0f3132372e302e302e313a3135313130"
+    }
+  ]
+}

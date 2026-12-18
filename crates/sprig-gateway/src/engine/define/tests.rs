@@ -1288,3 +1288,187 @@ fn skipped_clauses_note_as_mariadb_does() {
         );
     }
 }
+
+/// SE2531: a partitioning expression gets the servers' answer (black-box,
+/// mysql:8.4 and mariadb:11.8; target/delegate/partmod/probe/allow*.sql):
+/// arithmetic only, the allowed functions, of the row alone, an integer.
+#[test]
+#[allow(clippy::too_many_lines)] // one row per probed expression
+fn partitioning_expressions_get_the_servers_errors() {
+    let code = |e: &str, mysql: bool| {
+        let sql = format!(
+            "create table t1 (id int, d date, ts timestamp null, dt datetime, s varchar(10), \
+             f double, dc decimal(10,2)) partition by hash ({e}) partitions 3"
+        );
+        let c = Ctx {
+            mysql,
+            db_cs: ("utf8mb4".into(), "utf8mb4_uca1400_ai_ci".into()),
+        };
+        match create(&sql, &c) {
+            Ok(_) => 0,
+            Err(e) => e.protocol().mysql_errno,
+        }
+    };
+    let cases: &[(&str, u16)] = &[
+        ("id MOD 3", 0),
+        ("id % 3", 0),
+        ("MOD(id, 3)", 0),
+        ("id MOD 3 MOD 2", 0),
+        ("id MOD 3 + id DIV 2", 0),
+        ("-id", 0),
+        ("id - -1", 0),
+        ("ABS(id) MOD 3", 0),
+        ("CEILING(dc)", 0),
+        ("id DIV 2.5", 0),
+        ("f DIV 2", 0),
+        ("id + d", 0),
+        ("YEAR(d)", 0),
+        ("TO_DAYS(dt)", 0),
+        ("TO_SECONDS(d)", 0),
+        ("HOUR(dt)", 0),
+        ("EXTRACT(YEAR_MONTH FROM d)", 0),
+        ("EXTRACT(MICROSECOND FROM dt)", 0),
+        ("UNIX_TIMESTAMP(ts) + id", 0),
+        ("DATEDIFF(dt, d)", 0),
+        ("id MOD 0", 0),
+        ("id + 0x0a", 0),
+        ("id DIV NULL", 0),
+        ("id > 5", 1064),
+        ("id = 1", 1064),
+        ("id IS NULL", 1064),
+        ("NOT id", 1064),
+        ("id AND 1", 1064),
+        ("id XOR 1", 1064),
+        ("id IN (1,2)", 1064),
+        ("id BETWEEN 1 AND 2", 1064),
+        ("id LIKE 1", 1064),
+        ("RAND()", 1064),
+        ("id + RAND()", 1064),
+        ("NOW()", 1064),
+        ("CURRENT_TIMESTAMP", 1064),
+        ("UUID()", 1064),
+        ("USER()", 1064),
+        ("SLEEP(1)", 1064),
+        ("id + UNIX_TIMESTAMP()", 1064),
+        ("@a", 1064),
+        ("id + @a", 1064),
+        ("id / 2", 1564),
+        ("FLOOR(id / 2)", 1564),
+        ("id & 3", 1564),
+        ("id | 1", 1564),
+        ("id >> 1", 1564),
+        ("id ^ 1", 1564),
+        ("~id", 1564),
+        ("!id", 1564),
+        ("CHAR_LENGTH(s)", 1564),
+        ("ASCII(nosuch)", 1564),
+        ("CASE WHEN id > 1 THEN 1 ELSE 0 END", 1564),
+        ("IF(id > 1, 1, 0)", 1564),
+        ("CAST(id AS SIGNED)", 1564),
+        ("ROUND(id)", 1564),
+        ("WEEK(d)", 1564),
+        ("VERSION()", 1564),
+        ("ABS(id > 1)", 1564),
+        ("nosuch MOD 3", 1054),
+        ("s", 1659),
+        ("d", 1659),
+        ("1", 1486),
+        ("NULL", 1486),
+        ("b'1'", 1486),
+        ("ABS(NULL)", 1486),
+        ("TO_DAYS(NULL)", 1486),
+        ("EXTRACT(WEEK FROM d)", 1486),
+        ("EXTRACT(HOUR FROM ts)", 1486),
+        ("UNIX_TIMESTAMP(dt)", 1486),
+        ("DATEDIFF(d, '2020-01-01')", 1486),
+        ("id + TO_DAYS('2020-01-01')", 1486),
+        ("DAY(id)", 1486),
+        ("YEAR(s)", 1486),
+        ("YEAR(ts)", 1486),
+        ("HOUR(d)", 1486),
+        ("TIME_TO_SEC(d)", 1486),
+        ("id * 2.5", 1491),
+        ("id + 1e0", 1491),
+        ("dc MOD 3", 1491),
+        ("f MOD 3", 1491),
+        ("FLOOR(f)", 1491),
+        ("ABS(dc)", 1491),
+        ("MOD(f, 2)", 1491),
+        ("id + '1'", 1491),
+        ("id + s", 1491),
+        ("id + NULL", 1491),
+        ("id * NULL", 1491),
+        ("YEAR(d) + f", 1491),
+    ];
+    let mut wrong = Vec::new();
+    for &(e, want) in cases {
+        for mysql in [false, true] {
+            let got = code(e, mysql);
+            if got != want {
+                wrong.push(format!("{e} (mysql {mysql}): {got}, servers {want}"));
+            }
+        }
+    }
+    // Where the servers differ: x'..' is a string to MariaDB only.
+    for (mysql, want) in [(false, 1491), (true, 0)] {
+        let got = code("id + x'0a'", mysql);
+        if got != want {
+            wrong.push(format!("id + x'0a' (mysql {mysql}): {got}, server {want}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// SE2531: the servers' texts for the expression errors: a syntax error
+/// at the comparison; "random" quoted from the expression (MySQL) or its
+/// closing parenthesis (MariaDB); a `MOD` bound's constant.
+#[test]
+fn partitioning_expression_errors_read_as_the_servers() {
+    assert_eq!(
+        shown("create table t1 (id int) partition by hash (id > 5) partitions 3"),
+        "ERROR 1064: You have an error in your SQL syntax; check the manual that corresponds to \
+         your MariaDB server version for the right syntax to use near '> 5) partitions 3' at line 1"
+    );
+    assert_eq!(
+        shown("create table t1 (id int) partition by hash (RAND()) partitions 4"),
+        "ERROR 1064: Constant, random or timezone-dependent expressions in (sub)partitioning \
+         function are not allowed near ') partitions 4' at line 1"
+    );
+    let my = Ctx {
+        mysql: true,
+        db_cs: ("utf8mb4".into(), "utf8mb4_0900_ai_ci".into()),
+    };
+    let e = create(
+        "create table t1 (id int) partition by hash (id + RAND()) partitions 4",
+        &my,
+    )
+    .err()
+    .unwrap();
+    assert_eq!(
+        e.message,
+        "Constant, random or timezone-dependent expressions in (sub)partitioning function are \
+         not allowed near 'id + RAND()) partitions 4' at line 1"
+    );
+    assert_eq!(
+        shown("create table t1 (id int) partition by hash (id / 2) partitions 3"),
+        "ERROR 1564: This partition function is not allowed"
+    );
+    assert_eq!(
+        shown("create table t1 (id int) partition by hash (id * 2.5) partitions 3"),
+        "ERROR 1491: The PARTITION function returns the wrong type"
+    );
+    assert_eq!(
+        shown("create table t1 (id int) partition by hash (1) partitions 3"),
+        "ERROR 1486: Constant, random or timezone-dependent expressions in (sub)partitioning \
+         function are not allowed"
+    );
+    // `VALUES LESS THAN (10 MOD 4)`: 2, as both servers keep it.
+    let s = shown(
+        "create table rb (id int) partition by range (id) (partition a values less than \
+         (10 mod 4), partition b values less than maxvalue)",
+    );
+    assert!(s.contains("VALUES LESS THAN (2)"), "{s}");
+    // `%` prints as `MOD` (both servers' PARTITION_EXPRESSION on 3307).
+    let s = shown("create table hp (id int) partition by hash (id % 5) partitions 3");
+    assert!(s.contains("PARTITION BY HASH (`id` MOD 5)"), "{s}");
+}

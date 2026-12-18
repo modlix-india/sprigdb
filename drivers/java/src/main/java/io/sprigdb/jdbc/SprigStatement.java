@@ -28,7 +28,7 @@ class SprigStatement extends BasePreparedStatement {
     NativeSession.Result run(String sql, Object[] args) throws SQLException {
         check();
         conn.begin();
-        conn.session.maxRows = maxRows;
+        conn.session.setMaxRows(maxRows);
         try {
             last = conn.session.query(sql, args, queryTimeout * 1000);
         } catch (ServerError e) {

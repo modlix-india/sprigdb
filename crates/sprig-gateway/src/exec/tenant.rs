@@ -609,6 +609,10 @@ impl PassSession {
         let client = self.tenant.as_deref().is_some_and(|ts| !ts.types.internal);
         if client {
             self.release_hier_locks();
+            // A `?` outside a prepared statement: the server's 1064 there.
+            if let Some(e) = super::engine_seam::unparsed::placeholder(text, self.persona) {
+                return self.fail(out, &e).await;
+            }
         }
         // Any text statement may change a session variable or the current
         // database: the engine path reads them again.
@@ -1670,7 +1674,18 @@ impl PassSession {
                 }
                 return self.fail(out, &NameError::UnknownDatabase(db).into()).await;
             }
-            Err(e) => return self.fail(out, &e.into()).await,
+            Err(e) => {
+                let e: SprigError = e.into();
+                // The name layer's refusal of a text that starts with a
+                // clause: the server's syntax error there (SE2525).
+                if e.code() == Some(SprigCode::NameRewriteUnsupported)
+                    && let Some(syntax) =
+                        super::engine_seam::unparsed::clause_first(text, self.persona)
+                {
+                    return self.fail(out, &syntax).await;
+                }
+                return self.fail(out, &e).await;
+            }
         };
 
         // Several statements in one piece (a compound tail): forwarded as
@@ -2287,7 +2302,8 @@ impl PassSession {
         err: &SprigError,
     ) -> Result<Step> {
         // A function neither the engine nor the port's server has: the
-        // server's 1305 (SE2092).
+        // server's 1305 (SE2092). A wrong argument count names the
+        // function as the client wrote it.
         let named;
         let err = match self.eng.entry.as_deref().and_then(|client| {
             super::engine_seam::unparsed::no_such_function(
@@ -2296,6 +2312,7 @@ impl PassSession {
                 self.persona,
                 self.current_logical().as_deref(),
             )
+            .or_else(|| super::engine_seam::unparsed::written_function(err, client, self.persona))
         }) {
             Some(e) => {
                 named = e;
@@ -2984,6 +3001,13 @@ impl PassSession {
                         self.persona,
                         self.current_logical().as_deref(),
                     )
+                    .or_else(|| {
+                        super::engine_seam::unparsed::written_function(
+                            &e,
+                            &client_text,
+                            self.persona,
+                        )
+                    })
                     .unwrap_or(e)
                 });
         if let Some(summary) = prepared? {

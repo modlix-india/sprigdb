@@ -16,7 +16,9 @@
 //! ```
 
 use sprig_common::{Result, SprigError};
+use sprig_plan::access::KeyRange;
 use std::cmp::Ordering;
+use std::ops::Bound;
 
 use super::define::partition::{Lit, Method, Spec, Values};
 use super::expr::{self, Args, CExpr, CmpCx};
@@ -28,6 +30,20 @@ tokio::task_local! {
     /// `UPDATE`: the table object and the partitions a written row must be
     /// in (else 1748).
     pub(crate) static SELECTED: (u32, Vec<usize>);
+
+    /// An `EXPLAIN` whose statement names partitions (`t PARTITION (p,
+    /// ...)`): per table object, the partitions named. The partitions it
+    /// shows for that table are cut to them.
+    pub(crate) static EXPLAINED: Vec<(u32, Vec<usize>)>;
+}
+
+/// The partitions an `EXPLAIN` running under [`EXPLAINED`] names for table
+/// object `object`; `None`: all.
+pub(crate) fn explained(object: u32) -> Option<Vec<usize>> {
+    EXPLAINED
+        .try_with(|v| v.iter().find(|(o, _)| *o == object).map(|(_, p)| p.clone()))
+        .ok()
+        .flatten()
 }
 
 /// A table's partitioning as rows are judged by it.
@@ -235,6 +251,295 @@ impl Rule {
     }
 }
 
+/// The most integers of an interval the servers try one at a time when
+/// their partitioning can't place a whole interval (a `HASH`, or an
+/// expression other than a bare column); a wider interval may be in every
+/// partition. Black-box, both servers: `HASH (id DIV 40)` prunes `id
+/// BETWEEN 40 AND 71` to one partition, `BETWEEN 40 AND 72` not.
+const WALK: i128 = 32;
+
+/// An interval of a range's integer values: its ends, closed (`None`:
+/// open), and whether `NULL` is in it.
+struct Ints {
+    lo: Option<i128>,
+    hi: Option<i128>,
+    null: bool,
+    /// The values are unsigned.
+    unsigned: bool,
+}
+
+/// An integer key value (`None`: not an integer).
+fn int_value(d: &Datum) -> Option<i128> {
+    match d {
+        Datum::Int(v) => Some(i128::from(*v)),
+        Datum::UInt(v) => Some(i128::from(*v)),
+        _ => None,
+    }
+}
+
+/// `r`'s one-column values as an integer interval; `None` when a bound
+/// isn't an integer.
+fn ints(r: &KeyRange) -> Option<Ints> {
+    let mut unsigned = false;
+    let mut null = false;
+    let mut first = |b: &Bound<Vec<Datum>>| -> Option<Option<i128>> {
+        match b {
+            Bound::Unbounded => {
+                null = true;
+                Some(None)
+            }
+            Bound::Included(v) | Bound::Excluded(v) if v.first().is_none_or(Datum::is_null) => {
+                null |= matches!(b, Bound::Included(_));
+                Some(None)
+            }
+            Bound::Included(v) => {
+                unsigned |= matches!(v[0], Datum::UInt(_));
+                int_value(&v[0]).map(Some)
+            }
+            Bound::Excluded(v) => {
+                unsigned |= matches!(v[0], Datum::UInt(_));
+                int_value(&v[0]).map(|x| Some(x + 1))
+            }
+        }
+    };
+    let lo = first(&r.start)?;
+    let hi = match &r.end {
+        Bound::Unbounded => None,
+        Bound::Included(v) | Bound::Excluded(v) if v.first().is_none_or(Datum::is_null) => {
+            // Up to NULL: only NULL (NULL sorts first).
+            return Some(Ints {
+                lo: Some(1),
+                hi: Some(0),
+                null,
+                unsigned,
+            });
+        }
+        Bound::Included(v) => Some(int_value(&v[0])?),
+        Bound::Excluded(v) => Some(int_value(&v[0])? - 1),
+    };
+    Some(Ints {
+        lo,
+        hi,
+        null,
+        unsigned,
+    })
+}
+
+impl Rule {
+    /// For `EXPLAIN`: the columns of `def` (positions) whose values tell
+    /// this partitioning's partitions apart, in order; empty when no
+    /// condition can narrow it: `KEY` (the servers' own hash), or an
+    /// expression over more than one column.
+    pub(crate) fn prune_columns(&self, def: &TableDef) -> Vec<usize> {
+        if self.spec.method == Method::Key {
+            return Vec::new();
+        }
+        if self.spec.columns {
+            return self.cols.clone();
+        }
+        let mut names = Vec::new();
+        if let Some(e) = &self.spec.expr {
+            super::define::expr::columns(e, &mut names);
+        }
+        names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        match names.as_slice() {
+            [one] => def.column(one).into_iter().collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// For `EXPLAIN`: the partitions (positions, in order) holding the
+    /// rows whose [`Rule::prune_columns`] values lie in `ranges` (`None`:
+    /// any row), as both servers prune them (black-box, `mysql:8.4` and
+    /// `mariadb:11.8`):
+    ///
+    /// ```text
+    /// a value of every column        its row's partition (none: no partition takes it)
+    /// RANGE / LIST of a bare column  the partitions holding a value of the interval
+    /// RANGE COLUMNS                  the partitions whose bounds the interval meets
+    /// otherwise                      each integer of an interval of at most 32, placed
+    /// anything else (KEY, wider)     every partition
+    /// ```
+    pub(crate) fn prune(
+        &self,
+        def: &TableDef,
+        ranges: Option<&[KeyRange]>,
+        a: &Args<'_>,
+    ) -> Vec<usize> {
+        let n = self.spec.parts.len();
+        let cols = self.prune_columns(def);
+        let (Some(ranges), false) = (ranges, cols.is_empty()) else {
+            return (0..n).collect();
+        };
+        let mut hit = vec![false; n];
+        for r in ranges {
+            let Some(parts) = self.prune_range(def, &cols, r, a) else {
+                return (0..n).collect();
+            };
+            for p in parts {
+                if let Some(h) = hit.get_mut(p) {
+                    *h = true;
+                }
+            }
+        }
+        (0..n).filter(|&i| hit[i]).collect()
+    }
+
+    /// The partitions of one range; `None`: any partition.
+    fn prune_range(
+        &self,
+        def: &TableDef,
+        cols: &[usize],
+        r: &KeyRange,
+        a: &Args<'_>,
+    ) -> Option<Vec<usize>> {
+        if let (Bound::Included(lo), Bound::Included(hi)) = (&r.start, &r.end)
+            && lo.len() == cols.len()
+            && lo == hi
+        {
+            return self.place_values(def, cols, lo, a);
+        }
+        if self.spec.columns {
+            return (self.spec.method == Method::Range).then(|| self.columns_met(def, r, a));
+        }
+        let iv = ints(r)?;
+        let bare = matches!(&self.spec.expr, Some(super::define::expr::E::Col(_)));
+        let n = self.spec.parts.len();
+        if bare && self.spec.method == Method::Range {
+            let lo = iv.lo.unwrap_or(i128::MIN);
+            let hi = iv.hi.unwrap_or(i128::MAX);
+            let mut below = i128::MIN;
+            let mut out = Vec::new();
+            for (i, p) in self.spec.parts.iter().enumerate() {
+                let upper = match &p.values {
+                    Values::LessThan(b) => match b.first() {
+                        Some(Lit::Int(h)) => i128::from(*h),
+                        _ => i128::MAX,
+                    },
+                    _ => return None,
+                };
+                // NULL goes to the first partition.
+                if (lo < upper && hi >= below && lo <= hi) || (iv.null && i == 0) {
+                    out.push(i);
+                }
+                below = upper;
+            }
+            return Some(out);
+        }
+        if bare && self.spec.method == Method::List {
+            let lo = iv.lo.unwrap_or(i128::MIN);
+            let hi = iv.hi.unwrap_or(i128::MAX);
+            let held = |l: &Lit| match l {
+                Lit::Int(v) => (lo..=hi).contains(&i128::from(*v)),
+                Lit::Null => iv.null,
+                _ => false,
+            };
+            return Some(
+                (0..n)
+                    .filter(|&i| {
+                        matches!(&self.spec.parts[i].values,
+                            Values::In(items) if items.iter().any(|t| t.first().is_some_and(held)))
+                    })
+                    .collect(),
+            );
+        }
+        // One at a time, as both servers walk a short interval.
+        let (Some(lo), Some(hi)) = (iv.lo, iv.hi) else {
+            return None;
+        };
+        if hi.saturating_sub(lo) >= WALK {
+            return None;
+        }
+        let mut out = Vec::new();
+        if iv.null {
+            out.extend(self.place_values(def, cols, &[Datum::Null], a)?);
+        }
+        for v in lo..=hi {
+            let d = if iv.unsigned {
+                Datum::UInt(u64::try_from(v).ok()?)
+            } else {
+                Datum::Int(i64::try_from(v).ok()?)
+            };
+            out.extend(self.place_values(def, cols, &[d], a)?);
+        }
+        Some(out)
+    }
+
+    /// The partition of a row whose `cols` hold `vals` (the rest `NULL`);
+    /// `None` when it can't be told (`KEY`, an expression's error).
+    fn place_values(
+        &self,
+        def: &TableDef,
+        cols: &[usize],
+        vals: &[Datum],
+        a: &Args<'_>,
+    ) -> Option<Vec<usize>> {
+        let mut row = vec![
+            Datum::Null;
+            def.columns
+                .len()
+                .max(cols.iter().max().map_or(0, |m| m + 1))
+        ];
+        for (&c, v) in cols.iter().zip(vals) {
+            row[c] = v.clone();
+        }
+        match self.place(def, &row, a).ok()? {
+            Placed::In(i) => Some(vec![i]),
+            Placed::Nowhere(_) => Some(Vec::new()),
+            Placed::Unknown => None,
+        }
+    }
+
+    /// `RANGE COLUMNS`: the partitions whose bounds `r` meets. A
+    /// partition holds the rows from its predecessor's bound (its own
+    /// lower bound, included) to its own (excluded), compared column by
+    /// column; `r`'s ends are prefixes of the columns.
+    fn columns_met(&self, def: &TableDef, r: &KeyRange, a: &Args<'_>) -> Vec<usize> {
+        // Whether every row up to `end` sorts before `lower`.
+        let below = |end: &Bound<Vec<Datum>>, lower: &[Lit]| -> bool {
+            let (Bound::Included(v) | Bound::Excluded(v)) = end else {
+                return false;
+            };
+            for (j, d) in v.iter().enumerate() {
+                let Some(l) = lower.get(j) else { return false };
+                match Self::cmp(def, self.cols.get(j).copied().unwrap_or(0), d, l, a) {
+                    Some(Ordering::Less) => return true,
+                    Some(Ordering::Equal) => {}
+                    _ => return false,
+                }
+            }
+            matches!(end, Bound::Excluded(_)) && v.len() == lower.len()
+        };
+        // Whether every row from `start` sorts at or after `upper`.
+        let above = |start: &Bound<Vec<Datum>>, upper: &[Lit]| -> bool {
+            let (Bound::Included(v) | Bound::Excluded(v)) = start else {
+                return false;
+            };
+            for (j, d) in v.iter().enumerate() {
+                let Some(u) = upper.get(j) else { return false };
+                match Self::cmp(def, self.cols.get(j).copied().unwrap_or(0), d, u, a) {
+                    Some(Ordering::Greater) => return true,
+                    Some(Ordering::Equal) => {}
+                    _ => return false,
+                }
+            }
+            v.len() == upper.len()
+        };
+        let mut lower: Option<&[Lit]> = None;
+        let mut out = Vec::new();
+        for (i, p) in self.spec.parts.iter().enumerate() {
+            let Values::LessThan(upper) = &p.values else {
+                return (0..self.spec.parts.len()).collect();
+            };
+            if !lower.is_some_and(|l| below(&r.end, l)) && !above(&r.start, upper) {
+                out.push(i);
+            }
+            lower = Some(upper);
+        }
+        out
+    }
+}
+
 /// 1526 for a row no partition takes.
 pub(crate) fn nowhere(value: &str) -> SprigError {
     SprigError::standard(
@@ -323,7 +628,11 @@ fn below(cols: &[String], bound: &[Lit]) -> Option<String> {
 pub(crate) fn condition(spec: &Spec, which: &[usize]) -> Option<String> {
     use super::define::expr::{print, quote_name};
     let n = spec.parts.len();
-    let e = spec.expr.as_ref().map(|x| format!("({})", print(x)));
+    // `MOD` as `%`: the statement this goes into reads only `%` (SE2530).
+    let e = spec
+        .expr
+        .as_ref()
+        .map(|x| format!("({})", super::table::mod_operator(&print(x))));
     let cols: Vec<String> = spec.cols.iter().map(|c| quote_name(c)).collect();
     let mut ors = Vec::new();
     for &i in which {
@@ -447,6 +756,217 @@ pub(crate) fn condition(spec: &Spec, which: &[usize]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sprig_common::ids::{DbId, ObjectId};
+
+    /// A table `t (id INT, k INT, s VARCHAR(5))` partitioned by `by`.
+    fn rule_of(by: &str) -> (std::sync::Arc<TableDef>, std::sync::Arc<Rule>) {
+        let sql = format!(
+            "CREATE TABLE `t` (\n  `id` int(11) DEFAULT NULL,\n  `k` int(11) DEFAULT NULL,\n               `s` varchar(5) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4\n {by}"
+        );
+        let def = super::super::table::parse(ObjectId(3), 1, DbId(1), &sql).unwrap();
+        let rule = def.partition.clone().expect("partitioned");
+        (def, rule)
+    }
+
+    fn args() -> Args<'static> {
+        Args {
+            params: &[],
+            param_bytes: &[],
+            env: super::super::assign::Env::STRICT,
+            now: std::sync::OnceLock::new(),
+            conds: expr::Conds::default(),
+        }
+    }
+
+    fn int(v: i64) -> Vec<Datum> {
+        vec![Datum::Int(v)]
+    }
+
+    fn pt(v: i64) -> KeyRange {
+        KeyRange::point(int(v))
+    }
+
+    fn iv(lo: Bound<Vec<Datum>>, hi: Bound<Vec<Datum>>) -> KeyRange {
+        KeyRange { start: lo, end: hi }
+    }
+
+    /// The partitions' names `ranges` prune to.
+    fn names(by: &str, ranges: Option<&[KeyRange]>) -> Vec<String> {
+        let (def, rule) = rule_of(by);
+        rule.prune(&def, ranges, &args())
+            .into_iter()
+            .map(|i| rule.spec.parts[i].name.clone())
+            .collect()
+    }
+
+    use Bound::{Excluded as X, Included as I, Unbounded as U};
+
+    #[test]
+    fn explain_prunes_as_both_servers() {
+        // Each against mysql:8.4 and mariadb:11.8 (EXPLAIN [PARTITIONS]).
+        let hash = "PARTITION BY HASH (id) PARTITIONS 4";
+        assert_eq!(names(hash, None), ["p0", "p1", "p2", "p3"]);
+        assert_eq!(names(hash, Some(&[pt(6)])), ["p2"]);
+        assert_eq!(names(hash, Some(&[pt(1), pt(5), pt(9), pt(13)])), ["p1"]);
+        // A short interval is walked: BETWEEN 3 AND 5; `> 2 AND < 6`.
+        assert_eq!(
+            names(hash, Some(&[iv(I(int(3)), I(int(5)))])),
+            ["p0", "p1", "p3"]
+        );
+        assert_eq!(
+            names(hash, Some(&[iv(X(int(2)), X(int(6)))])),
+            ["p0", "p1", "p3"]
+        );
+        // An open one isn't.
+        assert_eq!(
+            names(hash, Some(&[iv(X(int(98)), U)])),
+            ["p0", "p1", "p2", "p3"]
+        );
+        // NULL hashes to 0.
+        assert_eq!(
+            names(hash, Some(&[KeyRange::point(vec![Datum::Null])])),
+            ["p0"]
+        );
+        // HASH (id DIV 40): 32 integers walked, 33 not.
+        let div = "PARTITION BY HASH (id DIV 40) PARTITIONS 3";
+        assert_eq!(names(div, Some(&[iv(I(int(40)), I(int(71)))])), ["p1"]);
+        assert_eq!(
+            names(div, Some(&[iv(I(int(40)), I(int(72)))])),
+            ["p0", "p1", "p2"]
+        );
+        assert_eq!(names(div, Some(&[pt(15)])), ["p0"]);
+        let range = "PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (10),                      PARTITION p1 VALUES LESS THAN (100), PARTITION p2 VALUES LESS THAN MAXVALUE)";
+        assert_eq!(
+            names(range, Some(&[iv(X(vec![Datum::Null]), X(int(10)))])),
+            ["p0"]
+        );
+        assert_eq!(
+            names(range, Some(&[iv(X(vec![Datum::Null]), I(int(10)))])),
+            ["p0", "p1"]
+        );
+        assert_eq!(
+            names(range, Some(&[iv(I(int(5)), I(int(50)))])),
+            ["p0", "p1"]
+        );
+        assert_eq!(names(range, Some(&[iv(X(int(150)), U)])), ["p2"]);
+        assert_eq!(names(range, Some(&[pt(5), pt(500)])), ["p0", "p2"]);
+        assert_eq!(names(range, Some(&[pt(50)])), ["p1"]);
+        // RANGE of an expression: only walked.
+        let rexpr = "PARTITION BY RANGE (id DIV 10) (PARTITION a VALUES LESS THAN (2),                      PARTITION b VALUES LESS THAN (5), PARTITION c VALUES LESS THAN MAXVALUE)";
+        assert_eq!(
+            names(rexpr, Some(&[iv(X(vec![Datum::Null]), X(int(15)))])),
+            ["a", "b", "c"]
+        );
+        assert_eq!(names(rexpr, Some(&[pt(30)])), ["b"]);
+        let list =
+            "PARTITION BY LIST (id) (PARTITION a VALUES IN (1,2,3), PARTITION b VALUES IN (4,5,6))";
+        assert_eq!(
+            names(list, Some(&[iv(X(vec![Datum::Null]), X(int(3)))])),
+            ["a"]
+        );
+        assert_eq!(names(list, Some(&[iv(I(int(2)), I(int(5)))])), ["a", "b"]);
+        assert_eq!(names(list, Some(&[iv(X(int(4)), U)])), ["b"]);
+        assert_eq!(names(list, Some(&[pt(5)])), ["b"]);
+        assert!(names(list, Some(&[pt(9)])).is_empty());
+        let lexpr = "PARTITION BY LIST (id DIV 2) (PARTITION x VALUES IN (0, 1), \
+                     PARTITION y VALUES IN (2), PARTITION z VALUES IN (3))";
+        assert_eq!(names(lexpr, Some(&[iv(I(int(3)), I(int(4)))])), ["x", "y"]);
+        assert_eq!(names(lexpr, Some(&[iv(X(int(3)), U)])), ["x", "y", "z"]);
+        // RANGE COLUMNS: a prefix of the columns meets the bounds.
+        let rc = "PARTITION BY RANGE COLUMNS (id, s) (PARTITION q0 VALUES LESS THAN (10, 'm'),                   PARTITION q1 VALUES LESS THAN (20, MAXVALUE),                   PARTITION q2 VALUES LESS THAN (MAXVALUE, MAXVALUE))";
+        assert_eq!(names(rc, Some(&[pt(15)])), ["q1"]);
+        assert_eq!(names(rc, Some(&[pt(10)])), ["q0", "q1"]);
+        assert_eq!(
+            names(rc, Some(&[iv(X(vec![Datum::Null]), X(int(5)))])),
+            ["q0"]
+        );
+        assert_eq!(names(rc, Some(&[iv(X(int(25)), U)])), ["q2"]);
+        assert_eq!(names(rc, Some(&[iv(I(int(10)), I(int(12)))])), ["q0", "q1"]);
+        // KEY: the servers' own hash, not known here: every partition.
+        let key = "PARTITION BY KEY (id) PARTITIONS 3";
+        assert_eq!(names(key, Some(&[pt(2)])), ["p0", "p1", "p2"]);
+        let (def, rule) = rule_of(key);
+        assert!(rule.prune_columns(&def).is_empty());
+        let (def, rule) = rule_of(rc);
+        assert_eq!(rule.prune_columns(&def), [0, 2]);
+    }
+
+    /// SE2530: `MOD` (and `%`, printed `MOD`) places rows by the
+    /// remainder; it placed them by the left operand. Each against
+    /// mysql:8.4 and mariadb:11.8 (target/delegate/partmod/probe).
+    #[test]
+    fn mod_places_rows_by_the_remainder() {
+        let place = |by: &str, v: i64| {
+            let (def, rule) = rule_of(by);
+            rule.place(&def, &[Datum::Int(v), Datum::Null, Datum::Null], &args())
+                .unwrap()
+        };
+        let list = "PARTITION BY LIST (id MOD 3) (PARTITION x VALUES IN (0), \
+                    PARTITION y VALUES IN (1), PARTITION z VALUES IN (2))";
+        assert_eq!(place(list, 3), Placed::In(0));
+        assert_eq!(place(list, 4), Placed::In(1));
+        assert_eq!(place(list, 5), Placed::In(2));
+        assert_eq!(place(list, -3), Placed::In(0));
+        assert_eq!(place(list, -4), Placed::Nowhere("-1".into()));
+        let hash = "PARTITION BY HASH (id MOD 7) PARTITIONS 4";
+        let got: Vec<Placed> = [1, 5, 9, 10, 13, 20, -6]
+            .iter()
+            .map(|&v| place(hash, v))
+            .collect();
+        assert_eq!(got, [1, 1, 2, 3, 2, 2, 2].map(Placed::In).to_vec());
+        let pct = "PARTITION BY HASH (id % 5) PARTITIONS 3";
+        let got: Vec<Placed> = [1, 4, 7, 8, 14].iter().map(|&v| place(pct, v)).collect();
+        assert_eq!(got, [1, 1, 2, 0, 1].map(Placed::In).to_vec());
+        let range = "PARTITION BY RANGE (id MOD 10) (PARTITION a VALUES LESS THAN (5), \
+                     PARTITION b VALUES LESS THAN (10))";
+        assert_eq!(place(range, 15), Placed::In(1));
+        assert_eq!(place(range, 28), Placed::In(1));
+        assert_eq!(place(range, 3), Placed::In(0));
+        // Precedence: `id MOD 4 + 1` is `(id MOD 4) + 1`; `MOD 5 MOD 3`
+        // goes left to right.
+        let ne = "PARTITION BY LIST (id MOD 4 + 1) (PARTITION a VALUES IN (1, 2), \
+                  PARTITION b VALUES IN (3, 4))";
+        let got: Vec<Placed> = [1, 2, 3, 4].iter().map(|&v| place(ne, v)).collect();
+        assert_eq!(got, [0, 1, 1, 0].map(Placed::In).to_vec());
+        let n2 = "PARTITION BY HASH (id MOD 5 MOD 3) PARTITIONS 3";
+        let got: Vec<Placed> = [4, 9, 13].iter().map(|&v| place(n2, v)).collect();
+        assert_eq!(got, [1, 1, 0].map(Placed::In).to_vec());
+    }
+
+    /// SE2530: `EXPLAIN`'s partitions (and so `PARTITION (p)`'s rows) of a
+    /// `MOD` table, as both servers list them.
+    #[test]
+    fn explain_prunes_a_mod_table_as_both_servers() {
+        let list = "PARTITION BY LIST (id MOD 3) (PARTITION x VALUES IN (0), \
+                    PARTITION y VALUES IN (1), PARTITION z VALUES IN (2))";
+        assert_eq!(names(list, Some(&[pt(4)])), ["y"]);
+        assert_eq!(names(list, Some(&[pt(3), pt(5)])), ["x", "z"]);
+        assert_eq!(names(list, Some(&[iv(I(int(6)), I(int(7)))])), ["x", "y"]);
+        let hash = "PARTITION BY HASH (id MOD 7) PARTITIONS 4";
+        assert_eq!(names(hash, Some(&[pt(13)])), ["p2"]);
+        let range = "PARTITION BY RANGE (id MOD 10) (PARTITION a VALUES LESS THAN (5), \
+                     PARTITION b VALUES LESS THAN (10))";
+        assert_eq!(names(range, Some(&[pt(15)])), ["b"]);
+    }
+
+    /// SE2530: `PARTITION (p)` of a `MOD` table names its rows by a
+    /// condition the statement reader takes (`MOD` was 39960 there).
+    #[test]
+    fn a_mod_partitions_condition_reads_as_a_statement() {
+        let (_, rule) = rule_of(
+            "PARTITION BY LIST (id MOD 3) (PARTITION x VALUES IN (0), \
+             PARTITION y VALUES IN (1), PARTITION z VALUES IN (2))",
+        );
+        let c = condition(&rule.spec, &[0, 2]).unwrap();
+        assert_eq!(c, "(((`id` % 3) IN (0)) OR ((`id` % 3) IN (2)))");
+        let (_, rule) = rule_of("PARTITION BY HASH (id MOD 7) PARTITIONS 4");
+        let c = condition(&rule.spec, &[1]).unwrap();
+        assert!(!c.contains(" MOD "), "{c}");
+        assert_eq!(
+            c,
+            "(IF((`id` % 7) IS NULL, 0, MOD(ABS((`id` % 7)), 4)) = 1)"
+        );
+    }
 
     #[test]
     fn linear_hash_follows_the_documented_algorithm() {

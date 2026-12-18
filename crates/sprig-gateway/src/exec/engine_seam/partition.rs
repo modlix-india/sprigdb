@@ -6,6 +6,7 @@
 //! DELETE / UPDATE t PARTITION (p) ... the clause goes, <p's rows> joins the WHERE
 //!                                     (an UPDATE's new row versions must stay in p: 1748)
 //! INSERT / REPLACE t PARTITION (p)    the clause goes; each row must go to p (1748)
+//! EXPLAIN ... t PARTITION (p) ...     described as written; t's partitions shown are p's
 //! errors: 1747 (the table isn't partitioned), 1735 (no such partition)
 //!
 //! ALTER TABLE t DROP | TRUNCATE PARTITION p   p's rows deleted, then the change
@@ -345,6 +346,12 @@ impl PassSession {
             return Ok(None);
         };
         let kind = first_word(sql);
+        if matches!(kind.as_str(), "EXPLAIN" | "DESCRIBE" | "DESC") {
+            return Box::pin(
+                self.engine_partition_explain(cx, sql, text, attrs, more, format, out),
+            )
+            .await;
+        }
         if !matches!(
             kind.as_str(),
             "SELECT" | "WITH" | "INSERT" | "REPLACE" | "UPDATE" | "DELETE"
@@ -462,6 +469,52 @@ impl PassSession {
             }
             None => REWRITTEN.scope((), run).await?,
         };
+        Ok(Some(step))
+    }
+
+    /// An `EXPLAIN` of a statement naming partitions (`t PARTITION (p,
+    /// ...)`): described as written, the partitions it shows for each such
+    /// table cut to those named (`engine::partition::EXPLAINED`), as both
+    /// servers show them; `KEY` partitioning too (no rows are read).
+    /// `None`: no such clause.
+    #[allow(clippy::too_many_arguments)]
+    async fn engine_partition_explain(
+        &mut self,
+        cx: &mut ExecCtx<'_>,
+        sql: &str,
+        text: &Bytes,
+        attrs: &QueryAttrs,
+        more: bool,
+        format: RowFormat,
+        out: &mut dyn ResultSink,
+    ) -> Result<Option<Step>> {
+        let found = clauses(sql);
+        if found.is_empty() {
+            return Ok(None);
+        }
+        let current = self.current_logical();
+        let mut named: Vec<(u32, Vec<usize>)> = Vec::new();
+        for c in &found {
+            let Some(db) = c.db.clone().or_else(|| current.clone()) else {
+                return Ok(None);
+            };
+            let Some(def) = self.partition_table(&db, &c.table).await else {
+                return Ok(None);
+            };
+            let parts = match Self::partition_numbers(&def, &c.parts) {
+                Ok((_, p)) => p,
+                Err(e) => return Ok(Some(self.fail(out, &e).await?)),
+            };
+            let object = u32::try_from(def.object.0).unwrap_or(u32::MAX);
+            match named.iter_mut().find(|(o, _)| *o == object) {
+                Some((_, p)) => p.extend(parts),
+                None => named.push((object, parts)),
+            }
+        }
+        let run = Box::pin(self.tenant_text(cx, text, attrs, more, format, out));
+        let step = REWRITTEN
+            .scope((), crate::engine::partition::EXPLAINED.scope(named, run))
+            .await?;
         Ok(Some(step))
     }
 
@@ -597,6 +650,27 @@ fn partition_changes(sql: &str, def: &crate::engine::define::Def) -> Option<Vec<
     (!out.is_empty()).then_some(out)
 }
 
+/// What 1526 prints of a row `spec` places nowhere, as a select list:
+/// the `COLUMNS`, else the expression, `MOD` as `%` (the statement reader
+/// takes only `%`, SE2530).
+fn shown_value(spec: &Spec) -> String {
+    if spec.columns {
+        spec.cols
+            .iter()
+            .map(|c| q(c))
+            .collect::<Vec<_>>()
+            .join(", ")
+    } else {
+        spec.expr.as_ref().map_or_else(
+            || "NULL".to_owned(),
+            |e| {
+                let text = crate::engine::define::expr::print(e);
+                crate::engine::table::mod_operator(&text).into_owned()
+            },
+        )
+    }
+}
+
 /// 1526 for the first row of `db`.`table` no partition of `spec` takes.
 async fn check_rows(
     s: &mut PassSession,
@@ -609,17 +683,7 @@ async fn check_rows(
     let Some(cond) = crate::engine::partition::condition(spec, &all) else {
         return Ok(());
     };
-    let shown = if spec.columns {
-        spec.cols
-            .iter()
-            .map(|c| q(c))
-            .collect::<Vec<_>>()
-            .join(", ")
-    } else {
-        spec.expr
-            .as_ref()
-            .map_or_else(|| "NULL".to_owned(), crate::engine::define::expr::print)
-    };
+    let shown = shown_value(spec);
     let sql = format!(
         "SELECT {shown} FROM {}.{} WHERE NOT ({cond}) OR ({cond}) IS NULL LIMIT 1",
         q(db),
@@ -718,6 +782,24 @@ fn where_splice(sql: &str, cond: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SE2530: re-partitioning a table by a `MOD` expression checks its
+    /// rows with a statement the reader takes (was 39960 "the MOD
+    /// operator").
+    #[test]
+    fn a_mod_expression_is_shown_with_percent() {
+        let t = crate::engine::define::lex::lex(
+            "PARTITION BY LIST (id MOD 2) (PARTITION e VALUES IN (0), PARTITION o VALUES IN (1))",
+        )
+        .unwrap();
+        let mut p = crate::engine::define::P {
+            t: &t,
+            i: 0,
+            mysql: false,
+        };
+        let spec = crate::engine::define::partition::read(&mut p, "utf8mb4").unwrap();
+        assert_eq!(shown_value(&spec), "`id` % 2");
+    }
 
     #[test]
     fn partition_clauses_are_found() {

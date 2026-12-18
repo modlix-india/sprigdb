@@ -51,6 +51,11 @@ pub struct ExplainRow {
     /// step's partitions, and in the JSON form's `remote`); `None` for a
     /// table that isn't split.
     pub placement: Option<Placement>,
+    /// The partitions of a partitioned table (`PARTITION BY`) the step
+    /// reads, as the servers prune them; `None` for a table that isn't
+    /// partitioned. They are the step's partitions, before a split table's
+    /// shards.
+    pub parts: Option<Vec<String>>,
 }
 
 /// What `ANALYZE` measured of one step of a plan that ran.
@@ -94,6 +99,7 @@ impl ExplainRow {
             key_parts: Vec::new(),
             actual: None,
             placement: None,
+            parts: None,
         }
     }
 
@@ -111,11 +117,14 @@ impl ExplainRow {
         self.extra.join("; ")
     }
 
-    /// The step's partitions as the servers name them: a split table's
-    /// shards read, `shard<n>` in shard order; empty for a table that isn't
-    /// split.
+    /// The step's partitions as the servers name them: a partitioned
+    /// table's partitions read, else a split table's shards read,
+    /// `shard<n>` in shard order; empty for a table that is neither.
     #[must_use]
     pub fn partitions(&self) -> Vec<String> {
+        if let Some(p) = &self.parts {
+            return p.clone();
+        }
         self.placement
             .iter()
             .flat_map(|p| &p.shards)
@@ -307,20 +316,32 @@ pub(crate) fn describe_path(
 }
 
 /// The name of the last column [`as_rows`] adds for the MySQL port when a
-/// step reads a split table: each step's shards, as MySQL's `partitions`.
+/// step reads a split or partitioned table: each step's partitions (a
+/// split table's shards), as MySQL's `partitions`; also MariaDB's column of
+/// `EXPLAIN PARTITIONS`.
 pub(crate) const PARTITIONS_COLUMN: &str = "partitions";
+
+/// Where MariaDB's `EXPLAIN PARTITIONS` puts `partitions`: after `table`.
+pub(crate) const PARTITIONS_AT: usize = 3;
+
+/// The characters of MariaDB's `partitions` column (a MEDIUMTEXT: 25264128
+/// bytes in utf8mb4).
+pub(crate) const PARTITIONS_CHARS: u32 = 6_316_032;
 
 /// The plan as a result set with the servers' ten columns; `extended`
 /// (`EXPLAIN EXTENDED`, which the MySQL port sends for its plain
 /// `EXPLAIN`) adds `filtered` before `Extra`: the planner keeps no
 /// estimate of what a condition filters, so it is always 100.00. For the
-/// MySQL port, when a step reads a split table, a last column
-/// [`PARTITIONS_COLUMN`] carries each step's shards (`NULL` for a step that
-/// reads none); the port's output puts it where MySQL's `partitions` is.
+/// MySQL port, when a step reads a split or partitioned table, a last
+/// column [`PARTITIONS_COLUMN`] carries each step's partitions (`NULL` for
+/// a step that reads none); the port's output puts it where MySQL's
+/// `partitions` is. `partitions` (MariaDB's `EXPLAIN PARTITIONS`, never
+/// with `extended`) puts that column after `table`, for every plan.
 pub(crate) fn as_rows(
     rows: &[ExplainRow],
     session: &Session,
     extended: bool,
+    partitions: bool,
 ) -> (Box<dyn RowSource>, Vec<Column>) {
     let text = |n: u32| {
         ExprType::string(n, session.collation_connection, Derivation::Coercible).nullable()
@@ -361,9 +382,19 @@ pub(crate) fn as_rows(
         .nullable();
         columns.insert(9, ("filtered", filtered));
     }
-    let partitions = extended && !maria && rows.iter().any(|r| r.placement.is_some());
-    if partitions {
+    let last = extended
+        && !maria
+        && rows
+            .iter()
+            .any(|r| r.placement.is_some() || r.parts.is_some());
+    if last {
         columns.push((PARTITIONS_COLUMN, text(4096)));
+    }
+    // MariaDB's `EXPLAIN PARTITIONS`: `partitions` after `table`, a
+    // MEDIUMTEXT of 6316032 characters (the port's output sends it as the
+    // server types it).
+    if partitions {
+        columns.insert(PARTITIONS_AT, (PARTITIONS_COLUMN, text(PARTITIONS_CHARS)));
     }
     let opt = |s: &Option<String>| s.as_deref().map_or(Value::Null, Value::str);
     let data = rows
@@ -396,13 +427,16 @@ pub(crate) fn as_rows(
                     },
                 );
             }
+            let p = r.partitions();
+            let shown = if p.is_empty() {
+                Value::Null
+            } else {
+                Value::str(&p.join(","))
+            };
             if partitions {
-                let p = r.partitions();
-                row.push(if p.is_empty() {
-                    Value::Null
-                } else {
-                    Value::str(&p.join(","))
-                });
+                row.insert(PARTITIONS_AT, shown);
+            } else if last {
+                row.push(shown);
             }
             row
         })
@@ -477,7 +511,7 @@ pub fn analyze_answer(
             }],
         );
     }
-    let (mut src, mut columns) = as_rows(rows, session, true);
+    let (mut src, mut columns) = as_rows(rows, session, true, false);
     let mut data = Vec::new();
     let mut ctx = sprig_exec::Ctx::with_params(session, &[]);
     while let Ok(Some(r)) = src.next(&mut ctx) {
@@ -569,14 +603,14 @@ mod tests {
         });
         let small = ExplainRow::new(1, "SIMPLE", "small");
         let my = Session::new(Persona::MySql);
-        let (mut src, cols) = as_rows(&[split.clone(), small.clone()], &my, true);
+        let (mut src, cols) = as_rows(&[split.clone(), small.clone()], &my, true, false);
         assert_eq!(cols.len(), 12);
         assert_eq!(cols[11].name, PARTITIONS_COLUMN);
         let rows = all(&mut src, &my);
         assert_eq!(rows[0][11], Value::str("shard2,shard4"));
         assert_eq!(rows[1][11], Value::Null);
         // No split table: the eleven columns as before.
-        let (_, cols) = as_rows(std::slice::from_ref(&small), &my, true);
+        let (_, cols) = as_rows(std::slice::from_ref(&small), &my, true, false);
         assert_eq!(
             names(&cols),
             sprig_sql_columns(),
@@ -585,8 +619,88 @@ mod tests {
         // MariaDB's tabular form has no partitions (as the server's plain
         // `EXPLAIN`): ten or eleven columns, split or not.
         let ma = Session::new(Persona::MariaDb);
-        assert_eq!(as_rows(&[split.clone()], &ma, false).1.len(), 10);
-        assert_eq!(as_rows(&[split], &ma, true).1.len(), 11);
+        assert_eq!(as_rows(&[split.clone()], &ma, false, false).1.len(), 10);
+        assert_eq!(as_rows(&[split], &ma, true, false).1.len(), 11);
+    }
+
+    #[test]
+    fn mariadbs_explain_partitions_puts_them_after_table() {
+        let mut split = ExplainRow::new(1, "SIMPLE", "big");
+        split.placement = Some(Placement {
+            shards: vec![
+                ShardRead {
+                    shard: 2,
+                    remote: None,
+                },
+                ShardRead {
+                    shard: 3,
+                    remote: Some(2),
+                },
+            ],
+            pushed: Vec::new(),
+        });
+        let mut parted = ExplainRow::new(1, "SIMPLE", "h");
+        parted.parts = Some(vec!["p1".into(), "p3".into()]);
+        let plain = ExplainRow::new(1, "SIMPLE", "u");
+        let ma = Session::new(Persona::MariaDb);
+        let rows = [split.clone(), parted.clone(), plain.clone()];
+        let (mut src, cols) = as_rows(&rows, &ma, false, true);
+        assert_eq!(
+            names(&cols),
+            [
+                "id",
+                "select_type",
+                "table",
+                "partitions",
+                "type",
+                "possible_keys",
+                "key",
+                "key_len",
+                "ref",
+                "rows",
+                "Extra"
+            ]
+        );
+        // The server's MEDIUMTEXT: 25264128 bytes in utf8mb4.
+        assert_eq!(cols[3].ty.len, 6_316_032);
+        assert!(cols[3].ty.nullable);
+        let got = all(&mut src, &ma);
+        assert_eq!(got[0][3], Value::str("shard2,shard3"));
+        assert_eq!(got[1][3], Value::str("p1,p3"));
+        assert_eq!(got[2][3], Value::Null);
+        assert_eq!(got[1][2], Value::str("h"));
+        // Asked for on a plan of unsplit, unpartitioned tables: the column,
+        // NULL.
+        let (mut src, cols) = as_rows(std::slice::from_ref(&plain), &ma, false, true);
+        assert_eq!(cols.len(), 11);
+        assert_eq!(all(&mut src, &ma)[0][3], Value::Null);
+        // Not asked for: as before.
+        assert_eq!(as_rows(&rows, &ma, false, false).1.len(), 10);
+        // The MySQL port: a partitioned table's partitions in the last
+        // column, as a split table's shards.
+        let my = Session::new(Persona::MySql);
+        let (mut src, cols) = as_rows(&[parted, plain], &my, true, false);
+        assert_eq!(cols.len(), 12);
+        assert_eq!(cols[11].name, PARTITIONS_COLUMN);
+        let got = all(&mut src, &my);
+        assert_eq!(got[0][11], Value::str("p1,p3"));
+        assert_eq!(got[1][11], Value::Null);
+    }
+
+    #[test]
+    fn a_partitioned_tables_partitions_come_before_its_shards() {
+        let mut r = ExplainRow::new(1, "SIMPLE", "t");
+        r.placement = Some(Placement {
+            shards: vec![ShardRead {
+                shard: 2,
+                remote: Some(3),
+            }],
+            pushed: Vec::new(),
+        });
+        r.parts = Some(vec!["p0".into()]);
+        assert_eq!(r.partitions(), ["p0"]);
+        // The shards read elsewhere are still named.
+        assert_eq!(r.remote_reads(), vec![(3, vec!["shard2".to_owned()])]);
     }
 
     fn sprig_sql_columns() -> Vec<&'static str> {

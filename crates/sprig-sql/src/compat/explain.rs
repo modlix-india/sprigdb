@@ -705,6 +705,24 @@ mod tests {
     }
 
     #[test]
+    fn a_tree_names_no_partitions_or_shards() {
+        // MySQL 8.4's tree (FORMAT=TREE, EXPLAIN ANALYZE) lists no
+        // partitions, not even for `t PARTITION (p1)` (mysql:8.4.11): a
+        // plan whose JSON has `partitions` and SprigDB's `remote` draws
+        // the same tree as without them.
+        let bare = br#"{"query_block":{"select_id":1,"nested_loop":[{"table":{"table_name":"big","access_type":"ALL","loops":1,"rows":2000,"cost":0.3,"filtered":100,"attached_condition":"big.k = 7"}},{"table":{"table_name":"h","access_type":"eq_ref","key":"PRIMARY","used_key_parts":["id"],"ref":["d.big.k"],"loops":2000,"rows":1,"cost":0.5,"filtered":100}}]}}"#;
+        let placed = br#"{"query_block":{"select_id":1,"nested_loop":[{"table":{"table_name":"big","partitions":["shard2","shard3","shard4","shard5"],"access_type":"ALL","loops":1,"rows":2000,"cost":0.3,"filtered":100,"attached_condition":"big.k = 7","remote":{"reads":[{"node":2,"partitions":["shard3","shard5"]}],"pushed_down":["condition"]}}},{"table":{"table_name":"h","partitions":["p0","p1","p2","p3"],"access_type":"eq_ref","key":"PRIMARY","used_key_parts":["id"],"ref":["d.big.k"],"loops":2000,"rows":1,"cost":0.5,"filtered":100}}]}}"#;
+        for analyze in [false, true] {
+            let t = tree(placed, analyze, None).unwrap();
+            assert_eq!(t, tree(bare, analyze, None).unwrap());
+            assert!(
+                !t.contains("shard") && !t.contains("p0") && !t.contains("remote"),
+                "{t}"
+            );
+        }
+    }
+
+    #[test]
     fn explain_columns_are_recognised() {
         let names: Vec<&[u8]> = EXPLAIN_EXTENDED_COLUMNS
             .iter()

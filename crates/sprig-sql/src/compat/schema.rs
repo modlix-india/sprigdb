@@ -1069,7 +1069,13 @@ pub fn describe_target(text: &[u8], tokens: &[Token], nbe: bool) -> Option<Descr
         return None;
     }
 
-    if word(1).is_some_and(|w| NOT_TABLE.contains(&w.as_str())) {
+    // `EXPLAIN PARTITIONS t` (a name, not a statement, after it): both
+    // servers describe a table named `PARTITIONS` (its columns like `t`),
+    // so 1146 where there is none (SE2532).
+    let partitions_table = word(1).as_deref() == Some("PARTITIONS")
+        && t.get(2).is_some_and(|tk| tk.kind.is_ident_like())
+        && !word(2).is_some_and(|w| NOT_TABLE.contains(&w.as_str()));
+    if word(1).is_some_and(|w| NOT_TABLE.contains(&w.as_str())) && !partitions_table {
         return None;
     }
     let first = ident(1)?;

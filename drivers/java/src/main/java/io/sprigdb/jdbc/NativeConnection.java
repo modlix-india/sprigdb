@@ -28,6 +28,8 @@ public final class NativeConnection implements AutoCloseable {
     static final int HELLO = 1, WELCOME = 2, AUTH_START = 3, AUTH_CHALLENGE = 4, AUTH_RESPONSE = 5, AUTH_OK = 6,
             REQUEST = 7, RESULT_HEADER = 8, ROW_BATCH = 9, DONE = 10, ERROR = 11, CANCEL = 12, CREDIT = 13,
             PING = 14, PONG = 15, GOAWAY = 16;
+    /** Optional kind 128: the tenant's layout, the answer to a layout request (SE2496). */
+    static final int LAYOUT = 128;
     static final int FLAG_COMPRESSED = 1, FLAG_LAST = 2;
     static final String VERSION = "0.1.0";
     private static final byte[] PREFACE = "SPRIG\u0000\u0001\u0000".getBytes(StandardCharsets.ISO_8859_1);
@@ -52,10 +54,52 @@ public final class NativeConnection implements AutoCloseable {
     private volatile SQLException closed;
     final long connectionId;
     final String tenant;
+    /** The address this connection reached, host:port. */
+    final String addr;
 
-    /** How to connect. */
+    /** How to connect; {@code attributes} go in Hello beside the application (the smart driver's). */
     public record Options(String host, int port, String user, String password, String token, boolean tls,
-            String application, int timeoutMs) { }
+            String application, int timeoutMs, Map<String, String> attributes) {
+        public Options(String host, int port, String user, String password, String token, boolean tls,
+                String application, int timeoutMs) {
+            this(host, port, user, password, token, tls, application, timeoutMs, Map.of());
+        }
+
+        /** The same options for another address and attributes. */
+        Options at(String hostPort, Map<String, String> attrs) {
+            HostPort hp = HostPort.parse(hostPort);
+            return new Options(hp.host(), hp.port(), user, password, token, tls, application, timeoutMs, attrs);
+        }
+    }
+
+    /** A host:port, IPv6 in brackets; the port 54726 when missing. */
+    record HostPort(String host, int port) {
+        static HostPort parse(String a) {
+            a = a.trim();
+            int colon = a.lastIndexOf(':');
+            int close = a.lastIndexOf(']');
+            if (colon > close && colon > 0 && (a.startsWith("[") || a.indexOf(':') == colon)) {
+                String h = a.substring(0, colon);
+                return new HostPort(h.startsWith("[") ? h.substring(1, h.length() - 1) : h,
+                        Integer.parseInt(a.substring(colon + 1)));
+            }
+            return new HostPort(a.startsWith("[") ? a.substring(1, a.length() - 1) : a, 54726);
+        }
+
+        @Override
+        public String toString() {
+            return (host.indexOf(':') >= 0 ? "[" + host + "]" : host) + ":" + port;
+        }
+    }
+
+    /** Thrown when a request failed before it was sent (its connection had closed): it certainly didn't run. */
+    static final class NotSent extends SQLNonTransientConnectionException {
+        private static final long serialVersionUID = 1L;
+
+        NotSent(SQLException cause) {
+            super(cause.getMessage(), cause.getSQLState(), cause.getErrorCode(), cause);
+        }
+    }
 
     public NativeConnection(Options o) throws SQLException {
         try {
@@ -80,6 +124,11 @@ public final class NativeConnection implements AutoCloseable {
             Proto.Writer h = new Proto.Writer().uint(1, 1).uint(2, 1).str(4, "sprig-driver-java").str(5, VERSION);
             if (o.application() != null) {
                 h.message(6, new Proto.Writer().str(1, "application").str(2, o.application()).toBytes());
+            }
+            if (o.attributes() != null) {
+                for (Map.Entry<String, String> a : o.attributes().entrySet()) {
+                    h.message(6, new Proto.Writer().str(1, a.getKey()).str(2, a.getValue()).toBytes());
+                }
             }
             write(new Frame(HELLO, 0, 0, 1, h.toBytes()));
             Frame w = expect(WELCOME);
@@ -122,6 +171,7 @@ public final class NativeConnection implements AutoCloseable {
                 }
             }
             tenant = t;
+            addr = new HostPort(o.host(), o.port()).toString();
             s.setSoTimeout(0);
         } catch (IOException | GeneralSecurityException e) {
             throw new SQLNonTransientConnectionException("sprig: can't connect: " + e.getMessage(), "08001", e);
@@ -252,7 +302,7 @@ public final class NativeConnection implements AutoCloseable {
 
     Pending send(int channel, int kind, byte[] body) throws SQLException {
         if (closed != null) {
-            throw closed;
+            throw new NotSent(closed);
         }
         ServerError e = ended.get(channel);
         if (e != null) {
@@ -268,6 +318,44 @@ public final class NativeConnection implements AutoCloseable {
             throw gone(channel);
         }
         return new Pending(id, q);
+    }
+
+    /** Whether the server ended channel ch's session. */
+    boolean channelEnded(int ch) {
+        return ended.containsKey(ch);
+    }
+
+    /** Channels open on the connection. */
+    synchronized int openSessions() {
+        int n = 0;
+        for (int i = 1; i < channels.length; i++) {
+            if (channels[i]) {
+                n++;
+            }
+        }
+        return n;
+    }
+
+    synchronized int maxChannels() {
+        return channels.length - 1;
+    }
+
+    /** Requests sent so far (wraps): how busy the server's one reader of this socket is. */
+    int requestsSent() {
+        return nextId.get();
+    }
+
+    /** Where the tenant's data is served (SE2496); null from a server that doesn't answer layout requests. */
+    public Layout layout() throws SQLException {
+        Pending p = send(0, REQUEST, new Proto.Writer().message(4, new byte[0]).toBytes());
+        Frame f = take(p, 0);
+        if (f.kind() == LAYOUT) {
+            return Layout.decode(f.body());
+        }
+        if (f.kind() == ERROR) {
+            return null; // an older server: a request it can't read
+        }
+        throw new SQLException("a layout request answered frame kind " + f.kind(), "08S01");
     }
 
     synchronized int takeChannel() throws SQLException {
@@ -291,7 +379,19 @@ public final class NativeConnection implements AutoCloseable {
 
     /** Opens a session, in database when not null. */
     public NativeSession session(String database) throws SQLException {
-        int ch = takeChannel();
+        return session(database, null);
+    }
+
+    /** Opens a session; taken (when not null) runs once the channel number is taken, or the open failed before. */
+    NativeSession session(String database, Runnable taken) throws SQLException {
+        int ch;
+        try {
+            ch = takeChannel();
+        } finally {
+            if (taken != null) {
+                taken.run();
+            }
+        }
         try {
             Proto.Writer o = new Proto.Writer().uint(1, ch).str(2, database);
             Pending p = send(0, REQUEST, new Proto.Writer().message(1, o.toBytes()).toBytes());

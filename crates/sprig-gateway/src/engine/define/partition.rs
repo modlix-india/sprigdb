@@ -322,12 +322,8 @@ pub(crate) fn constant(e: &E) -> Option<Lit> {
 
 /// `e` worked out by the expression engine (it reads no column).
 fn evaluate(e: &E) -> Option<Lit> {
-    let text = expr::print(e);
-    let ast = sqlparser::parser::Parser::new(&sprig_plan::dialect::SprigMySql)
-        .try_with_sql(&text)
-        .ok()?
-        .parse_expr()
-        .ok()?;
+    // Whole, `MOD` read (SE2530): `10 MOD 4` was 10.
+    let ast = crate::engine::table::whole_expr(&expr::print(e)).ok()?;
     let session = sprig_exec::Session::new(sprig_exec::Persona::MariaDb);
     let db = sprig_plan::mem::MemDb::new("");
     let storage: Arc<dyn sprig_plan::access::Storage> = Arc::new(db.clone());
@@ -481,6 +477,20 @@ fn col_list(p: &mut P<'_>, empty: bool) -> Result<Vec<String>, Fail> {
 /// # Errors
 /// 1064; 1235 for subpartitions; the count's 1064.
 pub(crate) fn read(p: &mut P<'_>, cs: &str) -> Result<Spec, Fail> {
+    read_as(p, cs, true)
+}
+
+/// [`read`] of a stored definition (a table's text as the engine keeps
+/// it): its expression as it was taken when the table was defined, so a
+/// table defined before SE2531's checks still loads.
+///
+/// # Errors
+/// [`read`]'s.
+pub(crate) fn read_stored(p: &mut P<'_>, cs: &str) -> Result<Spec, Fail> {
+    read_as(p, cs, false)
+}
+
+fn read_as(p: &mut P<'_>, cs: &str, stated: bool) -> Result<Spec, Fail> {
     p.want("PARTITION")?;
     p.want("BY")?;
     let linear = p.eat("LINEAR");
@@ -519,6 +529,8 @@ pub(crate) fn read(p: &mut P<'_>, cs: &str) -> Result<Spec, Fail> {
             }
             spec.cols = col_list(p, true)?;
         }
+        // A statement's: as the servers read it (SE2531).
+        _ if stated => spec.expr = Some(super::partexpr::read(p, cs)?),
         _ => spec.expr = Some(p.paren_expr(cs)?),
     }
     let mut count = None;
@@ -567,7 +579,7 @@ pub(crate) fn read(p: &mut P<'_>, cs: &str) -> Result<Spec, Fail> {
 
 /// The statement's tokens from `at` as the servers quote them after
 /// `near` (approximately: tokens joined by spaces).
-fn near(p: &P<'_>, at: usize) -> String {
+pub(super) fn near(p: &P<'_>, at: usize) -> String {
     let mut s = String::new();
     for t in &p.t[at..] {
         let piece = match &t.t {
@@ -616,13 +628,18 @@ fn int_type(base: &str) -> bool {
 /// wording).
 ///
 /// # Errors
-/// 1054, 1480, 1481, 1492, 1493, 1495, 1503, 1517, 1659.
+/// 1054, 1480, 1481, 1486, 1491, 1492, 1493, 1495, 1503, 1517, 1564, 1659.
 #[allow(clippy::too_many_lines)] // one check after another, in the servers' order
 pub(crate) fn check(spec: &Spec, def: &Def, mysql: bool) -> Result<(), Fail> {
     let what = |m: Method| match m {
         Method::Range => "RANGE",
         _ => "LIST",
     };
+    // The expression's operators and functions (SE2531), before its
+    // columns.
+    if let Some(e) = &spec.expr {
+        super::partexpr::allowed(e)?;
+    }
     // Columns that exist, of allowed types.
     let read = spec.read_columns(def);
     for c in &read {
@@ -671,6 +688,10 @@ pub(crate) fn check(spec: &Spec, def: &Def, mysql: bool) -> Result<(), Fail> {
                 ),
             ));
         }
+    }
+    // Its value: of the row alone, an integer (SE2531).
+    if let Some(e) = &spec.expr {
+        super::partexpr::typed(e, def, mysql)?;
     }
     if matches!(spec.method, Method::Range | Method::List) && spec.parts.is_empty() {
         return Err(err(

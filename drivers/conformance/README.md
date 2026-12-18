@@ -9,7 +9,7 @@ The protocol itself is described in [the native protocol reference](../../docs/c
 - `cases/*.json`: one case per file, run in name order.
 - The replay server: `cargo run -p sprig-driver --example conformance_server -- cases/<case>.json [port]`. It prints `listening <address>`, serves one connection, then prints `PASS <case>`, or `MISMATCH ...` lines and `FAIL <case>`, and exits 0 or 1.
 - The Rust driver's own run: `cargo test -p sprig-driver --test conformance`.
-- Recording again, against a live stack with tenant `acme` and password `sprig-dev-app`: `cargo test -p sprig-driver --test conformance -- --ignored record`. Record only when the protocol or the server's answers change, and review the diff.
+- Recording again, against a live stack with tenant `acme` and password `sprig-dev-app`: `cargo test -p sprig-driver --test conformance -- --ignored record`. Record only when the protocol or the server's answers change, and review the diff. `SPRIG_CONFORMANCE_RECORD=04-layout` records only the named cases: `04-layout` on a one-gateway stack, `05-redirect` on a three-gateway stack (recorded through the first gateway whose login is redirected).
 
 ## A case
 
@@ -24,9 +24,9 @@ The protocol itself is described in [the native protocol reference](../../docs/c
 }
 ```
 
-- `login`: a password login (SCRAM-SHA-256) as `user`, with TLS off and no compression asked for.
+- `login`: a password login (SCRAM-SHA-256) as `user`, with TLS off and no compression asked for. With `"redirect": true` the driver's `Hello` carries the attribute `sprig_redirect = 1` (the smart driver's login, SE2497), and the replay checks that it does.
 - `steps[i]` and `results[i]`: a call and what it returned.
-- `frames`: every frame in the order the recording saw it. `dir` is `>` for the client's frames and `<` for the server's. `body` is the frame body in hex: protobuf for control frames, row format v1 for `RowBatch`.
+- `frames`: every frame in the order the recording saw it; the optional kind 128 is written `Layout`. `dir` is `>` for the client's frames and `<` for the server's. `body` is the frame body in hex: protobuf for control frames, row format v1 for `RowBatch`.
 
 ## Steps
 
@@ -42,6 +42,8 @@ Run the steps in order, waiting for each to finish. `session` names a session (a
 | `prepare` | Prepare `sql` as `statement` | `{"params": n, "columns": [names]}` or an error |
 | `execute` | Run `statement` with `params` | a result or an error |
 | `close_statement` | Drop `statement` | `{"ok": true}` or an error |
+| `layout` | Ask where the tenant is served (a `layout` request on channel 0, answered by frame kind 128) | `{"layout": {"node": "...", "units": [{"unit": n, "leader": "...", "voters": [...], "learners": [...]}]}}`, or `{"layout": null}` when the server answers with an error |
+| `login` | The login's outcome (first step of a `redirect` case) | `{"ok": true}`, or the refusal; a refused login has no other step |
 
 A case closes every session it opened with `close` steps.
 
@@ -59,7 +61,7 @@ A case closes every session it opened with `close` steps.
 - `type` is the column's wire type, as the Rust driver names it (`Int64`, `UInt64`, `Decimal`, `String`, `Bytes`, `Date`, `DateTime`, `Time`, `Float64`, `Json`, ...);
 - `committed` is whether `Done.commit_ts` was not 0.
 
-**An error**: `{"error": {"code": 1064, "sqlstate": "42000", "message": "...", "retryable": false}}`.
+**An error**: `{"error": {"code": 1064, "sqlstate": "42000", "message": "...", "retryable": false}}`, with `"leader": "host:port"` when the server named one (39110, 39502).
 
 ## Values
 

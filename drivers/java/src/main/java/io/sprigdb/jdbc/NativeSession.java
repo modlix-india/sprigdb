@@ -6,7 +6,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 /** One session (a channel): its own database, variables, transaction and prepared statements. */
-public final class NativeSession implements AutoCloseable {
+public final class NativeSession implements AutoCloseable, Sess {
     /** A statement's result. */
     public static final class Result {
         public final List<Column> columns = new ArrayList<>();
@@ -22,7 +22,7 @@ public final class NativeSession implements AutoCloseable {
     }
 
     /** A prepared statement. */
-    public static final class Prepared {
+    public static class Prepared {
         public final int id;
         public final List<Column> columns;
         public final List<Column> params;
@@ -62,8 +62,23 @@ public final class NativeSession implements AutoCloseable {
         return inTxn;
     }
 
+    @Override
     public boolean isClosed() {
-        return closed || conn.isClosed();
+        return closed || conn.isClosed() || conn.channelEnded(channel);
+    }
+
+    @Override
+    public void setMaxRows(long n) {
+        maxRows = n;
+    }
+
+    @Override
+    public boolean transactionLost() {
+        return false;
+    }
+
+    NativeConnection connection() {
+        return conn;
     }
 
     /** Cancels the running request (it answers cancelled, or 1317). */

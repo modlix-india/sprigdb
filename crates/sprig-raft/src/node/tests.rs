@@ -2566,22 +2566,24 @@ impl LogStore for ReadBack {
     }
 }
 
-/// SE1114: a replica restarted with its whole log persisted and committed
-/// but not applied (its machine starts empty) replays it on a slow apply
-/// thread, reading the log back from its store (20 ms a read). Holding
-/// back the persisted mark (SE1092) stops nothing here: nothing is left to
-/// persist. Once the apply thread has more than `apply_queue_bytes`
-/// queued, each ready carries one committed entry, so each read of the log
-/// returns one entry instead of a 4 MiB ready's (`max_apply_bytes`), and
-/// the apply queue holds far less of the log. Every entry still applies,
-/// in order, and the replica ends as the others.
-///
-/// The bound holds only while a ready costs more than applying an entry:
-/// with free reads the driver takes readies back to back, one entry each,
-/// and the whole log reaches the queue anyway (SE1236).
-#[test]
-#[allow(clippy::too_many_lines)] // one scene: load, restart, replay, check
-fn a_restarted_replica_hands_its_apply_threads_a_bounded_stretch() {
+/// What [`replay_a_restarted_replica`] saw: the apply queue's peak, how many
+/// entries each read of the log returned, and whether the replica held back.
+struct Replay {
+    peak: u64,
+    reads: Vec<usize>,
+    holds: u64,
+}
+
+/// SE1114, SE1238: a replica restarted with its whole log persisted and
+/// committed but not applied (its machine starts empty) replays it on a
+/// slow apply thread (15 ms an entry), reading the log back from its store
+/// (`read` a read). Holding back the persisted mark (SE1092) stops nothing
+/// here: nothing is left to persist. Once the apply thread has more than
+/// `apply_queue_bytes` queued, each ready carries one committed entry
+/// (SE1114), and the driver takes such a ready only for a frame, a tick or
+/// the apply thread getting back under the bound (SE2505). Every entry
+/// still applies, in order, and the replica ends as the others.
+fn replay_a_restarted_replica(read: Duration) -> Replay {
     const ENTRIES: u8 = 40;
     let slow = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let cfg = RaftConfig {
@@ -2638,7 +2640,7 @@ fn a_restarted_replica_hands_its_apply_threads_a_bounded_stretch() {
     slow.store(15, std::sync::atomic::Ordering::Relaxed);
     let log = Arc::new(ReadBack {
         inner: Arc::clone(&store),
-        delay: Duration::from_millis(20),
+        delay: read,
         reads: std::sync::Mutex::new(Vec::new()),
     });
     c.start_on(follower, store, Arc::clone(&log) as Arc<dyn LogStore>);
@@ -2669,29 +2671,67 @@ fn a_restarted_replica_hands_its_apply_threads_a_bounded_stretch() {
         .clone();
     let ones = reads.iter().filter(|n| **n == 1).count();
     println!(
-        "restarted replica: apply queue peak {peak} bytes; {} reads of the log, {ones} of one entry: {reads:?}",
+        "restarted replica ({read:?} reads): apply queue peak {peak} bytes; {} reads of the log, {ones} of one entry: {reads:?}",
         reads.len()
     );
-    assert!(peak > 0, "the replica applied its log again");
-    assert!(
-        reads.iter().sum::<usize>() >= 30,
-        "the replica read most of its log back: {reads:?}"
-    );
-    // Without SE1114 every read but the last takes 4 MiB (4 entries).
-    assert!(
-        ones * 2 > reads.len(),
-        "most readies carried one entry: {reads:?}"
-    );
-    // Measured: 12-18 MiB with SE1114, 32 MiB without (of a 40 MiB log).
-    assert!(
-        peak <= 24 << 20,
-        "the apply queue held {peak} bytes: most of the log"
-    );
-    assert!(replica.stats().persist_holds > 0, "the replica held back");
+    let holds = replica.stats().persist_holds;
     slow.store(0, std::sync::atomic::Ordering::Relaxed);
     c.put(4, 2, 2);
     assert_eq!(c.get(4, 2), Some(2));
     c.converged(4);
+    Replay { peak, reads, holds }
+}
+
+/// SE1114 with reads that cost more than an apply (20 ms a read, as
+/// raft-engine reads on a thread of its own and decompresses the blocks it
+/// touches): most reads return one entry instead of a 4 MiB ready's
+/// (`max_apply_bytes`), and the apply queue holds far less of the log.
+/// Without SE1114 every read but the last takes 4 entries. Before SE2505
+/// the driver took a held group's one-entry readies back to back, so the
+/// apply thread, which publishes under the group's lock, waited out each
+/// read: the queue never fell back under the bound, and on a loaded
+/// machine every apply that lost the lock to the next read added 1 MiB to
+/// it (SE2417: 24-31 MiB in 1 run of 150 to 12 of 50).
+#[test]
+fn a_restarted_replica_hands_its_apply_threads_a_bounded_stretch() {
+    let r = replay_a_restarted_replica(Duration::from_millis(20));
+    let ones = r.reads.iter().filter(|n| **n == 1).count();
+    assert!(r.peak > 0, "the replica applied its log again");
+    assert!(
+        r.reads.iter().sum::<usize>() >= 30,
+        "the replica read most of its log back: {:?}",
+        r.reads
+    );
+    assert!(
+        ones * 2 > r.reads.len(),
+        "most readies carried one entry: {:?}",
+        r.reads
+    );
+    // The bound (2 MiB), a first 4 MiB ready, and an entry for each frame
+    // or tick while the apply thread runs.
+    assert!(
+        r.peak <= 10 << 20,
+        "the apply queue held {} bytes: most of the log",
+        r.peak
+    );
+    assert!(r.holds > 0, "the replica held back");
+}
+
+/// SE2505 (SE1238): with reads that cost nothing, a held group's readies
+/// still carry one entry each and come only with a frame, a tick or the
+/// apply thread getting back under the bound, so the apply queue stays
+/// near its bound. Before, the driver took them back to back and the whole
+/// log (40 MiB) reached the queue (SE1236).
+#[test]
+fn a_restarted_replica_with_free_reads_keeps_its_apply_queue_near_the_bound() {
+    let r = replay_a_restarted_replica(Duration::ZERO);
+    assert!(r.peak > 0, "the replica applied its log again");
+    assert!(
+        r.peak <= 10 << 20,
+        "the apply queue held {} bytes: most of the log",
+        r.peak
+    );
+    assert!(r.holds > 0, "the replica held back");
 }
 
 /// A transport that keeps the frames it is given, for tests that drive a

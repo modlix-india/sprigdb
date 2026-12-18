@@ -38,7 +38,7 @@ use tokio::sync::mpsc;
 
 use super::Limits;
 use super::convert;
-use super::sink::{NativeSink, Out, Window, gone};
+use super::sink::{NativeSink, Out, SentHeader, Window, gone};
 use crate::frontend::{Protocol, TlsInfo};
 use crate::http::sink::{ChannelSink, Item, http_caps};
 use crate::http::sql::SqlEngine;
@@ -230,10 +230,28 @@ fn interrupted() -> SprigError {
 }
 
 /// A prepared statement of the channel.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
+#[allow(clippy::struct_field_names)] // `stmt`: the executor's statement
 struct Stmt {
     stmt: StmtRef,
     params: usize,
+    /// The result header its last execute sent (SE2485 c).
+    header: Option<Arc<SentHeader>>,
+}
+
+/// A wait kept armed on the channel from one request to the next, instead
+/// of made again for each (SE2485 c).
+type Armed = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+/// Resolves once a `KILL QUERY` (or `KILL`) is pending on `handle`.
+fn query_killed(handle: &Arc<SessionHandle>) -> Armed {
+    let h = Arc::clone(handle);
+    Box::pin(async move { h.flags().query_killed().await })
+}
+
+/// Resolves once the connection's writer is gone.
+fn writer_gone(out: &Out) -> Armed {
+    Box::pin(out.closed())
 }
 
 /// The session parts a statement runs with.
@@ -253,6 +271,10 @@ struct Chan {
     fs: FrontendSettings,
     /// `sprig_native_requests_total` by operation and result.
     counters: Counters,
+    /// The running statement's `KILL QUERY`, and the connection's end,
+    /// waited for while a statement runs; made again only once they fire.
+    kill_wait: Armed,
+    gone_wait: Armed,
 }
 
 /// The request counters of one channel, registered on first use.
@@ -346,15 +368,20 @@ async fn run_in(
         let _ = ended.send((channel, generation));
         return;
     }
+    // Armed once for the channel's life, not once per request (SE2485 c);
+    // the loop ends when either fires.
+    let killed = handle.flags().killed();
+    let close_wanted = handle.flags().close_wanted();
+    tokio::pin!(killed, close_wanted);
     loop {
         let in_txn = chan.in_txn;
         let job = tokio::select! {
             biased;
-            () = handle.flags().killed() => {
+            () = &mut killed => {
                 end_with(&env, channel, &SprigError::standard(1927, *b"70100", "Connection was killed")).await;
                 break;
             }
-            () = handle.flags().close_wanted(), if !in_txn => {
+            () = &mut close_wanted, if !in_txn => {
                 let reason = handle.flags().close_reason();
                 let e = reason.map_or_else(
                     || SprigError::standard(1927, *b"70100", "Connection was killed"),
@@ -450,6 +477,8 @@ impl Chan {
             principal: env.principal.clone(),
             persona: Persona::MySql84,
         });
+        let kill_wait = query_killed(session.handle());
+        let gone_wait = writer_gone(&env.out);
         let mut chan = Self {
             session,
             exec,
@@ -461,6 +490,8 @@ impl Chan {
             token,
             fs,
             counters: Counters::default(),
+            kill_wait,
+            gone_wait,
         };
         if !open.database.is_empty() {
             let mut cx = ExecCtx {
@@ -625,15 +656,25 @@ impl Chan {
             }
             Some(sql_request::Op::Prepare(text)) => self.prepare(env, ctl, text, sink).await,
             Some(sql_request::Op::Execute(id)) => {
-                let s = *self.stmts.get(&id).ok_or_else(unknown_statement)?;
+                let s = self.stmts.get(&id).ok_or_else(unknown_statement)?;
+                let (stmt, want) = (s.stmt, s.params);
+                sink.set_header(s.header.clone());
                 let params =
                     convert::bind_params(&sql.param_types, &sql.param_scales, &sql.params)?;
-                if params.len() != s.params {
-                    return Err(wrong_arguments(s.params, params.len()));
+                if params.len() != want {
+                    return Err(wrong_arguments(want, params.len()));
                 }
-                self.run(env, ctl, execute(s.stmt, params), deadline, sink)
+                let r = self
+                    .run(env, ctl, execute(stmt, params), deadline, sink)
                     .await
-                    .map(|_| ())
+                    .map(|_| ());
+                // Kept for the next execute: the header this one built.
+                if let Some(h) = sink.built.take()
+                    && let Some(s) = self.stmts.get_mut(&id)
+                {
+                    s.header = Some(h);
+                }
+                r
             }
             Some(sql_request::Op::Close(id)) => {
                 let s = self.stmts.remove(&id).ok_or_else(unknown_statement)?;
@@ -687,6 +728,7 @@ impl Chan {
             Stmt {
                 stmt: meta.stmt,
                 params: meta.params.len(),
+                header: None,
             },
         );
         sink.header(&ResultHeader {
@@ -830,11 +872,12 @@ impl Chan {
             proto,
             db,
             in_txn,
+            kill_wait,
+            gone_wait,
             ..
         } = self;
         let handle = Arc::clone(session.handle());
         let (size, threshold) = (req.size(), large_statement);
-        let gone_fut = sink.reader_gone();
         let mut cx = ExecCtx {
             session,
             proto,
@@ -850,12 +893,18 @@ impl Chan {
             tokio::select! {
                 biased;
                 r = exec.execute(&mut cx, req, &mut *sink) => End::Done(r),
-                () = handle.flags().query_killed() => End::Killed,
+                () = kill_wait.as_mut() => End::Killed,
                 () = deadline => End::TimedOut,
-                () = gone_fut => End::ReaderGone,
+                () = gone_wait.as_mut() => End::ReaderGone,
             }
         })
         .await;
+        // A wait that fired is spent: armed again for the next statement.
+        match end {
+            End::Killed => *kill_wait = query_killed(&handle),
+            End::ReaderGone => *gone_wait = writer_gone(&env.out),
+            End::Done(_) | End::TimedOut => {}
+        }
         match end {
             End::ReaderGone => {
                 exec.abandoned(&mut cx, Abandon::ClientGone).await;

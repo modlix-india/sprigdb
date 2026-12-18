@@ -11,6 +11,11 @@
 //! - `INSERT ... SELECT`: the query's `EXPLAIN`, after the target's row on
 //!   the MySQL port (MariaDB shows only the query's rows).
 //!
+//! - The MySQL port's columns are MySQL's twelve (`partitions`,
+//!   `filtered`): the query is described as `EXPLAIN EXTENDED`, as that
+//!   port's plain `EXPLAIN` is. MariaDB's `EXPLAIN PARTITIONS` of a write
+//!   describes the query with `PARTITIONS`.
+//!
 //! Multi-table forms and the other `EXPLAIN` forms (`FORMAT=JSON`,
 //! `ANALYZE`) stay refused.
 
@@ -266,7 +271,8 @@ impl PassSession {
                 format: None,
                 query_plan: false,
                 estimate: false,
-                options: None,
+                options,
+                verbose,
                 ..
             },
         ] = stmts.as_mut_slice()
@@ -274,6 +280,22 @@ impl PassSession {
             return Ok(None);
         };
         let mysql = self.persona == sprig_proto_mysql::Persona::MySql84;
+        // MariaDB's `EXPLAIN PARTITIONS` of a write: the query's, with the
+        // column (the MySQL port has no such form: refused when bound).
+        let partitions = sprig_plan::dialect::asks_partitions(options.as_deref());
+        if options.is_some() && (mysql || !partitions) {
+            return Ok(None);
+        }
+        // The MySQL port's `EXPLAIN` arrives as `EXPLAIN EXTENDED` (its
+        // `filtered`), and its output then carries `partitions` (a split
+        // or partitioned table's) where MySQL has it.
+        let explain = if partitions {
+            "EXPLAIN PARTITIONS"
+        } else if mysql && *verbose {
+            "EXPLAIN EXTENDED"
+        } else {
+            "EXPLAIN"
+        };
         let (query, edit) = match &**statement {
             Statement::Update(u) => {
                 if u.from.is_some() {
@@ -284,7 +306,7 @@ impl PassSession {
                 };
                 let order: &[ast::OrderByExpr] = &u.order_by;
                 let q = format!(
-                    "EXPLAIN SELECT * FROM {rel}{}",
+                    "{explain} SELECT * FROM {rel}{}",
                     tail(u.selection.as_ref(), order, u.limit.as_ref())
                 );
                 (
@@ -306,7 +328,7 @@ impl PassSession {
                     return Ok(None);
                 };
                 let q = format!(
-                    "EXPLAIN SELECT * FROM {rel}{}",
+                    "{explain} SELECT * FROM {rel}{}",
                     tail(d.selection.as_ref(), &d.order_by, d.limit.as_ref())
                 );
                 (
@@ -341,7 +363,7 @@ impl PassSession {
                     // The target's columns aren't read: only the result's
                     // shape is needed from the planner.
                     (
-                        format!("EXPLAIN SELECT * FROM {name} LIMIT 0"),
+                        format!("{explain} SELECT * FROM {name} LIMIT 0"),
                         Edit::Only {
                             table: shown,
                             label,
@@ -360,7 +382,7 @@ impl PassSession {
                             label: "SIMPLE",
                         }
                     };
-                    (format!("EXPLAIN {q}"), edit)
+                    (format!("{explain} {q}"), edit)
                 }
             }
             _ => return Ok(None),

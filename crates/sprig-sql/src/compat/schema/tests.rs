@@ -269,6 +269,19 @@ fn describe_targets() {
     assert_eq!(t("EXPLAIN SELECT 1"), None);
     assert_eq!(t("EXPLAIN FORMAT=JSON SELECT 1"), None);
     assert_eq!(t("DESCRIBE j k extra"), None);
+    // SE2532: a name after `PARTITIONS` describes a table named so.
+    assert_eq!(
+        t("EXPLAIN PARTITIONS hm"),
+        Some(DescribeTarget {
+            schema: None,
+            table: "PARTITIONS".into(),
+            like: Some("hm".into())
+        })
+    );
+    assert_eq!(t("DESC PARTITIONS `hm`").unwrap().table, "PARTITIONS");
+    assert_eq!(t("EXPLAIN PARTITIONS SELECT * FROM hm"), None);
+    assert_eq!(t("EXPLAIN PARTITIONS (SELECT 1)"), None);
+    assert_eq!(t("EXPLAIN PARTITIONS"), None);
 }
 
 /// MariaDB 11.8's `SHOW CREATE TABLE` of the table of

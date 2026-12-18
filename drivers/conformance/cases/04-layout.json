@@ -1,0 +1,241 @@
+{
+  "name": "04-layout",
+  "about": "The layout request on channel 0 (SE2496), between a session's statements: the server answers kind 128 (Layout) naming the answering node and the tenant's unit with its leader and voters (recorded on a one-gateway stack: the node itself, the only voter).",
+  "login": {
+    "user": "acme.app",
+    "password": "sprig-dev-app"
+  },
+  "steps": [
+    {
+      "op": "open",
+      "session": "a"
+    },
+    {
+      "op": "layout"
+    },
+    {
+      "op": "query",
+      "session": "a",
+      "sql": "SELECT 1 AS one"
+    },
+    {
+      "op": "layout"
+    },
+    {
+      "op": "close",
+      "session": "a"
+    }
+  ],
+  "results": [
+    {
+      "ok": true
+    },
+    {
+      "layout": {
+        "node": "127.0.0.1:15110",
+        "units": [
+          {
+            "unit": 15000000000,
+            "leader": "127.0.0.1:15110",
+            "voters": [
+              "127.0.0.1:15110"
+            ],
+            "learners": []
+          }
+        ]
+      }
+    },
+    {
+      "columns": [
+        {
+          "name": "one",
+          "type": "Int64",
+          "sql_type": "bigint"
+        }
+      ],
+      "rows": [
+        [
+          "1"
+        ]
+      ],
+      "affected_rows": 0,
+      "last_insert_id": 0,
+      "warnings": 0,
+      "in_transaction": false,
+      "truncated": false,
+      "committed": false
+    },
+    {
+      "layout": {
+        "node": "127.0.0.1:15110",
+        "units": [
+          {
+            "unit": 15000000000,
+            "leader": "127.0.0.1:15110",
+            "voters": [
+              "127.0.0.1:15110"
+            ],
+            "learners": []
+          }
+        ]
+      }
+    },
+    {
+      "ok": true
+    }
+  ],
+  "frames": [
+    {
+      "dir": ">",
+      "kind": "Hello",
+      "channel": 0,
+      "request": 1,
+      "last": false,
+      "body": "08011001221173707269672d6472697665722d727573742a05302e302e31"
+    },
+    {
+      "dir": "<",
+      "kind": "Welcome",
+      "channel": 0,
+      "request": 1,
+      "last": false,
+      "body": "08011a0d5370726967444220302e302e31220d534352414d2d5348412d323536220642454152455228013080808008384040800148808040"
+    },
+    {
+      "dir": ">",
+      "kind": "AuthStart",
+      "channel": 0,
+      "request": 2,
+      "last": false,
+      "body": "0a0d534352414d2d5348412d323536120861636d652e6170701a286e2c2c6e3d61636d652e6170702c723d63593651732d4f6547487a774d71705f5552554c4554385a"
+    },
+    {
+      "dir": "<",
+      "kind": "AuthChallenge",
+      "channel": 0,
+      "request": 2,
+      "last": false,
+      "body": "0a6d723d63593651732d4f6547487a774d71705f5552554c4554385a654d5678306c376a58765472594e414274753967414d55743861544d507132422c733d384c7758642b4732713457336f6b7a586f76434a6144456257452b5a55394d42746478694e413d3d2c693d3135303030"
+    },
+    {
+      "dir": ">",
+      "kind": "AuthResponse",
+      "channel": 0,
+      "request": 2,
+      "last": false,
+      "body": "0a70633d626977732c723d63593651732d4f6547487a774d71705f5552554c4554385a654d5678306c376a58765472594e414274753967414d55743861544d507132422c703d5738797a632f704649514746555a655a563857566b5a6f4856316530717650556d4a366d2b4977316877303d"
+    },
+    {
+      "dir": "<",
+      "kind": "AuthOk",
+      "channel": 0,
+      "request": 2,
+      "last": false,
+      "body": "0a2e763d766d516b63655870546b5539766d4139362f6e4b616370774e374d6c73776750614452765631696f4c30303d120461636d651a0361707022093132372e302e302e31"
+    },
+    {
+      "dir": ">",
+      "kind": "Request",
+      "channel": 0,
+      "request": 1,
+      "last": false,
+      "body": "0a020801"
+    },
+    {
+      "dir": "<",
+      "kind": "Done",
+      "channel": 0,
+      "request": 1,
+      "last": true,
+      "body": ""
+    },
+    {
+      "dir": ">",
+      "kind": "Request",
+      "channel": 0,
+      "request": 2,
+      "last": false,
+      "body": "2200"
+    },
+    {
+      "dir": "<",
+      "kind": "Layout",
+      "channel": 0,
+      "request": 2,
+      "last": true,
+      "body": "0a0f3132372e302e302e313a313531313012280880acc7f037120f3132372e302e302e313a31353131301a0f3132372e302e302e313a3135313130"
+    },
+    {
+      "dir": ">",
+      "kind": "Request",
+      "channel": 1,
+      "request": 3,
+      "last": false,
+      "body": "1a110a0f53454c4543542031204153206f6e65"
+    },
+    {
+      "dir": "<",
+      "kind": "ResultHeader",
+      "channel": 1,
+      "request": 3,
+      "last": false,
+      "body": "0a0f0a036f6e6528043206626967696e74"
+    },
+    {
+      "dir": "<",
+      "kind": "RowBatch",
+      "channel": 1,
+      "request": 3,
+      "last": false,
+      "body": "01000100000000000000"
+    },
+    {
+      "dir": "<",
+      "kind": "Done",
+      "channel": 1,
+      "request": 3,
+      "last": true,
+      "body": ""
+    },
+    {
+      "dir": ">",
+      "kind": "Request",
+      "channel": 0,
+      "request": 4,
+      "last": false,
+      "body": "2200"
+    },
+    {
+      "dir": "<",
+      "kind": "Layout",
+      "channel": 0,
+      "request": 4,
+      "last": true,
+      "body": "0a0f3132372e302e302e313a313531313012280880acc7f037120f3132372e302e302e313a31353131301a0f3132372e302e302e313a3135313130"
+    },
+    {
+      "dir": ">",
+      "kind": "Request",
+      "channel": 0,
+      "request": 5,
+      "last": false,
+      "body": "12020801"
+    },
+    {
+      "dir": "<",
+      "kind": "Done",
+      "channel": 0,
+      "request": 5,
+      "last": true,
+      "body": ""
+    },
+    {
+      "dir": ">",
+      "kind": "Goaway",
+      "channel": 0,
+      "request": 0,
+      "last": false,
+      "body": ""
+    }
+  ]
+}

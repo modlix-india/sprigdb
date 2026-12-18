@@ -129,6 +129,9 @@ pub(super) struct Bound {
     /// reads of this table on shards led elsewhere (`EXPLAIN`'s
     /// `pushed_down`; SE2465).
     pushed: Vec<String>,
+    /// The partitions an `EXPLAIN`'s statement names for this table (`t
+    /// PARTITION (p, ...)`): the partitions shown are cut to them.
+    named_parts: Option<Vec<usize>>,
 }
 
 impl Bound {
@@ -155,6 +158,7 @@ impl Bound {
             stream: t.stream.as_ref().map(|s| Arc::clone(&s.storage)),
             redis: t.stream.as_ref().and_then(|s| s.redis),
             pushed: Vec::new(),
+            named_parts: None,
         }
     }
 
@@ -162,6 +166,13 @@ impl Bound {
     /// carry (see `pushed`).
     pub(super) fn pushed(mut self, pushed: Vec<String>) -> Self {
         self.pushed = pushed;
+        self
+    }
+
+    /// The same table, with the partitions an `EXPLAIN`'s statement names
+    /// for it (see `named_parts`).
+    pub(super) fn named_parts(mut self, parts: Option<Vec<usize>>) -> Self {
+        self.named_parts = parts;
         self
     }
 
@@ -1010,6 +1021,34 @@ impl Storage for TxStorage {
             });
         }
         Some(out)
+    }
+
+    fn partitioning(&self, table: &PlanTable) -> Option<Vec<usize>> {
+        let b = self.inner.bound(table).ok()?;
+        let rule = b.def.partition.as_ref()?;
+        Some(rule.prune_columns(&b.def))
+    }
+
+    fn partitions(&self, table: &PlanTable, ranges: Option<&[KeyRange]>) -> Vec<String> {
+        let Ok(b) = self.inner.bound(table) else {
+            return Vec::new();
+        };
+        let Some(rule) = &b.def.partition else {
+            return Vec::new();
+        };
+        // The partitioning's own constants: read as its definition was.
+        let a = crate::engine::expr::Args {
+            params: &[],
+            param_bytes: &[],
+            env: crate::engine::assign::Env::STRICT,
+            now: std::sync::OnceLock::new(),
+            conds: crate::engine::expr::Conds::default(),
+        };
+        rule.prune(&b.def, ranges, &a)
+            .into_iter()
+            .filter(|i| b.named_parts.as_ref().is_none_or(|n| n.contains(i)))
+            .filter_map(|i| rule.spec.parts.get(i).map(|p| p.name.clone()))
+            .collect()
     }
 
     fn get(

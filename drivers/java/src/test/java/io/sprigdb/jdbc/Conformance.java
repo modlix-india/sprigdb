@@ -72,12 +72,37 @@ public final class Conformance {
             err.put("sqlstate", s.getSQLState());
             err.put("message", s.getMessage());
             err.put("retryable", s.retryable);
+            if (!s.leader.isEmpty()) {
+                err.put("leader", s.leader);
+            }
         } else if (e.getCause() instanceof ServerError s) {
             return error(s);
         } else {
             err.put("driver", e.getMessage());
         }
         m.put("error", err);
+        return m;
+    }
+
+    static Map<String, Object> layout(Layout l) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        if (l == null) {
+            m.put("layout", null);
+            return m;
+        }
+        List<Object> units = new ArrayList<>();
+        for (Layout.UnitLayout u : l.units()) {
+            Map<String, Object> um = new LinkedHashMap<>();
+            um.put("unit", u.unit());
+            um.put("leader", u.leader());
+            um.put("voters", new ArrayList<Object>(u.voters()));
+            um.put("learners", new ArrayList<Object>(u.learners()));
+            units.add(um);
+        }
+        Map<String, Object> lm = new LinkedHashMap<>();
+        lm.put("node", l.node());
+        lm.put("units", units);
+        m.put("layout", lm);
         return m;
     }
 
@@ -102,6 +127,8 @@ public final class Conformance {
             Object got;
             try {
                 switch ((String) s.get("op")) {
+                    case "login" -> got = ok();
+                    case "layout" -> got = layout(conn.layout());
                     case "open" -> {
                         sessions.put(name, conn.session((String) s.get("database")));
                         got = ok();
@@ -190,11 +217,21 @@ public final class Conformance {
             String addr = line.substring("listening ".length());
             int colon = addr.lastIndexOf(':');
             Map<String, Object> login = (Map<String, Object>) c.get("login");
-            NativeConnection conn = new NativeConnection(new NativeConnection.Options(addr.substring(0, colon),
-                    Integer.parseInt(addr.substring(colon + 1)), (String) login.get("user"), (String) login.get("password"),
-                    null, false, null, 10000));
-            List<Object> got = run(conn, (List<Object>) c.get("steps"));
-            conn.close();
+            boolean redirect = Boolean.TRUE.equals(login.get("redirect"));
+            List<Object> got;
+            try {
+                NativeConnection conn = new NativeConnection(new NativeConnection.Options(addr.substring(0, colon),
+                        Integer.parseInt(addr.substring(colon + 1)), (String) login.get("user"),
+                        (String) login.get("password"), null, false, null, 10000,
+                        redirect ? Map.of("sprig_redirect", "1") : Map.of()));
+                got = run(conn, (List<Object>) c.get("steps"));
+                conn.close();
+            } catch (SQLException e) {
+                if (!redirect) {
+                    throw e;
+                }
+                got = new ArrayList<>(List.of(error(e))); // a refused login: the login step's result
+            }
             StringBuilder rest = new StringBuilder();
             for (String l; (l = r.readLine()) != null; ) {
                 rest.append(l).append('\n');

@@ -1027,14 +1027,9 @@ fn sql_of(toks: &[Tok]) -> String {
 }
 
 /// Compiles expression `text` of `def`'s definition (a `CHECK`, a
-/// `DEFAULT`).
+/// `DEFAULT`, a generated column, the partitioning).
 fn compile_expr(def: &TableDef, text: &str) -> std::result::Result<CExpr, String> {
-    use sqlparser::parser::Parser;
-    let binary = binary_casts(text);
-    let e = Parser::new(&sprig_plan::dialect::SprigMySql)
-        .try_with_sql(&binary)
-        .and_then(|mut p| p.parse_expr())
-        .map_err(|_| format!("the expression {text}"))?;
+    let e = whole_expr(text)?;
     let mut c = Compiler {
         def,
         quals: vec![def.name.clone()],
@@ -1051,6 +1046,99 @@ fn compile_expr(def: &TableDef, text: &str) -> std::result::Result<CExpr, String
         Err(_) => exec_expr_with(def, &e, false, true, None)
             .map_err(|why| format!("the expression {text} ({why})")),
     }
+}
+
+/// Reads `text`, an expression of a stored definition, whole (SE2530): the
+/// `MOD` operator as `%` ([`mod_operator`]), and text left after the
+/// expression refused. Read in part, `` `id` MOD 3 `` was `` `id` ``, and
+/// the definition was judged by that.
+///
+/// # Errors
+/// What to name in the refusal: the expression, and the text the parser
+/// didn't take.
+pub(crate) fn whole_expr(text: &str) -> std::result::Result<sqlparser::ast::Expr, String> {
+    use sqlparser::parser::Parser;
+    use sqlparser::tokenizer::Token;
+    let binary = binary_casts(text);
+    let read = mod_operator(&binary);
+    let mut p = Parser::new(&sprig_plan::dialect::SprigMySql)
+        .try_with_sql(&read)
+        .map_err(|_| format!("the expression {text}"))?;
+    let e = p
+        .parse_expr()
+        .map_err(|_| format!("the expression {text}"))?;
+    let next = p.peek_token();
+    if next.token != Token::EOF {
+        return Err(format!(
+            "the expression {text}: text after the expression from '{}'",
+            next.token
+        ));
+    }
+    Ok(e)
+}
+
+/// `a MOD b` as `a % b`, which the parser reads: the engine's definition
+/// text prints both operators `MOD`, as MariaDB does (SE2530). A `MOD` is
+/// the operator where what comes before it ends an operand (a name in back
+/// quotes, a literal, a number, `)`); elsewhere it is the function
+/// (`mod(a, b)`), and quoted text is left alone.
+pub(crate) fn mod_operator(text: &str) -> std::borrow::Cow<'_, str> {
+    let b = text.as_bytes();
+    if !b.windows(3).any(|w| w.eq_ignore_ascii_case(b"MOD")) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let wordy = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80;
+    let mut out = String::with_capacity(text.len());
+    let mut done = 0;
+    // What the text read so far ends with: an operand or not.
+    let mut operand = false;
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'\'' || c == b'"' || c == b'`' {
+            i += 1;
+            while i < b.len() && b[i] != c {
+                if b[i] == b'\\' && c != b'`' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            i = (i + 1).min(b.len());
+            operand = true;
+            continue;
+        }
+        if wordy(c) {
+            let start = i;
+            while i < b.len() && (wordy(b[i]) || (b[i] == b'.' && b[start].is_ascii_digit())) {
+                i += 1;
+            }
+            let w = &text[start..i];
+            if operand && w.eq_ignore_ascii_case("MOD") {
+                out.push_str(&text[done..start]);
+                out.push('%');
+                done = i;
+                operand = false;
+                continue;
+            }
+            // A number, `NULL`, `TRUE`, `FALSE`, a `CASE`'s `END`; else a
+            // word naming what is read next (a function, a keyword, an
+            // introducer before its string).
+            operand = b[start].is_ascii_digit()
+                || ["NULL", "TRUE", "FALSE", "END"]
+                    .iter()
+                    .any(|k| w.eq_ignore_ascii_case(k));
+            continue;
+        }
+        if !c.is_ascii_whitespace() {
+            operand = c == b')';
+        }
+        i += 1;
+    }
+    if out.is_empty() {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    out.push_str(&text[done..]);
+    std::borrow::Cow::Owned(out)
 }
 
 /// `CAST(x AS CHAR CHARSET BINARY)` (and `CHAR(n) CHARSET BINARY`), as both
@@ -2552,7 +2640,7 @@ pub(crate) fn parse(object: ObjectId, version: u64, db: DbId, create_sql: &str) 
             i: 0,
             mysql: false,
         };
-        let Ok(spec) = super::define::partition::read(&mut p, "utf8mb4") else {
+        let Ok(spec) = super::define::partition::read_stored(&mut p, "utf8mb4") else {
             return bad("the partitioning");
         };
         let expr = match &spec.expr {
@@ -3128,5 +3216,55 @@ mod tests {
         );
         // Not a column list: left to the definition's reader.
         assert!(check_create("CREATE TABLE t LIKE o").is_ok());
+    }
+
+    /// SE2530: a definition's expression is read whole. Text left after it
+    /// (`DEFAULT (1 2)`) refuses the table; it was read as `1`.
+    #[test]
+    fn text_left_after_an_expression_refuses_the_table() {
+        let t = "CREATE TABLE `t` (\n  `a` int(11) DEFAULT (1 2)\n) ENGINE=InnoDB";
+        let why = parse(ObjectId(7), 1, DbId(1), t).unwrap_err();
+        assert!(why.contains("DEFAULT"), "{why}");
+        assert!(why.contains("text after the expression from '2'"), "{why}");
+        let ok = "CREATE TABLE `t` (\n  `a` int(11) DEFAULT (1 + 2)\n) ENGINE=InnoDB";
+        assert!(parse(ObjectId(7), 1, DbId(1), ok).is_ok());
+    }
+
+    /// SE2530: the operator `MOD` (as the engine's text prints `%` too)
+    /// is read as `%`; the function `mod(a, b)` and quoted text stay.
+    #[test]
+    fn the_mod_operator_is_read_as_percent() {
+        assert_eq!(mod_operator("`id` MOD 3"), "`id` % 3");
+        assert_eq!(mod_operator("`id` mod (2 + 1)"), "`id` % (2 + 1)");
+        assert_eq!(mod_operator("abs(`id`) MOD 3 MOD 2"), "abs(`id`) % 3 % 2");
+        assert_eq!(mod_operator("mod(`id`,3) + 1"), "mod(`id`,3) + 1");
+        assert_eq!(mod_operator("1 + mod (`a`, 2)"), "1 + mod (`a`, 2)");
+        assert_eq!(
+            mod_operator("`mod` MOD 'MOD' = 'a MOD b'"),
+            "`mod` % 'MOD' = 'a MOD b'"
+        );
+        assert_eq!(
+            mod_operator("case when `a` then 1 end MOD 2"),
+            "case when `a` then 1 end % 2"
+        );
+        assert_eq!(
+            mod_operator("`a` + `modx` - 7.5 MOD 2"),
+            "`a` + `modx` - 7.5 % 2"
+        );
+        let e = whole_expr("`id` MOD 3").unwrap();
+        assert_eq!(e.to_string(), "`id` % 3");
+        // The generated column computes the remainder, not `id`.
+        let t = "CREATE TABLE `t` (\n  `id` int(11) NOT NULL,\n  `g` int(11) GENERATED ALWAYS AS (`id` MOD 3) VIRTUAL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB";
+        let def = parse(ObjectId(7), 1, DbId(1), t).unwrap();
+        let g = def.columns[1].generated.as_ref().expect("generated");
+        let a = expr::Args {
+            params: &[],
+            param_bytes: &[],
+            env: super::super::assign::Env::STRICT,
+            now: std::sync::OnceLock::new(),
+            conds: expr::Conds::default(),
+        };
+        let v = expr::eval(&g.expr, &[Datum::Int(7), Datum::Null], &a).unwrap();
+        assert_eq!(v, Datum::Int(1));
     }
 }

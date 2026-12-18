@@ -251,6 +251,7 @@ type request struct {
 	openChannel  *openChannel
 	closeChannel *uint32
 	sql          *sqlRequest
+	layout       bool
 	rywToken     []byte
 	maxRows      uint64
 	maxBytes     uint64
@@ -290,6 +291,9 @@ func (r request) encode() []byte {
 		s.bytes(6, q.params)
 		s.packed(7, q.scales)
 		w.message(3, s.b)
+	case r.layout:
+		// LayoutRequest is empty: the oneof's choice alone (SE2496).
+		w.message(4, nil)
 	}
 	if len(r.rywToken) > 0 {
 		var o pbWriter
@@ -441,6 +445,58 @@ func decodeGoaway(b []byte) *Error {
 		}
 	}
 	return nil
+}
+
+// Layout is where the server says the tenant's data is served (frame kind
+// 128, the answer to a layout request; SE2496): Node is the answering node's
+// native host:port, Units the tenant's unit first. No units: any node
+// serves the tenant, stay where you are.
+type Layout struct {
+	Node  string
+	Units []UnitLayout
+}
+
+// UnitLayout is one unit's leader (empty during an election), voting
+// copies and read copies, as native host:port.
+type UnitLayout struct {
+	Unit     uint64
+	Leader   string
+	Voters   []string
+	Learners []string
+}
+
+func decodeLayout(b []byte) (*Layout, error) {
+	l := &Layout{}
+	fs, err := pbFields(b)
+	if err != nil {
+		return nil, err
+	}
+	for _, f := range fs {
+		switch f.num {
+		case 1:
+			l.Node = string(f.bytes)
+		case 2:
+			u := UnitLayout{}
+			us, err := pbFields(f.bytes)
+			if err != nil {
+				return nil, err
+			}
+			for _, x := range us {
+				switch x.num {
+				case 1:
+					u.Unit = x.u
+				case 2:
+					u.Leader = string(x.bytes)
+				case 3:
+					u.Voters = append(u.Voters, string(x.bytes))
+				case 4:
+					u.Learners = append(u.Learners, string(x.bytes))
+				}
+			}
+			l.Units = append(l.Units, u)
+		}
+	}
+	return l, nil
 }
 
 func encodeCredit(n uint32) []byte {

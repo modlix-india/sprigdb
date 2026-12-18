@@ -60,15 +60,31 @@ pub struct Case {
     pub about: String,
     pub user: String,
     pub password: String,
+    /// The login asks to be told where the tenant is served
+    /// (`sprig_redirect = 1` in `Hello`, SE2497); its first step is
+    /// `login`, the login's outcome.
+    pub redirect: bool,
     pub steps: Vec<J>,
     pub results: Vec<J>,
     pub frames: Vec<Rec>,
 }
 
 fn kind_named(name: &str) -> Option<Kind> {
+    if name == "Layout" {
+        return Some(Kind::LAYOUT);
+    }
     (1..Kind::FIRST_OPTIONAL)
         .filter_map(|b| Kind::from_u8(b).ok())
         .find(|k| k.name() == name)
+}
+
+/// A frame kind's name in a case file (the optional kind 128 as `Layout`).
+fn kind_name(k: Kind) -> &'static str {
+    if k == Kind::LAYOUT {
+        "Layout"
+    } else {
+        k.name()
+    }
 }
 
 fn hex(b: &[u8]) -> String {
@@ -128,6 +144,7 @@ impl Case {
                 .as_str()
                 .unwrap_or_default()
                 .to_owned(),
+            redirect: j["login"]["redirect"].as_bool().unwrap_or(false),
             steps: j["steps"].as_array().cloned().unwrap_or_default(),
             results: j["results"].as_array().cloned().unwrap_or_default(),
             frames,
@@ -143,7 +160,7 @@ impl Case {
             .map(|r| {
                 json!({
                     "dir": if r.client { ">" } else { "<" },
-                    "kind": r.frame.kind.name(),
+                    "kind": kind_name(r.frame.kind),
                     "channel": r.frame.channel,
                     "request": r.frame.request,
                     "last": r.frame.last,
@@ -154,7 +171,11 @@ impl Case {
         json!({
             "name": self.name,
             "about": self.about,
-            "login": {"user": self.user, "password": self.password},
+            "login": if self.redirect {
+                json!({"user": self.user, "password": self.password, "redirect": true})
+            } else {
+                json!({"user": self.user, "password": self.password})
+            },
             "steps": self.steps,
             "results": self.results,
             "frames": frames,
@@ -264,16 +285,45 @@ fn result_json(r: &ResultSet) -> J {
     })
 }
 
-fn error_json(e: &Error) -> J {
+/// An error as the suite writes it; `leader` only when the server named
+/// one (39110, 39502).
+#[must_use]
+pub fn error_json(e: &Error) -> J {
     match e {
-        Error::Server(s) | Error::SessionEnded(s) | Error::Closed(Some(s)) => json!({"error": {
-            "code": s.code,
-            "sqlstate": s.sqlstate,
-            "message": s.message,
-            "retryable": s.retryable,
-        }}),
+        Error::Server(s) | Error::SessionEnded(s) | Error::Closed(Some(s)) => {
+            let mut j = json!({
+                "code": s.code,
+                "sqlstate": s.sqlstate,
+                "message": s.message,
+                "retryable": s.retryable,
+            });
+            if !s.leader.is_empty() {
+                j["leader"] = json!(s.leader);
+            }
+            json!({ "error": j })
+        }
         other => json!({"error": {"driver": other.to_string()}}),
     }
+}
+
+/// The `layout` step's result: the answer to a layout request (SE2496).
+fn layout_json(l: Option<&sprig_proto_native::messages::Layout>) -> J {
+    let Some(l) = l else {
+        return json!({ "layout": null });
+    };
+    let units: Vec<J> = l
+        .units
+        .iter()
+        .map(|u| {
+            json!({
+                "unit": u.unit,
+                "leader": u.leader,
+                "voters": u.voters,
+                "learners": u.learners,
+            })
+        })
+        .collect();
+    json!({"layout": {"node": l.node, "units": units}})
 }
 
 /// Runs `steps` on `conn` with this driver: one result per step.
@@ -303,6 +353,12 @@ pub async fn run_steps(conn: &Connection, steps: &[J]) -> Vec<J> {
                     .map_or_else(|e| error_json(&e), |()| json!({"ok": true})),
                 None => panic!("no session {name}"),
             },
+            // The login already succeeded (a redirect case's login step).
+            "login" => json!({"ok": true}),
+            "layout" => conn
+                .layout()
+                .await
+                .map_or_else(|e| error_json(&e), |l| layout_json(l.as_ref())),
             "limits" => {
                 let s = sessions.get_mut(&name).expect("session");
                 s.set_limits(Limits {
@@ -604,8 +660,12 @@ fn compare(
     match got.kind {
         Kind::Hello => {
             let (w, g): (Hello, Hello) = (want.decode().ok()?, got.decode().ok()?);
-            (g.min_version > w.min_version || g.max_version < w.max_version)
-                .then(|| format!("versions {}..={}", g.min_version, g.max_version))
+            if g.min_version > w.min_version || g.max_version < w.max_version {
+                return Some(format!("versions {}..={}", g.min_version, g.max_version));
+            }
+            // A case recorded asking for redirects (SE2497) needs the same.
+            let asks = |h: &Hello| h.attributes.get("sprig_redirect").is_some_and(|v| v == "1");
+            (asks(&w) && !asks(&g)).then(|| "no sprig_redirect = 1 in Hello".to_owned())
         }
         Kind::AuthStart => {
             let (w, g): (AuthStart, AuthStart) = (want.decode().ok()?, got.decode().ok()?);

@@ -510,6 +510,40 @@ async fn a_transaction_lost_with_its_node_must_start_again() {
     assert_eq!(int(&s.query("SELECT node").await.unwrap().rows[0][0]), 2);
 }
 
+/// `transaction_lost` (what DB-API and JDBC-style wrappers read before
+/// beginning a transaction by themselves) says so as soon as the socket is
+/// gone, and a ROLLBACK clears it.
+#[tokio::test]
+async fn transaction_lost_reports_a_loss_until_rollback() {
+    let m = Mock::start(2, 0, true).await;
+    let c = Cluster::connect(&cfg(&[&m.addrs[0], &m.addrs[1]]), opts())
+        .await
+        .unwrap();
+    let s = c.session(None).await.unwrap();
+    s.query("BEGIN").await.unwrap();
+    s.query("UPDATE a").await.unwrap();
+    assert!(!s.transaction_lost());
+    m.leader.store(1, Ordering::SeqCst);
+    m.kill(0);
+    let t0 = Instant::now();
+    while !s.transaction_lost() {
+        assert!(t0.elapsed() < Duration::from_secs(5), "no loss seen");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!s.in_transaction());
+    let e = s.query("COMMIT").await.unwrap_err();
+    assert_eq!(e.code(), Some(39_502), "{e}");
+    assert!(s.transaction_lost());
+    s.query("ROLLBACK").await.unwrap();
+    assert!(!s.transaction_lost());
+    assert_eq!(int(&s.query("SELECT node").await.unwrap().rows[0][0]), 2);
+    // Outside a transaction a lost socket is no lost transaction.
+    m.leader.store(0, Ordering::SeqCst);
+    m.kill(1);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!s.transaction_lost());
+}
+
 #[tokio::test]
 async fn reader_sessions_read_from_a_copy() {
     let m = Mock::start(3, 0, true).await;

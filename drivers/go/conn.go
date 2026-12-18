@@ -44,6 +44,8 @@ const (
 	kPing          = 14
 	kPong          = 15
 	kGoaway        = 16
+	// kLayout is optional kind 128: the tenant's layout (SE2496).
+	kLayout = 128
 )
 
 const (
@@ -81,6 +83,14 @@ func (e *ErrClosed) Error() string {
 	return "sprig: the connection is closed"
 }
 
+// Unwrap is the server's reason, when it gave one.
+func (e *ErrClosed) Unwrap() error {
+	if e.Reason == nil {
+		return nil
+	}
+	return e.Reason
+}
+
 // Config says how to reach and log in.
 type Config struct {
 	// Addr is host:port (port 54726 when missing).
@@ -95,6 +105,9 @@ type Config struct {
 	NoTLS       bool
 	Application string
 	Timeout     time.Duration
+	// Attributes go in Hello beside application (the smart driver's
+	// sprig_redirect, sprig_read_from, sprig_max_lag_ms).
+	Attributes map[string]string
 }
 
 type frame struct {
@@ -125,6 +138,8 @@ type Conn struct {
 		InitialWindowBytes uint32
 	}
 	Tenant, User string
+	// Addr is the address this connection reached.
+	Addr string
 }
 
 func readFrame(r io.Reader) (frame, error) {
@@ -202,7 +217,7 @@ func Connect(ctx context.Context, cfg Config) (*Conn, error) {
 	if dl, ok := ctx.Deadline(); ok {
 		_ = nc.SetDeadline(dl)
 	}
-	c := &Conn{nc: nc, w: bufio.NewWriter(nc), routes: map[[2]uint32]chan frame{}, ended: map[uint16]*Error{}}
+	c := &Conn{nc: nc, w: bufio.NewWriter(nc), routes: map[[2]uint32]chan frame{}, ended: map[uint16]*Error{}, Addr: addr}
 	if err := c.handshake(cfg); err != nil {
 		nc.Close()
 		return nil, err
@@ -223,8 +238,14 @@ func (c *Conn) handshake(cfg Config) error {
 		return err
 	}
 	h := hello{minVersion: 1, maxVersion: 1, driverName: "sprig-driver-go", driverVersion: Version}
-	if cfg.Application != "" {
-		h.attributes = map[string]string{"application": cfg.Application}
+	if cfg.Application != "" || len(cfg.Attributes) > 0 {
+		h.attributes = map[string]string{}
+		for k, v := range cfg.Attributes {
+			h.attributes[k] = v
+		}
+		if cfg.Application != "" {
+			h.attributes["application"] = cfg.Application
+		}
 	}
 	if err := c.write(frame{kind: kHello, request: 1, body: h.encode()}); err != nil {
 		return err
@@ -384,6 +405,20 @@ func (c *Conn) gone(ch uint16) error {
 	return &ErrClosed{}
 }
 
+// notSentError is a request's error when the request certainly didn't
+// leave: its connection or channel had ended before it was written.
+type notSentError struct{ err error }
+
+func (e *notSentError) Error() string { return e.err.Error() }
+func (e *notSentError) Unwrap() error { return e.err }
+
+// NotSent says whether err failed a request before it was sent, so the
+// request certainly didn't run.
+func NotSent(err error) bool {
+	var n *notSentError
+	return errors.As(err, &n)
+}
+
 // send sends a request on ch; its answer's frames arrive on the channel
 // returned, which closes after the last.
 func (c *Conn) send(ch uint16, kind uint8, body []byte) (uint32, chan frame, error) {
@@ -392,11 +427,11 @@ func (c *Conn) send(ch uint16, kind uint8, body []byte) (uint32, chan frame, err
 	c.mu.Lock()
 	if c.closed != nil {
 		c.mu.Unlock()
-		return 0, nil, c.closed
+		return 0, nil, &notSentError{c.closed}
 	}
 	if e := c.ended[ch]; e != nil {
 		c.mu.Unlock()
-		return 0, nil, e
+		return 0, nil, &notSentError{e}
 	}
 	c.routes[[2]uint32{uint32(ch), id}] = out
 	c.mu.Unlock()
@@ -423,6 +458,50 @@ func (c *Conn) Ping(ctx context.Context) error {
 		return ctx.Err()
 	}
 }
+
+// Layout asks where the tenant's data is served (SE2496). nil, with no
+// error, from a server that doesn't answer layout requests.
+func (c *Conn) Layout(ctx context.Context) (*Layout, error) {
+	_, ch, err := c.send(0, kRequest, request{layout: true}.encode())
+	if err != nil {
+		return nil, err
+	}
+	select {
+	case f, ok := <-ch:
+		if !ok {
+			return nil, c.gone(0)
+		}
+		for range ch {
+		}
+		switch f.kind {
+		case kLayout:
+			return decodeLayout(f.body)
+		case kError:
+			// An older server: a request it can't read.
+			return nil, nil
+		}
+		return nil, fmt.Errorf("sprig: a layout request answered frame kind %d", f.kind)
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// OpenSessions is the number of channels open on the connection.
+func (c *Conn) OpenSessions() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := 0
+	for _, used := range c.channels[1:] {
+		if used {
+			n++
+		}
+	}
+	return n
+}
+
+// requestsSent counts the requests sent so far (it wraps): how busy the
+// connection's one reader on the server is.
+func (c *Conn) requestsSent() uint32 { return c.nextID.Load() }
 
 // Closed says whether the connection is closed.
 func (c *Conn) Closed() bool {
@@ -476,6 +555,20 @@ type Session struct {
 
 // Session opens a session, in database when it isn't empty.
 func (c *Conn) Session(ctx context.Context, database string) (*Session, error) {
+	return c.session(ctx, database, nil)
+}
+
+// session opens a session; taken (when not nil) runs once the channel
+// number is taken, or the open failed before.
+func (c *Conn) session(ctx context.Context, database string, taken func()) (*Session, error) {
+	if taken != nil {
+		var once sync.Once
+		t := taken
+		taken = func() { once.Do(t) }
+		defer taken()
+	} else {
+		taken = func() {}
+	}
 	c.mu.Lock()
 	n := -1
 	for i, used := range c.channels {
@@ -486,6 +579,7 @@ func (c *Conn) Session(ctx context.Context, database string) (*Session, error) {
 		}
 	}
 	c.mu.Unlock()
+	taken()
 	if n < 0 {
 		return nil, errors.New("sprig: every channel of the connection is open")
 	}
@@ -531,6 +625,14 @@ func (s *Session) ReadAfter(token []byte) {
 	s.mu.Lock()
 	s.next = append([]byte(nil), token...)
 	s.mu.Unlock()
+}
+
+// Closed says whether the session can't be used any more: its channel or
+// its connection ended.
+func (s *Session) Closed() bool {
+	s.c.mu.Lock()
+	defer s.c.mu.Unlock()
+	return s.c.closed != nil || s.c.ended[s.ch] != nil
 }
 
 // InTransaction says whether the session was inside a transaction after

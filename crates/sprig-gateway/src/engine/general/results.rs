@@ -579,7 +579,22 @@ pub(crate) fn layout(g: &General, cols: &[sprig_plan::Column], results: Results)
             shapes.push(Shape::Value(c.ty));
         }
     }
+    if g.explain && !results.mysql {
+        partitions_type(cols, &mut defs);
+    }
     Layout { shapes, defs }
+}
+
+/// MariaDB's `EXPLAIN PARTITIONS`: its `partitions` column (after `table`)
+/// is a MEDIUMTEXT of 6316032 characters, sent as `MEDIUM_BLOB` whatever its
+/// length in the results character set.
+fn partitions_type(cols: &[sprig_plan::Column], defs: &mut [ColumnDef]) {
+    if cols.get(2).is_some_and(|c| c.name == "table")
+        && cols.get(3).is_some_and(|c| c.name == "partitions")
+        && let Some(d) = defs.get_mut(3)
+    {
+        d.col_type = column_type::MEDIUM_BLOB;
+    }
 }
 
 /// A computed value's text.

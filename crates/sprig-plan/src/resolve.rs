@@ -910,8 +910,79 @@ pub(crate) fn literal(v: &Value, ty: &ExprType) -> Expr {
     }
 }
 
-fn cast_target(dt: &ast::DataType, maria: bool) -> Result<CastTarget> {
+/// The servers' refusal of a cast type's precision or scale (black-box,
+/// 18 Dec 2026; SE2527): a `TIME` or `DATETIME` precision over 6 and a
+/// `DECIMAL` precision over 65 are 1426, a scale over the precision 1427,
+/// and on MySQL a scale over 30 is 1425 (MariaDB takes up to 38). MySQL
+/// names the cast (`'CAST'`) for a temporal type and the operand for
+/// `DECIMAL`; MariaDB names the operand, as it prints it (a string without
+/// its quotes). `None`: the type is in bounds.
+fn cast_bounds(dt: &ast::DataType, operand: &ast::Expr, maria: bool) -> Option<SqlError> {
     use ast::DataType as D;
+    let shown = || match operand {
+        ast::Expr::Value(v) => match &v.value {
+            ast::Value::SingleQuotedString(s) | ast::Value::DoubleQuotedString(s) => s.clone(),
+            other => other.to_string(),
+        },
+        other => other.to_string(),
+    };
+    let precision = |p: u64, max: u64, name: String| {
+        SqlError::new(
+            1426,
+            "42000",
+            if maria {
+                format!(
+                    "Too big precision specified for '{}'. Maximum is {max}",
+                    shown()
+                )
+            } else {
+                format!("Too-big precision {p} specified for '{name}'. Maximum is {max}.")
+            },
+        )
+    };
+    match dt {
+        D::Time(Some(f), _) | D::Datetime(Some(f)) if *f > 6 => {
+            Some(precision(*f, 6, "CAST".to_owned()))
+        }
+        D::Decimal(info) | D::Dec(info) | D::Numeric(info) => {
+            let (p, s) = match info {
+                ast::ExactNumberInfo::None => return None,
+                ast::ExactNumberInfo::Precision(p) => (*p, 0),
+                ast::ExactNumberInfo::PrecisionAndScale(p, s) => (*p, u64::try_from(*s).ok()?),
+            };
+            if p > 65 {
+                return Some(precision(p, 65, shown()));
+            }
+            if s > p {
+                return Some(SqlError::new(
+                    1427,
+                    "42000",
+                    format!(
+                        "For float(M,D), double(M,D) or decimal(M,D), M must be >= D (column ''){}",
+                        if maria { "" } else { "." }
+                    ),
+                ));
+            }
+            (!maria && s > 30).then(|| {
+                SqlError::new(
+                    1425,
+                    "42000",
+                    format!(
+                        "Too big scale {s} specified for column '{}'. Maximum is 30.",
+                        shown()
+                    ),
+                )
+            })
+        }
+        _ => None,
+    }
+}
+
+fn cast_target(dt: &ast::DataType, operand: &ast::Expr, maria: bool) -> Result<CastTarget> {
+    use ast::DataType as D;
+    if let Some(e) = cast_bounds(dt, operand, maria) {
+        return Err(e);
+    }
     // MariaDB's `UUID`, `INET4` and `INET6`; MySQL's grammar has none.
     let fbt = match dt {
         D::Uuid => Some(sprig_engine::row::Fbt::Uuid),
@@ -956,7 +1027,7 @@ fn cast_target(dt: &ast::DataType, maria: bool) -> Result<CastTarget> {
                 CastTarget::Decimal((*p).min(65) as u8, (*s).clamp(0, 38) as u8)
             }
         },
-        D::Double(_) | D::Real | D::Float(_) => CastTarget::Double,
+        D::Double(_) | D::DoublePrecision | D::Real | D::Float(_) => CastTarget::Double,
         D::Char(l) | D::Character(l) | D::Varchar(l) => CastTarget::Char(len(l)),
         D::Binary(l) => CastTarget::Binary(l.map(|n| u32::try_from(n).unwrap_or(u32::MAX))),
         D::Date => CastTarget::Date,
@@ -1826,14 +1897,21 @@ impl Cx<'_> {
                 expr,
                 data_type,
                 format: None,
-            } => Expr::Cast(self.boxed(expr, x)?, cast_target(data_type, self.maria())?),
+            } => {
+                // The type's checks are the parse's: before the operand's.
+                let target = cast_target(data_type, expr, self.maria())?;
+                Expr::Cast(self.boxed(expr, x)?, target)
+            }
             A::Convert {
                 is_try: false,
                 expr,
                 data_type: Some(dt),
                 charset: None,
                 ..
-            } => Expr::Cast(self.boxed(expr, x)?, cast_target(dt, self.maria())?),
+            } => {
+                let target = cast_target(dt, expr, self.maria())?;
+                Expr::Cast(self.boxed(expr, x)?, target)
+            }
             // `CONVERT(e USING cs)` to a UTF-8 character set (the
             // expression engine's strings), to `binary`, or to one of the
             // sets of SE1859; other character sets stay refused.
@@ -2893,10 +2971,8 @@ impl Cx<'_> {
             return Err(SqlError::new(
                 1582,
                 "42000",
-                format!(
-                    "Incorrect parameter count in the call to native function '{}'",
-                    name.to_ascii_lowercase()
-                ),
+                // As MariaDB names it (MySQL's grammar refuses it first).
+                format!("Incorrect parameter count in the call to native function '{name}'"),
             ));
         }
         let mut order = String::new();
@@ -3604,5 +3680,109 @@ mod literal_fsp_tests {
         assert_eq!(literal_fsp("12:13:14.5"), 1);
         assert_eq!(literal_fsp("2000-01-01 10:00:00.123456789"), 6);
         assert_eq!(literal_fsp("2000-01-01"), 0);
+    }
+}
+
+#[cfg(test)]
+mod cast_target_tests {
+    use super::{CastTarget, cast_target};
+    use sqlparser::ast::{Expr, SelectItem, SetExpr, Statement};
+    use sqlparser::parser::Parser;
+
+    /// The cast of `SELECT CAST(...)`'s first item: its type and operand.
+    fn cast(sql: &str, maria: bool) -> Result<CastTarget, (u16, String)> {
+        let stmt = Parser::parse_sql(&crate::dialect::SprigMySql, sql)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let Statement::Query(q) = stmt else {
+            panic!("{sql}")
+        };
+        let SetExpr::Select(s) = *q.body else {
+            panic!("{sql}")
+        };
+        let SelectItem::UnnamedExpr(e) = &s.projection[0] else {
+            panic!("{sql}")
+        };
+        let (Expr::Cast {
+            expr, data_type, ..
+        }
+        | Expr::Convert {
+            expr,
+            data_type: Some(data_type),
+            ..
+        }) = e
+        else {
+            panic!("{sql}")
+        };
+        cast_target(data_type, expr, maria).map_err(|e| (e.code, e.message))
+    }
+
+    /// Each server's refusal of a precision or scale (black-box, 18 Dec
+    /// 2026; SE2527), and `DOUBLE PRECISION` (MySQL's).
+    #[test]
+    fn a_cast_types_bounds_are_the_servers() {
+        for (sql, my, ma) in [
+            (
+                "SELECT CAST(a AS DATETIME(7)) FROM t",
+                "Too-big precision 7 specified for 'CAST'. Maximum is 6.",
+                "Too big precision specified for 'a'. Maximum is 6",
+            ),
+            (
+                "SELECT CAST(1+1 AS TIME(9))",
+                "Too-big precision 9 specified for 'CAST'. Maximum is 6.",
+                "Too big precision specified for '1 + 1'. Maximum is 6",
+            ),
+            (
+                "SELECT CAST('x' AS DATETIME(7))",
+                "Too-big precision 7 specified for 'CAST'. Maximum is 6.",
+                "Too big precision specified for 'x'. Maximum is 6",
+            ),
+            (
+                "SELECT CONVERT(a, DATETIME(7)) FROM t",
+                "Too-big precision 7 specified for 'CAST'. Maximum is 6.",
+                "Too big precision specified for 'a'. Maximum is 6",
+            ),
+            (
+                "SELECT CAST(1 AS DECIMAL(66,2))",
+                "Too-big precision 66 specified for '1'. Maximum is 65.",
+                "Too big precision specified for '1'. Maximum is 65",
+            ),
+            (
+                "SELECT CAST(1 AS DECIMAL(10,11))",
+                "For float(M,D), double(M,D) or decimal(M,D), M must be >= D (column '').",
+                "For float(M,D), double(M,D) or decimal(M,D), M must be >= D (column '')",
+            ),
+        ] {
+            let code = |m: &str| match m.as_bytes()[0] {
+                b'F' => 1427,
+                _ => 1426,
+            };
+            assert_eq!(
+                cast(sql, false).unwrap_err(),
+                (code(my), my.into()),
+                "{sql}"
+            );
+            assert_eq!(cast(sql, true).unwrap_err(), (code(ma), ma.into()), "{sql}");
+        }
+        assert_eq!(
+            cast("SELECT CAST(1 AS DECIMAL(65,31))", false).unwrap_err(),
+            (
+                1425,
+                "Too big scale 31 specified for column '1'. Maximum is 30.".into()
+            )
+        );
+        assert_eq!(
+            cast("SELECT CAST(1 AS DECIMAL(65,31))", true).unwrap(),
+            CastTarget::Decimal(65, 31)
+        );
+        assert_eq!(
+            cast("SELECT CAST(a AS DATETIME(6))", false).unwrap(),
+            CastTarget::DateTime(6)
+        );
+        assert_eq!(
+            cast("SELECT CAST(1.5 AS DOUBLE PRECISION)", false).unwrap(),
+            CastTarget::Double
+        );
     }
 }

@@ -255,6 +255,25 @@ pub trait Storage: Send + Sync {
         None
     }
 
+    /// For `EXPLAIN`: the columns a partitioned table's (`PARTITION BY`)
+    /// partitions are told apart by, in the order [`Storage::partitions`]
+    /// takes their values; empty when its partitioning can't be narrowed by
+    /// conditions; `None` for a table that isn't partitioned, and by
+    /// default.
+    fn partitioning(&self, table: &TableDef) -> Option<Vec<usize>> {
+        let _ = table;
+        None
+    }
+
+    /// For `EXPLAIN`: the names of the partitions of a partitioned table
+    /// (in the order the table defines them) that hold the rows whose
+    /// [`Storage::partitioning`] columns lie in `ranges` (ranges of a key
+    /// made of those columns; `None`: any row), as both servers prune them.
+    fn partitions(&self, table: &TableDef, ranges: Option<&[KeyRange]>) -> Vec<String> {
+        let _ = (table, ranges);
+        Vec::new()
+    }
+
     /// The row with this complete primary key.
     fn get(&self, table: &TableDef, key: &[Value], counters: &Counters) -> Result<Option<Row>>;
 
