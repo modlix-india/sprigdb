@@ -55,6 +55,7 @@ mod cluster;
 mod config;
 mod connection;
 mod error;
+mod halves;
 mod pool;
 mod session;
 mod tls;

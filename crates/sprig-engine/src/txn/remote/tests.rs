@@ -2074,3 +2074,509 @@ fn an_uncertain_unit_in_a_batch_fails_the_read_as_before() {
         "the statement restarts at the conflicting version"
     );
 }
+
+// ----- staleseq: a bounded reader's tenant copy under a view above it -----
+
+/// Engine `local` as a node holding a copy of the tenant's unit that it
+/// doesn't lead, applied up to `applied`: its follower read gives that
+/// timestamp at once, as `Engine::follower_barrier` does for a bounded
+/// read the copy may serve without a barrier (`bounded_barrier` answers
+/// `Served::Local`). Shard units are read on their leader through
+/// `reader`; nothing is led here.
+struct LaggingTenant {
+    local: Engine,
+    reader: Arc<Direct>,
+    applied: Ts,
+    follows_asked: AtomicUsize,
+    /// `hold_copy_at` calls; the copy never catches up, so any above
+    /// `applied` fails (retryable), unless `catches_up` is set.
+    holds_asked: AtomicUsize,
+    /// The copy catches up during the wait: `hold_copy_at` runs the real
+    /// `Engine::hold_copy_at` on this replicated engine (its readable
+    /// timestamp of the tenant unit standing for the copy's), while a
+    /// thread applies X's tenant half (`key` = `value` at `x`) to `local`'s
+    /// store after `after`, then raises the readable timestamp past `x`.
+    catches_up: Option<CatchUp>,
+}
+
+struct CatchUp {
+    copy: Engine,
+    key: Vec<u8>,
+    value: &'static str,
+    x: Ts,
+    after: Duration,
+}
+
+impl CommitPath for LaggingTenant {
+    fn store(&self) -> &dyn crate::store::SortedStore {
+        CommitPath::store(&self.local)
+    }
+    fn shared(&self) -> &crate::txn::TxnShared {
+        self.local.txn_shared()
+    }
+    fn propose(
+        &self,
+        payload: Vec<u8>,
+        durability: Option<crate::log::Durability>,
+    ) -> Result<crate::txn::DurableTicket> {
+        CommitPath::propose(&self.local, payload, durability)
+    }
+    fn applied_index(&self) -> u64 {
+        CommitPath::applied_index(&self.local)
+    }
+    fn unit_id(&self) -> u64 {
+        CommitPath::unit_id(&self.local)
+    }
+    fn unit_of(&self, key: &[u8]) -> u64 {
+        CommitPath::unit_of(&self.local, key)
+    }
+    fn notes_unit(&self) -> u64 {
+        CommitPath::notes_unit(&self.local)
+    }
+    fn propose_many(
+        &self,
+        parts: Vec<(u64, Vec<u8>)>,
+        durability: Option<crate::log::Durability>,
+    ) -> Result<Vec<crate::txn::DurableTicket>> {
+        CommitPath::propose_many(&self.local, parts, durability)
+    }
+    fn propose_led(
+        &self,
+        unit: u64,
+        epoch: u64,
+        payload: Vec<u8>,
+        durability: Option<crate::log::Durability>,
+    ) -> Result<crate::txn::DurableTicket> {
+        CommitPath::propose_led(&self.local, unit, epoch, payload, durability)
+    }
+    fn applied_index_of(&self, unit: u64) -> u64 {
+        CommitPath::applied_index_of(&self.local, unit)
+    }
+    fn leader_epoch_of(&self, _unit: u64) -> u64 {
+        0
+    }
+    fn durable_in_order(&self) -> bool {
+        CommitPath::durable_in_order(&self.local)
+    }
+    fn settle(&self, ticket: &crate::txn::DurableTicket) -> Result<()> {
+        CommitPath::settle(&self.local, ticket)
+    }
+    fn follows(&self) -> bool {
+        true
+    }
+    fn follower_read(&self, unit: u64) -> Result<Option<Ts>> {
+        Ok(self.follower_read_epoch(unit)?.0)
+    }
+    fn follower_read_epoch(&self, unit: u64) -> Result<(Option<Ts>, u64)> {
+        if crate::shards::shard_of_unit(UnitId(unit)).is_some() {
+            return Ok((None, 0));
+        }
+        self.follows_asked.fetch_add(1, Ordering::Relaxed);
+        Ok((Some(self.applied), 0))
+    }
+    fn hold_copy_at(&self, unit: u64, ts: Ts) -> Result<()> {
+        self.holds_asked.fetch_add(1, Ordering::Relaxed);
+        if ts <= self.applied {
+            return Ok(());
+        }
+        if let Some(c) = &self.catches_up {
+            let unit = UnitId(unit);
+            c.copy.test_set_readable(unit, self.applied);
+            let local = self.local.clone();
+            let copy = c.copy.clone();
+            let (key, value, x, after) = (c.key.clone(), c.value, c.x, c.after);
+            let applier = std::thread::spawn(move || {
+                std::thread::sleep(after);
+                let mut raw = Vec::new();
+                crate::txn::mvcc::encode_value_into(&mut raw, Some(value.as_bytes()));
+                let mut batch = crate::store::StoreBatch::new();
+                batch.put(crate::store::Cf::Data, crate::keys::versioned(&key, x), raw);
+                CommitPath::store(&local)
+                    .write(&batch, crate::store::WalMode::Off)
+                    .unwrap();
+                copy.test_set_readable(unit, Ts(ts.0.max(x.0)));
+            });
+            let r = c.copy.hold_copy_at(unit, ts, Duration::from_secs(2));
+            applier.join().unwrap();
+            return r;
+        }
+        Err(SprigError::new(
+            SprigCode::ShardMoved,
+            "the copy doesn't hold the view's timestamp (test)",
+        ))
+    }
+    fn place_key(&self, key: &[u8]) -> Option<Vec<u8>> {
+        CommitPath::place_key(&self.local, key)
+    }
+    fn place_range(&self, range: &KeyRange) -> Option<Vec<KeyRange>> {
+        CommitPath::place_range(&self.local, range)
+    }
+    fn remote_reads(&self) -> bool {
+        true
+    }
+    fn remote_reader(&self, unit: u64) -> Option<Arc<dyn UnitReader>> {
+        crate::shards::shard_of_unit(UnitId(unit))
+            .map(|_| Arc::clone(&self.reader) as Arc<dyn UnitReader>)
+    }
+}
+
+/// The two halves of commit X: a row of the tenant's own unit (`t`) and a
+/// row of shard 2 (`s`), both "old" before X and "new" after.
+struct TornSetup {
+    _dirs: (TempDir, TempDir),
+    a: Engine,
+    path: Arc<LaggingTenant>,
+    t: Vec<u8>,
+    s: Vec<u8>,
+    /// X's commit timestamp (its shard half, on the shard's leader).
+    x: Ts,
+}
+
+/// Engine `a` holds the tenant unit's copy with `t = old` (applied at
+/// `a`'s visible timestamp then); engine `b` leads shard 2, `s = old`
+/// below that and `s = new` (X's shard half) above it. X's tenant half
+/// (`t = new`) is on the tenant unit's leader and not yet applied on
+/// `a`'s copy. With `caught_up`, the copy holds X: `t = new` is applied
+/// on `a` after X, and the copy's applied timestamp is above X's.
+fn torn_setup(caught_up: bool) -> TornSetup {
+    let da = TempDir::new("staleseq-a");
+    let db = TempDir::new("staleseq-b");
+    let copy_node = open(&da);
+    let leader_node = open(&db);
+    let tkey = key_in(TENANT, 0, "t");
+    let skey = key("s");
+    put(&leader_node, &[(&skey, Some("old"))]);
+    copy_node
+        .txn_shared()
+        .observe(leader_node.txn_shared().now());
+    put(&copy_node, &[(&tkey, Some("old"))]);
+    let mut applied = copy_node.txn_shared().visible_ts();
+    leader_node
+        .txn_shared()
+        .observe(copy_node.txn_shared().now());
+    put(&leader_node, &[(&skey, Some("new"))]);
+    let x_ts = leader_node.txn_shared().visible_ts();
+    assert!(
+        x_ts > applied,
+        "X ({}) is above the copy's {}",
+        x_ts.0,
+        applied.0
+    );
+    if caught_up {
+        copy_node.txn_shared().observe(x_ts);
+        put(&copy_node, &[(&tkey, Some("new"))]);
+        applied = copy_node.txn_shared().visible_ts();
+    }
+    let reader = Arc::new(Direct {
+        leader: leader_node.clone(),
+        calls: AtomicUsize::new(0),
+    });
+    let path = Arc::new(LaggingTenant {
+        local: copy_node.clone(),
+        reader,
+        applied,
+        follows_asked: AtomicUsize::new(0),
+        holds_asked: AtomicUsize::new(0),
+        catches_up: None,
+    });
+    TornSetup {
+        _dirs: (da, db),
+        a: copy_node,
+        path,
+        t: tkey,
+        s: skey,
+        x: x_ts,
+    }
+}
+
+fn bounded_policy() -> crate::reads::ReadPolicy {
+    crate::reads::ReadPolicy::new(
+        crate::reads::ReadMode::Bounded {
+            max_lag: Duration::from_secs(5),
+        },
+        Duration::ZERO,
+        0,
+    )
+}
+
+fn restarts_of(e: &Engine) -> u64 {
+    e.txn_shared()
+        .stats
+        .uncertain_restarts
+        .load(Ordering::Relaxed)
+}
+
+fn torn(t: Option<&[u8]>, s: Option<&[u8]>) -> bool {
+    t != s
+}
+
+/// rt4's gap (b), variant (i): a bounded reader session reads the tenant
+/// unit's row on its lagging copy (the view opens at the copy's applied
+/// timestamp), then the shard row on its leader, which answers `Uncertain`
+/// for X; the statement restarts at X's timestamp. Its second attempt must
+/// not read X's shard half without X's tenant half: the copy doesn't hold
+/// the unit at the restarted view, so the read waits for it or fails
+/// (retryable), never answers from it.
+#[test]
+fn staleseq_a_restarted_bounded_view_never_reads_its_tenant_copy_below_it() {
+    let st = torn_setup(false);
+    let p: Arc<dyn CommitPath> = st.path.clone();
+    let before = restarts_of(&st.a);
+    let mut txn = Txn::begin_on(Arc::clone(&p), TxnOptions::mariadb());
+    let got = crate::reads::sync_scope(bounded_policy(), || {
+        txn.restarting(|txn| {
+            let tv = txn.get_snapshot(&st.t)?;
+            let sv = txn.get_snapshot(&st.s)?;
+            Ok((tv, sv))
+        })
+    });
+    let restarts = restarts_of(&st.a) - before;
+    let view = txn.read_view();
+    txn.rollback();
+    println!(
+        "staleseq (i): restarts {restarts}, follows {}, holds {}, X at {}, view {:?}, answer {:?}",
+        st.path.follows_asked.load(Ordering::Relaxed),
+        st.path.holds_asked.load(Ordering::Relaxed),
+        st.x.0,
+        view.map(|v| v.0),
+        got.as_ref().map(|(t, s)| (t.clone(), s.clone()))
+    );
+    assert!(restarts >= 1, "the shard read restarted the statement");
+    assert_eq!(
+        st.path.holds_asked.load(Ordering::Relaxed),
+        1,
+        "the restarted view waited for the copy"
+    );
+    match &got {
+        Err(e) => assert_eq!(e.code(), Some(SprigCode::ShardMoved), "{e}"),
+        Ok(_) => panic!("the copy never holds the restarted view: no answer from it"),
+    }
+    if let Ok((tv, sv)) = &got {
+        assert!(
+            !torn(tv.as_deref(), sv.as_deref()),
+            "torn read after a restart: tenant row {tv:?}, shard row {sv:?} (X at {})",
+            st.x.0
+        );
+    }
+}
+
+/// Variant (ii): the shard row is read first, so the view opens at this
+/// node's visible timestamp (above X here, as after any reply that moved
+/// its clock), then the tenant row on the lagging copy. No restart is
+/// involved.
+#[test]
+fn staleseq_a_bounded_view_opened_by_a_remote_read_never_reads_its_tenant_copy_below_it() {
+    let st = torn_setup(false);
+    // This node's clock and views are past X (a reply observed it).
+    st.a.txn_shared().observe(st.x);
+    let p: Arc<dyn CommitPath> = st.path.clone();
+    let mut txn = Txn::begin_on(Arc::clone(&p), TxnOptions::mariadb());
+    let got = crate::reads::sync_scope(bounded_policy(), || {
+        txn.restarting(|txn| {
+            let sv = txn.get_snapshot(&st.s)?;
+            let tv = txn.get_snapshot(&st.t)?;
+            Ok((tv, sv))
+        })
+    });
+    let view = txn.read_view();
+    txn.rollback();
+    assert_eq!(
+        st.path.holds_asked.load(Ordering::Relaxed),
+        1,
+        "the view above the copy waited for it"
+    );
+    match &got {
+        Err(e) => assert_eq!(e.code(), Some(SprigCode::ShardMoved), "{e}"),
+        Ok(_) => panic!("the copy never holds the view: no answer from it"),
+    }
+    println!(
+        "staleseq (ii): follows {}, holds {}, X at {}, view {:?}, answer {:?}",
+        st.path.follows_asked.load(Ordering::Relaxed),
+        st.path.holds_asked.load(Ordering::Relaxed),
+        st.x.0,
+        view.map(|v| v.0),
+        got.as_ref().map(|(t, s)| (t.clone(), s.clone()))
+    );
+    if let Ok((tv, sv)) = &got {
+        assert!(
+            !torn(tv.as_deref(), sv.as_deref()),
+            "torn read, view opened by the remote read: tenant row {tv:?}, shard row {sv:?} (X at {})",
+            st.x.0
+        );
+    }
+}
+
+/// Control: with the copy holding X (its applied timestamp above X's),
+/// both orders read X whole.
+#[test]
+fn staleseq_a_caught_up_tenant_copy_reads_whole_in_both_orders() {
+    for tenant_first in [true, false] {
+        let st = torn_setup(true);
+        let p: Arc<dyn CommitPath> = st.path.clone();
+        let mut txn = Txn::begin_on(Arc::clone(&p), TxnOptions::mariadb());
+        let got = crate::reads::sync_scope(bounded_policy(), || {
+            txn.restarting(|txn| {
+                if tenant_first {
+                    let tv = txn.get_snapshot(&st.t)?;
+                    let sv = txn.get_snapshot(&st.s)?;
+                    Ok((tv, sv))
+                } else {
+                    let sv = txn.get_snapshot(&st.s)?;
+                    let tv = txn.get_snapshot(&st.t)?;
+                    Ok((tv, sv))
+                }
+            })
+        })
+        .unwrap();
+        txn.rollback();
+        assert_eq!(
+            got,
+            (Some(b("new")), Some(b("new"))),
+            "tenant first {tenant_first}"
+        );
+    }
+}
+
+/// SE2643: `Engine::hold_copy_at` returns at once when the copy holds the
+/// unit at the timestamp, and otherwise waits for its readable timestamp
+/// (asking the leader to close there) and fails retryably once `wait`
+/// runs out, never answering early (here replication never started, so
+/// nothing closes the unit).
+#[test]
+fn staleseq_holding_a_copy_at_a_view_waits_for_it_or_fails_retryably() {
+    let dir = TempDir::new("staleseq-hold");
+    let e = open_with(&dir, true);
+    let unit = UnitId(shard_unit());
+    let readable = Ts(e.unit_readable_ts(unit));
+    e.hold_copy_at(unit, readable, Duration::from_millis(30))
+        .unwrap();
+    let ahead = e.txn_shared().now();
+    assert!(readable < ahead);
+    let t0 = std::time::Instant::now();
+    let err = e
+        .hold_copy_at(unit, ahead, Duration::from_millis(30))
+        .unwrap_err();
+    let took = t0.elapsed();
+    assert_eq!(err.code(), Some(SprigCode::ShardMoved), "{err}");
+    assert!(
+        took >= Duration::from_millis(30),
+        "it waited first ({took:?})"
+    );
+    // Led here: nothing to wait for.
+    let _ = e.lead(unit);
+    e.hold_copy_at(unit, e.txn_shared().now(), Duration::from_millis(30))
+        .unwrap();
+}
+
+/// SE2643's success path (review21 L5): a bounded view above the tenant
+/// copy waits in the real `Engine::hold_copy_at` while the copy catches up
+/// (X's tenant half is applied during the wait, then the copy's readable
+/// timestamp passes the view), and the read comes back whole, in both
+/// orders: after an uncertainty restart, and with the view opened by the
+/// shard read.
+#[test]
+fn staleseq_a_view_above_its_tenant_copy_reads_whole_once_the_copy_catches_up() {
+    for tenant_first in [true, false] {
+        let st = torn_setup(false);
+        if !tenant_first {
+            st.a.txn_shared().observe(st.x);
+        }
+        let dc = TempDir::new("staleseq-copy");
+        let copy = open_with(&dc, true);
+        let path = Arc::new(LaggingTenant {
+            local: st.a.clone(),
+            reader: Arc::clone(&st.path.reader),
+            applied: st.path.applied,
+            follows_asked: AtomicUsize::new(0),
+            holds_asked: AtomicUsize::new(0),
+            catches_up: Some(CatchUp {
+                copy,
+                key: st.t.clone(),
+                value: "new",
+                x: st.x,
+                after: Duration::from_millis(30),
+            }),
+        });
+        let p: Arc<dyn CommitPath> = path.clone();
+        let mut txn = Txn::begin_on(Arc::clone(&p), TxnOptions::mariadb());
+        let t0 = std::time::Instant::now();
+        let got = crate::reads::sync_scope(bounded_policy(), || {
+            txn.restarting(|txn| {
+                if tenant_first {
+                    let tv = txn.get_snapshot(&st.t)?;
+                    let sv = txn.get_snapshot(&st.s)?;
+                    Ok((tv, sv))
+                } else {
+                    let sv = txn.get_snapshot(&st.s)?;
+                    let tv = txn.get_snapshot(&st.t)?;
+                    Ok((tv, sv))
+                }
+            })
+        });
+        let took = t0.elapsed();
+        txn.rollback();
+        let got = got.unwrap_or_else(|e| panic!("tenant first {tenant_first}: {e}"));
+        assert_eq!(
+            got,
+            (Some(b("new")), Some(b("new"))),
+            "tenant first {tenant_first}: whole once the copy caught up"
+        );
+        assert_eq!(path.holds_asked.load(Ordering::Relaxed), 1);
+        assert!(
+            took >= Duration::from_millis(30),
+            "tenant first {tenant_first}: it waited for the copy ({took:?})"
+        );
+    }
+}
+
+/// Review21 L6: `Engine::hold_copy_at`'s wait for commits across units
+/// prepared here runs off the runtime's worker and within the same bound
+/// as the wait for the readable timestamp. On a runtime with one worker,
+/// another task keeps running while it waits, and a record that never
+/// finishes fails the wait at its bound, not `CROSS_READ_WAIT` later.
+#[test]
+fn staleseq_holding_a_copy_waits_for_prepared_commits_off_the_worker_within_its_bound() {
+    let dir = TempDir::new("staleseq-hold-prepared");
+    let e = open_with(&dir, true);
+    let unit = UnitId(shard_unit());
+    e.test_hold_prepared(unit, b"a prepare record".to_vec());
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let (took, r, during) = rt.block_on(async {
+        let t = Arc::clone(&ticks);
+        let ticker = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                t.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let before = ticks.load(Ordering::SeqCst);
+        let e2 = e.clone();
+        let held = tokio::spawn(async move {
+            let t0 = std::time::Instant::now();
+            let ts = Ts(e2.unit_readable_ts(unit));
+            let r = e2.hold_copy_at(unit, ts, Duration::from_millis(300));
+            (t0.elapsed(), r)
+        });
+        let (took, r) = held.await.unwrap();
+        let during = ticks.load(Ordering::SeqCst) - before;
+        ticker.abort();
+        (took, r, during)
+    });
+    println!("staleseq L6: took {took:?}, other task's ticks meanwhile {during}");
+    let err = r.unwrap_err();
+    assert_eq!(err.code(), Some(SprigCode::ShardMoved), "{err}");
+    assert!(
+        took < Duration::from_secs(2),
+        "one bound for the whole wait ({took:?})"
+    );
+    assert!(
+        during >= 10,
+        "the runtime's other task ran while it waited ({during} ticks in {took:?})"
+    );
+}

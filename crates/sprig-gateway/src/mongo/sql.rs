@@ -288,7 +288,7 @@ impl SqlSession {
     pub fn lend_engine_txn(
         &mut self,
         txn: Option<sprig_engine::txn::Txn>,
-    ) -> Option<sprig_engine::txn::Txn> {
+    ) -> Option<crate::pipeline::LentBack> {
         self.exec.lend_engine_txn(txn)
     }
 

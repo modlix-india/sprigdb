@@ -1169,14 +1169,22 @@ impl Engine {
         // among them: counted over the cache entry's index numbers and
         // their per-thread copies while this function holds the entry.
         let grouped = removed.as_ref().is_some_and(|c| c.holds(&sp.ids));
-        let users = |removed: &Option<super::Cached>| match removed {
-            Some(c) if grouped => c.users(),
-            _ => Arc::strong_count(&sp.ids),
+        // The users of entries an older definition left (SE2535) count
+        // too, those whose commits fail aside. When the caller's own entry
+        // is among them it is counted there once (SE2634): with its
+        // users when they count, as the caller alone when they don't.
+        let users = |removed: &Option<super::Cached>| {
+            let (retired, mine) = self.retired_users(sp.tenant, sp.object, &sp.ids);
+            let own = match (removed, mine) {
+                (Some(c), _) if grouped => c.users(),
+                (_, Some(true)) => 0,
+                (_, Some(false)) => 1,
+                (_, None) => Arc::strong_count(&sp.ids),
+            };
+            own + retired
         };
         let deadline = Instant::now() + wait;
-        // The users of entries an older definition left (SE2535) count
-        // too, those whose commits fail aside.
-        while users(&removed) + self.retired_users(sp.tenant, sp.object) > 1 {
+        while users(&removed) > 1 {
             if Instant::now() >= deadline {
                 if let Some(c) = removed {
                     self.spaces
@@ -1189,6 +1197,12 @@ impl Engine {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
         Ok(())
+    }
+
+    /// [`Self::quiesce`], for the engine's tests.
+    #[cfg(test)]
+    pub(crate) async fn quiesce_for_test(&self, sp: &Space, wait: Duration) -> Result<()> {
+        self.quiesce(sp, wait).await
     }
 
     /// The table's rows: how many there are.

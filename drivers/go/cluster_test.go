@@ -50,6 +50,12 @@ type mockNode struct {
 	opens, closes  int
 	pings, credits int
 	stopped        chan struct{}
+
+	// driverfix2 (review19) switches.
+	readersFrozen  bool          // reader sockets (sprig_read_from) answer nothing
+	loginDelay     time.Duration // every login's AuthOk this late
+	loginDelayOnce time.Duration // the next login's AuthOk this late
+	release        chan struct{} // HELD is answered once this closes
 }
 
 // lockedConn: the scripted node writes from more than one goroutine (a
@@ -88,7 +94,7 @@ func newMockNode(t *testing.T) *mockNode {
 		t.Fatal(err)
 	}
 	n := &mockNode{t: t, ln: ln, addr: ln.Addr().String(), errs: map[string]*Error{}, prepared: map[uint32]bool{},
-		stopped: make(chan struct{})}
+		stopped: make(chan struct{}), release: make(chan struct{})}
 	go func() {
 		for {
 			c, err := ln.Accept()
@@ -241,7 +247,10 @@ func (n *mockNode) serve(raw net.Conn) {
 		return
 	}
 	n.logins++
+	delay := n.loginDelay + n.loginDelayOnce
+	n.loginDelayOnce = 0
 	n.mu.Unlock()
+	time.Sleep(delay)
 	var ok pbWriter
 	ok.str(2, "acme")
 	ok.str(3, "app")
@@ -261,6 +270,15 @@ func (n *mockNode) serve(raw net.Conn) {
 		f, err := readFrame(r)
 		if err != nil || n.stall() {
 			return
+		}
+		if attrs["sprig_read_from"] != "" {
+			n.mu.Lock()
+			rf := n.readersFrozen
+			n.mu.Unlock()
+			if rf {
+				<-n.stopped
+				return
+			}
 		}
 		switch f.kind {
 		case kPing:
@@ -342,6 +360,14 @@ func (n *mockNode) sql(c *lockedConn, f frame, body []byte, inTxn map[uint16]boo
 				return true
 			}
 			switch q {
+			case "HELD":
+				go func(ch uint16, id uint32) {
+					<-n.release
+					var d pbWriter
+					d.uint(1, 1)
+					_ = writeFrame(c, frame{kind: kDone, flags: flagLast, channel: ch, request: id, body: d.b})
+				}(f.channel, f.request)
+				return false
 			case "SLEEP 4":
 				// Answered 4 s later; the node answers pings meanwhile.
 				go func(ch uint16, id uint32) {

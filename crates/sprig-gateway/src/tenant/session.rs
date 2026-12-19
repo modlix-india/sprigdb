@@ -269,8 +269,11 @@ impl TenantSession {
                 Ok(Some(cat)) => {
                     // Older definitions' transactions here fail their
                     // commits from now on, before the tenant counts as
-                    // reloaded (SE2535).
-                    crate::engine::defdrain::settle(self.tenant.0, &cat, false).await;
+                    // reloaded (SE2535). Commits that passed their check
+                    // before and are short of their commit point
+                    // `NOTE_WAIT` later are doomed; the wait for those
+                    // past it goes on by itself after a second (SE2631).
+                    drop(crate::engine::defdrain::settle(self.tenant.0, &cat, false).await);
                     crate::mongo::publish::reloaded(self.tenant, lapse);
                     tracing::info!(tenant = %self.tenant, lapse, "catalog reloaded after the gateway's lease lapsed");
                     return Ok(());

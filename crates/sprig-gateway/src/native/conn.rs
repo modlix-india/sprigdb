@@ -54,6 +54,7 @@ use tokio::task::JoinSet;
 
 use super::channel::{self, ChannelEnv, Ctl, Ended, Job, Refusal};
 use super::convert;
+use super::halves::{ReadHalf, WriteHalf};
 use super::login::{self, BEARER, ConnFacts, EXTERNAL, SCRAM_SHA_256};
 use super::sink::{Out, Outbound};
 use super::{Limits, NativeFrontend, PROTOCOL_VERSION};
@@ -209,11 +210,6 @@ async fn write_loop<W: AsyncWrite + Unpin>(
     None
 }
 
-/// The connection's write half.
-type WriteHalf = tokio::io::WriteHalf<MaybeTls<TcpStream>>;
-/// The connection's read half.
-type ReadHalf = tokio::io::ReadHalf<MaybeTls<TcpStream>>;
-
 /// Ends the connection's tasks when the connection's future is dropped
 /// (a listener retiring it by force).
 struct Tasks {
@@ -249,7 +245,7 @@ pub(super) async fn serve(fe: &NativeFrontend, conn: ClientConn) -> Result<()> {
         ..
     } = conn;
     let handshake_timeout = listener.handshake_timeout;
-    let (rd, wr) = tokio::io::split::<MaybeTls<TcpStream>>(stream);
+    let (rd, wr) = super::halves::split(stream);
     let (limits, connection_id) = terms(fe, resume.as_ref());
     let codec = FrameCodec::new(limits.max_frame_bytes);
     let _open = Open::connection();
@@ -538,7 +534,9 @@ async fn hand_over(
         return;
     };
     let Reader { rd, buf, codec, .. } = reader;
-    let mut stream = rd.unsplit(wr);
+    let Some(mut stream) = super::halves::unsplit(rd, wr) else {
+        return;
+    };
     let mut prelude = BytesMut::with_capacity(buf.len() + 256);
     if codec.encode(&e.auth_start, &mut prelude).is_err() {
         return;

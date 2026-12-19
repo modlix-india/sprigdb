@@ -20,7 +20,7 @@ use sprig_plan::access::KeyRange;
 use std::cmp::Ordering;
 use std::ops::Bound;
 
-use super::define::partition::{Lit, Method, Spec, Values};
+use super::define::partition::{Lit, Method, Spec, Values, as_function, unsigned_expr, wrap64};
 use super::expr::{self, Args, CExpr, CmpCx};
 use super::row::Datum;
 use super::table::TableDef;
@@ -49,6 +49,9 @@ pub(crate) fn explained(object: u32) -> Option<Vec<usize>> {
 /// A table's partitioning as rows are judged by it.
 #[derive(Debug)]
 pub(crate) struct Rule {
+    /// The partitioning, its values as its function compares them
+    /// ([`as_function`]: a signed function's bound above `i64::MAX`
+    /// wraps).
     pub spec: Spec,
     /// The expression of `RANGE`, `LIST` and `HASH`.
     pub expr: Option<CExpr>,
@@ -67,15 +70,22 @@ pub(crate) enum Placed {
     Unknown,
 }
 
-#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)] // the servers' integer of a value
-fn int_of(d: &Datum) -> Option<i64> {
+/// The servers' integer of a value; an unsigned one above `i64::MAX`
+/// stays itself (SE2626: it was taken as its wrapped signed value, so
+/// `RANGE (u)` put 9223372036854775808 in the first partition).
+#[allow(clippy::cast_possible_truncation)] // the servers' integer of a value
+fn int_of(d: &Datum) -> Option<i128> {
     match d {
-        Datum::Int(v) => Some(*v),
-        Datum::UInt(v) | Datum::Bit(v) => Some(*v as i64),
-        Datum::Year(y) => Some(i64::from(*y)),
-        Datum::Double(f) => Some(f.round() as i64),
-        Datum::Float(f) => Some(f.round() as i64),
-        Datum::Decimal(d) => d.to_string().parse::<f64>().ok().map(|f| f.round() as i64),
+        Datum::Int(v) => Some(i128::from(*v)),
+        Datum::UInt(v) | Datum::Bit(v) => Some(i128::from(*v)),
+        Datum::Year(y) => Some(i128::from(*y)),
+        Datum::Double(f) => Some(i128::from(f.round() as i64)),
+        Datum::Float(f) => Some(i128::from(f.round() as i64)),
+        Datum::Decimal(d) => d
+            .to_string()
+            .parse::<f64>()
+            .ok()
+            .map(|f| i128::from(f.round() as i64)),
         _ => None,
     }
 }
@@ -95,17 +105,25 @@ fn linear(v: i64, n: u64) -> u64 {
 
 impl Rule {
     /// The rule of `spec` over `def`'s columns.
-    pub(crate) fn new(spec: Spec, expr: Option<CExpr>, def: &TableDef) -> Self {
+    pub(crate) fn new(spec: &Spec, expr: Option<CExpr>, def: &TableDef) -> Self {
         let cols = if spec.columns {
             spec.cols.iter().filter_map(|c| def.column(c)).collect()
         } else {
             Vec::new()
         };
+        let unsigned = spec.expr.as_ref().is_some_and(|e| {
+            unsigned_expr(e, &|c| {
+                def.column(c)
+                    .and_then(|i| def.columns.get(i))
+                    .is_some_and(|col| col.unsigned)
+            })
+        });
+        let spec = as_function(spec, unsigned);
         Self { spec, expr, cols }
     }
 
     /// The value the partitioning expression gives `row` (`None`: NULL).
-    fn value(&self, row: &[Datum], a: &Args<'_>) -> Result<Option<i64>> {
+    fn value(&self, row: &[Datum], a: &Args<'_>) -> Result<Option<i128>> {
         let Some(e) = &self.expr else {
             return Ok(None);
         };
@@ -125,8 +143,10 @@ impl Rule {
         match self.spec.method {
             Method::Key => Ok(Placed::Unknown),
             Method::Hash => {
-                // NULL hashes as the smallest BIGINT, as the servers place it.
-                let v = self.value(row, a)?.unwrap_or(i64::MIN);
+                // NULL hashes as the smallest BIGINT, as the servers place
+                // it; the servers hash an unsigned value above `i64::MAX`
+                // as its wrapped signed value (black-box, SE2626).
+                let v = self.value(row, a)?.map_or(i64::MIN, wrap64);
                 let k = if self.spec.linear {
                     linear(v, n as u64)
                 } else {
@@ -170,7 +190,10 @@ impl Rule {
     /// Row value `d` of column `c` against literal `l`.
     fn cmp(def: &TableDef, c: usize, d: &Datum, l: &Lit, a: &Args<'_>) -> Option<Ordering> {
         let lit = match l {
-            Lit::Int(v) => Datum::Int(*v),
+            Lit::Int(v) => match i64::try_from(*v) {
+                Ok(i) => Datum::Int(i),
+                Err(_) => Datum::UInt(u64::try_from(*v).unwrap_or(u64::MAX)),
+            },
             Lit::Str(s) => Datum::Str(bytes::Bytes::from(s.clone().into_bytes())),
             Lit::Null => Datum::Null,
             Lit::Max => return Some(Ordering::Less),
@@ -413,7 +436,7 @@ impl Rule {
             for (i, p) in self.spec.parts.iter().enumerate() {
                 let upper = match &p.values {
                     Values::LessThan(b) => match b.first() {
-                        Some(Lit::Int(h)) => i128::from(*h),
+                        Some(Lit::Int(h)) => *h,
                         _ => i128::MAX,
                     },
                     _ => return None,
@@ -430,7 +453,7 @@ impl Rule {
             let lo = iv.lo.unwrap_or(i128::MIN);
             let hi = iv.hi.unwrap_or(i128::MAX);
             let held = |l: &Lit| match l {
-                Lit::Int(v) => (lo..=hi).contains(&i128::from(*v)),
+                Lit::Int(v) => (lo..=hi).contains(v),
                 Lit::Null => iv.null,
                 _ => false,
             };
@@ -508,7 +531,12 @@ impl Rule {
                     _ => return false,
                 }
             }
-            matches!(end, Bound::Excluded(_)) && v.len() == lower.len()
+            // Equal on every column `end` has: the rows stay below when
+            // `end` is excluded (their prefix is below the bound's), or
+            // when the bound's next column is MAXVALUE, which no value
+            // reaches (both servers, SE2625: `a = 20` doesn't meet a
+            // partition from `(20, MAXVALUE)`).
+            matches!(end, Bound::Excluded(_)) || lower.get(v.len()) == Some(&Lit::Max)
         };
         // Whether every row from `start` sorts at or after `upper`.
         let above = |start: &Bound<Vec<Datum>>, upper: &[Lit]| -> bool {
@@ -523,7 +551,10 @@ impl Rule {
                     _ => return false,
                 }
             }
-            v.len() == upper.len()
+            // Equal on every column `start` has: every row is at or
+            // after the bound when `start` holds all its columns, or is
+            // excluded (`a > 10` is past `(10, 'm')`; SE2625).
+            v.len() == upper.len() || matches!(start, Bound::Excluded(_))
         };
         let mut lower: Option<&[Lit]> = None;
         let mut out = Vec::new();
@@ -643,16 +674,26 @@ pub(crate) fn condition(spec: &Spec, which: &[usize]) -> Option<String> {
                 let v = format!("IFNULL({e}, 0)");
                 if spec.linear {
                     let mut pow = (n.max(1) as u64).next_power_of_two();
-                    let mut x = format!("({v} & {})", pow - 1);
+                    // An unsigned value above `i64::MAX` by `MOD` (its low
+                    // bits too): 3306's `&` doesn't take it (SE2626).
+                    let mut x = format!(
+                        "IF({v} > 9223372036854775807, MOD({v}, {pow}), {v} & {})",
+                        pow - 1
+                    );
                     while pow > 1 {
                         pow >>= 1;
                         x = format!("IF({x} >= {n}, {x} & {}, {x})", pow.saturating_sub(1));
                     }
                     format!("{x} = {i}")
                 } else {
-                    // NULL hashes as the smallest BIGINT.
+                    // NULL hashes as the smallest BIGINT; an unsigned value
+                    // above `i64::MAX` as its wrapped signed value, whose
+                    // absolute value is 2^64 less it (SE2626).
                     let null = (1u64 << 63) % (n.max(1) as u64);
-                    format!("IF({e} IS NULL, {null}, MOD(ABS({e}), {n})) = {i}")
+                    format!(
+                        "IF({e} IS NULL, {null}, MOD(IF({e} > 9223372036854775807, \
+                         18446744073709551616 - {e}, ABS({e})), {n})) = {i}"
+                    )
                 }
             }
             (Method::Range, false, Values::LessThan(hi)) => {
@@ -964,8 +1005,260 @@ mod tests {
         assert!(!c.contains(" MOD "), "{c}");
         assert_eq!(
             c,
-            "(IF((`id` % 7) IS NULL, 0, MOD(ABS((`id` % 7)), 4)) = 1)"
+            "(IF((`id` % 7) IS NULL, 0, MOD(IF((`id` % 7) > 9223372036854775807, \
+             18446744073709551616 - (`id` % 7), ABS((`id` % 7))), 4)) = 1)"
         );
+    }
+
+    /// SE2625 (review18 part A, explain2 low 1): `RANGE COLUMNS` lists
+    /// exactly the partitions an interval on a prefix of the columns can
+    /// reach, as both servers do (`EXPLAIN [PARTITIONS]`, `mysql:8.4` and
+    /// `mariadb:11.8`, target/delegate/sqlprobe/probe): an interval ending
+    /// on a bound's prefix, excluded, stops below it; one starting on it,
+    /// excluded, starts past it; and no row reaches a bound whose next
+    /// column is MAXVALUE.
+    #[test]
+    fn range_columns_prunes_at_a_bounds_prefix_as_both_servers() {
+        let null = || X(vec![Datum::Null]);
+        let rc = "PARTITION BY RANGE COLUMNS (id, s) (PARTITION q0 VALUES LESS THAN (10, 'm'), \
+                  PARTITION q1 VALUES LESS THAN (20, MAXVALUE), \
+                  PARTITION q2 VALUES LESS THAN (MAXVALUE, MAXVALUE))";
+        for (r, want) in [
+            (iv(null(), X(int(10))), &["q0"][..]),
+            (iv(null(), I(int(10))), &["q0", "q1"]),
+            (iv(X(int(10)), U), &["q1", "q2"]),
+            (iv(I(int(10)), U), &["q0", "q1", "q2"]),
+            (pt(10), &["q0", "q1"]),
+            (pt(20), &["q1"]),
+            (iv(null(), X(int(20))), &["q0", "q1"]),
+            (iv(null(), I(int(20))), &["q0", "q1"]),
+            (iv(X(int(20)), U), &["q2"]),
+            (iv(I(int(20)), U), &["q1", "q2"]),
+            (iv(I(int(10)), I(int(20))), &["q0", "q1"]),
+            (iv(X(int(10)), X(int(20))), &["q1"]),
+        ] {
+            assert_eq!(names(rc, Some(std::slice::from_ref(&r))), want, "{r:?}");
+        }
+        // (id, k): (10, 5), (10, MAXVALUE), (20, 0), (MAXVALUE, MAXVALUE).
+        let r2 = "PARTITION BY RANGE COLUMNS (id, k) (PARTITION q0 VALUES LESS THAN (10, 5), \
+                  PARTITION q1 VALUES LESS THAN (10, MAXVALUE), \
+                  PARTITION q2 VALUES LESS THAN (20, 0), \
+                  PARTITION q3 VALUES LESS THAN (MAXVALUE, MAXVALUE))";
+        let ik = |a: i64, b: i64| vec![Datum::Int(a), Datum::Int(b)];
+        for (r, want) in [
+            (iv(null(), X(int(10))), &["q0"][..]),
+            (iv(null(), I(int(10))), &["q0", "q1"]),
+            (iv(X(int(10)), U), &["q2", "q3"]),
+            (iv(I(int(10)), U), &["q0", "q1", "q2", "q3"]),
+            (pt(10), &["q0", "q1"]),
+            (pt(20), &["q2", "q3"]),
+            (iv(null(), X(int(20))), &["q0", "q1", "q2"]),
+            (iv(null(), I(int(20))), &["q0", "q1", "q2", "q3"]),
+            (iv(X(int(20)), U), &["q3"]),
+            (iv(I(int(20)), U), &["q2", "q3"]),
+            (pt(15), &["q2"]),
+            // `id = 10 AND k < 5`, `id = 10 AND k >= 5`, `id = 20 AND k < 0`.
+            (
+                iv(X(vec![Datum::Int(10), Datum::Null]), X(ik(10, 5))),
+                &["q0"],
+            ),
+            (iv(I(ik(10, 5)), I(int(10))), &["q1"]),
+            (
+                iv(X(vec![Datum::Int(20), Datum::Null]), X(ik(20, 0))),
+                &["q2"],
+            ),
+            (iv(I(ik(20, 0)), I(int(20))), &["q3"]),
+        ] {
+            assert_eq!(names(r2, Some(std::slice::from_ref(&r))), want, "{r:?}");
+        }
+        // (id, k, s): (10, 10, 'j'), (10, 20, MAXVALUE), (20, MAXVALUE,
+        // MAXVALUE), (MAXVALUE, MAXVALUE, MAXVALUE).
+        let r3 = "PARTITION BY RANGE COLUMNS (id, k, s) (\
+                  PARTITION q0 VALUES LESS THAN (10, 10, 'j'), \
+                  PARTITION q1 VALUES LESS THAN (10, 20, MAXVALUE), \
+                  PARTITION q2 VALUES LESS THAN (20, MAXVALUE, MAXVALUE), \
+                  PARTITION q3 VALUES LESS THAN (MAXVALUE, MAXVALUE, MAXVALUE))";
+        for (r, want) in [
+            (iv(null(), X(int(10))), &["q0"][..]),
+            (iv(null(), I(int(10))), &["q0", "q1", "q2"]),
+            (iv(X(int(10)), U), &["q2", "q3"]),
+            (pt(10), &["q0", "q1", "q2"]),
+            (pt(20), &["q2"]),
+            (KeyRange::point(ik(10, 10)), &["q0", "q1"]),
+            (KeyRange::point(ik(10, 20)), &["q1"]),
+            (
+                iv(X(vec![Datum::Int(10), Datum::Null]), X(ik(10, 10))),
+                &["q0"],
+            ),
+            (iv(X(ik(10, 20)), I(int(10))), &["q2"]),
+            (iv(I(ik(10, 10)), I(ik(10, 20))), &["q0", "q1"]),
+            (iv(I(int(20)), U), &["q2", "q3"]),
+        ] {
+            assert_eq!(names(r3, Some(std::slice::from_ref(&r))), want, "{r:?}");
+        }
+    }
+
+    /// A rule over `u BIGINT UNSIGNED, s BIGINT` partitioned by `by`.
+    fn wide_rule(by: &str) -> (std::sync::Arc<TableDef>, std::sync::Arc<Rule>) {
+        let sql = format!(
+            "CREATE TABLE `w` (\n  `u` bigint(20) unsigned DEFAULT NULL,\n  `s` bigint(20) \
+             DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4\n {by}"
+        );
+        let def = super::super::table::parse(ObjectId(4), 1, DbId(1), &sql).unwrap();
+        let rule = def.partition.clone().expect("partitioned");
+        (def, rule)
+    }
+
+    /// SE2626 (review18 part A, explain2 low 3): `BIGINT UNSIGNED` values
+    /// and bounds above `i64::MAX` place, prune and name their rows as
+    /// both servers do (`mysql:8.4`, `mariadb:11.8`). A value above
+    /// `i64::MAX` was taken as its wrapped signed value (the first
+    /// partition), and such a bound was 1064.
+    /// Where `rule` puts `row`: a partition's name, or `nowhere <value>`.
+    fn placed(rule: &Rule, def: &TableDef, row: &[Datum]) -> String {
+        match rule.place(def, row, &args()).unwrap() {
+            Placed::In(i) => rule.spec.parts[i].name.clone(),
+            Placed::Nowhere(v) => format!("nowhere {v}"),
+            Placed::Unknown => "unknown".into(),
+        }
+    }
+
+    /// A `wide_rule` row with `u` = `v`.
+    fn u(v: u64) -> Vec<Datum> {
+        vec![Datum::UInt(v), Datum::Null]
+    }
+
+    #[test]
+    fn bigint_unsigned_rows_place_and_prune_across_the_i64_edge() {
+        let place = |rule: &Rule, def: &TableDef, row: Vec<Datum>| placed(rule, def, &row);
+        // RANGE (u): p0 < 2^63-1 <= p1 < 2^63 <= p2 < 10^19 <= p3 < 2^64-1 <= p4.
+        let ub = "PARTITION BY RANGE (`u`) (PARTITION p0 VALUES LESS THAN (9223372036854775807), \
+                  PARTITION p1 VALUES LESS THAN (9223372036854775808), \
+                  PARTITION p2 VALUES LESS THAN (10000000000000000000), \
+                  PARTITION p3 VALUES LESS THAN (18446744073709551615), \
+                  PARTITION p4 VALUES LESS THAN MAXVALUE)";
+        let (def, rule) = wide_rule(ub);
+        for (v, want) in [
+            (0, "p0"),
+            (9_223_372_036_854_775_806, "p0"),
+            (9_223_372_036_854_775_807, "p1"),
+            (9_223_372_036_854_775_808, "p2"),
+            (9_999_999_999_999_999_999, "p2"),
+            (10_000_000_000_000_000_000, "p3"),
+            (18_446_744_073_709_551_614, "p3"),
+            (18_446_744_073_709_551_615, "p4"),
+        ] {
+            assert_eq!(place(&rule, &def, u(v)), want, "{v}");
+        }
+        let pu = |v: u64| vec![Datum::UInt(v)];
+        let wide = |r: KeyRange| -> Vec<String> {
+            rule.prune(&def, Some(&[r]), &args())
+                .into_iter()
+                .map(|i| rule.spec.parts[i].name.clone())
+                .collect()
+        };
+        for (r, want) in [
+            (KeyRange::point(pu(9_223_372_036_854_775_807)), &["p1"][..]),
+            (KeyRange::point(pu(9_223_372_036_854_775_808)), &["p2"]),
+            (KeyRange::point(pu(18_446_744_073_709_551_615)), &["p4"]),
+            (
+                iv(X(vec![Datum::Null]), X(pu(9_223_372_036_854_775_808))),
+                &["p0", "p1"],
+            ),
+            (iv(X(pu(9_223_372_036_854_775_807)), U), &["p2", "p3", "p4"]),
+            (
+                iv(
+                    I(pu(10_000_000_000_000_000_001)),
+                    I(pu(11_000_000_000_000_000_000)),
+                ),
+                &["p3"],
+            ),
+            (iv(X(pu(10_000_000_000_000_000_000)), U), &["p3", "p4"]),
+            (
+                iv(
+                    I(pu(9_223_372_036_854_775_807)),
+                    I(pu(9_223_372_036_854_775_808)),
+                ),
+                &["p1", "p2"],
+            ),
+        ] {
+            assert_eq!(wide(r.clone()), want, "{r:?}");
+        }
+        // `PARTITION (p)` of RANGE (u) names its rows by the bounds as
+        // written.
+        let (_, rule) = wide_rule(ub);
+        assert_eq!(
+            condition(&rule.spec, &[2]).unwrap(),
+            "(((`u`) >= 9223372036854775808 AND (`u`) < 10000000000000000000))"
+        );
+    }
+
+    /// SE2626: lists, unsigned expressions and hashes of `BIGINT UNSIGNED`
+    /// values above `i64::MAX`, and a signed function's bound above it, as
+    /// both servers place them.
+    #[test]
+    fn unsigned_lists_hashes_and_signed_wraps_place_as_both_servers() {
+        let place = |rule: &Rule, def: &TableDef, row: Vec<Datum>| placed(rule, def, &row);
+        let s = |v: i64| vec![Datum::Null, Datum::Int(v)];
+        // Bounds under i64::MAX, rows above it (both servers: p1).
+        let (def, rule) = wide_rule(
+            "PARTITION BY RANGE (`u`) (PARTITION p0 VALUES LESS THAN (100), \
+             PARTITION p1 VALUES LESS THAN MAXVALUE)",
+        );
+        assert_eq!(place(&rule, &def, u(9_223_372_036_854_775_808)), "p1");
+        assert_eq!(place(&rule, &def, u(18_446_744_073_709_551_615)), "p1");
+        // No MAXVALUE: 1526 names the value as it is.
+        let (def, rule) = wide_rule(
+            "PARTITION BY RANGE (`u`) (PARTITION p0 VALUES LESS THAN (10000000000000000000), \
+             PARTITION p1 VALUES LESS THAN (18446744073709551615))",
+        );
+        assert_eq!(
+            place(&rule, &def, u(18_446_744_073_709_551_615)),
+            "nowhere 18446744073709551615"
+        );
+        // LIST (u) and an unsigned expression (u DIV 1).
+        let (def, rule) = wide_rule(
+            "PARTITION BY LIST (`u`) (PARTITION p0 VALUES IN (1,9223372036854775808), \
+             PARTITION p1 VALUES IN (18446744073709551615,9223372036854775807))",
+        );
+        assert_eq!(place(&rule, &def, u(9_223_372_036_854_775_808)), "p0");
+        assert_eq!(place(&rule, &def, u(18_446_744_073_709_551_615)), "p1");
+        assert_eq!(
+            place(&rule, &def, u(18_446_744_073_709_551_614)),
+            "nowhere 18446744073709551614"
+        );
+        let (def, rule) = wide_rule(
+            "PARTITION BY RANGE (`u` DIV 1) (PARTITION p0 VALUES LESS THAN (100), \
+             PARTITION p1 VALUES LESS THAN (10000000000000000000), \
+             PARTITION p2 VALUES LESS THAN MAXVALUE)",
+        );
+        assert_eq!(place(&rule, &def, u(9_223_372_036_854_775_808)), "p1");
+        assert_eq!(place(&rule, &def, u(18_446_744_073_709_551_615)), "p2");
+        // HASH (u): the servers hash the wrapped signed value (MariaDB:
+        // 18446744073709551614 in p2 of 7, 10^19 in p6).
+        let (def, rule) = wide_rule("PARTITION BY HASH (`u`) PARTITIONS 7");
+        for (v, want) in [
+            (5, "p5"),
+            (9_223_372_036_854_775_807, "p0"),
+            (9_223_372_036_854_775_808, "p1"),
+            (10_000_000_000_000_000_000, "p6"),
+            (18_446_744_073_709_551_614, "p2"),
+            (18_446_744_073_709_551_615, "p1"),
+        ] {
+            assert_eq!(place(&rule, &def, u(v)), want, "{v}");
+        }
+        // A signed function wraps a bound above i64::MAX: nothing is
+        // below -2^63, and 2^63 lists -2^63.
+        let (def, rule) = wide_rule(
+            "PARTITION BY RANGE (`s`) (PARTITION p0 VALUES LESS THAN (9223372036854775808))",
+        );
+        assert_eq!(place(&rule, &def, s(5)), "nowhere 5");
+        let (def, rule) = wide_rule(
+            "PARTITION BY LIST (`s`) (PARTITION p0 VALUES IN (9223372036854775808), \
+             PARTITION p1 VALUES IN (1))",
+        );
+        assert_eq!(place(&rule, &def, s(i64::MIN)), "p0");
+        assert_eq!(place(&rule, &def, s(2)), "nowhere 2");
     }
 
     #[test]

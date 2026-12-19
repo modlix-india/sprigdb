@@ -1045,7 +1045,10 @@ pub(crate) fn column(p: &mut P<'_>, table_cs: &str) -> Result<RawCol, Fail> {
     let name = p.ident()?;
     let mut cs = CsSpec::default();
     let at = p.i;
-    let ty = types::read(p.t, &mut p.i, &name, &mut cs)?;
+    // MySQL's type limits on 3306, not on a copy of a stored definition
+    // (`CREATE TABLE ... LIKE` reads one as its port prints it).
+    let mysql = p.mysql && !STORED.get() && COPIED.try_with(|()| ()).is_err();
+    let ty = types::read(p.t, &mut p.i, &name, &mut cs, mysql)?;
     // MySQL's grammar has no `UUID`, `INET4` or `INET6`.
     if p.mysql && matches!(ty.base.as_str(), "uuid" | "inet4" | "inet6") {
         return Err(Fail::Syntax(at));
@@ -1114,7 +1117,20 @@ pub(crate) fn column(p: &mut P<'_>, table_cs: &str) -> Result<RawCol, Fail> {
             if c.col.generated.is_some() {
                 return Err(Fail::Syntax(p.i - 1));
             }
-            c.col.default = Some(default_value(p, &charset)?);
+            let d = default_value(p, &charset)?;
+            // A cast's type out of the port's server's bounds (SE2627):
+            // `DECIMAL(65,39)` on 3307, `DECIMAL(65,31)` on 3306; not on a
+            // stored definition or a `LIKE` copy (3307's scale 35 serves
+            // 3306 as stored).
+            if let Default::Expr(e) = &d
+                && !STORED.get()
+                && COPIED.try_with(|()| ()).is_err()
+                && let Some((code, msg)) =
+                    crate::engine::table::cast_refusal(&expr::print(e), !p.mysql)
+            {
+                return Err(err(code, "42000", msg));
+            }
+            c.col.default = Some(d);
         } else if p.eat("ON") {
             p.want("UPDATE")?;
             c.col.on_update = Some(now_fn(p)?.ok_or(Fail::Syntax(p.i))?);

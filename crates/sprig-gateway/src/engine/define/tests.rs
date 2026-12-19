@@ -1668,3 +1668,349 @@ fn a_like_copy_keeps_its_source_partitioning() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// SE2626 (review18 part A, explain2 low 3): a `BIGINT UNSIGNED`
+/// partitioning takes bounds up to 18446744073709551615 (it answered
+/// 1064), as both servers do. Each answer from `mysql:8.4` and
+/// `mariadb:11.8` (target/delegate/sqlprobe/probe).
+#[test]
+fn bigint_unsigned_bounds_are_taken_as_both_servers_take_them() {
+    let ub = "create table ub (u bigint unsigned not null primary key) partition by range (u) \
+              (partition p0 values less than (9223372036854775807), partition p1 values less \
+              than (9223372036854775808), partition p2 values less than (10000000000000000000), \
+              partition p3 values less than (18446744073709551615), partition p4 values less \
+              than maxvalue)";
+    let mut wrong = Vec::new();
+    for c in [on_port(true), on_port(false)] {
+        let port = if c.mysql { 3306 } else { 3307 };
+        match create(ub, &c) {
+            Ok(Created::Def(d)) => {
+                let s = render(&d);
+                if !s.contains(
+                    "LESS THAN (9223372036854775808) ENGINE = InnoDB,\n PARTITION `p2` VALUES \
+                     LESS THAN (10000000000000000000)",
+                ) {
+                    wrong.push(format!("{port} printed {s}"));
+                }
+                let spec = d.partition.as_ref().unwrap();
+                // Both servers print a RANGE bound as a signed 64-bit
+                // value; 9223372036854775807 as MAXVALUE.
+                let shown: Vec<String> = (0..5).filter_map(|i| spec.description(i)).collect();
+                if shown
+                    != [
+                        "MAXVALUE",
+                        "-9223372036854775808",
+                        "-8446744073709551616",
+                        "-1",
+                        "MAXVALUE",
+                    ]
+                {
+                    wrong.push(format!("{port} PARTITION_DESCRIPTION {shown:?}"));
+                }
+                let again = super::parse_stored(&s).map(|x| render(&x));
+                if !matches!(&again, Ok(x) if *x == s) {
+                    wrong.push(format!("{port} stored text read back: {again:?}"));
+                }
+            }
+            other => wrong.push(format!("{port} {ub}: {}", errno(other))),
+        }
+    }
+    let Ok(Created::Def(d)) = create(
+        "create table l (u bigint unsigned not null) partition by list (u) (partition p0 values in \
+         (1, 9223372036854775808), partition p1 values in (18446744073709551615))",
+        &cx(),
+    ) else {
+        panic!("list")
+    };
+    let spec = d.partition.as_ref().unwrap();
+    assert_eq!(
+        spec.description(0).as_deref(),
+        Some("1,9223372036854775808")
+    );
+    assert_eq!(spec.description(1).as_deref(), Some("18446744073709551615"));
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// SE2626: bound and list values at the 64-bit edges, as both servers
+/// refuse or take them (1697 out of the domain, 1563 below an unsigned
+/// function's, a signed function's wrapped values for 1493 and 1495).
+#[test]
+fn partition_values_at_the_64_bit_edges_are_judged_as_both_servers() {
+    let mut wrong = Vec::new();
+    for c in [on_port(true), on_port(false)] {
+        let port = if c.mysql { 3306 } else { 3307 };
+        for (sql, want) in [
+            // Out of the 64-bit domain: a decimal.
+            (
+                "create table e (u bigint unsigned not null) partition by range (u) (partition p0 values less than (18446744073709551616))",
+                1697,
+            ),
+            // Below an unsigned function's domain.
+            (
+                "create table e (u bigint unsigned not null) partition by range (u) (partition p0 values less than (-1), partition p1 values less than maxvalue)",
+                1563,
+            ),
+            (
+                "create table e (u bigint unsigned not null) partition by list (u) (partition p0 values in (18446744073709551615, -1))",
+                1563,
+            ),
+            (
+                "create table e (u bigint unsigned not null) partition by range (u) (partition p0 values less than (10000000000000000000), partition p1 values less than (9223372036854775808))",
+                1493,
+            ),
+            (
+                "create table e (u bigint unsigned not null) partition by range (u) (partition p0 values less than (0), partition p1 values less than (18446744073709551615))",
+                0,
+            ),
+            (
+                "create table e (u int unsigned not null) partition by range (u) (partition p0 values less than (4294967296), partition p1 values less than (18446744073709551615))",
+                0,
+            ),
+            (
+                "create table e (u bigint unsigned not null) partition by range (u) (partition p0 values less than (9223372036854775808 + 1), partition p1 values less than maxvalue)",
+                0,
+            ),
+            (
+                "create table e (u bigint unsigned not null primary key) partition by list (u) (partition p0 values in (1, 9223372036854775808), partition p1 values in (18446744073709551615, 9223372036854775807))",
+                0,
+            ),
+            (
+                "create table e (u bigint unsigned not null primary key) partition by range (u div 1) (partition p0 values less than (100), partition p1 values less than (10000000000000000000), partition p2 values less than maxvalue)",
+                0,
+            ),
+            (
+                "create table e (u bigint unsigned not null) partition by range columns (u) (partition p0 values less than (9223372036854775808), partition p1 values less than (maxvalue))",
+                0,
+            ),
+            // A signed function wraps a bound above i64::MAX.
+            (
+                "create table e (s bigint not null) partition by range (s) (partition p0 values less than (9223372036854775808))",
+                0,
+            ),
+            (
+                "create table e (s bigint not null) partition by range (s) (partition p0 values less than (0), partition p1 values less than (9223372036854775808))",
+                1493,
+            ),
+            (
+                "create table e (s bigint not null) partition by list (s) (partition p0 values in (9223372036854775808, 1), partition p1 values in (-9223372036854775808))",
+                1495,
+            ),
+            (
+                "create table e (s bigint not null) partition by range (s) (partition p0 values less than (-9223372036854775808), partition p1 values less than maxvalue)",
+                0,
+            ),
+        ] {
+            let got = errno(create(sql, &c));
+            if got != want {
+                wrong.push(format!("{port} {sql}: {got}, want {want}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// SE2626: `ADD PARTITION .. MAXVALUE` after a bound at or above
+/// 9223372036854775807 is 1493 on both servers (a CREATE takes it).
+#[test]
+fn adding_maxvalue_after_the_top_bound_is_1493() {
+    let mut wrong = Vec::new();
+    for c in [on_port(true), on_port(false)] {
+        let port = if c.mysql { 3306 } else { 3307 };
+        // ADD PARTITION ... MAXVALUE after a bound at or above
+        // 9223372036854775807 is 1493 on both servers.
+        for (col, bound, want) in [
+            ("bigint unsigned", "9223372036854775806", 0),
+            ("bigint unsigned", "9223372036854775807", 1493),
+            ("bigint unsigned", "9223372036854775808", 1493),
+            ("bigint unsigned", "18446744073709551614", 1493),
+            ("bigint", "9223372036854775807", 1493),
+            ("bigint", "9223372036854775806", 0),
+        ] {
+            let sql = format!(
+                "create table a (u {col} not null) partition by range (u) (partition p0 values \
+                 less than ({bound}))"
+            );
+            let Ok(Created::Def(d)) = create(&sql, &c) else {
+                wrong.push(format!("{port} {sql} refused"));
+                continue;
+            };
+            let got = errno(alter(
+                &d,
+                "alter table a add partition (partition p1 values less than maxvalue)",
+                &c,
+            ));
+            if got != want {
+                wrong.push(format!(
+                    "{port} {col} {bound} ADD MAXVALUE: {got}, want {want}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// SE2627 (review18 part A, errfix3 low 2): a `DECIMAL` column's scale,
+/// as each port's server refuses it: MariaDB over 38, MySQL over 30
+/// (with its own wording), the scale before the precision, the
+/// precision before `M >= D`. MariaDB took scale 39 to 65 as 38 only in
+/// casts (sprig-plan); a column always refused it, after the precision.
+#[test]
+fn a_decimal_columns_scale_is_refused_as_each_server_does() {
+    let (my, ma) = (on_port(true), on_port(false));
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "decimal(65,39)",
+            "1425: Too big scale 39 specified for column 'x'. Maximum is 30.",
+            "1425: Too big scale specified for 'x'. Maximum is 38",
+        ),
+        (
+            "decimal(66,39)",
+            "1425: Too big scale 39 specified for column 'x'. Maximum is 30.",
+            "1425: Too big scale specified for 'x'. Maximum is 38",
+        ),
+        (
+            "decimal(65,66)",
+            "1425: Too big scale 66 specified for column 'x'. Maximum is 30.",
+            "1425: Too big scale specified for 'x'. Maximum is 38",
+        ),
+        (
+            "numeric(65,39)",
+            "1425: Too big scale 39 specified for column 'x'. Maximum is 30.",
+            "1425: Too big scale specified for 'x'. Maximum is 38",
+        ),
+        (
+            "fixed(65,39)",
+            "1425: Too big scale 39 specified for column 'x'. Maximum is 30.",
+            "1425: Too big scale specified for 'x'. Maximum is 38",
+        ),
+        (
+            "decimal(65,31)",
+            "1425: Too big scale 31 specified for column 'x'. Maximum is 30.",
+            "",
+        ),
+        (
+            "decimal(65,38)",
+            "1425: Too big scale 38 specified for column 'x'. Maximum is 30.",
+            "",
+        ),
+        (
+            "decimal(66,31)",
+            "1425: Too big scale 31 specified for column 'x'. Maximum is 30.",
+            "1426: Too big precision specified for 'x'. Maximum is 65",
+        ),
+        (
+            "decimal(66,30)",
+            "1426: Too-big precision 66 specified for 'x'. Maximum is 65.",
+            "1426: Too big precision specified for 'x'. Maximum is 65",
+        ),
+        (
+            "decimal(31,32)",
+            "1425: Too big scale 32 specified for column 'x'. Maximum is 30.",
+            "1427: For float(M,D), double(M,D) or decimal(M,D), M must be >= D (column 'x')",
+        ),
+        (
+            "decimal(10,11)",
+            "1427: For float(M,D), double(M,D) or decimal(M,D), M must be >= D (column 'x').",
+            "1427: For float(M,D), double(M,D) or decimal(M,D), M must be >= D (column 'x')",
+        ),
+        ("decimal(65,30)", "", ""),
+    ];
+    let mut wrong = Vec::new();
+    for (ty, want_my, want_ma) in cases {
+        let sql = format!("create table d (x {ty})");
+        for (c, port, want) in [(&my, 3306, want_my), (&ma, 3307, want_ma)] {
+            let got = answer(create(&sql, c));
+            if got != *want {
+                wrong.push(format!("{port} {ty}: {got:?}, want {want:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// What `create` answered: `<code>: <message>`, or empty.
+fn answer(r: Result<Created, sprig_common::SprigError>) -> String {
+    match r {
+        Ok(_) => String::new(),
+        Err(e) => format!("{}: {}", e.protocol().mysql_errno, e.message),
+    }
+}
+
+/// SE2627: a table 3307 took with scale 35 serves 3306 as stored, and a
+/// cast in a column's `DEFAULT` gets the port's bounds.
+#[test]
+fn a_decimal_scale_3307_took_serves_3306_and_defaults_get_the_ports_bounds() {
+    let (my, ma) = (on_port(true), on_port(false));
+    let mut wrong = Vec::new();
+    // A table 3307 took is read and copied on 3306 as stored.
+    let Ok(Created::Def(d)) = create("create table d (x int, y decimal(65,35))", &ma) else {
+        panic!("3307 decimal(65,35)")
+    };
+    let text = render(&d);
+    if let Err(e) = super::parse_stored(&text) {
+        wrong.push(format!("parse_stored: {e}"));
+    }
+    let got = super::COPIED.sync_scope((), || answer(create(&text, &my)));
+    if !got.is_empty() {
+        wrong.push(format!("3306 LIKE copy of decimal(65,35): {got}"));
+    }
+    if let Err(e) = alter(&d, "ALTER TABLE d ADD COLUMN c INT", &my) {
+        wrong.push(format!("3306 ALTER of a table with decimal(65,35): {e}"));
+    }
+    // A cast in a column's DEFAULT, by the same bounds (it was 39960 on
+    // both ports: the definition's MySQL form refused scale 31 to 38).
+    for (cast, want_my, want_ma) in [
+        (
+            "decimal(65,39)",
+            "1425: Too big scale 39 specified for column '1.5'. Maximum is 30.",
+            "1425: Too big scale specified for '1.5'. Maximum is 38",
+        ),
+        (
+            "decimal(65,38)",
+            "1425: Too big scale 38 specified for column '1.5'. Maximum is 30.",
+            "",
+        ),
+        (
+            "decimal(65,31)",
+            "1425: Too big scale 31 specified for column '1.5'. Maximum is 30.",
+            "",
+        ),
+        ("decimal(65,30)", "", ""),
+    ] {
+        let sql = format!("create table d (x decimal(65,30) default (cast(1.5 as {cast})))");
+        for (c, port, want) in [(&my, 3306, want_my), (&ma, 3307, want_ma)] {
+            let r = create(&sql, c);
+            if let Ok(Created::Def(d)) = &r {
+                let text = render(d);
+                if let Err(e) = crate::engine::table::parse(
+                    sprig_common::ids::ObjectId(5),
+                    1,
+                    sprig_common::ids::DbId(1),
+                    &text,
+                ) {
+                    wrong.push(format!("{port} {cast}: the engine refused {text}: {e}"));
+                }
+            }
+            let got = answer(r);
+            if got != *want {
+                wrong.push(format!(
+                    "{port} DEFAULT cast as {cast}: {got:?}, want {want:?}"
+                ));
+            }
+        }
+    }
+    let Ok(Created::Def(d)) = create(
+        "create table d (x decimal(65,30) default (cast(1.5 as decimal(65,35))))",
+        &ma,
+    ) else {
+        panic!("3307 default cast as decimal(65,35)")
+    };
+    let text = render(&d);
+    let got = super::COPIED.sync_scope((), || answer(create(&text, &my)));
+    if !got.is_empty() {
+        wrong.push(format!(
+            "3306 LIKE copy of a default cast as decimal(65,35): {got}"
+        ));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

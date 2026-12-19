@@ -602,12 +602,47 @@ impl BackupTarget for S3Target {
     }
 
     fn list(&self, prefix: &str) -> Result<Vec<String>> {
+        self.list_from(prefix, None)
+    }
+
+    /// `start-after` on the first page: only the keys past `after` are
+    /// sent (SE2550: the gap check lists the new segments only).
+    fn list_after(&self, prefix: &str, after: &str) -> Result<Vec<String>> {
+        let mut l = self.list_from(prefix, Some(after))?;
+        l.retain(|n| n.as_str() > after);
+        Ok(l)
+    }
+
+    fn delete(&self, name: &str) -> Result<()> {
+        let r = self.call("DELETE", &self.full(name), &[], &[])?;
+        if r.status / 100 == 2 || r.status == 404 {
+            Ok(())
+        } else {
+            Err(status_err("delete", name, &r))
+        }
+    }
+
+    fn describe(&self) -> String {
+        format!(
+            "s3 bucket {} at {} (prefix '{}')",
+            self.cfg.bucket, self.cfg.endpoint, self.cfg.prefix
+        )
+    }
+}
+
+impl S3Target {
+    /// Every key under `prefix` (past `after` when given: S3's
+    /// `start-after`, sent on the first page; later pages follow the
+    /// continuation token), without the target's prefix, sorted.
+    fn list_from(&self, prefix: &str, after: Option<&str>) -> Result<Vec<String>> {
         let mut out = Vec::new();
         let mut token: Option<String> = None;
         loop {
             let mut q = vec![("list-type", "2".to_owned()), ("prefix", self.full(prefix))];
             if let Some(t) = &token {
                 q.push(("continuation-token", t.clone()));
+            } else if let Some(a) = after {
+                q.push(("start-after", self.full(a)));
             }
             let r = self.call("GET", "", &q, &[])?;
             if r.status != 200 {
@@ -630,22 +665,6 @@ impl BackupTarget for S3Target {
         }
         out.sort();
         Ok(out)
-    }
-
-    fn delete(&self, name: &str) -> Result<()> {
-        let r = self.call("DELETE", &self.full(name), &[], &[])?;
-        if r.status / 100 == 2 || r.status == 404 {
-            Ok(())
-        } else {
-            Err(status_err("delete", name, &r))
-        }
-    }
-
-    fn describe(&self) -> String {
-        format!(
-            "s3 bucket {} at {} (prefix '{}')",
-            self.cfg.bucket, self.cfg.endpoint, self.cfg.prefix
-        )
     }
 }
 

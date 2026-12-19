@@ -270,6 +270,23 @@ pub const URGENT_TRIM_GAP: Duration = Duration::from_secs(5);
 /// pressure, so the stalls it causes stay a small share of the time.
 pub const TRIM_COST_FACTOR: u32 = 50;
 
+/// While writes are held for want of memory ([`TrimWhy::Short`]), a trim
+/// waits only [`SHORT_COST_FACTOR`] times the last trim's own length, and
+/// at least [`SHORT_TRIM_GAP`]: the held writes cost more than the trim's
+/// stall, and glibc's free memory is the way out (build VM 18 Dec: a
+/// 653 ms trim's 50x rule held every write on the leader 18 s, SE2581).
+pub const SHORT_COST_FACTOR: u32 = 2;
+
+/// The shortest gap between trims while short of the reserve.
+pub const SHORT_TRIM_GAP: Duration = Duration::from_secs(1);
+
+/// Near the reserve ([`TrimWhy::Near`]), a trim waits this many times the
+/// last trim's length (and [`URGENT_TRIM_GAP`]): trimming early is what
+/// keeps writes from being held, and at [`TRIM_COST_FACTOR`] it came too
+/// late (build VM 18 Dec: a 350 ms trim barred the next for 17.5 s while
+/// holds of 0.5-1.1 s came every 7-14 s during a merge, SE2581).
+pub const NEAR_COST_FACTOR: u32 = 4;
+
 /// What [`trim_due`] knows about the last trim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LastTrim {
@@ -333,17 +350,165 @@ pub fn trim_due_asked(rss: u64, limit: u64, last: Option<LastTrim>, asked: bool)
 /// Set by [`request_trim`], taken by the trimmer's next check.
 static TRIM_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// What the node's memory governor saw at its last look (SE2581): the
+/// memory available to the process and the reserve it keeps. `u64::MAX`
+/// available: no governor yet, or the node's limit isn't known.
+static GOV_AVAILABLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+static GOV_RESERVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The governor's view of the node, for the trimmer (SE2581).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GovView {
+    /// Memory still available to the process (the governor's
+    /// `Node::available`), bytes.
+    pub available: u64,
+    /// The reserve the governor keeps free, bytes.
+    pub reserve: u64,
+}
+
+impl GovView {
+    /// How far below the reserve the node is (0: not below it). Writes
+    /// are held meanwhile.
+    #[must_use]
+    pub fn short(&self) -> u64 {
+        self.reserve.saturating_sub(self.available)
+    }
+
+    /// Room left above the reserve.
+    #[must_use]
+    pub fn headroom(&self) -> u64 {
+        self.available.saturating_sub(self.reserve)
+    }
+
+    /// Near the reserve: less than another reserve's worth of room above it.
+    #[must_use]
+    pub fn near(&self) -> bool {
+        self.headroom() < self.reserve
+    }
+}
+
+/// Records the governor's view (its every look at the node calls this).
+pub fn note_governor_view(available: u64, reserve: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    GOV_RESERVE.store(reserve, Relaxed);
+    GOV_AVAILABLE.store(available, Relaxed);
+}
+
+/// The governor's last view, if it has looked at a node with a known limit.
+#[must_use]
+pub fn governor_view() -> Option<GovView> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let available = GOV_AVAILABLE.load(Relaxed);
+    let reserve = GOV_RESERVE.load(Relaxed);
+    (available != u64::MAX && reserve > 0).then_some(GovView { available, reserve })
+}
+
+/// Why a trim is due ([`trim_why`]): this decides what glibc's free memory
+/// must amount to ([`worth_trimming_for`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrimWhy {
+    /// The process's RSS is past [`PRESSURE_PERCENT`] of its limit (SE825).
+    Pressure,
+    /// The governor's reserve is breached: writes are held (SE900) until
+    /// the resident set falls.
+    Short,
+    /// The node is near the governor's reserve, and glibc has grown since
+    /// its last trim: trimming now keeps writes from being held.
+    Near,
+}
+
+impl TrimWhy {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Pressure => "pressure",
+            Self::Short => "short of the reserve",
+            Self::Near => "near the reserve",
+        }
+    }
+}
+
+/// Whether a trim is due, and why:
+/// - short of the reserve (`asked`, the governor's request, or a breached
+///   reserve in `view`): [`SHORT_TRIM_GAP`] and [`SHORT_COST_FACTOR`]
+///   times the last trim's length since it;
+/// - else [`trim_due`]'s pressure rules;
+/// - else near the reserve ([`GovView::near`]) after [`TRIM_FLOOR`] of
+///   growth since the last trim, [`URGENT_TRIM_GAP`] and
+///   [`NEAR_COST_FACTOR`] times the last trim's length.
+///
+/// `None`: no trim.
+#[must_use]
+pub fn trim_why(
+    rss: u64,
+    limit: u64,
+    last: Option<LastTrim>,
+    asked: bool,
+    view: Option<GovView>,
+) -> Option<TrimWhy> {
+    let short = asked || view.is_some_and(|v| v.short() > 0);
+    if short {
+        let due = last.is_none_or(|l| {
+            l.ago >= SHORT_TRIM_GAP && l.ago >= l.took.saturating_mul(SHORT_COST_FACTOR)
+        });
+        // Short implies near, whose rule is stricter: nothing else is due.
+        return due.then_some(TrimWhy::Short);
+    }
+    if trim_due_asked(rss, limit, last, false) {
+        return Some(TrimWhy::Pressure);
+    }
+    let near = view.is_some_and(|v| v.near());
+    let due = match last {
+        None => near,
+        Some(l) => {
+            near && l.ago >= l.took.saturating_mul(NEAR_COST_FACTOR)
+                && l.ago >= URGENT_TRIM_GAP
+                && rss >= l.rss.saturating_add(TRIM_FLOOR)
+        }
+    };
+    due.then_some(TrimWhy::Near)
+}
+
+/// Whether glibc's free memory is worth giving back for `why`.
+/// - [`TrimWhy::Pressure`]: [`worth_trimming`] (a quarter of what is in use).
+/// - [`TrimWhy::Short`]: more than [`TRIM_FLOOR`]. Writes are held until
+///   the resident set falls, and on a heap of tens of GB a quarter of it is
+///   more than the reserve: the governor would cut its caches a step every
+///   2 s until glibc held that much (OCI 12 Dec: three cuts, a 5.1 s hold,
+///   SE2580).
+/// - [`TrimWhy::Near`]: more than [`TRIM_FLOOR`], and at least half the
+///   room left above the reserve (or [`worth_trimming`]).
+#[must_use]
+pub fn worth_trimming_for(s: MallocStats, why: TrimWhy, view: Option<GovView>) -> bool {
+    match why {
+        TrimWhy::Pressure => worth_trimming(s),
+        TrimWhy::Short => s.free > TRIM_FLOOR,
+        TrimWhy::Near => {
+            worth_trimming(s)
+                || (s.free > TRIM_FLOOR
+                    && view.is_some_and(|v| s.free.saturating_mul(2) >= v.headroom()))
+        }
+    }
+}
+
 /// Asks the trimmer ([`start_trimmer`]) to treat its next check as under
 /// pressure: the node's memory governor calls it when less than its reserve
 /// is available (`Governor::on_pressure`). The trimmer still trims only
-/// when [`trim_due_asked`] and [`worth_trimming`] say so: the governor
-/// never trims the allocator itself (SE825, SE891).
+/// when [`trim_why`] and [`worth_trimming_for`] say so (as
+/// [`TrimWhy::Short`]): the governor never trims the allocator itself
+/// (SE825, SE891). It wakes the trimmer, so that check comes now, not at
+/// the trimmer's next tick: writes are held meanwhile (SE2581).
 pub fn request_trim() {
     TRIM_ASKED.store(true, std::sync::atomic::Ordering::Relaxed);
+    if let Some(t) = TRIMMER.get() {
+        t.unpark();
+    }
 }
 
+/// The trimmer's thread ([`start_trimmer`]), for [`request_trim`] to wake.
+static TRIMMER: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
+
 /// Starts a thread that reads the process's RSS and its memory limit every
-/// `every` and, only when the process is under memory pressure ([`trim_due`]
+/// `every` (and at once when [`request_trim`] wakes it) and, only when the process is under memory pressure ([`trim_due`]
 /// against [`memory_limit`]), reads glibc's counts and gives its free memory back if
 /// [`worth_trimming`]. Between trims nothing walks glibc's arenas: the
 /// counts are read only when a trim is due, so they are published then.
@@ -360,8 +525,11 @@ pub fn start_trimmer(every: Duration, also: Option<fn()>) {
         .name("sprig-mem-trim".into())
         .spawn(move || {
             let mut last: Option<(u64, std::time::Instant, Duration)> = None;
+            let _ = TRIMMER.set(std::thread::current());
             loop {
-                std::thread::sleep(every);
+                // Woken early by `request_trim` (or spuriously: a check
+                // more is harmless).
+                std::thread::park_timeout(every);
                 if let Some(f) = also {
                     f();
                 }
@@ -371,8 +539,9 @@ pub fn start_trimmer(every: Duration, also: Option<fn()>) {
                 // while it runs (`systemctl set-property`), is seen at once.
                 let limit = memory_limit();
                 let asked = TRIM_ASKED.swap(false, std::sync::atomic::Ordering::Relaxed);
-                let due = match (rss, limit) {
-                    (Some(r), Some(l)) => trim_due_asked(
+                let view = governor_view();
+                let why = match (rss, limit) {
+                    (Some(r), Some(l)) => trim_why(
                         r,
                         l,
                         last.map(|(rss, at, took)| LastTrim {
@@ -381,12 +550,13 @@ pub fn start_trimmer(every: Duration, also: Option<fn()>) {
                             took,
                         }),
                         asked,
+                        view,
                     ),
-                    _ => false,
+                    _ => None,
                 };
-                if !due {
+                let Some(why) = why else {
                     continue;
-                }
+                };
                 let Some(s) = malloc_stats() else {
                     continue;
                 };
@@ -395,7 +565,7 @@ pub fn start_trimmer(every: Duration, also: Option<fn()>) {
                     metrics::gauge!("sprig_process_malloc_in_use_bytes").set(s.in_use as f64);
                     metrics::gauge!("sprig_process_malloc_free_bytes").set(s.free as f64);
                 }
-                if !worth_trimming(s) {
+                if !worth_trimming_for(s, why, view) {
                     continue;
                 }
                 let t = std::time::Instant::now();
@@ -407,6 +577,7 @@ pub fn start_trimmer(every: Duration, also: Option<fn()>) {
                 metrics::counter!("sprig_process_malloc_trims_total").increment(1);
                 if ms >= 200 {
                     tracing::warn!(
+                        why = why.name(),
                         free = s.free,
                         in_use = s.in_use,
                         rss_before = rss.unwrap_or(0),
@@ -416,6 +587,7 @@ pub fn start_trimmer(every: Duration, also: Option<fn()>) {
                     );
                 } else {
                     tracing::debug!(
+                        why = why.name(),
                         free = s.free,
                         in_use = s.in_use,
                         rss_before = rss.unwrap_or(0),
@@ -598,6 +770,282 @@ mod tests {
         );
         request_trim();
         assert!(TRIM_ASKED.swap(false, std::sync::atomic::Ordering::Relaxed));
+        // The request wakes the trimmer at once, not at its next tick
+        // (SE2581). Here a stand-in thread waits a minute's tick; no
+        // trimmer runs in this test binary, so the slot is free.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let registered = TRIMMER.set(std::thread::current()).is_ok();
+            tx.send(registered).expect("send");
+            let t = std::time::Instant::now();
+            std::thread::park_timeout(Duration::from_secs(60));
+            t.elapsed()
+        });
+        assert!(rx.recv().expect("recv"), "no trimmer was registered");
+        std::thread::sleep(Duration::from_millis(50));
+        request_trim();
+        let woke = waiter.join().expect("join");
+        assert!(TRIM_ASKED.swap(false, std::sync::atomic::Ordering::Relaxed));
+        assert!(woke < Duration::from_secs(10), "woke after {woke:?}");
+    }
+
+    /// OCI 12 Dec, gw1 (SE2580): the numbers at 05:36:44, when the node
+    /// went below the governor's reserve and every write was held.
+    const fn oci_gw1(in_use_mb: u64, free_mb: u64) -> MallocStats {
+        MallocStats {
+            in_use: in_use_mb << 20,
+            free: free_mb << 20,
+        }
+    }
+
+    #[test]
+    fn a_node_short_of_its_reserve_gives_glibcs_free_memory_back_at_once() {
+        let mb = |n: u64| n << 20;
+        let limit = mb(48_067);
+        // 15% of 48,067 MB.
+        let reserve = mb(7_210);
+        let short = Some(GovView {
+            available: mb(7_100),
+            reserve,
+        });
+        let s = oci_gw1(34_790, 4_771);
+        // The quarter rule alone wanted 8.7 GB free: no trim, and writes
+        // stayed held while the governor cut its caches (the 5.1 s gap).
+        assert!(!worth_trimming(s));
+        // Short of the reserve: due (the first trim), and worth it.
+        let why = trim_why(mb(39_900), limit, None, false, short);
+        assert_eq!(why, Some(TrimWhy::Short));
+        assert!(worth_trimming_for(s, TrimWhy::Short, short));
+        // The governor's ask alone counts too.
+        assert_eq!(
+            trim_why(mb(39_900), limit, None, true, None),
+            Some(TrimWhy::Short)
+        );
+        // Short waits 2x the last trim's length (and 1 s), not 50x: a
+        // 2.2 s trim may be repeated 4.4 s after it, not 110 s.
+        let slow = |ago_ms: u64| {
+            Some(LastTrim {
+                rss: mb(33_000),
+                ago: Duration::from_millis(ago_ms),
+                took: Duration::from_millis(2_200),
+            })
+        };
+        assert_eq!(trim_why(mb(39_900), limit, slow(4_300), false, short), None);
+        assert_eq!(
+            trim_why(mb(39_900), limit, slow(4_400), false, short),
+            Some(TrimWhy::Short)
+        );
+        // Under the old rule (SE825's 50x) it waited 110 s.
+        assert!(!trim_due_asked(mb(39_900), limit, slow(60_000), true));
+        // A short trim: still 1 s apart at least.
+        let quick = |ago_ms: u64| {
+            Some(LastTrim {
+                rss: mb(33_000),
+                ago: Duration::from_millis(ago_ms),
+                took: Duration::from_millis(100),
+            })
+        };
+        assert_eq!(trim_why(mb(39_900), limit, quick(900), false, short), None);
+        assert_eq!(
+            trim_why(mb(39_900), limit, quick(1_000), false, short),
+            Some(TrimWhy::Short)
+        );
+        // Nothing worth giving back: still no trim.
+        assert!(!worth_trimming_for(
+            oci_gw1(34_790, 60),
+            TrimWhy::Short,
+            short
+        ));
+    }
+
+    #[test]
+    fn a_slow_last_trim_no_longer_holds_writes_for_fifty_times_its_length() {
+        // Build VM 1, 18 Dec (m11gap d1-base, gw1 in an 8 GB cgroup): a
+        // 653 ms trim at 08:59:38.6; the governor held every write from
+        // 08:59:54.7 (available 8,192 - 7,006 MB of anon, under its 1,228 MB
+        // reserve) until the next trim, which SE825's 50x rule allowed only
+        // at 09:00:11.3. It found 8,362 MB free against 3,305 MB in use.
+        let mb = |n: u64| n << 20;
+        let limit = mb(8_192);
+        let short = Some(GovView {
+            available: mb(8_192 - 7_006),
+            reserve: mb(1_228),
+        });
+        let last = |ago_ms: u64| {
+            Some(LastTrim {
+                rss: mb(6_150),
+                ago: Duration::from_millis(ago_ms),
+                took: Duration::from_millis(653),
+            })
+        };
+        // The old rule: not due 16.1 s after it, due only from 32.65 s.
+        assert!(!trim_due_asked(mb(7_782), limit, last(16_100), true));
+        assert!(trim_due_asked(mb(7_782), limit, last(32_650), true));
+        // The new one: due as the hold starts, and worth it.
+        assert_eq!(
+            trim_why(mb(7_782), limit, last(16_100), false, short),
+            Some(TrimWhy::Short)
+        );
+        assert!(worth_trimming_for(
+            MallocStats {
+                in_use: 3_304_945_232,
+                free: 8_362_920_368,
+            },
+            TrimWhy::Short,
+            short
+        ));
+        // Not short and not over 80% of the limit: no trim at all.
+        let fine = Some(GovView {
+            available: mb(4_000),
+            reserve: mb(1_228),
+        });
+        assert_eq!(trim_why(mb(4_000), limit, last(16_100), false, fine), None);
+    }
+
+    #[test]
+    fn the_cache_cuts_before_a_trim_go_from_three_to_none() {
+        // SE2580's arithmetic, step by step: while short, the governor cuts
+        // its budget (36,050 MB) a step of budget/32 every 2 s; each cut
+        // moves that much of glibc's memory from in use to free. Count the
+        // cuts before the trimmer would trim, under each rule.
+        let mb = |n: u64| n << 20;
+        let short = Some(GovView {
+            available: mb(7_100),
+            reserve: mb(7_210),
+        });
+        let cuts = |worth: &dyn Fn(MallocStats) -> bool| {
+            let (mut budget, mut s) = (mb(36_050), oci_gw1(34_790, 4_771));
+            let mut k = 0;
+            while !worth(s) {
+                let step = budget / 32;
+                budget -= step;
+                s.in_use -= step;
+                s.free += step;
+                k += 1;
+                assert!(k < 20);
+            }
+            (k, budget >> 20)
+        };
+        // The 12 Dec log: budget 36,050 -> 32,775 MB (both rounded down to
+        // whole MB there), three cuts.
+        let (k, left) = cuts(&worth_trimming);
+        assert_eq!(k, 3);
+        assert!((32_773..=32_776).contains(&left), "{left}");
+        assert_eq!(
+            cuts(&|s| worth_trimming_for(s, TrimWhy::Short, short)),
+            (0, 36_050)
+        );
+    }
+
+    #[test]
+    fn near_the_reserve_glibc_is_trimmed_before_writes_are_held() {
+        let mb = |n: u64| n << 20;
+        let limit = mb(48_067);
+        let reserve = mb(7_210);
+        let view = |avail: u64| {
+            Some(GovView {
+                available: mb(avail),
+                reserve,
+            })
+        };
+        // 05:35:02: 12.7 GB available (5.5 GB of room), glibc 0.76 GB free:
+        // near, but not worth it.
+        let at = |rss: u64, avail: u64, free: u64, last| {
+            trim_why(mb(rss), limit, last, false, view(avail))
+                .filter(|w| worth_trimming_for(oci_gw1(34_790, free), *w, view(avail)))
+        };
+        assert_eq!(at(35_327, 12_740, 758, None), None);
+        // 05:36:03: 10.0 GB available (2.8 GB of room), glibc 3.07 GB
+        // free: trimmed then, 40 s before the hold began.
+        assert_eq!(at(38_057, 10_010, 3_068, None), Some(TrimWhy::Near));
+        // Not near (two reserves of room): no trim of its own below 80%.
+        assert_eq!(at(30_000, 18_067, 3_068, None), None);
+        // After a trim: only after 64 MiB of growth, 5 s and its cost.
+        let last = |rss: u64, ago: u64| {
+            Some(LastTrim {
+                rss: mb(rss),
+                ago: Duration::from_secs(ago),
+                took: Duration::from_millis(80),
+            })
+        };
+        assert_eq!(
+            at(36_000, 10_010, 3_068, last(35_990, 60)),
+            None,
+            "no growth"
+        );
+        assert_eq!(
+            at(36_100, 10_010, 3_068, last(36_000, 4)),
+            None,
+            "within 5 s"
+        );
+        assert_eq!(
+            at(36_100, 10_010, 3_068, last(36_000, 5)),
+            Some(TrimWhy::Near)
+        );
+    }
+
+    #[test]
+    fn near_the_reserve_a_slow_trim_no_longer_bars_the_next_for_fifty_times_its_length() {
+        // Build VM 18 Dec, D1 on the v2 fix, gw1 during the merge: an 8 GB
+        // cgroup, reserve 1,228 MB, ~1.3 GB available (near), trims of
+        // ~350 ms; holds of 0.5-1.1 s came every 7-14 s (SE2581).
+        let mb = |n: u64| n << 20;
+        let limit = mb(8_192);
+        let view = Some(GovView {
+            available: mb(1_300),
+            reserve: mb(1_228),
+        });
+        let last = |ago_ms: u64| {
+            Some(LastTrim {
+                rss: mb(6_890),
+                ago: Duration::from_millis(ago_ms),
+                took: Duration::from_millis(350),
+            })
+        };
+        let rss = mb(6_960);
+        // SE825's rule (50x, which Near used too): not before 17.5 s.
+        assert!(!trim_due_asked(rss, limit, last(7_000), false));
+        assert!(!trim_due_asked(rss, limit, last(17_400), false));
+        // Now: 4x (1.4 s), and the 5 s gap.
+        assert_eq!(trim_why(rss, limit, last(4_900), false, view), None);
+        assert_eq!(
+            trim_why(rss, limit, last(7_000), false, view),
+            Some(TrimWhy::Near)
+        );
+        // Still only after 64 MiB of growth.
+        assert_eq!(trim_why(mb(6_900), limit, last(7_000), false, view), None);
+        // A 2 s trim (a large heap): 8 s.
+        let slow = |ago_ms: u64| {
+            Some(LastTrim {
+                rss: mb(6_890),
+                ago: Duration::from_millis(ago_ms),
+                took: Duration::from_millis(2_000),
+            })
+        };
+        assert_eq!(trim_why(rss, limit, slow(7_900), false, view), None);
+        assert_eq!(
+            trim_why(rss, limit, slow(8_000), false, view),
+            Some(TrimWhy::Near)
+        );
+    }
+
+    #[test]
+    fn the_governors_view_says_short_room_and_near() {
+        // (The published statics are shared with the governor's own tests,
+        // which run at once: only the arithmetic is checked here.)
+        let v = |available: u64| GovView {
+            available: available << 20,
+            reserve: 7 << 20,
+        };
+        assert_eq!(
+            (v(5).short(), v(5).headroom(), v(5).near()),
+            (2 << 20, 0, true)
+        );
+        assert_eq!(
+            (v(10).short(), v(10).headroom(), v(10).near()),
+            (0, 3 << 20, true)
+        );
+        assert!(!v(14).near());
     }
 
     #[cfg(target_os = "linux")]

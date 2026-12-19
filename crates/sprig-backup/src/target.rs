@@ -39,6 +39,20 @@ pub trait BackupTarget: Send + Sync {
     /// The storage failed.
     fn list(&self, prefix: &str) -> Result<Vec<String>>;
 
+    /// Every name starting with `prefix` that sorts after `after`, sorted:
+    /// a reader that has seen the names up to `after` asks only for the
+    /// new ones (the gap check, SE2550). The default lists, then filters:
+    /// as costly as [`BackupTarget::list`] on storage that can't start a
+    /// listing past a name (S3's `start-after` can).
+    ///
+    /// # Errors
+    /// The storage failed.
+    fn list_after(&self, prefix: &str, after: &str) -> Result<Vec<String>> {
+        let mut l = self.list(prefix)?;
+        l.retain(|n| n.as_str() > after);
+        Ok(l)
+    }
+
     /// Stores `bytes` as `name` only if no object has that name: `true`
     /// when this call made it, `false` when one was there. Two callers
     /// racing on one name: exactly one makes it, where the storage can say
@@ -365,6 +379,13 @@ mod tests {
         );
         assert_eq!(t.list("t1/chunks/").unwrap(), vec!["t1/chunks/x"]);
         assert_eq!(t.list("t").unwrap().len(), 3);
+        // Only the names past one already seen (SE2550).
+        assert_eq!(
+            t.list_after("t1/", "t1/backups/a.json").unwrap(),
+            vec!["t1/chunks/x"]
+        );
+        assert!(t.list_after("t1/", "t1/chunks/x").unwrap().is_empty());
+        assert_eq!(t.list_after("t1/", "t1/a").unwrap().len(), 2);
         t.delete("t1/chunks/x").unwrap();
         t.delete("t1/chunks/x").unwrap();
         assert!(t.get("../etc").is_err());

@@ -31,7 +31,9 @@ import java.util.concurrent.locks.ReentrantLock;
  *   <li><b>Silent nodes.</b> A node whose socket closed for answering nothing within the liveness timeout, or whose
  *       connect or login timed out, is silent for 5 s: refreshes skip it while another candidate exists, and it isn't
  *       dialed again (a redirect to it, or a session's reopen), so a frozen node costs one liveness timeout, not a
- *       connect timeout per try (review18 #3, smartdrv 5 and 6).
+ *       connect timeout per try (review18 #3, smartdrv 5 and 6). When a socket closed silent, the node's other sockets
+ *       close too; its 5 s count from that close, and a later login to the node ends them (review19 M3). A connect
+ *       that timed out (a node busy at login) leaves the node's open sockets in use (review19 L7).
  *   <li><b>Close.</b> After {@link #close()} no socket is dialed or kept: sessions in use fail with
  *       {@link ClusterClosed} (review18 #6).
  * </ul>
@@ -121,6 +123,8 @@ public final class Cluster implements AutoCloseable {
     private final Map<String, List<Sock>> socks = new HashMap<>();
     private final Map<String, Long> suspects = new HashMap<>();
     private final Map<String, Long> silent = new HashMap<>();
+    /** Nodes one of whose sockets closed silent, from when it closed: no session goes there, their sockets close. */
+    private final Map<String, Long> cut = new HashMap<>();
     private boolean closed;
 
     private final AtomicLong epoch = new AtomicLong();
@@ -208,12 +212,14 @@ public final class Cluster implements AutoCloseable {
         all.forEach(s -> s.c.close());
     }
 
-    /** The server named leader as the tenant's leader now. */
-    synchronized void hint(String leader) {
+    /** The server named leader as the tenant's leader now. Whether the layout changed. */
+    synchronized boolean hint(String leader) {
         if (!layout.leader().equals(leader) && !layout.relayed()) {
             layout = new ClusterLayout(leader, leader, layout.voters(), layout.learners(), layout.placed(), false);
             epoch.incrementAndGet();
+            return true;
         }
+        return false;
     }
 
     synchronized void suspect(String addr) {
@@ -232,6 +238,49 @@ public final class Cluster implements AutoCloseable {
     synchronized boolean isSilent(String addr) {
         Long at = silent.get(addr);
         return at != null && System.nanoTime() - at < SILENT_FOR_NS;
+    }
+
+    private synchronized boolean isCut(String addr) {
+        Long at = cut.get(addr);
+        return at != null && System.nanoTime() - at < SILENT_FOR_NS;
+    }
+
+    /**
+     * Drops addr's closed sockets (every kind). A socket the liveness check closed within the silent window makes the
+     * node silent and cut from when it closed, not from now (review19 M3).
+     */
+    private synchronized void prune(String addr) {
+        Long at = null;
+        for (Map.Entry<String, List<Sock>> e : socks.entrySet()) {
+            if (!e.getKey().startsWith(addr + "|")) {
+                continue;
+            }
+            for (Sock s : e.getValue()) {
+                if (s.c.isClosed() && s.c.silent() && (at == null || s.c.silentSince() - at > 0)) {
+                    at = s.c.silentSince();
+                }
+            }
+            e.getValue().removeIf(s -> s.c.isClosed());
+        }
+        if (at != null && System.nanoTime() - at < SILENT_FOR_NS) {
+            for (Map<String, Long> m : List.of(silent, cut)) {
+                Long had = m.get(addr);
+                if (had == null || at - had > 0) {
+                    m.put(addr, at);
+                }
+            }
+        }
+    }
+
+    /** addr logged in: it is neither silent nor cut, and its closed sockets go (a silence from before isn't found after). */
+    private synchronized void answered(String addr) {
+        silent.remove(addr);
+        cut.remove(addr);
+        for (Map.Entry<String, List<Sock>> e : socks.entrySet()) {
+            if (e.getKey().startsWith(addr + "|")) {
+                e.getValue().removeIf(s -> s.c.isClosed());
+            }
+        }
     }
 
     synchronized boolean isClosed() {
@@ -481,7 +530,7 @@ public final class Cluster implements AutoCloseable {
                     layout = new ClusterLayout(at, name, List.of(), List.of(), false, relayed);
                 }
                 suspects.remove(at);
-                silent.remove(at);
+                answered(at);
                 List<Sock> ss = socks.computeIfAbsent(key(at, null), k -> new ArrayList<>());
                 ss.removeIf(s -> s.c.isClosed());
                 keep = ss.size() < Math.max(opts.maxSocketsPerNode(), 1);
@@ -505,17 +554,8 @@ public final class Cluster implements AutoCloseable {
      * or past the cap, one with a free channel). Its reservation is taken.
      */
     private synchronized Sock pick(String addr, ReadFrom read, boolean any) {
-        List<Sock> ss = socks.get(key(addr, read));
-        if (ss == null) {
-            return null;
-        }
-        for (Sock s : ss) {
-            if (s.c.isClosed() && s.c.silent()) {
-                silent.put(addr, System.nanoTime()); // its socket answered nothing within the liveness timeout
-            }
-        }
-        ss.removeIf(s -> s.c.isClosed());
-        if (isSilent(addr)) {
+        prune(addr); // a socket that answered nothing within the liveness timeout makes its node cut
+        if (isCut(addr)) {
             // No new session goes to a silent node, and its other sockets (every kind) close now, so every session on
             // it fails over together, not each after its own socket's liveness timeout.
             socks.entrySet().removeIf(e -> {
@@ -525,6 +565,10 @@ public final class Cluster implements AutoCloseable {
                 e.getValue().forEach(x -> x.c.abandon());
                 return true;
             });
+            return null;
+        }
+        List<Sock> ss = socks.get(key(addr, read));
+        if (ss == null) {
             return null;
         }
         Sock best = null;
@@ -591,6 +635,13 @@ public final class Cluster implements AutoCloseable {
                 throw new SQLException("every channel of the " + open + " sockets to " + addr + " is open", "08004");
             }
             if (isSilent(addr)) {
+                // A connect to it timed out lately (a node busy at login): its open sockets still serve (review19 L7).
+                if (!isCut(addr)) {
+                    s = pick(addr, read, true);
+                    if (s != null) {
+                        return new Picked(s, addr);
+                    }
+                }
                 // Its socket answered nothing within the liveness timeout (or a connect timed out), perhaps while this
                 // thread waited for the lock: fail now, so the open goes to a refresh instead of a connect timeout.
                 throw silentError(addr);
@@ -608,6 +659,7 @@ public final class Cluster implements AutoCloseable {
             synchronized (this) {
                 shutNow = closed;
                 if (!shutNow) {
+                    answered(d.at());
                     List<Sock> ss = socks.computeIfAbsent(key(d.at(), read), k -> new ArrayList<>());
                     ss.removeIf(x -> x.c.isClosed());
                     full = ss.size() >= Math.max(opts.maxSocketsPerNode(), 1);
@@ -659,10 +711,11 @@ public final class Cluster implements AutoCloseable {
                     throw e;
                 }
                 String l = namedLeader(e);
-                if (l != null && !l.equals(leader)) {
-                    hint(l);
-                    continue;
+                if (l != null && !l.equals(leader) && hint(l)) {
+                    continue; // another leader: at once
                 }
+                // The named leader can't be taken (a relayed layout: hint is a no-op): the backoff below, as Rust and Go
+                // (review19 L9).
                 if (l == null) {
                     if (serverError(e) == null) {
                         suspect(leader);

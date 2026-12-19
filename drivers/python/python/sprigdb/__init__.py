@@ -399,11 +399,14 @@ _clusters_lock = _threading.Lock()
 # One lock per cluster key while its cluster connects, so a slow connect (up to the failover timeout) holds up only
 # connections with the same key, not every other key or close_clusters() (review18 smarttp 1).
 _key_locks = {}
+# close_clusters() calls so far (under _clusters_lock): a cluster that connected across one isn't kept (review19 L11).
+_closes = [0]
 
 
 def close_clusters():
     """Closes the clusters ``connect(seeds=...)`` opened (their sockets close when their connections end)."""
     with _clusters_lock:
+        _closes[0] += 1
         cs = list(_clusters.values())
         _clusters.clear()
     for c in cs:
@@ -431,12 +434,19 @@ def connect(host="127.0.0.1", port=None, user=None, password=None, database=None
             with kl:
                 with _clusters_lock:
                     cl = _clusters.get(key)
+                    seen = _closes[0]
                 if cl is None:
                     cl = Cluster(seeds, host, port, user, password, None, token, tls, ca_file, server_name,
                                  application, compression, connect_timeout, max_sockets_per_node,
                                  sessions_per_socket, None, failover_timeout)
                     with _clusters_lock:
-                        _clusters[key] = cl
+                        kept = _closes[0] == seen
+                        if kept:
+                            _clusters[key] = cl
+                    if not kept:
+                        # close_clusters() ran while it connected: not kept, and its sockets close.
+                        cl.close()
+                        raise OperationalError("the cluster was closed (close_clusters()) while this connection was made")
         if read_from:
             return cl.reader(database, read_from, max_lag_ms, autocommit)
         return cl.connection(database, autocommit)

@@ -48,7 +48,7 @@ pub mod units;
 pub use backup::{BackupManifest, BackupReport};
 pub use crypt::{DataKey, KeyFile, KeyProvider, TenantKeys};
 pub use restore::RestoreReport;
-pub use service::{BackupService, ServiceConfig};
+pub use service::{BackupService, LeaveArchive, ServiceConfig};
 pub use target::{BackupTarget, LocalDir, open_location};
 
 /// Milliseconds since the Unix epoch.

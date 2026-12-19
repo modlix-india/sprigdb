@@ -639,3 +639,43 @@ fn a_write_still_short_after_the_wait_is_refused() {
     assert!(t.elapsed() >= Duration::from_millis(60));
     assert!(t.elapsed() < Duration::from_secs(2));
 }
+
+#[test]
+fn a_long_write_hold_is_counted_and_logged() {
+    // SE2582: a hold of 100 ms or more is counted (and logged, at most
+    // once a second); a short one is not.
+    let g = Governor::new(
+        256 * MB,
+        Config {
+            write_wait: Duration::from_secs(5),
+            ..cfg()
+        },
+    );
+    g.tick(node(1024, 800), Instant::now());
+    assert!(g.pressed());
+    let hold = |looks: u64| {
+        let rss = AtomicU64::new(800);
+        let n = AtomicU64::new(0);
+        let got = g.admit_write_with(
+            || node(1024, rss.load(Ordering::Relaxed)),
+            || {
+                if n.fetch_add(1, Ordering::Relaxed) + 1 == looks {
+                    rss.store(760, Ordering::Relaxed);
+                }
+            },
+        );
+        assert_eq!(got, Ok(()));
+        // Pressed again for the next hold.
+        g.tick(node(1024, 800), Instant::now());
+    };
+    hold(1); // one 20 ms look
+    assert_eq!(g.long_holds(), 0, "a 20 ms hold isn't logged");
+    hold(8); // eight 20 ms looks: 160 ms or more
+    assert_eq!(g.long_holds(), 1);
+    hold(8);
+    assert_eq!(
+        g.long_holds(),
+        2,
+        "counted even when the log line is skipped"
+    );
+}

@@ -1698,6 +1698,19 @@ impl Txn {
                 self.shared().close_view(self.id, v);
                 self.view = Some(self.shared().open_view_at(self.id, ts));
             }
+            // The view is above what the copy had applied (an uncertainty
+            // restart moved it up, or a read elsewhere opened it at this
+            // node's visible timestamp): at the view's timestamp the copy
+            // may still lack commits, a commit across units among them
+            // whose other half this view reads, so it waits until the copy
+            // holds the unit there (staleseq, SE2643). A wait that fails
+            // leaves the unit unfollowed, so the next read waits again.
+            Some(v) if v > ts => {
+                if let Err(e) = self.path.hold_copy_at(unit, v) {
+                    self.followed.pop();
+                    return Err(e);
+                }
+            }
             Some(_) => {}
         }
         Ok(())

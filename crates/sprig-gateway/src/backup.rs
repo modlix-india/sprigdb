@@ -793,14 +793,19 @@ pub fn archive_stalls() -> Vec<sprig_backup::archive::Stall> {
         .unwrap_or_default()
 }
 
-/// Before a move hands `unit`'s leadership from this node to another voter
+/// Before a move takes a voter out of `unit`'s group, adds one that joined
+/// by a snapshot, or hands the leadership from this node to another voter
 /// (SE2426 (c)): the unit's archive is uploaded up to what this node
-/// applied, waiting at most [`ARCHIVE_BEFORE_HAND_OFF`]. Whether it got
-/// there; `true` when backups are off here.
-pub(crate) fn archive_before_hand_off(unit: u64) -> bool {
-    SERVICE.get().cloned().flatten().is_none_or(|s| {
-        s.archive_before_leaving(sprig_engine::UnitId(unit), ARCHIVE_BEFORE_HAND_OFF)
-    })
+/// applied, the caller answered within [`ARCHIVE_BEFORE_HAND_OFF`] whatever
+/// the location does (review20 L1). `NothingToDo` when backups are off here.
+pub(crate) fn archive_before_hand_off(unit: u64) -> sprig_backup::LeaveArchive {
+    SERVICE
+        .get()
+        .cloned()
+        .flatten()
+        .map_or(sprig_backup::LeaveArchive::NothingToDo, |s| {
+            s.archive_before_leaving(sprig_engine::UnitId(unit), ARCHIVE_BEFORE_HAND_OFF)
+        })
 }
 
 /// Archive floors let go on this node since it started: (led units'
@@ -1016,25 +1021,40 @@ mod tests {
         use sprig_backup::target::BackupTarget;
         let t = 7u64;
         assert_eq!(policy(t).unwrap(), Policy::default(), "not a gateway yet");
+        // The tenant's row is in the engine before the node's open, so the
+        // archive thread's own first pass (at the open) has a unit to
+        // archive: with `GATEWAY` set after that thread starts, its pass
+        // reads the defaults and notes no stall (review20 L7).
+        {
+            let pre = Engine::open(crate::node_engine::config_from_env().unwrap()).unwrap();
+            let row = sprig_engine::keys::KeyPrefix {
+                tenant: t,
+                shard: 0,
+                object: 3,
+                kind: sprig_engine::keys::kind::PRIMARY,
+                index: 0,
+            }
+            .to_vec();
+            let mut tx = pre.begin(sprig_engine::txn::TxnOptions::default()).unwrap();
+            tx.put(row, bytes::Bytes::from_static(b"r")).unwrap();
+            tx.commit().unwrap().wait().unwrap();
+        }
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .build()
             .unwrap();
         let _in = rt.enter();
-        let e = crate::node_engine::engine().unwrap();
+        let _e = crate::node_engine::engine().unwrap();
         let svc = service().unwrap();
-        let row = sprig_engine::keys::KeyPrefix {
-            tenant: t,
-            shard: 0,
-            object: 3,
-            kind: sprig_engine::keys::kind::PRIMARY,
-            index: 0,
+        let waited = std::time::Instant::now();
+        while !svc.archive_stalls().iter().any(|s| s.unit == t) {
+            assert!(
+                waited.elapsed() < Duration::from_secs(5),
+                "the archive thread's first pass noted no stall for tenant {t}: it didn't wait for the settings"
+            );
+            std::thread::sleep(Duration::from_millis(20));
         }
-        .to_vec();
-        let mut tx = e.begin(sprig_engine::txn::TxnOptions::default()).unwrap();
-        tx.put(row, bytes::Bytes::from_static(b"r")).unwrap();
-        tx.commit().unwrap().wait().unwrap();
         let err = policy(t).unwrap_err();
         assert_eq!(err.code(), Some(SprigCode::AuthUnavailable), "{err}");
         assert!(err.to_string().contains("the gateway is starting"), "{err}");

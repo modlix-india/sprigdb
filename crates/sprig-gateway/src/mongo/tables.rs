@@ -554,7 +554,7 @@ pub(super) fn lend(c: &mut Conn, tx: &mut Loan) -> Result<(), MongoError> {
     };
     match refused {
         None => Ok(()),
-        Some(back) => {
+        Some((back, _)) => {
             dt.swap_engine_txn(back).rollback();
             Err(MongoError::new(
                 code::OPERATION_NOT_SUPPORTED_IN_TRANSACTION,
@@ -576,7 +576,12 @@ pub(super) fn give_back(c: &mut Conn, tx: &mut Loan) -> Result<(), MongoError> {
     let back = c.sql()?.lend_engine_txn(None);
     let dt = l.txn().ok_or_else(lost_transaction)?;
     match back {
-        Some(t) => {
+        Some((t, check)) => {
+            // The statements' tables are checked at the MongoDB
+            // transaction's commit (SE2633).
+            if let Some(c) = check {
+                dt.add_commit_check(c);
+            }
             dt.swap_engine_txn(t).rollback();
             Ok(())
         }

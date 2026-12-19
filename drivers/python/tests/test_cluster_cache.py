@@ -10,6 +10,7 @@ import sprigdb
 
 class _FakeCluster:
     made = []
+    closed = []
 
     def __init__(self, seeds, *args):
         if "slow" in seeds[0]:
@@ -20,7 +21,7 @@ class _FakeCluster:
         return ("connection", database)
 
     def close(self):
-        pass
+        _FakeCluster.closed.append(self)
 
 
 class ClusterCacheTest(unittest.TestCase):
@@ -29,6 +30,7 @@ class ClusterCacheTest(unittest.TestCase):
         sprigdb.Cluster = _FakeCluster
         sprigdb.close_clusters()
         _FakeCluster.made = []
+        _FakeCluster.closed = []
 
     def tearDown(self):
         sprigdb.Cluster = self.real
@@ -51,6 +53,26 @@ class ClusterCacheTest(unittest.TestCase):
         for t in ts:
             t.join()
         self.assertEqual(_FakeCluster.made, ["slow:2"])
+
+    def test_a_cluster_connecting_at_close_clusters_is_closed_not_kept(self):
+        # review19 L11: close_clusters() while a first smart connect is under way.
+        out = []
+
+        def connect():
+            try:
+                out.append(sprigdb.connect(seeds=["slow:3"], user="a"))
+            except sprigdb.Error as e:
+                out.append(e)
+
+        t = threading.Thread(target=connect)
+        t.start()
+        time.sleep(0.2)
+        sprigdb.close_clusters()
+        t.join()
+        self.assertEqual(len(_FakeCluster.made), 1)
+        self.assertEqual(len(_FakeCluster.closed), 1, "the cluster made across close_clusters() wasn't closed")
+        self.assertEqual(sprigdb._clusters, {}, "the cluster made across close_clusters() was kept")
+        self.assertIsInstance(out[0], sprigdb.OperationalError, "the connect made across close_clusters(): %r" % out)
 
 
 if __name__ == "__main__":

@@ -144,10 +144,12 @@ type Conn struct {
 	// was sent on a socket with nothing waiting, whichever is later.
 	quietSince atomic.Int64
 	// silent: closed because the server answered nothing within the
-	// liveness timeout.
-	silent  atomic.Bool
-	done    chan struct{}
-	Welcome struct {
+	// liveness timeout; silentAt (unix ns): when, so the cluster dates the
+	// node's silence from it, not from when it looks (review19 M3).
+	silent   atomic.Bool
+	silentAt atomic.Int64
+	done     chan struct{}
+	Welcome  struct {
 		ConnectionID       uint64
 		ServerVersion      string
 		MaxChannels        uint32
@@ -255,22 +257,51 @@ func Connect(ctx context.Context, cfg Config) (*Conn, error) {
 	return c, nil
 }
 
+// testWatchTick, when set (tests only), runs at each liveness check before
+// it looks: a test makes a check late with it, as a client stall would.
+var testWatchTick atomic.Pointer[func()]
+
 // watch is the liveness check (review18 #3): while a request waits and
 // nothing has been read for half of t, one Ping goes out on channel 0 (the
 // server answers it on its reader, even while a statement runs); when
 // nothing at all has been read for t, the connection closes as silent, so
 // its waiting requests fail as on a closed socket and the cluster's
-// failover starts.
+// failover starts. A check that wakes more than t/4 late (the client
+// stalled: a GC pause, CPU throttling, a suspended VM) doesn't close: the
+// reader may not have read what arrived meanwhile, so it pings and the
+// next check decides (review19 L6). That grace is given once per silence
+// (SE2655): a client late on every check (a starved goroutine scheduler,
+// a throttled container) still closes a frozen server's socket, within t
+// and two checks.
 func (c *Conn) watch(t time.Duration) {
-	tick := time.NewTicker(max(t/8, 10*time.Millisecond))
+	period := max(t/8, 10*time.Millisecond)
+	tick := time.NewTicker(period)
 	defer tick.Stop()
 	var pinged int64
+	// The silence (its quietSince stamp) a late check already passed over
+	// a close in (SE2655).
+	var graced int64 = -1
+	last := time.Now()
 	for {
 		select {
 		case <-c.done:
 			return
 		case <-tick.C:
 		}
+		if h := testWatchTick.Load(); h != nil {
+			(*h)()
+		}
+		late := time.Since(last) > period+t/4
+		if late {
+			// The tick that queued while this one was late doesn't count:
+			// the next check is a whole period away.
+			select {
+			case <-tick.C:
+			default:
+			}
+			tick.Reset(period)
+		}
+		last = time.Now()
 		c.mu.Lock()
 		waiting := len(c.routes) > 0
 		c.mu.Unlock()
@@ -279,13 +310,16 @@ func (c *Conn) watch(t time.Duration) {
 		}
 		since := c.quietSince.Load()
 		quiet := time.Since(time.Unix(0, since))
-		if quiet >= t {
+		if quiet >= t && late && graced != since {
+			graced = since
+		} else if quiet >= t {
+			c.silentAt.Store(time.Now().UnixNano())
 			c.silent.Store(true)
 			c.shut(&Error{Code: 2013, Name: "NO_ANSWER", SQLState: "08S01",
 				Message: fmt.Sprintf("the server sent nothing for %v while a request waited, not even an answer to a ping; the connection is closed", t)})
 			return
 		}
-		if quiet >= t/2 && pinged != since {
+		if quiet >= t/2 && (pinged != since || late) {
 			pinged = since
 			// Not on this goroutine: a write to a frozen peer can block.
 			go func() { _ = c.write(frame{kind: kPing, body: encodePing(1)}) }()
@@ -297,6 +331,15 @@ func (c *Conn) watch(t time.Duration) {
 // check (its node answered nothing).
 func (c *Conn) silentClosed() bool { return c.silent.Load() }
 
+// silentSince is when the connection was closed as silent (zero: it
+// wasn't).
+func (c *Conn) silentSince() time.Time {
+	if ns := c.silentAt.Load(); ns != 0 {
+		return time.Unix(0, ns)
+	}
+	return time.Time{}
+}
+
 // abandon closes the connection as silent because another socket to the
 // same node answered nothing: its waiting requests fail now, not after
 // their own liveness timeout.
@@ -304,6 +347,7 @@ func (c *Conn) abandon() {
 	if c.Closed() {
 		return
 	}
+	c.silentAt.Store(time.Now().UnixNano())
 	c.silent.Store(true)
 	c.shut(&Error{Code: 2013, Name: "NO_ANSWER", SQLState: "08S01",
 		Message: "another socket to this node answered nothing within the liveness timeout; the connection is closed"})

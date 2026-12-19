@@ -1302,9 +1302,11 @@ impl TxnShared {
         self.cross.open.fetch_add(1, Ordering::AcqRel);
         drop(m);
         let done = if ordered {
-            self.across_ordered(path, key, &mine, &others, durability, first)
+            self.across_ordered(path, txn, key, &mine, &others, durability, first)
         } else {
-            self.across_waiting(path, key, &mine, &others, durability, dep, &epochs, remote)
+            self.across_waiting(
+                path, txn, key, &mine, &others, durability, dep, &epochs, remote,
+            )
         }?;
         // Waiters for its locks must open views that see it.
         self.wait_visible(done.cts);
@@ -1314,9 +1316,11 @@ impl TxnShared {
 
     /// The steps queued at once (a log durable in proposal order), under
     /// every unit's commit latch so each unit's entries keep timestamp order.
+    #[allow(clippy::too_many_arguments)]
     fn across_ordered(
         &self,
         path: &dyn CommitPath,
+        txn: TxnId,
         key: (u64, u64),
         mine: &Share,
         others: &BTreeMap<u64, Share>,
@@ -1348,6 +1352,11 @@ impl TxnShared {
         if self.fault(CrossStage::Prepared) == CrossFault::CoordinatorLost {
             drop(held);
             return Err(self.lose(key));
+        }
+        // SE2631: refused, it aborts as any failure before its point.
+        if let Err(e) = self.pass_commit_gate(txn) {
+            drop(held);
+            return Err(self.abort_own(path, key, e));
         }
         let (cts, point) = match self.commit_point(path, key, mine, others, durability, None, &[]) {
             Ok(x) => x,
@@ -1398,6 +1407,7 @@ impl TxnShared {
     fn across_waiting(
         &self,
         path: &dyn CommitPath,
+        txn: TxnId,
         key: (u64, u64),
         mine: &Share,
         others: &BTreeMap<u64, Share>,
@@ -1492,6 +1502,11 @@ impl TxnShared {
                     sprig_common::SprigCode::ShardMoved,
                     format!("unit {u}'s leader changed while the transaction committed; retry"),
                 );
+                return Err(self.abort_own(path, key, e));
+            }
+            // SE2631: after the prepares (on other nodes too), so a
+            // refusal aborts them, as any failure before the point does.
+            if let Err(e) = self.pass_commit_gate(txn) {
                 return Err(self.abort_own(path, key, e));
             }
             let (cts, point) = match self.commit_point(

@@ -796,7 +796,7 @@ impl SessionExec for PassSession {
     fn lend_engine_txn(
         &mut self,
         txn: Option<sprig_engine::txn::Txn>,
-    ) -> Option<sprig_engine::txn::Txn> {
+    ) -> Option<crate::pipeline::LentBack> {
         // A MongoDB transaction's, for its SQL statements on tables.
         self.engine_txn_loan(txn)
     }

@@ -282,6 +282,14 @@ pub trait Executor: Send + Sync + 'static {
     fn open(&self, login: &LoginInfo) -> Box<dyn SessionExec>;
 }
 
+/// An engine transaction lent to a session and taken back
+/// ([`SessionExec::lend_engine_txn`]), with the definition check its
+/// commit owes for the tables the session's statements used (SE2633).
+pub type LentBack = (
+    sprig_engine::txn::Txn,
+    Option<Box<dyn sprig_doc::docstore::CommitCheck>>,
+);
+
 /// One session's executor state. The front end calls it from the session's
 /// own task, one request at a time.
 #[async_trait]
@@ -477,13 +485,12 @@ pub trait SessionExec: Send {
     /// `txn` (a MongoDB transaction's, for SQL statements on tables) and
     /// returns `None`, or returns `txn` untouched when the session can't
     /// take it (a transaction of its own is open, no engine). `None` takes
-    /// the lent transaction back: `None` when the engine rolled it back
-    /// meanwhile. Executors without the engine never take one.
-    fn lend_engine_txn(
-        &mut self,
-        txn: Option<sprig_engine::txn::Txn>,
-    ) -> Option<sprig_engine::txn::Txn> {
-        txn
+    /// the lent transaction back, with the definition check its commit
+    /// owes for the tables the statements used (SE2633): `None` when the
+    /// engine rolled it back meanwhile. Executors without the engine never
+    /// take one.
+    fn lend_engine_txn(&mut self, txn: Option<sprig_engine::txn::Txn>) -> Option<LentBack> {
+        txn.map(|t| (t, None))
     }
 
     /// A prepared single-row read for a protocol engine (MongoDB's `_id`
@@ -895,10 +902,7 @@ impl SessionExec for HookedSession {
         self.inner.set_claims(claims);
     }
 
-    fn lend_engine_txn(
-        &mut self,
-        txn: Option<sprig_engine::txn::Txn>,
-    ) -> Option<sprig_engine::txn::Txn> {
+    fn lend_engine_txn(&mut self, txn: Option<sprig_engine::txn::Txn>) -> Option<LentBack> {
         self.inner.lend_engine_txn(txn)
     }
 }

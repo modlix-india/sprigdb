@@ -477,8 +477,20 @@ pub struct Governor {
     hook_at: std::sync::atomic::AtomicU64,
     /// When a request last cut the budget for pressure (same clock).
     cut_at: std::sync::atomic::AtomicU64,
+    /// When a long write hold was last logged (same clock), and the long
+    /// holds since then (SE2582).
+    hold_log_at: std::sync::atomic::AtomicU64,
+    holds_unlogged: std::sync::atomic::AtomicU64,
+    /// Holds of [`HOLD_LOG_MIN`] or more so far.
+    holds_long: std::sync::atomic::AtomicU64,
     epoch: Instant,
 }
+
+/// A write held this long or longer is logged ([`HOLD_LOG_EVERY_MS`]).
+const HOLD_LOG_MIN: Duration = Duration::from_millis(100);
+/// Long holds are logged at most this often, ms; the line counts the ones
+/// in between.
+const HOLD_LOG_EVERY_MS: u64 = 1000;
 
 /// A held write looks at the node again this often.
 const WRITE_POLL: Duration = Duration::from_millis(20);
@@ -518,6 +530,9 @@ impl Governor {
             on_pressure: Mutex::new(Vec::new()),
             hook_at: std::sync::atomic::AtomicU64::new(0),
             cut_at: std::sync::atomic::AtomicU64::new(0),
+            hold_log_at: std::sync::atomic::AtomicU64::new(0),
+            holds_unlogged: std::sync::atomic::AtomicU64::new(0),
+            holds_long: std::sync::atomic::AtomicU64::new(0),
             epoch: Instant::now(),
         })
     }
@@ -566,7 +581,11 @@ impl Governor {
         probe: impl Fn() -> Node,
         mut between: impl FnMut(),
     ) -> Result<(), Duration> {
-        if !self.pressed() || !self.writes_held(probe()) {
+        if !self.pressed() {
+            return Ok(());
+        }
+        let first = probe();
+        if !self.writes_held(first) {
             return Ok(());
         }
         let started = Instant::now();
@@ -587,7 +606,52 @@ impl Governor {
         if got.is_err() {
             metrics::counter!("sprig_memory_writes_refused_total").increment(1);
         }
+        self.log_hold(
+            "less than the reserve is available",
+            started.elapsed(),
+            first,
+            got.is_err(),
+        );
         got
+    }
+
+    /// Logs a write hold of [`HOLD_LOG_MIN`] or more, at most once every
+    /// [`HOLD_LOG_EVERY_MS`] (SE2582): without it a hold is seen only in
+    /// `sprig_memory_write_wait_seconds` (OCI 12 Dec: a 5.1 s hold of every
+    /// write on a node logged nothing, SE2580). `node` is the node when the
+    /// hold began.
+    fn log_hold(&self, reason: &'static str, waited: Duration, node: Node, refused: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if waited < HOLD_LOG_MIN {
+            return;
+        }
+        self.holds_long.fetch_add(1, Relaxed);
+        self.holds_unlogged.fetch_add(1, Relaxed);
+        if !self.due(&self.hold_log_at, HOLD_LOG_EVERY_MS) {
+            return;
+        }
+        let holds = self.holds_unlogged.swap(0, Relaxed);
+        let limit = node.limit.unwrap_or(0);
+        let reserve = self.lock().cfg.reserve(limit);
+        let mb = |b: u64| b >> 20;
+        tracing::warn!(
+            reason,
+            waited_ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
+            refused,
+            available_mb = node.available().map_or(0, mb),
+            reserve_mb = mb(reserve),
+            rss_mb = node.rss.map_or(0, mb),
+            limit_mb = mb(limit),
+            budget_mb = mb(self.budget()),
+            long_holds = holds,
+            "writes waited for memory"
+        );
+    }
+
+    /// How many write holds lasted [`HOLD_LOG_MIN`] or more so far.
+    #[must_use]
+    pub fn long_holds(&self) -> u64 {
+        self.holds_long.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The longest a write waits for memory (`Config::write_wait`).
@@ -625,6 +689,10 @@ impl Governor {
         let reserve = self.lock().cfg.reserve(limit);
         let short = reserve.saturating_sub(avail);
         self.pressed.store(short > 0, Relaxed);
+        // The trimmer reads this: short, it gives glibc's free memory back
+        // without waiting for a quarter of the heap; near, it trims early
+        // (SE2581).
+        crate::memory::note_governor_view(avail, reserve);
         if short > 0 && self.due(&self.hook_at, HOOK_EVERY_MS) {
             for f in self
                 .on_pressure
@@ -673,7 +741,8 @@ impl Governor {
             }
             _ => true,
         };
-        if room(probe()) {
+        let first = probe();
+        if room(first) {
             return Ok(());
         }
         let started = Instant::now();
@@ -704,6 +773,12 @@ impl Governor {
         if got.is_err() {
             metrics::counter!("sprig_memory_writes_refused_total").increment(1);
         }
+        self.log_hold(
+            "a large commit waits for room for its copies",
+            started.elapsed(),
+            first,
+            got.is_err(),
+        );
         got
     }
 

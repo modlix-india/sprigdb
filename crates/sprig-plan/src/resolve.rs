@@ -911,17 +911,25 @@ pub(crate) fn literal(v: &Value, ty: &ExprType) -> Expr {
 }
 
 /// The servers' refusal of a cast type's precision or scale (black-box,
-/// 18 Dec 2026; SE2527): a `TIME` or `DATETIME` precision over 6 and a
-/// `DECIMAL` precision over 65 are 1426, a scale over the precision 1427,
-/// and on MySQL a scale over 30 is 1425 (MariaDB takes up to 38). MySQL
-/// names the cast (`'CAST'`) for a temporal type and the operand for
-/// `DECIMAL`; MariaDB names the operand, as it prints it (a string without
-/// its quotes). `None`: the type is in bounds.
+/// 18 Dec 2026; SE2527, SE2627): a `TIME` or `DATETIME` precision over 6
+/// and a `DECIMAL` precision over 65 are 1426; then MariaDB refuses a
+/// scale over 38 (1425), before a scale over the precision (1427); MySQL
+/// refuses a scale over the precision (1427), then a scale over 30
+/// (1425). MySQL names the cast (`'CAST'`) for a temporal type and the
+/// operand for `DECIMAL`; MariaDB names the operand, as it prints it (a
+/// string without its quotes). `None`: the type is in bounds.
 fn cast_bounds(dt: &ast::DataType, operand: &ast::Expr, maria: bool) -> Option<SqlError> {
     use ast::DataType as D;
+    // MySQL prints a string operand with its quotes (`''2.5''`), MariaDB
+    // without (black-box, SE2627).
     let shown = || match operand {
         ast::Expr::Value(v) => match &v.value {
-            ast::Value::SingleQuotedString(s) | ast::Value::DoubleQuotedString(s) => s.clone(),
+            ast::Value::SingleQuotedString(s) | ast::Value::DoubleQuotedString(s) if maria => {
+                s.clone()
+            }
+            ast::Value::SingleQuotedString(s) | ast::Value::DoubleQuotedString(s) => {
+                format!("'{s}'")
+            }
             other => other.to_string(),
         },
         other => other.to_string(),
@@ -952,6 +960,13 @@ fn cast_bounds(dt: &ast::DataType, operand: &ast::Expr, maria: bool) -> Option<S
             };
             if p > 65 {
                 return Some(precision(p, 65, shown()));
+            }
+            if maria && s > 38 {
+                return Some(SqlError::new(
+                    1425,
+                    "42000",
+                    format!("Too big scale specified for '{}'. Maximum is 38", shown()),
+                ));
             }
             if s > p {
                 return Some(SqlError::new(
@@ -3776,6 +3791,60 @@ mod cast_target_tests {
             cast("SELECT CAST(1 AS DECIMAL(65,31))", true).unwrap(),
             CastTarget::Decimal(65, 31)
         );
+        // SE2627: MariaDB refuses a scale over 38 (it ran as 38), before a
+        // scale over the precision; MySQL checks the precision first.
+        for (sql, operand) in [
+            ("SELECT CAST(1 AS DECIMAL(65,39))", "1"),
+            ("SELECT CAST(1 AS DECIMAL(40,39))", "1"),
+            ("SELECT CAST(1 AS DECIMAL(65,65))", "1"),
+            ("SELECT CAST(1 AS DECIMAL(65,66))", "1"),
+            ("SELECT CAST(1 AS DEC(65,39))", "1"),
+            ("SELECT CONVERT(1.5, DECIMAL(65,39))", "1.5"),
+            ("SELECT CAST('2.5' AS DECIMAL(40,39))", "2.5"),
+        ] {
+            assert_eq!(
+                cast(sql, true).unwrap_err(),
+                (
+                    1425,
+                    format!("Too big scale specified for '{operand}'. Maximum is 38")
+                ),
+                "{sql}"
+            );
+        }
+        assert_eq!(
+            cast("SELECT CAST('2.5' AS DECIMAL(40,39))", false).unwrap_err(),
+            (
+                1425,
+                "Too big scale 39 specified for column ''2.5''. Maximum is 30.".into()
+            )
+        );
+        assert_eq!(
+            cast("SELECT CAST(1 AS DECIMAL(65,66))", false).unwrap_err(),
+            (
+                1427,
+                "For float(M,D), double(M,D) or decimal(M,D), M must be >= D (column '').".into()
+            )
+        );
+        assert_eq!(
+            cast("SELECT CAST(1 AS DECIMAL(65,40))", false).unwrap_err(),
+            (
+                1425,
+                "Too big scale 40 specified for column '1'. Maximum is 30.".into()
+            )
+        );
+        assert_eq!(
+            cast("SELECT CAST(1 AS DECIMAL(66,39))", true)
+                .unwrap_err()
+                .0,
+            1426
+        );
+        for (sql, p, s) in [
+            ("SELECT CAST(1 AS DECIMAL(65,38))", 65, 38),
+            ("SELECT CAST(1 AS DECIMAL(38,38))", 38, 38),
+            ("SELECT CAST(1 AS DECIMAL(39,38))", 39, 38),
+        ] {
+            assert_eq!(cast(sql, true).unwrap(), CastTarget::Decimal(p, s), "{sql}");
+        }
         assert_eq!(
             cast("SELECT CAST(a AS DATETIME(6))", false).unwrap(),
             CastTarget::DateTime(6)

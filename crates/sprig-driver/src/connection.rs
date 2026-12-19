@@ -36,6 +36,7 @@ use tokio::task::JoinHandle;
 
 use crate::config::{Config, Login, Tls};
 use crate::error::{Error, Result, ServerError};
+use crate::halves::{ReadHalf, Stream, WriteHalf};
 use crate::session::Session;
 
 /// The protocol version this driver speaks.
@@ -103,6 +104,9 @@ pub(crate) struct Shared {
     quiet_since: AtomicU64,
     /// Closed by the liveness check: the server answered nothing in time.
     silent: AtomicBool,
+    /// Milliseconds after `born` of that close (`u64::MAX`: none), so the
+    /// cluster dates the node's silence from it, not from when it looks.
+    silent_ms: AtomicU64,
 }
 
 /// A connection's state.
@@ -142,6 +146,7 @@ impl Shared {
             born: Instant::now(),
             quiet_since: AtomicU64::new(0),
             silent: AtomicBool::new(false),
+            silent_ms: AtomicU64::new(u64::MAX),
         }
     }
 
@@ -170,6 +175,7 @@ impl Shared {
     /// Closes the connection as silent (2013 `NO_ANSWER`, retryable): its
     /// waiting requests fail at once.
     fn close_silent(&self, message: String) {
+        self.silent_ms.store(self.now_ms(), Ordering::Release);
         self.silent.store(true, Ordering::Release);
         self.close(Some(ServerError {
             code: 2013,
@@ -357,9 +363,9 @@ impl Connection {
     async fn open(cfg: &Config, addr: &str) -> Result<Self> {
         let tcp = TcpStream::connect(addr).await?;
         let _ = tcp.set_nodelay(true);
-        let mut stream: Box<dyn Io> = match &cfg.tls {
-            Tls::Off => Box::new(tcp),
-            Tls::Required { .. } => crate::tls::connect(cfg, addr, tcp).await?,
+        let mut stream = match &cfg.tls {
+            Tls::Off => Stream::Plain(tcp),
+            Tls::Required { .. } => Stream::Tls(crate::tls::connect(cfg, addr, tcp).await?),
         };
         let mut hs = Handshake {
             buf: BytesMut::with_capacity(8 * 1024),
@@ -402,7 +408,7 @@ impl Connection {
         hs.codec.set_compression(compression);
         let logged_in = login(&mut stream, &mut hs, cfg, &w.mechanisms).await?;
 
-        let (rd, wr) = tokio::io::split(stream);
+        let (rd, wr) = stream.split();
         let (out, rx) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared::new(out, info));
         let writer = tokio::spawn(write_loop(
@@ -510,6 +516,12 @@ impl Connection {
         self.shared.is_silent()
     }
 
+    /// When the connection was closed as silent, if it was.
+    pub(crate) fn silent_since(&self) -> Option<Instant> {
+        let ms = self.shared.silent_ms.load(Ordering::Acquire);
+        (ms != u64::MAX).then(|| self.shared.born + Duration::from_millis(ms))
+    }
+
     /// Closes the connection as silent because another socket to the same
     /// node answered nothing: the node is frozen or cut off, so the sessions
     /// here fail over now instead of after their own liveness timeout.
@@ -569,7 +581,7 @@ struct Handshake {
 }
 
 impl Handshake {
-    async fn send(&mut self, s: &mut Box<dyn Io>, f: &Frame) -> Result<()> {
+    async fn send(&mut self, s: &mut Stream, f: &Frame) -> Result<()> {
         let mut b = BytesMut::new();
         self.codec.encode(f, &mut b)?;
         s.write_all(&b).await?;
@@ -577,7 +589,7 @@ impl Handshake {
         Ok(())
     }
 
-    async fn frame(&mut self, s: &mut Box<dyn Io>) -> Result<Frame> {
+    async fn frame(&mut self, s: &mut Stream) -> Result<Frame> {
         loop {
             if let Some(f) = self.codec.decode(&mut self.buf)? {
                 return Ok(f);
@@ -590,7 +602,7 @@ impl Handshake {
 
     /// The next frame, which must be `kind` (an `Error` is the server's
     /// refusal).
-    async fn expect(&mut self, s: &mut Box<dyn Io>, kind: Kind) -> Result<Frame> {
+    async fn expect(&mut self, s: &mut Stream, kind: Kind) -> Result<Frame> {
         let f = self.frame(s).await?;
         if f.kind == kind {
             return Ok(f);
@@ -624,7 +636,7 @@ fn nonce() -> String {
 
 /// The login `cfg` names, over the frames after `Welcome`.
 async fn login(
-    s: &mut Box<dyn Io>,
+    s: &mut Stream,
     hs: &mut Handshake,
     cfg: &Config,
     offered: &[String],
@@ -705,7 +717,7 @@ impl Drop for CloseOnDrop {
 }
 
 async fn write_loop(
-    mut wr: tokio::io::WriteHalf<Box<dyn Io>>,
+    mut wr: WriteHalf,
     mut rx: mpsc::UnboundedReceiver<Out>,
     codec: FrameCodec,
     _close: CloseOnDrop,
@@ -743,7 +755,7 @@ async fn write_loop(
 }
 
 async fn read_loop(
-    mut rd: tokio::io::ReadHalf<Box<dyn Io>>,
+    mut rd: ReadHalf,
     mut buf: BytesMut,
     codec: FrameCodec,
     shared: Arc<Shared>,
@@ -816,22 +828,40 @@ async fn read_loop(
 /// The liveness check (`Config::liveness_timeout`): while a request waits,
 /// a socket that has read nothing for half of `timeout` gets one `Ping`
 /// (request 0: its `Pong` has no route), and one that has read nothing for
-/// all of it is closed as silent. Ends with the connection.
+/// all of it is closed as silent. A check that wakes more than `timeout`/4
+/// late (the client stalled: a pause, CPU throttling, a suspended VM) doesn't
+/// close: the reader may not have read what arrived meanwhile, so it pings
+/// and the next check decides. That grace is given once per silence
+/// (SE2655): a client late on every check (a starved runtime) still closes
+/// a frozen server's socket, within the timeout and two checks. Ends with
+/// the connection.
 async fn watch(shared: Weak<Shared>, timeout: Duration) {
     let tick = (timeout / 8).max(Duration::from_millis(10));
     let mut pinged = false;
+    // A late check passed over a close in this silence (SE2655).
+    let mut graced = false;
+    let mut last = Instant::now();
     loop {
         tokio::time::sleep(tick).await;
+        let late = last.elapsed() > tick + timeout / 4;
+        last = Instant::now();
         let Some(s) = shared.upgrade() else { return };
         if s.is_closed() {
             return;
         }
         if lock(&s.routes).is_empty() {
             pinged = false;
+            graced = false;
             continue;
         }
         let quiet = s.quiet_for();
-        if quiet >= timeout {
+        if quiet < timeout {
+            graced = false;
+        } else if late && !graced {
+            graced = true;
+            let _ = s.send(Frame::message(Kind::Ping, 0, 0, &Ping { value: 0 }));
+            continue;
+        } else {
             s.close_silent(format!(
                 "the server sent nothing for {} ms while a request waited, not even a ping's \
                  answer: the connection is closed",

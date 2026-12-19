@@ -315,8 +315,22 @@ impl Publisher {
                 .await
             {
                 Ok(c) => {
-                    crate::engine::defdrain::settle(tenant, &c, true).await;
-                    c.version.max(version)
+                    let held = c.version.max(version);
+                    // Commits past their commit point on an older
+                    // definition, still in flight after the note doomed
+                    // the others, are waited for first (SE2631).
+                    if let Some(rest) = crate::engine::defdrain::settle(tenant, &c, true).await {
+                        let started = Instant::now();
+                        let _ = rest.await;
+                        tracing::info!(
+                            tenant,
+                            version = held,
+                            waited_ms =
+                                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                            "the commits past their commit point on an older definition are done; acknowledging"
+                        );
+                    }
+                    held
                 }
                 Err(e) => {
                     // Stale since a lapse: the tenant's next statement here

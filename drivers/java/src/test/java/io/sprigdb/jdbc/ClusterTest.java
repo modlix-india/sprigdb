@@ -66,9 +66,19 @@ public final class ClusterTest {
         int clientClosed, leaked;
         /** SQL answered, the first time, with a retryable error and the channel's end in one write. */
         final Set<String> endAfterError = new HashSet<>();
+        /** review19: reader sockets (sprig_read_from) answer nothing; logins answered late; HELD answered on release. */
+        volatile boolean freezeReaders;
+        volatile int loginDelayMs;
+        volatile boolean release;
+        /** review19 L10: after a channel opens, nothing more is read from that socket (a peer that stopped reading). */
+        volatile boolean stopAfterOpen;
 
         Node() throws IOException {
-            ss = new ServerSocket(0, 128, InetAddress.getLoopbackAddress());
+            this(new ServerSocket(0, 128, InetAddress.getLoopbackAddress()));
+        }
+
+        Node(ServerSocket listener) {
+            ss = listener;
             addr = "127.0.0.1:" + ss.getLocalPort();
             Thread t = new Thread(() -> {
                 while (true) {
@@ -234,12 +244,19 @@ public final class ClusterTest {
                 synchronized (this) {
                     logins++;
                 }
+                if (loginDelayMs > 0) {
+                    try {
+                        Thread.sleep(loginDelayMs);
+                    } catch (InterruptedException e) {
+                        return;
+                    }
+                }
                 write(out, NativeConnection.AUTH_OK, 0, 0, f.request(), new Proto.Writer().str(2, "acme").str(3, "app").toBytes());
                 Map<Integer, Boolean> inTxn = new HashMap<>();
                 Set<Integer> open = new HashSet<>();
                 while (true) {
                     f = read(in);
-                    if (frozen) {
+                    if (frozen || (freezeReaders && attrs.containsKey("sprig_read_from"))) {
                         hold();
                         return;
                     }
@@ -273,6 +290,10 @@ public final class ClusterTest {
                                                     .str(4, "channel " + ch + " is open already").toBytes());
                                 } else {
                                     done(out, 0, f.request(), 0, false);
+                                    if (stopAfterOpen) {
+                                        hold();
+                                        return;
+                                    }
                                 }
                             } else if (x.num == 2) {
                                 int ch = channelOf(x.bytes);
@@ -324,6 +345,23 @@ public final class ClusterTest {
                             e = errs.get(q);
                             hang = q.equals(hangOn);
                             endAfter = endAfterError.remove(q);
+                        }
+                        if (q.equals("HELD")) {
+                            int id = f.request();
+                            boolean tx = inTxn.getOrDefault(ch, false);
+                            Thread t = new Thread(() -> {
+                                try {
+                                    while (!release) {
+                                        Thread.sleep(5);
+                                    }
+                                    done(out, ch, id, 0, tx);
+                                } catch (Exception ignored) {
+                                    // the connection went
+                                }
+                            });
+                            t.setDaemon(true);
+                            t.start();
+                            return false;
                         }
                         if (q.equals("SELECT SLEEP4")) {
                             // A long statement: answered later, while this connection's frames (pings) are still read.
@@ -1091,6 +1129,370 @@ public final class ClusterTest {
         }
     }
 
+
+    // ---- review19 (driverfix2) ----
+
+    /** A node leading a tenant alone. */
+    static Node lone() throws IOException {
+        Node n = new Node();
+        n.layout = placed(n.addr, List.of(n.addr), List.of());
+        return n;
+    }
+
+    /** A leader session in a transaction (BEGIN; UPDATE a). */
+    static ClusterSession inTransaction(Cluster cl) throws SQLException {
+        ClusterSession s = cl.session(null);
+        s.query("BEGIN", null, 0);
+        s.query("UPDATE a", null, 0);
+        return s;
+    }
+
+    /** A reader session on the lone node (no copy: the leader) whose socket the liveness check closes silent. */
+    static void silentReader(Node n, Cluster cl) throws SQLException {
+        ClusterSession r = cl.reader(null, new Cluster.ReadFrom("follower", 0));
+        r.query("SELECT 1", null, 0);
+        n.freezeReaders = true;
+        long t0 = System.nanoTime();
+        try {
+            r.query("SELECT 2", null, 0);
+            check(false, "a frozen reader socket answered");
+        } catch (SQLException e) {
+            System.out.println("  reader socket closed after " + (System.nanoTime() - t0) / 1_000_000 + " ms: " + e);
+        }
+        n.freezeReaders = false;
+    }
+
+    /** A reader open on the node; the leader transaction is left alone. */
+    static void afterSilence(Cluster cl, ClusterSession s, String what) throws SQLException {
+        long t0 = System.nanoTime();
+        ClusterSession r = cl.reader(null, new Cluster.ReadFrom("follower", 0));
+        r.query("SELECT 1", null, 0);
+        long ms = (System.nanoTime() - t0) / 1_000_000;
+        try {
+            s.query("UPDATE b", null, 0);
+            s.query("COMMIT", null, 0);
+        } catch (SQLException e) {
+            throw new AssertionError("the leader's transaction after a reader open on its node " + what + ": " + e, e);
+        }
+        check(ms < 1000, "the reader opened in " + ms + " ms");
+    }
+
+    /** M3: a reader socket that went silent long ago doesn't make its node silent at the next reader open. */
+    static void aSilenceLongPastDoesntMakeItsNodeSilentNow() throws Exception {
+        try (Node n = lone(); Cluster cl = new Cluster(n.addr, base(), opts())) {
+            ClusterSession s = inTransaction(cl);
+            silentReader(n, cl);
+            Thread.sleep(5500); // past the 5 s a silent node is skipped
+            afterSilence(cl, s, "5.5 s after an old silence");
+        }
+    }
+
+    /** M3: a silence from before a login to the node (a refresh's) isn't stamped after it. */
+    static void aSilenceBeforeALoginDoesntMakeItsNodeSilentAfterIt() throws Exception {
+        try (Node n = lone(); Cluster cl = new Cluster(n.addr, base(), opts())) {
+            ClusterSession s = inTransaction(cl);
+            silentReader(n, cl);
+            Thread.sleep(100);
+            cl.refreshLayout();
+            Thread.sleep(200);
+            afterSilence(cl, s, "after a login there");
+        }
+    }
+
+    /** L7: a login that times out on a busy node leaves its working socket (an open transaction) in use. */
+    static void aSlowLoginDoesntAbandonTheNodesWorkingSockets() throws Exception {
+        Cluster.Options d = Cluster.Options.defaults();
+        Cluster.Options o = new Cluster.Options(d.maxSocketsPerNode(), d.sessionsPerSocket(), d.socketRequestsPerS(), 1000,
+                d.retries());
+        try (Node n = lone(); Cluster cl = new Cluster(n.addr, base(), o)) {
+            ClusterSession s = inTransaction(cl);
+            n.loginDelayMs = 3000; // base()'s connect timeout: 2 s
+            try {
+                cl.reader(null, new Cluster.ReadFrom("follower", 0));
+                check(false, "a reader login past the connect timeout");
+            } catch (SQLException expected) {
+                // timed out
+            }
+            long t0 = System.nanoTime();
+            ClusterSession s2;
+            try {
+                s2 = cl.session(null);
+                s2.query("SELECT 1", null, 0);
+            } catch (SQLException e) {
+                throw new AssertionError("a new session on the busy node's open socket: " + e, e);
+            }
+            long ms = (System.nanoTime() - t0) / 1_000_000;
+            try {
+                s.query("UPDATE b", null, 0);
+                s.query("COMMIT", null, 0);
+            } catch (SQLException e) {
+                throw new AssertionError("the open transaction after a login timed out on its node: " + e, e);
+            }
+            check(ms < 500, "the session opened in " + ms + " ms");
+        }
+    }
+
+    /** Blocks the shared liveness thread for ms (a client stall), then runs then; when it ended (System.nanoTime). */
+    static long[] stallWatch(long ms, Runnable then) {
+        long[] ended = new long[1];
+        NativeConnection.WATCH.execute(() -> {
+            try {
+                Thread.sleep(ms);
+            } catch (InterruptedException e) {
+                return;
+            }
+            then.run();
+            ended[0] = System.nanoTime();
+        });
+        return ended;
+    }
+
+    /**
+     * L6: a liveness check 2.5 s late (a GC pause; the timeout is 2 s) doesn't close a socket whose answer arrives
+     * 50 ms after the stall; a frozen server is still closed, one tick later.
+     */
+    static void aClientStallIsntTakenForASilentServer() throws Exception {
+        try (Node n = lone(); Cluster cl = new Cluster(n.addr, base(), opts())) {
+            ClusterSession s = cl.session(null);
+            s.query("SELECT 1", null, 0);
+            int logins = n.logins;
+            AtomicReference<Object> got = new AtomicReference<>();
+            Thread q = new Thread(() -> {
+                try {
+                    s.query("HELD", null, 0);
+                    got.set("ok");
+                } catch (SQLException e) {
+                    got.set(e);
+                }
+            });
+            q.setDaemon(true);
+            q.start();
+            Thread.sleep(100);
+            stallWatch(2500, () -> {
+                Thread r = new Thread(() -> {
+                    try {
+                        Thread.sleep(50);
+                    } catch (InterruptedException e) {
+                        return;
+                    }
+                    n.release = true;
+                });
+                r.setDaemon(true);
+                r.start();
+            });
+            q.join(6000);
+            check("ok".equals(got.get()), "a request answered 50 ms after a 2.5 s client stall: " + got.get());
+            check(n.logins == logins, "the socket was closed: " + (n.logins - logins) + " logins again");
+            // A frozen server, the same stall: closed within two ticks (0.25 s each) and 0.2 s of the stall's end.
+            n.frozen = true;
+            got.set(null);
+            long[] failedAt = new long[1];
+            Thread f = new Thread(() -> {
+                try {
+                    s.query("SELECT 2", null, 0);
+                    got.set("ok");
+                } catch (SQLException e) {
+                    failedAt[0] = System.nanoTime();
+                    got.set(e);
+                }
+            });
+            f.setDaemon(true);
+            f.start();
+            Thread.sleep(100);
+            long[] ended = stallWatch(2500, () -> { });
+            f.join(6000);
+            check(got.get() instanceof SQLException && ended[0] != 0, "a frozen server not closed: " + got.get());
+            long ms = (failedAt[0] - ended[0]) / 1_000_000;
+            System.out.println("  frozen server closed " + ms + " ms after the stall");
+            check(ms < 700, "a frozen server closed " + ms + " ms after the stall");
+        }
+    }
+
+    /**
+     * SE2655 (review21 L7): a client late on every liveness check (the shared watch thread busy 0.9 s before each
+     * check; a check is late past 0.25 s + 0.5 s) still closes a frozen server's socket: a late check passes over a
+     * close once per silence, and the next check closes. Before, every check was late and none closed. A live server
+     * under the same lateness is kept.
+     */
+    static void aClientLateOnEveryCheckStillClosesAFrozenServer() throws Exception {
+        java.util.concurrent.ScheduledFuture<?> busy = NativeConnection.WATCH.scheduleWithFixedDelay(() -> {
+            try {
+                Thread.sleep(900);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }, 0, 1, java.util.concurrent.TimeUnit.MILLISECONDS);
+        try (Node n = lone(); Cluster cl = new Cluster(n.addr, base(), opts())) {
+            ClusterSession s = cl.session(null);
+            s.query("SELECT 1", null, 0);
+            int logins = n.logins;
+            // A live server, a statement answered 4 s later: kept.
+            AtomicReference<Object> got = new AtomicReference<>();
+            Thread q = new Thread(() -> {
+                try {
+                    s.query("HELD", null, 0);
+                    got.set("ok");
+                } catch (SQLException e) {
+                    got.set(e);
+                }
+            });
+            q.setDaemon(true);
+            q.start();
+            Thread.sleep(4000);
+            n.release = true;
+            q.join(6000);
+            check("ok".equals(got.get()), "a live server's statement under a client late on every check: " + got.get());
+            check(n.logins == logins, "the live server's socket was closed: " + (n.logins - logins) + " logins again");
+            // A frozen server: closed within the 2 s timeout and two late checks.
+            n.frozen = true;
+            got.set(null);
+            long t0 = System.nanoTime();
+            long[] failedAt = new long[1];
+            Thread f = new Thread(() -> {
+                try {
+                    s.query("SELECT 2", null, 0);
+                    got.set("ok");
+                } catch (SQLException e) {
+                    failedAt[0] = System.nanoTime();
+                    got.set(e);
+                }
+            });
+            f.setDaemon(true);
+            f.start();
+            f.join(10_000);
+            check(got.get() instanceof SQLException, "a frozen server not closed 10 s on: " + got.get());
+            long ms = (failedAt[0] - t0) / 1_000_000;
+            System.out.println("  frozen server closed " + ms + " ms after the request, the client late on every check");
+            check(ms < 6000, "a frozen server closed " + ms + " ms on under a client late on every check");
+        } finally {
+            busy.cancel(false);
+        }
+    }
+
+    /** L9: in a relayed layout, opens refused 39502 naming a leader that can't be taken back off. */
+    static void relayedRefusalsBackOff() throws Exception {
+        try (Node n1 = new Node()) {
+            Node dead = new Node();
+            String gone = dead.addr;
+            dead.close();
+            n1.redirectTo = gone;
+            n1.layout = new Layout(gone, List.of(new Layout.UnitLayout(9, gone, List.of(gone), List.of())));
+            try (Cluster cl = new Cluster(n1.addr, base(), new Cluster.Options(4, 16, 100_000, 1000, 3))) {
+                check(cl.layout().relayed(), "not relayed: " + cl.layout());
+                n1.refuseOpens = new ServerError("moved", "HY000", 39502, "", true, 0, gone);
+                int opens0 = n1.opens;
+                long t0 = System.nanoTime();
+                try {
+                    cl.session(null);
+                    check(false, "a refused open passed");
+                } catch (SQLException expected) {
+                    // refused until failoverTimeout
+                }
+                long ms = (System.nanoTime() - t0) / 1_000_000;
+                int opens = n1.opens - opens0;
+                System.out.println("  relayed, refused naming " + gone + ": " + opens + " opens in " + ms + " ms");
+                check(opens <= 15, "relayed refusals: " + opens + " opens in " + ms + " ms");
+            }
+        }
+    }
+
+    /** A TLS listener on 127.0.0.1 with a self-signed certificate made by keytool; the JVM trusts it. */
+    static ServerSocket tlsListener() throws Exception {
+        java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("sprig-tls");
+        java.nio.file.Path ks = dir.resolve("ks.p12");
+        String keytool = System.getProperty("java.home") + "/bin/keytool";
+        Process p = new ProcessBuilder(keytool, "-genkeypair", "-alias", "n", "-keyalg", "EC", "-groupname", "secp256r1",
+                "-dname", "CN=localhost", "-ext", "SAN=ip:127.0.0.1,dns:localhost", "-validity", "2", "-storetype",
+                "PKCS12", "-keystore", ks.toString(), "-storepass", "changeit", "-keypass", "changeit")
+                .redirectErrorStream(true).start();
+        String out = new String(p.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+        check(p.waitFor() == 0, "keytool: " + out);
+        System.setProperty("javax.net.ssl.trustStore", ks.toString());
+        System.setProperty("javax.net.ssl.trustStoreType", "PKCS12");
+        System.setProperty("javax.net.ssl.trustStorePassword", "changeit");
+        java.security.KeyStore k = java.security.KeyStore.getInstance("PKCS12");
+        try (java.io.InputStream in = java.nio.file.Files.newInputStream(ks)) {
+            k.load(in, "changeit".toCharArray());
+        }
+        javax.net.ssl.KeyManagerFactory kmf =
+                javax.net.ssl.KeyManagerFactory.getInstance(javax.net.ssl.KeyManagerFactory.getDefaultAlgorithm());
+        kmf.init(k, "changeit".toCharArray());
+        javax.net.ssl.SSLContext ctx = javax.net.ssl.SSLContext.getInstance("TLS");
+        ctx.init(kmf.getKeyManagers(), null, null);
+        return ctx.getServerSocketFactory().createServerSocket(0, 128, InetAddress.getLoopbackAddress());
+    }
+
+    /**
+     * L10: on TLS, a silent close doesn't block the shared liveness thread when a writer is stuck on a peer that
+     * stopped reading: another connection's silent close still comes in time.
+     */
+    static void aStuckTlsWriterDoesntStopTheLivenessCheck() throws Exception {
+        try (Node t = new Node(tlsListener()); Node frozen = new Node()) {
+            t.stopAfterOpen = true;
+            NativeConnection.Options o = new NativeConnection.Options("127.0.0.1", t.ss.getLocalPort(), "acme", null, "t",
+                    true, null, 2000);
+            NativeConnection c = new NativeConnection(o);
+            NativeSession s = c.session(null);
+            String big = "SELECT '" + "x".repeat(32 << 20) + "'";
+            Thread w = new Thread(() -> {
+                try {
+                    s.query(big, null, 0);
+                } catch (SQLException ignored) {
+                    // closed silent
+                }
+            }, "big-writer");
+            w.setDaemon(true);
+            w.start();
+            Thread.sleep(500); // the writer is stuck; the liveness check closes its socket at about 2 s
+            NativeConnection c2 = new NativeConnection(base().at(frozen.addr, null));
+            NativeSession s2 = c2.session(null);
+            frozen.frozen = true;
+            long t0 = System.nanoTime();
+            long[] failed = new long[1];
+            Thread q = new Thread(() -> {
+                try {
+                    s2.query("SELECT 1", null, 0);
+                } catch (SQLException e) {
+                    failed[0] = System.nanoTime();
+                }
+            });
+            q.setDaemon(true);
+            q.start();
+            q.join(6000);
+            long ms = failed[0] == 0 ? -1 : (failed[0] - t0) / 1_000_000;
+            System.out.println("  the plain socket to a frozen node closed after " + ms + " ms (-1: not in 6 s)");
+            check(failed[0] != 0 && ms < 3500, "a frozen node's socket closed after " + ms
+                    + " ms (-1: not in 6 s) while a TLS writer was stuck: the liveness thread is blocked");
+            c2.close();
+        }
+    }
+
+    /** L11: closeClusters() while a first smart connect is under way: that cluster is closed, not kept. */
+    static void aClusterConnectingAtCloseIsClosed() throws Exception {
+        try (Node n = lone()) {
+            n.loginDelayMs = 500;
+            String url = "jdbc:sprig://" + n.addr + "/db?tls=off&token=t&user=acme&failoverTimeout=3000";
+            AtomicReference<Object> got = new AtomicReference<>();
+            Thread a = new Thread(() -> {
+                try {
+                    got.set(DriverManager.getConnection(url));
+                } catch (SQLException e) {
+                    got.set(e);
+                }
+            });
+            a.setDaemon(true);
+            a.start();
+            Thread.sleep(200);
+            SprigDriver.closeClusters();
+            a.join(5000);
+            if (got.get() instanceof Connection c) {
+                c.close();
+            }
+            SprigDriver.closeClusters();
+            check(got.get() instanceof Cluster.ClusterClosed, "the connect made across closeClusters() (kept): " + got.get());
+        }
+    }
+
     public static void main(String[] a) throws Exception {
         Class.forName("io.sprigdb.jdbc.SprigDriver");
         String[] names = {"urlSeedsAndOptions", "layoutRequest", "redirectFollowed", "relayFallback", "socketsSpread",
@@ -1098,7 +1500,11 @@ public final class ClusterTest {
             "cancelledOpenClosesItsChannel", "frozenLeaderIsLeft", "longStatementIsNotCut", "savepointRollbackKeepsTheGuard",
             "refusedOpensBackOffUnderTheCap", "closeStopsReopening", "poolHooksDropTheGuard",
             "anAnswerBeforeTheChannelEndIsAnAnswer", "aRefusedLoginClosesItsSocket", "aSlowClusterDoesntBlockOthers",
-            "redirectsToASilentNodeCostOneTimeout", "aSlowDialHoldsUpOnlyItsNode", "silentNodesIdleSocketsClose"};
+            "redirectsToASilentNodeCostOneTimeout", "aSlowDialHoldsUpOnlyItsNode", "silentNodesIdleSocketsClose",
+            "aSilenceLongPastDoesntMakeItsNodeSilentNow", "aSilenceBeforeALoginDoesntMakeItsNodeSilentAfterIt",
+            "aSlowLoginDoesntAbandonTheNodesWorkingSockets", "aClientStallIsntTakenForASilentServer",
+            "relayedRefusalsBackOff", "aClusterConnectingAtCloseIsClosed", "aStuckTlsWriterDoesntStopTheLivenessCheck",
+            "aClientLateOnEveryCheckStillClosesAFrozenServer"};
         if (a.length > 0) {
             names = a;
         }

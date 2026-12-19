@@ -219,6 +219,15 @@ impl Retired {
     fn users(&self) -> usize {
         users_of(&self.ids, &self.id_copies)
     }
+
+    /// Whether `ids` is this entry's list or one of its copies.
+    fn holds(&self, ids: &Arc<[u16]>) -> bool {
+        Arc::ptr_eq(&self.ids, ids)
+            || self
+                .id_copies
+                .iter()
+                .any(|c| c.get().is_some_and(|c| Arc::ptr_eq(c, ids)))
+    }
 }
 
 /// Each table's keyspace per (tenant, object).
@@ -376,6 +385,9 @@ impl Engine {
     pub(crate) fn new(eng: sprig_engine::Engine) -> Self {
         // Row changes are counted where they apply, from now on.
         stats::observe(&eng);
+        // Commits refused at their commit point once a definition change
+        // doomed them (SE2631).
+        eng.txn_shared().set_commit_gate(Arc::new(defdrain::gate));
         Self {
             eng,
             autoinc: Mutex::new(HashMap::new()),
@@ -995,22 +1007,37 @@ impl Engine {
     }
 
     /// Statements and transactions of table `object` of `tenant` that use
-    /// a definition the gateway's acknowledgements left behind (one older
-    /// than the version noted, `defdrain::note`): a definition change on
-    /// this node doesn't wait for them, since their commits fail (1412).
-    /// The others count as the table's users.
-    pub(crate) fn retired_users(&self, tenant: u64, object: u32) -> usize {
-        let noted = defdrain::newest(self.addr(), tenant, object).unwrap_or(0);
-        self.retired
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&(tenant, object))
-            .map_or(0, |l| {
-                l.iter()
-                    .filter(|r| r.version >= noted)
-                    .map(Retired::users)
-                    .sum()
-            })
+    /// an entry an older definition left (`Retired`), leaving out those on
+    /// a definition the gateway's notes left behind (one older than the
+    /// version whose note ended its wait, `defdrain::settled`): a
+    /// definition change on this node doesn't wait for them, since their
+    /// commits fail (1412). The others count as the table's users. Also
+    /// says how the keyspace `ids` (a caller's own) is counted: `Some(true)`
+    /// among those users, `Some(false)` in an entry left out, `None` in no
+    /// retired entry (SE2634).
+    pub(crate) fn retired_users(
+        &self,
+        tenant: u64,
+        object: u32,
+        ids: &Arc<[u16]>,
+    ) -> (usize, Option<bool>) {
+        let settled = defdrain::settled(self.addr(), tenant, object).unwrap_or(0);
+        let m = self.retired.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(l) = m.get(&(tenant, object)) else {
+            return (0, None);
+        };
+        let mut n = 0;
+        let mut mine = None;
+        for r in l {
+            let counted = r.version >= settled;
+            if r.holds(ids) {
+                mine = Some(counted);
+            }
+            if counted {
+                n += r.users();
+            }
+        }
+        (n, mine)
     }
 
     /// Whether the engine holds a keyspace of one of `tenant`'s tables.
@@ -1077,10 +1104,11 @@ impl Engine {
                 self.retire(k, c);
             }
         }
-        // Users of a definition older than one noted already are left out:
-        // their commits fail (1412), and an earlier drain waited for them.
+        // Users of a definition older than one whose note ended its wait
+        // are left out: their commits fail (1412), and no commit of theirs
+        // that passed its check is in flight (SE2630).
         let eng = self.addr();
-        let doomed = |o: u32, v: u64| defdrain::newest(eng, tenant, o).is_some_and(|n| n > v);
+        let doomed = |o: u32, v: u64| defdrain::settled(eng, tenant, o).is_some_and(|n| n > v);
         let mut m = self.retired.lock().unwrap_or_else(PoisonError::into_inner);
         m.retain(|_, l| {
             l.retain(|r| r.users() > 0);

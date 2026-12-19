@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use common::{Dir, backup_cfg, commit, get, key, open_engine, settle};
 use sprig_backup::archive::{ArchiveConfig, read_head, segments};
-use sprig_backup::service::{BackupService, Policy};
+use sprig_backup::service::{BackupService, LeaveArchive, Policy};
 use sprig_engine::{StoreKind, UnitId};
 
 const T: u64 = 7;
@@ -663,7 +663,10 @@ fn a_leader_handing_off_archives_up_to_its_applied_index() {
     let p = svc.archive_pass(false).unwrap();
     assert_eq!(p.segments, 0, "not due yet: {p:?}");
     let applied = e.last_applied_of(UnitId(T));
-    assert!(svc.archive_before_leaving(UnitId(T), std::time::Duration::from_secs(10)));
+    assert!(
+        svc.archive_before_leaving(UnitId(T), std::time::Duration::from_secs(10))
+            .complete()
+    );
     let target = svc.target(T).unwrap();
     let head = read_head(target.as_ref(), &common::TestKeys, UnitId(T))
         .unwrap()
@@ -677,7 +680,10 @@ fn a_leader_handing_off_archives_up_to_its_applied_index() {
     }
     settle(&e, T);
     let segs = segments(target.as_ref(), T, T).unwrap().len();
-    assert!(svc.archive_before_leaving(UnitId(T), std::time::Duration::from_secs(10)));
+    assert!(
+        svc.archive_before_leaving(UnitId(T), std::time::Duration::from_secs(10))
+            .complete()
+    );
     assert_eq!(segments(target.as_ref(), T, T).unwrap().len(), segs);
 
     // The location doesn't answer: false after the bound.
@@ -690,7 +696,10 @@ fn a_leader_handing_off_archives_up_to_its_applied_index() {
     }
     settle(&e, T);
     let t0 = std::time::Instant::now();
-    assert!(!svc.archive_before_leaving(UnitId(T), std::time::Duration::from_millis(300)));
+    assert_eq!(
+        svc.archive_before_leaving(UnitId(T), std::time::Duration::from_millis(300)),
+        LeaveArchive::TimedOut
+    );
     let took = t0.elapsed();
     assert!(
         took >= std::time::Duration::from_millis(300) && took < std::time::Duration::from_secs(5),
@@ -719,7 +728,10 @@ fn a_tenant_with_backups_off_does_nothing_before_a_hand_off() {
     }
     settle(&e, T);
     let t0 = std::time::Instant::now();
-    assert!(svc.archive_before_leaving(UnitId(T), std::time::Duration::from_secs(10)));
+    assert!(
+        svc.archive_before_leaving(UnitId(T), std::time::Duration::from_secs(10))
+            .complete()
+    );
     assert!(
         t0.elapsed() < std::time::Duration::from_millis(50),
         "{:?}",
@@ -728,4 +740,230 @@ fn a_tenant_with_backups_off_does_nothing_before_a_hand_off() {
     // Nothing of the tenant in its location.
     assert!(!d.0.join("backups").join(format!("t{T}")).exists());
     assert_eq!(e.log_floor_of(UnitId(T), "backup"), None);
+}
+
+/// A second tenant led on the same engine (review20 L1's tests).
+const T2: u64 = 9;
+
+/// A policy that blocks while `slow` is set for tenant [`T2`], counting
+/// that tenant's reads, and backs every tenant up to the default location.
+fn slow_policy(
+    slow: &Arc<AtomicBool>,
+    reads: &Arc<std::sync::atomic::AtomicU64>,
+) -> sprig_backup::service::PolicyFn {
+    let (slow, reads) = (Arc::clone(slow), Arc::clone(reads));
+    Arc::new(move |t| {
+        if t == T2 {
+            reads.fetch_add(1, Ordering::SeqCst);
+            while slow.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        Ok(Policy::default())
+    })
+}
+
+/// review20 L1: the bound is a cap on the caller's wait. While another
+/// pass holds the archive (here blocked 2 s reading a second tenant's
+/// settings, as a slow location would hold it), a move's pass of one unit
+/// answers within its bound, and it reads nothing of any other unit.
+#[test]
+fn the_pass_before_a_voter_leaves_answers_within_its_bound() {
+    let d = Dir::new("leaving-cap");
+    let e = open_engine(&d.0.join("engine"), StoreKind::Rocks);
+    let slow = Arc::new(AtomicBool::new(false));
+    let reads = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let mut cfg = backup_cfg(&d);
+    cfg.leads = Some(Arc::new(|_| true));
+    cfg.policy = slow_policy(&slow, &reads);
+    let svc = BackupService::open(e.clone(), cfg, Arc::new(common::TestKeys)).unwrap();
+    for i in 0..20u32 {
+        commit(&e, &[(key(T, i), Some(format!("a{i}")))]);
+        commit(&e, &[(key(T2, i), Some(format!("b{i}")))]);
+    }
+    settle(&e, T);
+    settle(&e, T2);
+    svc.archive_pass(true).unwrap();
+    for i in 20..30u32 {
+        commit(&e, &[(key(T, i), Some(format!("a{i}")))]);
+    }
+    settle(&e, T);
+    // One unit alone: no other tenant's settings read.
+    let before = reads.load(Ordering::SeqCst);
+    assert_eq!(
+        svc.archive_before_leaving(UnitId(T), std::time::Duration::from_secs(5)),
+        LeaveArchive::Done
+    );
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        before,
+        "the pass before a voter leaves read another tenant's settings"
+    );
+    // Another pass holds the archive for 2 s.
+    slow.store(true, Ordering::SeqCst);
+    let busy = {
+        let svc = svc.clone();
+        std::thread::spawn(move || {
+            let _ = svc.archive_pass(false);
+        })
+    };
+    while reads.load(Ordering::SeqCst) == before {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let release = {
+        let slow = Arc::clone(&slow);
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            slow.store(false, Ordering::SeqCst);
+        })
+    };
+    for i in 30..40u32 {
+        commit(&e, &[(key(T, i), Some(format!("a{i}")))]);
+    }
+    settle(&e, T);
+    let t0 = std::time::Instant::now();
+    let found = svc.archive_before_leaving(UnitId(T), std::time::Duration::from_millis(300));
+    let took = t0.elapsed();
+    assert!(
+        took < std::time::Duration::from_millis(450),
+        "the caller waited {took:?} for a 300 ms bound behind another pass ({found:?})"
+    );
+    assert_eq!(found, LeaveArchive::TimedOut);
+    release.join().unwrap();
+    busy.join().unwrap();
+}
+
+/// review20 L2: a tenant whose settings can't be read isn't taken for one
+/// with backups on. They are read again within the bound, with no pass
+/// meanwhile (no stall noted), and the answer is `Unknown` at the bound, or
+/// what they say once they can be read.
+#[test]
+fn unreadable_settings_before_a_voter_leaves_run_no_pass() {
+    let d = Dir::new("leaving-unknown");
+    let e = open_engine(&d.0.join("engine"), StoreKind::Rocks);
+    let readable_at = Arc::new(std::sync::Mutex::new(None::<std::time::Instant>));
+    let mut cfg = backup_cfg(&d);
+    cfg.leads = Some(Arc::new(|_| true));
+    let r = Arc::clone(&readable_at);
+    cfg.policy = Arc::new(move |_| match *r.lock().unwrap() {
+        Some(at) if std::time::Instant::now() >= at => Ok(Policy {
+            enabled: false,
+            ..Policy::default()
+        }),
+        _ => Err(sprig_common::SprigError::internal(
+            "the gateway is starting",
+        )),
+    });
+    let svc = BackupService::open(e.clone(), cfg, Arc::new(common::TestKeys)).unwrap();
+    for i in 0..20u32 {
+        commit(&e, &[(key(T, i), Some(format!("a{i}")))]);
+    }
+    settle(&e, T);
+    let t0 = std::time::Instant::now();
+    let found = svc.archive_before_leaving(UnitId(T), std::time::Duration::from_millis(600));
+    let took = t0.elapsed();
+    assert!(
+        svc.archive_stalls().is_empty(),
+        "a pass ran while the settings couldn't be read: {:?}",
+        svc.archive_stalls()
+    );
+    assert_eq!(found, LeaveArchive::Unknown);
+    assert!(
+        took >= std::time::Duration::from_millis(600)
+            && took < std::time::Duration::from_millis(900),
+        "{took:?}"
+    );
+    // Readable (backups off) 200 ms in: the answer comes then.
+    *readable_at.lock().unwrap() =
+        Some(std::time::Instant::now() + std::time::Duration::from_millis(200));
+    let t0 = std::time::Instant::now();
+    let found = svc.archive_before_leaving(UnitId(T), std::time::Duration::from_secs(2));
+    let took = t0.elapsed();
+    assert_eq!(found, LeaveArchive::NothingToDo);
+    assert!(took < std::time::Duration::from_millis(500), "{took:?}");
+}
+
+/// review20 L3: leadership lost while the pass waits on a location that
+/// doesn't answer ends the wait at once: the next leader archives from the
+/// head on, so there is nothing to wait for and no gap to warn of.
+#[test]
+fn leadership_lost_during_the_pass_before_a_voter_leaves_ends_it() {
+    let d = Dir::new("leaving-lost");
+    let e = open_engine(&d.0.join("engine"), StoreKind::Rocks);
+    let leading = Arc::new(AtomicBool::new(true));
+    let mut cfg = backup_cfg(&d);
+    let l = Arc::clone(&leading);
+    cfg.leads = Some(Arc::new(move |_| l.load(Ordering::SeqCst)));
+    let loc = std::path::PathBuf::from(&cfg.default_location);
+    let svc = BackupService::open(e.clone(), cfg, Arc::new(common::TestKeys)).unwrap();
+    for i in 0..20u32 {
+        commit(&e, &[(key(T, i), Some(format!("a{i}")))]);
+    }
+    settle(&e, T);
+    svc.archive_pass(true).unwrap();
+    std::fs::rename(&loc, d.0.join("away")).unwrap();
+    std::fs::write(&loc, b"not a directory").unwrap();
+    for i in 20..30u32 {
+        commit(&e, &[(key(T, i), Some(format!("b{i}")))]);
+    }
+    settle(&e, T);
+    let flip = {
+        let leading = Arc::clone(&leading);
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            leading.store(false, Ordering::SeqCst);
+        })
+    };
+    let t0 = std::time::Instant::now();
+    let found = svc.archive_before_leaving(UnitId(T), std::time::Duration::from_secs(3));
+    let took = t0.elapsed();
+    flip.join().unwrap();
+    assert!(
+        took < std::time::Duration::from_millis(600),
+        "leadership lost at 150 ms; the pass waited {took:?} ({found:?})"
+    );
+    assert_eq!(found, LeaveArchive::NotLeader);
+}
+
+/// review20 M3: a led unit's stall noted while its tenant's settings
+/// couldn't be read (a gateway starting, SE2490) goes once they say its
+/// backups are off: the stalled-units gauge comes back to 0.
+#[test]
+fn a_stall_noted_before_the_settings_goes_when_backups_are_off() {
+    let d = Dir::new("stall-off");
+    let e = open_engine(&d.0.join("engine"), StoreKind::Rocks);
+    let known = Arc::new(AtomicBool::new(false));
+    let mut cfg = backup_cfg(&d);
+    cfg.leads = Some(Arc::new(|_| true));
+    let k = Arc::clone(&known);
+    cfg.policy = Arc::new(move |_| {
+        if k.load(Ordering::SeqCst) {
+            Ok(Policy {
+                enabled: false,
+                ..Policy::default()
+            })
+        } else {
+            Err(sprig_common::SprigError::internal(
+                "the gateway is starting",
+            ))
+        }
+    });
+    let svc = BackupService::open(e.clone(), cfg, Arc::new(common::TestKeys)).unwrap();
+    for i in 0..20u32 {
+        commit(&e, &[(key(T, i), Some(format!("a{i}")))]);
+    }
+    settle(&e, T);
+    let _ = svc.archive_pass(false);
+    assert!(
+        svc.archive_stalls().iter().any(|s| s.unit == T),
+        "the first pass, settings unreadable, notes a stall: {:?}",
+        svc.archive_stalls()
+    );
+    known.store(true, Ordering::SeqCst);
+    let _ = svc.archive_pass(false);
+    assert!(
+        svc.archive_stalls().is_empty(),
+        "backups off, yet still stalled: {:?}",
+        svc.archive_stalls()
+    );
 }

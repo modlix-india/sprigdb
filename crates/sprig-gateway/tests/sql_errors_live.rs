@@ -1,6 +1,6 @@
 //! The error codes clients key on, on both SQL ports of an engine tenant
-//! (SE2010–SE2013, SE2090–SE2094, SE2525–SE2527): text that isn't SQL is the server's
-//! syntax error (1064, near where it stops), also when the parser reads it
+//! (SE2010–SE2013, SE2090–SE2094, SE2525–SE2527, SE2625–SE2627): text that isn't SQL is
+//! the server's syntax error (1064, near where it stops), also when the parser reads it
 //! (`==`, `LEFT JOIN` without `ON`, a cast type the server doesn't have,
 //! one server's syntax on the other's port); SQL the engine doesn't run
 //! yet is 39960; a function or database no server has is the servers'
@@ -341,6 +341,32 @@ const CASES: &[Case] = &[
         ),
         maria: (1426, "Too big precision specified for 'a'. Maximum is 6"),
     },
+    // A DECIMAL scale over the port's server's limit (SE2627): MariaDB
+    // over 38 (a cast ran as 38), MySQL over 30.
+    Case {
+        sql: "SELECT CAST(1 AS DECIMAL(65,39))",
+        mysql: (
+            1425,
+            "Too big scale 39 specified for column '1'. Maximum is 30.",
+        ),
+        maria: (1425, "Too big scale specified for '1'. Maximum is 38"),
+    },
+    Case {
+        sql: "CREATE TABLE d39 (x DECIMAL(65,39))",
+        mysql: (
+            1425,
+            "Too big scale 39 specified for column 'x'. Maximum is 30.",
+        ),
+        maria: (1425, "Too big scale specified for 'x'. Maximum is 38"),
+    },
+    Case {
+        sql: "CREATE TABLE d31 (x DECIMAL(65,31))",
+        mysql: (
+            1425,
+            "Too big scale 31 specified for column 'x'. Maximum is 30.",
+        ),
+        maria: (0, ""),
+    },
     Case {
         sql: "SELECT CAST(1.5 AS DOUBLE PRECISION)",
         mysql: (0, ""),
@@ -572,5 +598,244 @@ async fn a_partitioning_is_judged_where_a_statement_states_it() {
         wrong.push(format!("rows after: {rows:?}"));
     }
     my.query_drop(format!("DROP DATABASE {db}")).await.unwrap();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The `partitions` column of each row `EXPLAIN [PARTITIONS] sql` gives.
+async fn partitions(c: &mut Conn, mysql: bool, sql: &str) -> Vec<Option<String>> {
+    let explain = if mysql {
+        "EXPLAIN"
+    } else {
+        "EXPLAIN PARTITIONS"
+    };
+    let rows: Vec<mysql_async::Row> = c.query(format!("{explain} {sql}")).await.unwrap();
+    rows.iter()
+        .map(|r| {
+            let i = r
+                .columns_ref()
+                .iter()
+                .position(|col| col.name_str() == "partitions")
+                .expect("a partitions column");
+            r.get::<Option<String>, _>(i).flatten()
+        })
+        .collect()
+}
+
+/// SE2625 and SE2626 (review18 part A, explain2 lows 1 and 3): on both
+/// ports, a `BIGINT UNSIGNED` table takes `RANGE` bounds above
+/// `i64::MAX` (it was 1064), routes each row to its partition across the
+/// edge (inserts, updates, `PARTITION (p)` reads and writes, `TRUNCATE
+/// PARTITION`), lists the servers' partitions in `EXPLAIN`, and prints the
+/// bounds as the servers do; `HASH (u)` names its rows as it places them;
+/// `RANGE COLUMNS` lists only the partitions a prefix interval reaches.
+/// Every expectation from `mysql:8.4` and `mariadb:11.8`
+/// (target/delegate/sqlprobe/probe).
+#[tokio::test]
+#[ignore = "live: needs SPRIG_TEST_SQLERR; tools/live/README.md"]
+#[allow(clippy::too_many_lines)] // one check after another, both ports
+async fn bigint_unsigned_partitions_route_across_the_i64_edge() {
+    let e = env();
+    let mut wrong = Vec::new();
+    for (addr, mysql) in [(&e[0], true), (&e[1], false)] {
+        let port = if mysql { 3306 } else { 3307 };
+        let db = format!("sqlerr_live_u{port}");
+        let mut c = login(addr, None).await;
+        c.query_drop(format!("DROP DATABASE IF EXISTS {db}"))
+            .await
+            .unwrap();
+        c.query_drop(format!("CREATE DATABASE {db}")).await.unwrap();
+        c.query_drop(format!("USE {db}")).await.unwrap();
+        let ub = "CREATE TABLE ub (u BIGINT UNSIGNED NOT NULL PRIMARY KEY) PARTITION BY RANGE (u) \
+                  (PARTITION p0 VALUES LESS THAN (9223372036854775807), \
+                  PARTITION p1 VALUES LESS THAN (9223372036854775808), \
+                  PARTITION p2 VALUES LESS THAN (10000000000000000000), \
+                  PARTITION p3 VALUES LESS THAN (18446744073709551615), \
+                  PARTITION p4 VALUES LESS THAN MAXVALUE)";
+        if let Some(got) = run(&mut c, ub).await {
+            wrong.push(format!("{port} CREATE ub: {got:?}"));
+            c.query_drop(format!("DROP DATABASE {db}")).await.unwrap();
+            continue;
+        }
+        c.query_drop(
+            "INSERT INTO ub VALUES (0), (1), (9223372036854775806), (9223372036854775807), \
+             (9223372036854775808), (9223372036854775809), (9999999999999999999), \
+             (10000000000000000000), (18446744073709551614), (18446744073709551615)",
+        )
+        .await
+        .unwrap();
+        let mut counts = Vec::new();
+        for p in 0..5 {
+            let n: Option<i64> = c
+                .query_first(format!("SELECT COUNT(*) FROM ub PARTITION (p{p})"))
+                .await
+                .unwrap();
+            counts.push(n.unwrap_or(-1));
+        }
+        if counts != [3, 1, 3, 2, 1] {
+            wrong.push(format!("{port} ub rows per partition: {counts:?}"));
+        }
+        for (w, want) in [
+            ("u = 9223372036854775807", "p1"),
+            ("u = 9223372036854775808", "p2"),
+            ("u = 18446744073709551615", "p4"),
+            ("u < 9223372036854775808", "p0,p1"),
+            ("u > 9223372036854775807", "p2,p3,p4"),
+            (
+                "u BETWEEN 10000000000000000001 AND 11000000000000000000",
+                "p3",
+            ),
+            (
+                "u >= 9223372036854775807 AND u <= 9223372036854775808",
+                "p1,p2",
+            ),
+            ("u > 10000000000000000000", "p3,p4"),
+        ] {
+            let got = partitions(&mut c, mysql, &format!("SELECT * FROM ub WHERE {w}")).await;
+            if got != [Some(want.to_owned())] {
+                wrong.push(format!("{port} EXPLAIN ub WHERE {w}: {got:?}, want {want}"));
+            }
+        }
+        let text: Option<(String, String)> = c.query_first("SHOW CREATE TABLE ub").await.unwrap();
+        if !text.as_ref().is_some_and(|t| {
+            t.1.contains("VALUES LESS THAN (18446744073709551615)")
+                && t.1.contains("VALUES LESS THAN (9223372036854775808)")
+        }) {
+            wrong.push(format!("{port} SHOW CREATE TABLE ub: {text:?}"));
+        }
+        let shown: Vec<String> = c
+            .query(format!(
+                "SELECT PARTITION_DESCRIPTION FROM information_schema.PARTITIONS WHERE \
+                 TABLE_SCHEMA = '{db}' AND TABLE_NAME = 'ub' ORDER BY PARTITION_ORDINAL_POSITION"
+            ))
+            .await
+            .unwrap();
+        if shown
+            != [
+                "MAXVALUE",
+                "-9223372036854775808",
+                "-8446744073709551616",
+                "-1",
+                "MAXVALUE",
+            ]
+        {
+            wrong.push(format!("{port} PARTITION_DESCRIPTION: {shown:?}"));
+        }
+        // Updates move rows across the edge; TRUNCATE PARTITION and a
+        // written PARTITION (p) go by the same bounds.
+        for sql in [
+            "CREATE TABLE ux (u BIGINT UNSIGNED NOT NULL PRIMARY KEY, v INT) PARTITION BY RANGE (u) \
+             (PARTITION p0 VALUES LESS THAN (9223372036854775808), \
+             PARTITION p1 VALUES LESS THAN MAXVALUE)",
+            "INSERT INTO ux VALUES (9223372036854775807, 1), (9223372036854775808, 2), \
+             (18446744073709551615, 3)",
+            "UPDATE ux SET u = 18446744073709551614 WHERE u = 9223372036854775807",
+            "UPDATE ux SET u = 7 WHERE u = 9223372036854775808",
+        ] {
+            if let Some(got) = run(&mut c, sql).await {
+                wrong.push(format!("{port} {sql}: {got:?}"));
+            }
+        }
+        let p1: Vec<u64> = c
+            .query("SELECT u FROM ux PARTITION (p1) ORDER BY u")
+            .await
+            .unwrap();
+        if p1 != [18_446_744_073_709_551_614, 18_446_744_073_709_551_615] {
+            wrong.push(format!("{port} ux p1: {p1:?}"));
+        }
+        c.query_drop("ALTER TABLE ux TRUNCATE PARTITION p1")
+            .await
+            .unwrap();
+        let left: Vec<u64> = c.query("SELECT u FROM ux ORDER BY u").await.unwrap();
+        if left != [7] {
+            wrong.push(format!("{port} ux after TRUNCATE PARTITION p1: {left:?}"));
+        }
+        match run(
+            &mut c,
+            "INSERT INTO ux PARTITION (p0) VALUES (9223372036854775808, 9)",
+        )
+        .await
+        {
+            Some((1748, ..)) => {}
+            other => wrong.push(format!("{port} INSERT PARTITION (p0) 2^63: {other:?}")),
+        }
+        // HASH (u) names its rows as it places them (the servers hash the
+        // wrapped signed value).
+        c.query_drop(
+            "CREATE TABLE uh (u BIGINT UNSIGNED NOT NULL PRIMARY KEY) PARTITION BY HASH (u) \
+             PARTITIONS 7",
+        )
+        .await
+        .unwrap();
+        c.query_drop(
+            "INSERT INTO uh VALUES (5), (9223372036854775807), (9223372036854775808), \
+             (10000000000000000000), (18446744073709551614), (18446744073709551615)",
+        )
+        .await
+        .unwrap();
+        let p2: Vec<u64> = c
+            .query("SELECT u FROM uh PARTITION (p2) ORDER BY u")
+            .await
+            .unwrap();
+        let p6: Vec<u64> = c
+            .query("SELECT u FROM uh PARTITION (p6) ORDER BY u")
+            .await
+            .unwrap();
+        if p2 != [18_446_744_073_709_551_614] || p6 != [10_000_000_000_000_000_000] {
+            wrong.push(format!("{port} uh p2 {p2:?} p6 {p6:?}"));
+        }
+        // LINEAR HASH (u): by the low bits, on both ports.
+        c.query_drop(
+            "CREATE TABLE uhl (u BIGINT UNSIGNED NOT NULL PRIMARY KEY) PARTITION BY LINEAR HASH \
+             (u) PARTITIONS 5",
+        )
+        .await
+        .unwrap();
+        c.query_drop(
+            "INSERT INTO uhl VALUES (9223372036854775807), (9223372036854775808), \
+             (10000000000000000000), (18446744073709551614), (18446744073709551615)",
+        )
+        .await
+        .unwrap();
+        let mut held = Vec::new();
+        for p in 0..5 {
+            let rows: Vec<u64> = c
+                .query(format!("SELECT u FROM uhl PARTITION (p{p}) ORDER BY u"))
+                .await
+                .unwrap();
+            held.push(rows);
+        }
+        let want: [&[u64]; 5] = [
+            &[9_223_372_036_854_775_808, 10_000_000_000_000_000_000],
+            &[],
+            &[18_446_744_073_709_551_614],
+            &[9_223_372_036_854_775_807, 18_446_744_073_709_551_615],
+            &[],
+        ];
+        if held != want {
+            wrong.push(format!("{port} uhl partitions {held:?}"));
+        }
+        // RANGE COLUMNS at a bound's prefix (SE2625).
+        c.query_drop(
+            "CREATE TABLE rc (a INT NOT NULL, b VARCHAR(10) NOT NULL, PRIMARY KEY (a, b)) \
+             PARTITION BY RANGE COLUMNS (a, b) (PARTITION q0 VALUES LESS THAN (10, 'm'), \
+             PARTITION q1 VALUES LESS THAN (20, MAXVALUE), \
+             PARTITION q2 VALUES LESS THAN (MAXVALUE, MAXVALUE))",
+        )
+        .await
+        .unwrap();
+        for (w, want) in [
+            ("a < 10", "q0"),
+            ("a > 10", "q1,q2"),
+            ("a = 20", "q1"),
+            ("a <= 20", "q0,q1"),
+            ("a = 10 AND b > 'm'", "q1"),
+        ] {
+            let got = partitions(&mut c, mysql, &format!("SELECT * FROM rc WHERE {w}")).await;
+            if got != [Some(want.to_owned())] {
+                wrong.push(format!("{port} EXPLAIN rc WHERE {w}: {got:?}, want {want}"));
+            }
+        }
+        c.query_drop(format!("DROP DATABASE {db}")).await.unwrap();
+    }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

@@ -556,6 +556,12 @@ async fn pass(dc: &Arc<dyn MetaStore>) {
                 if warm_since < WARM_FOR {
                     continue;
                 }
+                // Claimed and run beside the other steps, as a copy is: its
+                // archive pass may wait up to its bound on a slow location,
+                // and no other unit's step waits behind it (review20 L1).
+                if !claim(unit) {
+                    continue;
+                }
                 let recent = {
                     let mut g = HANDED.lock().unwrap_or_else(PoisonError::into_inner);
                     let h = g.get_or_insert_with(HashMap::new);
@@ -568,13 +574,18 @@ async fn pass(dc: &Arc<dyn MetaStore>) {
                         }
                     }
                 };
-                if !recent {
-                    let _ = tokio::task::spawn_blocking(move || hand_off(unit, to)).await;
-                    PROMOTED
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .get_or_insert_with(HashMap::new)
-                        .remove(&unit);
+                if recent {
+                    release(unit);
+                } else {
+                    tokio::spawn(async move {
+                        let _ = tokio::task::spawn_blocking(move || hand_off(unit, to)).await;
+                        PROMOTED
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .get_or_insert_with(HashMap::new)
+                            .remove(&unit);
+                        release(unit);
+                    });
                 }
             }
             (s @ (Step::Replace | Step::Promote | Step::Remove), _) => {
@@ -891,20 +902,14 @@ fn hand_off(unit: u64, to: u64) {
     };
     let node = raft.node();
     // The target may have joined by a snapshot past entries this node's
-    // archive hasn't uploaded yet: they go up first. Past the bound the
+    // archive hasn't uploaded yet: they go up first (promote uploaded up to
+    // its own change; this covers what came since). Past the bound the
     // move goes on, and the new leader's archive notes the gap and asks for
     // a new backup (SE2426 (c)).
-    let archive_started = Instant::now();
-    if !crate::backup::archive_before_hand_off(unit) {
-        tracing::warn!(
-            unit,
-            to,
-            waited_ms = u64::try_from(archive_started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            "move: the unit's archive didn't reach what this leader applied in time; the hand-off goes on, \
-             and the new leader's archive notes the gap and asks for a new backup"
-        );
+    let (found, archived_ms) = archive_pass(&RaftGroup(raft), unit, node.id(), to, "hand-off");
+    if found == sprig_backup::LeaveArchive::NotLeader {
+        return;
     }
-    let archived = archive_started.elapsed();
     // First, if set, the target must keep up without waiting on its volume
     // (SE2125).
     let settled = settle_max(std::env::var(HAND_OFF_SETTLE_VAR).ok().as_deref())
@@ -940,9 +945,143 @@ fn hand_off(unit: u64, to: u64) {
         ms,
         drain_ms = u64::try_from(drained.as_millis()).unwrap_or(u64::MAX),
         settle_ms = u64::try_from(settled.as_millis()).unwrap_or(u64::MAX),
-        archive_ms = u64::try_from(archived.as_millis()).unwrap_or(u64::MAX),
+        archive_ms = archived_ms,
         "move: the leaving node handed the unit's leadership over"
     );
+}
+
+/// `unit`'s archive uploaded up to what this leader applied, before a
+/// step takes a voter out or adds one that joined by a snapshot (SE2426
+/// (c)), at most [`crate::backup::archive_before_hand_off`]'s bound: what it
+/// found, and how long it took. Logged; a timeout is a warning (the next
+/// leader's take-over flags the gap and asks for a new backup).
+fn archive_pass(
+    g: &dyn Group,
+    unit: u64,
+    from: u64,
+    to: u64,
+    step: &'static str,
+) -> (sprig_backup::LeaveArchive, u64) {
+    let started = Instant::now();
+    let found = g.archive(unit);
+    let archive_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    tracing::info!(
+        unit,
+        from,
+        to,
+        step,
+        archive_ms,
+        archived = found.complete(),
+        found = ?found,
+        "move: the archive pass before the voter change ended"
+    );
+    if found == sprig_backup::LeaveArchive::TimedOut {
+        tracing::warn!(
+            unit,
+            from,
+            to,
+            step,
+            waited_ms = archive_ms,
+            "move: the unit's archive didn't reach what this leader applied in time; the move goes on, \
+             and a later leader's archive notes the gap and asks for a new backup"
+        );
+    }
+    (found, archive_ms)
+}
+
+/// A change of `unit`'s membership a move step makes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Change {
+    /// The target joins as a learner.
+    AddLearner,
+    /// The learner becomes a voter.
+    AddVoter,
+}
+
+/// What a move step does to a unit's group, on its leader: the raft node
+/// and the archive here, or a test's script (the steps' order, review20
+/// M1, L4).
+trait Group {
+    /// The group as this node sees it, and how far `to` holds its log.
+    fn look(&self, unit: u64, to: u64) -> Option<Caught>;
+    /// One membership change, waited for.
+    fn change(&self, unit: u64, change: Change, node: u64) -> sprig_common::Result<()>;
+    /// The archive pass ([`crate::backup::archive_before_hand_off`]).
+    fn archive(&self, unit: u64) -> sprig_backup::LeaveArchive;
+    /// The joint change putting `to` in `from`'s place
+    /// ([`sprig_raft::EngineNode::replace_replica`]).
+    fn replace_replica(
+        &self,
+        unit: u64,
+        from: u64,
+        to: u64,
+        left: Duration,
+    ) -> sprig_common::Result<()>;
+}
+
+/// [`Group`] on this node's raft node and backup service.
+struct RaftGroup(&'static sprig_raft::EngineNode);
+
+impl Group for RaftGroup {
+    fn look(&self, unit: u64, to: u64) -> Option<Caught> {
+        let node = self.0.node();
+        node.status(unit).map(|st| Caught {
+            leads: st.is_leader,
+            leader: st.leader,
+            committed: st.committed,
+            matched: node.matched(unit, to),
+            member: st.learners.contains(&to) || st.voters.contains(&to),
+        })
+    }
+
+    fn change(&self, unit: u64, change: Change, node: u64) -> sprig_common::Result<()> {
+        use sprig_raft::{ConfChangeSingle, ConfChangeType, ConfChangeV2};
+        let err = |m: String| sprig_common::SprigError::internal(m);
+        let mut c = ConfChangeSingle::default();
+        c.set_change_type(match change {
+            Change::AddLearner => ConfChangeType::AddLearnerNode,
+            Change::AddVoter => ConfChangeType::AddNode,
+        });
+        c.node_id = node;
+        let mut cc = ConfChangeV2::default();
+        cc.mut_changes().push(c);
+        let slot = self
+            .0
+            .node()
+            .change_membership(unit, cc)
+            .map_err(|e| err(e.to_string()))?;
+        slot.wait_timeout(Duration::from_secs(30))
+            .ok_or_else(|| {
+                err(match change {
+                    Change::AddLearner => "adding the target as a learner: no answer".into(),
+                    Change::AddVoter => "promoting the target: no answer".into(),
+                })
+            })?
+            .map(|_| ())
+            .map_err(|e| err(e.to_string()))
+    }
+
+    fn archive(&self, unit: u64) -> sprig_backup::LeaveArchive {
+        crate::backup::archive_before_hand_off(unit)
+    }
+
+    fn replace_replica(
+        &self,
+        unit: u64,
+        from: u64,
+        to: u64,
+        left: Duration,
+    ) -> sprig_common::Result<()> {
+        self.0
+            .replace_replica(sprig_engine::UnitId(unit), from, to, left)
+            .map_err(|e| sprig_common::SprigError::internal(e.to_string()))
+    }
+}
+
+fn raft_group() -> sprig_common::Result<RaftGroup> {
+    node_engine::engine_raft()
+        .map(RaftGroup)
+        .ok_or_else(|| sprig_common::SprigError::internal("the node doesn't replicate"))
 }
 
 /// `to` joins `unit`'s group and takes `from`'s place (on its leader).
@@ -954,74 +1093,56 @@ fn hand_off(unit: u64, to: u64) {
 /// the archive's head would leave the entries between them in no archive
 /// once the last voter holding them is gone.
 fn replace(unit: u64, from: u64, to: u64) -> sprig_common::Result<()> {
-    let raft = node_engine::engine_raft()
-        .ok_or_else(|| sprig_common::SprigError::internal("the node doesn't replicate"))?;
-    let deadline = Instant::now() + REPLACE_STEP;
-    catch_up(raft.node(), unit, to, deadline, true)?;
-    let started = Instant::now();
-    let archived = crate::backup::archive_before_hand_off(unit);
-    let archive_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    tracing::info!(
+    replace_on(
+        &raft_group()?,
         unit,
         from,
         to,
-        archive_ms,
-        archived,
-        "move: the target caught up; the archive pass before the voter change ended"
-    );
-    if !archived {
-        tracing::warn!(
-            unit,
-            from,
-            to,
-            waited_ms = archive_ms,
-            "move: the unit's archive didn't reach what this leader applied in time; the move goes on, \
-             and a later leader's archive notes the gap and asks for a new backup"
-        );
+        Instant::now() + REPLACE_STEP,
+    )
+}
+
+fn replace_on(
+    g: &dyn Group,
+    unit: u64,
+    from: u64,
+    to: u64,
+    deadline: Instant,
+) -> sprig_common::Result<()> {
+    catch_up(g, unit, to, deadline, true)?;
+    archive_pass(g, unit, from, to, "replace");
+    // Given up meanwhile (`Step::Abandon` removes the learner): the joint
+    // change would add it back and make it a voter against the descriptor
+    // (review20 L4).
+    if g.look(unit, to).is_some_and(|c| !c.member) {
+        return Err(sprig_common::SprigError::internal(format!(
+            "the target {to} left unit {unit}'s group during the archive pass (the move was given up); \
+             no voter change"
+        )));
     }
     let left = deadline
         .checked_duration_since(Instant::now())
         .unwrap_or(Duration::from_secs(1));
-    raft.replace_replica(sprig_engine::UnitId(unit), from, to, left)
-        .map_err(|e| sprig_common::SprigError::internal(e.to_string()))
+    g.replace_replica(unit, from, to, left)
 }
 
 /// `to` joins `unit`'s group as a learner (unless it is in it already) and
 /// takes everything committed, by `deadline` (on the unit's leader). With
 /// `leading`, a leadership lost meanwhile ends the wait.
 fn catch_up(
-    node: &sprig_raft::Node,
+    g: &dyn Group,
     unit: u64,
     to: u64,
     deadline: Instant,
     leading: bool,
 ) -> sprig_common::Result<()> {
-    use sprig_raft::{ConfChangeSingle, ConfChangeType, ConfChangeV2};
-    let err = |m: String| sprig_common::SprigError::internal(m);
-    let st = node
-        .status(unit)
-        .ok_or_else(|| err(format!("unit {unit} isn't held here")))?;
-    if !st.learners.contains(&to) && !st.voters.contains(&to) {
-        let mut c = ConfChangeSingle::default();
-        c.set_change_type(ConfChangeType::AddLearnerNode);
-        c.node_id = to;
-        let mut cc = ConfChangeV2::default();
-        cc.mut_changes().push(c);
-        let slot = node
-            .change_membership(unit, cc)
-            .map_err(|e| err(e.to_string()))?;
-        slot.wait_timeout(Duration::from_secs(30))
-            .ok_or_else(|| err("adding the target as a learner: no answer".into()))?
-            .map_err(|e| err(e.to_string()))?;
+    let c = g.look(unit, to).ok_or_else(|| {
+        sprig_common::SprigError::internal(format!("unit {unit} isn't held here"))
+    })?;
+    if !c.member {
+        g.change(unit, Change::AddLearner, to)?;
     }
-    wait_caught_up(unit, deadline, leading, &mut || {
-        node.status(unit).map(|st| Caught {
-            leads: st.is_leader,
-            leader: st.leader,
-            committed: st.committed,
-            matched: node.matched(unit, to),
-        })
-    })
+    wait_caught_up(unit, deadline, leading, &mut || g.look(unit, to))
 }
 
 /// What [`wait_caught_up`] reads of a unit's group on each turn.
@@ -1035,6 +1156,8 @@ struct Caught {
     committed: u64,
     /// How far the target's log matches the leader's.
     matched: Option<u64>,
+    /// The target is a learner or a voter of the group.
+    member: bool,
 }
 
 /// Waits until the target holds everything committed (`look` reads the
@@ -1071,30 +1194,19 @@ fn wait_caught_up(
 }
 
 /// `to` joins `unit`'s group as a learner, catches up and becomes a voter
-/// beside the others (on its leader).
+/// beside the others (on its leader, the move's leaving node). Before it
+/// votes, the unit's archive is uploaded up to what this leader applied, as
+/// before `replace`'s joint change (review20 M1): `to` joined by a
+/// snapshot, and an election while it votes beside the others (before the
+/// hand-off) may make it the leader.
 fn promote(unit: u64, to: u64) -> sprig_common::Result<()> {
-    use sprig_raft::{ConfChangeSingle, ConfChangeType, ConfChangeV2};
-    let err = |m: String| sprig_common::SprigError::internal(m);
-    let raft =
-        node_engine::engine_raft().ok_or_else(|| err("the node doesn't replicate".into()))?;
-    let node = raft.node();
-    let deadline = Instant::now() + REPLACE_STEP;
-    let change = |t: ConfChangeType| -> sprig_common::Result<()> {
-        let mut c = ConfChangeSingle::default();
-        c.set_change_type(t);
-        c.node_id = to;
-        let mut cc = ConfChangeV2::default();
-        cc.mut_changes().push(c);
-        let slot = node
-            .change_membership(unit, cc)
-            .map_err(|e| err(e.to_string()))?;
-        slot.wait_timeout(Duration::from_secs(30))
-            .ok_or_else(|| err("promoting the target: no answer".into()))?
-            .map(|_| ())
-            .map_err(|e| err(e.to_string()))
-    };
-    catch_up(node, unit, to, deadline, false)?;
-    change(ConfChangeType::AddNode)?;
+    promote_on(&raft_group()?, unit, to, Instant::now() + REPLACE_STEP)
+}
+
+fn promote_on(g: &dyn Group, unit: u64, to: u64, deadline: Instant) -> sprig_common::Result<()> {
+    catch_up(g, unit, to, deadline, false)?;
+    archive_pass(g, unit, 0, to, "promote");
+    g.change(unit, Change::AddVoter, to)?;
     tracing::info!(
         unit,
         to,
@@ -1166,6 +1278,103 @@ fn remove_learner(unit: u64, l: u64) -> sprig_common::Result<()> {
 mod tests {
     use super::*;
 
+    /// A unit's group as a test scripts it: every call recorded.
+    struct Script {
+        calls: std::cell::RefCell<Vec<String>>,
+        /// `to` is a learner or voter (until the archive pass, with
+        /// `leaves_at_archive`).
+        member: std::cell::Cell<bool>,
+        leaves_at_archive: bool,
+        archive: sprig_backup::LeaveArchive,
+    }
+
+    impl Script {
+        fn new(member: bool, archive: sprig_backup::LeaveArchive) -> Self {
+            Self {
+                calls: std::cell::RefCell::new(Vec::new()),
+                member: std::cell::Cell::new(member),
+                leaves_at_archive: false,
+                archive,
+            }
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.borrow().clone()
+        }
+    }
+
+    impl Group for Script {
+        fn look(&self, _unit: u64, _to: u64) -> Option<Caught> {
+            Some(Caught {
+                leads: true,
+                leader: Some(1),
+                committed: 100,
+                matched: self.member.get().then_some(100),
+                member: self.member.get(),
+            })
+        }
+
+        fn change(&self, _unit: u64, change: Change, _node: u64) -> sprig_common::Result<()> {
+            if change == Change::AddLearner {
+                self.member.set(true);
+            }
+            self.calls.borrow_mut().push(format!("{change:?}"));
+            Ok(())
+        }
+
+        fn archive(&self, _unit: u64) -> sprig_backup::LeaveArchive {
+            self.calls.borrow_mut().push("archive".into());
+            if self.leaves_at_archive {
+                self.member.set(false);
+            }
+            self.archive
+        }
+
+        fn replace_replica(
+            &self,
+            _unit: u64,
+            _from: u64,
+            _to: u64,
+            _left: Duration,
+        ) -> sprig_common::Result<()> {
+            self.calls.borrow_mut().push("replace_replica".into());
+            Ok(())
+        }
+    }
+
+    /// review20 M1: on the leaving leader, the target joined by a snapshot
+    /// votes only after the unit's archive reached what this leader
+    /// applied, as before `replace`'s joint change, so an election before
+    /// the hand-off can't leave entries in no archive. Past the bound the
+    /// target still becomes a voter (a move never waits on backups).
+    #[test]
+    fn a_promoted_target_votes_only_after_the_archive_pass() {
+        use sprig_backup::LeaveArchive;
+        let later = Instant::now() + Duration::from_secs(5);
+        let g = Script::new(false, LeaveArchive::Done);
+        promote_on(&g, 7, 4, later).unwrap();
+        assert_eq!(g.calls(), ["AddLearner", "archive", "AddVoter"]);
+        let g = Script::new(true, LeaveArchive::TimedOut);
+        promote_on(&g, 7, 4, later).unwrap();
+        assert_eq!(g.calls(), ["archive", "AddVoter"]);
+        // The same order before a joint change.
+        let g = Script::new(false, LeaveArchive::Done);
+        replace_on(&g, 7, 2, 4, later).unwrap();
+        assert_eq!(g.calls(), ["AddLearner", "archive", "replace_replica"]);
+    }
+
+    /// review20 L4: a move given up while its archive pass ran (its learner
+    /// removed) isn't made by the joint change after it, which would add
+    /// the target back as a voter against the descriptor.
+    #[test]
+    fn a_move_given_up_during_the_archive_pass_makes_no_voter_change() {
+        let mut g = Script::new(true, sprig_backup::LeaveArchive::Done);
+        g.leaves_at_archive = true;
+        let e = replace_on(&g, 7, 2, 4, Instant::now() + Duration::from_secs(5)).unwrap_err();
+        assert!(e.message.contains("left unit 7's group"), "{e}");
+        assert_eq!(g.calls(), ["archive"]);
+    }
+
     /// SE2426 (c): a learner that never catches up ends the wait at its
     /// bound with "timed out" (the move's next pass tries again, as before:
     /// the move doesn't hang, and no archive pass or voter change comes
@@ -1181,6 +1390,7 @@ mod tests {
                     leader: Some(1),
                     committed: 100,
                     matched: Some(50),
+                    member: true,
                 })
             }
         };
@@ -1207,6 +1417,7 @@ mod tests {
                 leader: Some(1),
                 committed: 100,
                 matched: Some(if turns > 5 { 100 } else { 90 }),
+                member: true,
             })
         };
         wait_caught_up(7, Instant::now() + Duration::from_secs(5), true, &mut slow).unwrap();

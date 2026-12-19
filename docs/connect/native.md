@@ -164,6 +164,30 @@ Connect to any node. When another node leads the login's tenant, the node you re
 
 The login name is how the tenant is found. A `BEARER` login with no tenant in its name (and no tenant SNI) is served by the node it reached.
 
+### When a node stops answering
+
+A node can stop answering without closing its connections: a frozen process, a host that lost power, or a network cut. The operating system can take many minutes to notice, so the SprigDB drivers check each socket themselves, with a **liveness timeout** of 2 s by default:
+
+- While a request waits on a socket and nothing has arrived for half the timeout, the driver sends a `Ping`. The gateway answers it even while a statement runs, so a long statement isn't cut.
+- When nothing at all has arrived for the whole timeout, the driver closes the socket. The requests waiting on it fail as on a broken connection, with error 2013 `NO_ANSWER` (SQLSTATE `08S01`; in Java an `SQLException` with SQLSTATE `08S01`). Such a request may or may not have run. In the smart driver (below), the sessions on the socket reopen at their next call, on the node that leads the tenant then.
+- A socket with nothing waiting sends nothing, so `native.idle_timeout_seconds` still closes idle connections.
+- A pause of the client itself, such as a garbage-collection pause or a suspended VM, doesn't close the connection. A check that runs late sends a `Ping` and leaves the decision to the next check.
+
+| Driver | Option | Turn it off |
+|---|---|---|
+| Rust (`sprig-driver`) | `Config::liveness_timeout` | `Duration::ZERO` |
+| Go | DSN `livenessTimeout=` (a duration), or `Config.LivenessTimeout` | `0` |
+| Java | URL parameter or property `livenessTimeoutMs=` | `0` |
+| TypeScript, Python | Not settable: always 2 s | |
+
+The check works on a single connection and in the smart driver (the drivers' multi-node mode, given several node addresses). The smart driver also stops using a node that doesn't answer, for 5 s:
+
+- When the liveness check closes one of a node's sockets, the driver closes the node's other sockets too and opens no new session there, so all of the node's sessions move to the new leader together. With the defaults, sessions leave a frozen leader in a little over 2 s.
+- When a connect or login to a node times out, the driver doesn't dial the node or follow a redirect to it, but it keeps using the sockets already open to it. A node that is slow to accept logins keeps the sessions it already serves.
+- The 5 s count from the moment the socket closed or the connect timed out, and a later login to the node that succeeds ends them early. A node is still tried when every node is skipped.
+
+Each driver's README in `drivers/` lists its other smart-driver options.
+
 ## Requests and results
 
 On a channel, requests answer in the order they were sent, and up to `native.max_pipelined` may be in flight. A request is one of:

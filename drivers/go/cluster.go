@@ -163,6 +163,11 @@ type Cluster struct {
 	// silent: nodes whose socket answered nothing within the liveness
 	// timeout, or whose dial timed out; skipped while another node is left.
 	silent map[string]time.Time
+	// cut: nodes one of whose sockets the liveness check closed, from when
+	// it closed: no session goes there, and their other sockets close. A
+	// dial that timed out (a node busy at login) makes a node silent, not
+	// cut: its open sockets still serve (review19 L7).
+	cut map[string]time.Time
 	// connecting: one lock per (node, kind), held while a socket is made.
 	connecting map[sockKey]*sync.Mutex
 	closed     bool
@@ -291,7 +296,7 @@ func NewCluster(ctx context.Context, cfg Config, opts ClusterOptions) (*Cluster,
 		opts.Retries = 0
 	}
 	c := &Cluster{cfg: cfg, opts: opts, seeds: seeds, socks: map[sockKey][]*sock{}, suspects: map[string]time.Time{},
-		silent: map[string]time.Time{}, connecting: map[sockKey]*sync.Mutex{}}
+		silent: map[string]time.Time{}, cut: map[string]time.Time{}, connecting: map[sockKey]*sync.Mutex{}}
 	if err := c.refresh(ctx, 0); err != nil {
 		return nil, err
 	}
@@ -393,6 +398,60 @@ func (c *Cluster) isSilent(addr string) bool {
 func (c *Cluster) silentLocked(addr string) bool {
 	at, ok := c.silent[addr]
 	return ok && time.Since(at) < silentFor
+}
+
+func (c *Cluster) cutLocked(addr string) bool {
+	at, ok := c.cut[addr]
+	return ok && time.Since(at) < silentFor
+}
+
+// pruneLocked drops addr's closed sockets (every kind). A socket the
+// liveness check closed within the silent window makes the node silent and
+// cut from when it closed, not from now (review19 M3). c.mu held.
+func (c *Cluster) pruneLocked(addr string) {
+	var at time.Time
+	for k, list := range c.socks {
+		if k.addr != addr {
+			continue
+		}
+		keep := list[:0]
+		for _, s := range list {
+			if t := s.c.silentSince(); t.After(at) {
+				at = t
+			}
+			if !s.c.Closed() {
+				keep = append(keep, s)
+			}
+		}
+		c.socks[k] = keep
+	}
+	if !at.IsZero() && time.Since(at) < silentFor {
+		for _, m := range []map[string]time.Time{c.silent, c.cut} {
+			if at.After(m[addr]) {
+				m[addr] = at
+			}
+		}
+	}
+}
+
+// answeredLocked: addr logged in, so it is neither silent nor cut, and its
+// closed sockets go (a silence from before the login isn't found after
+// it). c.mu held.
+func (c *Cluster) answeredLocked(addr string) {
+	delete(c.silent, addr)
+	delete(c.cut, addr)
+	for k, list := range c.socks {
+		if k.addr != addr {
+			continue
+		}
+		keep := list[:0]
+		for _, s := range list {
+			if !s.c.Closed() {
+				keep = append(keep, s)
+			}
+		}
+		c.socks[k] = keep
+	}
 }
 
 func (c *Cluster) isClosed() bool {
@@ -611,7 +670,7 @@ func (c *Cluster) install(l *Layout, at string, conn *Conn, relayed bool) error 
 		nl.Voters, nl.Learners, nl.Placed = u.Voters, u.Learners, true
 	}
 	delete(c.suspects, at)
-	delete(c.silent, at)
+	c.answeredLocked(at)
 	k := sockKey{at, ""}
 	if c.openLocked(k) < max(c.opts.MaxSocketsPerNode, 1) {
 		c.socks[k] = append(c.socks[k], newSock(conn))
@@ -640,17 +699,10 @@ func (c *Cluster) openLocked(k sockKey) int {
 func (c *Cluster) pick(addr string, read *ReadFrom, any bool) *sock {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	k := sockKey{addr, read.key()}
-	ss := c.socks[k][:0]
-	for _, s := range c.socks[k] {
-		if !s.c.Closed() {
-			ss = append(ss, s)
-		} else if s.c.silentClosed() {
-			c.silent[addr] = time.Now()
-		}
-	}
-	c.socks[k] = ss
-	if c.silentLocked(addr) {
+	// A socket the liveness check closed: its node answered nothing.
+	c.pruneLocked(addr)
+	ss := c.socks[sockKey{addr, read.key()}]
+	if c.cutLocked(addr) {
 		// No new session goes to a silent node, and its other sockets
 		// (every kind) close now, so every session on it fails over
 		// together, not each after its own socket's liveness timeout.
@@ -713,7 +765,7 @@ func (c *Cluster) socket(ctx context.Context, addr string, read *ReadFrom) (*soc
 	}
 	c.mu.Lock()
 	open := c.openLocked(k)
-	closed, silent := c.closed, c.silentLocked(addr)
+	closed, silent, cut := c.closed, c.silentLocked(addr), c.cutLocked(addr)
 	c.mu.Unlock()
 	if closed {
 		return nil, "", ErrClusterClosed
@@ -725,6 +777,13 @@ func (c *Cluster) socket(ctx context.Context, addr string, read *ReadFrom) (*soc
 		return nil, "", &configError{fmt.Sprintf("every channel of the %d sockets to %s is open", open, addr)}
 	}
 	if silent {
+		// A dial to it timed out lately (a node busy at login): its open
+		// sockets still serve (review19 L7).
+		if !cut {
+			if s := c.pick(addr, read, true); s != nil {
+				return s, addr, nil
+			}
+		}
 		// It answered nothing lately (its last socket, or a dial, timed
 		// out): the open goes to a refresh instead of a connect timeout.
 		return nil, "", &silentError{addr}
@@ -748,9 +807,12 @@ func (c *Cluster) socket(ctx context.Context, addr string, read *ReadFrom) (*soc
 		conn.Close()
 		return nil, "", ErrClusterClosed
 	}
+	c.answeredLocked(at)
 	ka := sockKey{at, read.key()}
-	if at != addr && c.openLocked(ka) >= max(c.opts.MaxSocketsPerNode, 1) {
-		// Redirected to a node already at the cap.
+	if c.openLocked(ka) >= max(c.opts.MaxSocketsPerNode, 1) {
+		// Redirected to a node already at the cap, or a refresh's socket
+		// (or a redirect from elsewhere) filled it during the dial
+		// (review19 L8).
 		c.mu.Unlock()
 		conn.Close()
 		if p := c.pick(at, read, true); p != nil {

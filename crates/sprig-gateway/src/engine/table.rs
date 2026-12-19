@@ -1324,6 +1324,42 @@ fn as_written(mut err: sprig_exec::SqlError, e: &sqlparser::ast::Expr) -> sprig_
     err
 }
 
+/// The refusal of a cast's type in definition expression `text` on a port
+/// (`maria`: 3307), as the port's server gives it for a `DEFAULT`: 1425,
+/// 1426 or 1427 (SE2627). `None`: none, or the text doesn't read alone
+/// (another check answers).
+pub(crate) fn cast_refusal(text: &str, maria: bool) -> Option<(u16, String)> {
+    let e = whole_expr(text).ok()?;
+    let mut found = None;
+    let _ = sqlparser::ast::visit_expressions(&e, |x| {
+        if let sqlparser::ast::Expr::Cast { .. } | sqlparser::ast::Expr::Convert { .. } = x {
+            let session = sprig_exec::Session::new(if maria {
+                sprig_exec::Persona::MariaDb
+            } else {
+                sprig_exec::Persona::MySql
+            });
+            let db = sprig_plan::mem::MemDb::new("");
+            let storage: Arc<dyn sprig_plan::access::Storage> = Arc::new(db.clone());
+            let planner = sprig_plan::Planner::new(&db, storage, &session);
+            let table = sprig_plan::catalog::TableDef {
+                schema: String::new(),
+                name: String::new(),
+                columns: Vec::new(),
+                primary: None,
+                indexes: Vec::new(),
+            };
+            if let Err(err) = planner.scalar(&table, x)
+                && matches!(err.code, 1425..=1427)
+            {
+                found = Some((err.code, err.message));
+                return std::ops::ControlFlow::Break(());
+            }
+        }
+        std::ops::ControlFlow::Continue(())
+    });
+    found
+}
+
 fn exec_expr_with(
     def: &TableDef,
     e: &sqlparser::ast::Expr,
@@ -1359,6 +1395,17 @@ fn exec_expr_with(
                 let first = out[0].clone();
                 out.push(first);
                 mysql_refused = Some(as_written(err, e));
+                continue;
+            }
+            // A `DECIMAL` scale from 31 to 38, MariaDB's alone (SE2627): a
+            // definition 3307 took serves 3306 in its MariaDB form; a MySQL
+            // session's statement gets MySQL's refusal.
+            Err(err) if err.code == 1425 && !out.is_empty() => {
+                let first = out[0].clone();
+                out.push(first);
+                if value {
+                    mysql_refused = Some(err);
+                }
                 continue;
             }
             Err(err) => return Err(err.message),
@@ -2654,7 +2701,7 @@ pub(crate) fn parse(object: ObjectId, version: u64, db: DbId, create_sql: &str) 
             },
             None => None,
         };
-        def.partition = Some(Arc::new(super::partition::Rule::new(spec, expr, &def)));
+        def.partition = Some(Arc::new(super::partition::Rule::new(&spec, expr, &def)));
     }
     Ok(Arc::new(def))
 }

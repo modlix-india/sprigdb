@@ -28,17 +28,23 @@
 //! archive is noted on the node leading that unit, and a new backup is taken
 //! there when it leads the tenant's own unit too. A unit led elsewhere (a
 //! spread shard leader, own placement) can't take it: the tenant's leader
-//! reads the archives of the tenant's units it holds and doesn't lead, at
-//! most every `gap_check_every` (the newest backup's index for each unit,
-//! then its head and, when that moved, its segments), and takes the backup
-//! itself when the segments after the backup's index have a hole. Not for a
-//! tenant archiving to this node's own directory (SE1536): the other
+//! reads the archives of the tenant's units it holds other than its own
+//! (led elsewhere, or taken over here since a check last found them whole),
+//! units born after the newest backup included (from their first archived
+//! segment), at most every `gap_check_every` and at most
+//! `gap_units_per_tick` units a tick, each listing only the segments after
+//! the last one it read. It takes the backup itself when the segments after
+//! the backup's index have a hole that its own copy has applied past. Not for
+//! a tenant archiving to this node's own directory (SE1536): the other
 //! leaders' archives aren't readable here. A unit this node doesn't hold
-//! can't be covered by a backup taken here and isn't read. Before a move
-//! hands a unit's leadership over, its leader uploads its archive up to
-//! what it applied ([`BackupService::archive_before_leaving`]): the target
-//! may have joined by a snapshot, and once the last voter holding the
-//! entries after the archive's head leaves, nobody holds them.
+//! can't be covered by a backup taken here and isn't read.
+//!
+//! Before a move takes a voter out of a unit's group, adds one that joined
+//! by a snapshot, or hands its leadership over, its leader uploads its
+//! archive up to what it applied ([`BackupService::archive_before_leaving`],
+//! the caller answered within its bound whatever the location does): the
+//! joining voter may lead next, and once the last voter holding the entries
+//! after the archive's head leaves, nobody holds them.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -157,22 +163,51 @@ struct Inner {
     refused: Mutex<std::collections::HashSet<u64>>,
     /// Partition groups whose marker is written ([`crate::units`]).
     marked: Mutex<std::collections::HashSet<u64>>,
-    /// When each tenant led here last had its units' archives read for a
-    /// gap away from here (SE2426 (b)).
+    /// When the gap check last read each unit's archive (by unit id), the
+    /// units of the tenants led here other than their own (SE2426 (b),
+    /// SE2550).
     gap_checked: Mutex<HashMap<u64, std::time::Instant>>,
     /// Each tenant's newest backup as the gap check read it: its manifest's
     /// name, its time, and each unit's index in it.
     gap_newest: Mutex<HashMap<u64, NewestBackup>>,
-    /// Units led elsewhere whose archive the gap check found whole: the
-    /// backup (time) and head it was read at, so an unmoved head isn't
-    /// listed again.
-    gap_clean: Mutex<HashMap<UnitId, (u64, Option<u64>)>>,
+    /// Where the gap check's walk of each unit's archive stands
+    /// ([`GapMark`]), so a check lists only the segments after the last one
+    /// read, and an unmoved head none.
+    gap_clean: Mutex<HashMap<UnitId, GapMark>>,
     stop: AtomicBool,
 }
 
 /// A tenant's newest backup as the gap check read it (SE2426 (b)): its
 /// manifest's object name, its time, and each unit's index in it.
 type NewestBackup = (String, u64, Vec<(u64, u64)>);
+
+/// The gap check's memory of one unit's archive (SE2550): the newest backup
+/// it walked from (its time), where the walk stands, the head read at its
+/// last check that found no hole, and the hole it found.
+#[derive(Debug, Clone)]
+struct GapMark {
+    taken: u64,
+    walk: crate::archive::GapWalk,
+    /// The head as read at the last check (`clean`: that check found no
+    /// hole).
+    head: Option<u64>,
+    clean: bool,
+    /// The hole the walk stopped at, kept until this copy applies past it.
+    hole: Option<crate::archive::Hole>,
+    /// The epoch under which this node led the unit at the check (`None`:
+    /// led elsewhere, or not led here since).
+    led: Option<u64>,
+}
+
+/// A unit the gap check reads (SE2550): its tenant, the index this node's
+/// copy applied, and the epoch it leads it under here, if it does.
+#[derive(Debug, Clone, Copy)]
+struct GapUnit {
+    tenant: u64,
+    unit: UnitId,
+    applied: u64,
+    led: Option<u64>,
+}
 
 /// What this node knows of a tenant's newest backup.
 #[derive(Debug, Clone, Copy)]
@@ -183,6 +218,38 @@ struct Newest {
     /// Whether `ms` was read from the storage (else it's a first sight).
     listed: bool,
 }
+
+/// What [`BackupService::archive_before_leaving`] found (SE2426 (c)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaveArchive {
+    /// The archive reached what this node applied before the call.
+    Done,
+    /// Nothing to upload here: the unit isn't led here, its tenant's
+    /// backups are off, or its archive is one the next leader can't
+    /// continue (SE1536).
+    NothingToDo,
+    /// The bound passed first (the location is slow or doesn't answer).
+    TimedOut,
+    /// This node stopped leading the unit meanwhile.
+    NotLeader,
+    /// The tenant's settings couldn't be read within the bound.
+    Unknown,
+}
+
+impl LeaveArchive {
+    /// Whether nothing of the unit's log is left to the next leader's
+    /// take-over: [`LeaveArchive::Done`] or [`LeaveArchive::NothingToDo`].
+    #[must_use]
+    pub fn complete(self) -> bool {
+        matches!(self, Self::Done | Self::NothingToDo)
+    }
+}
+
+/// The tenant leader's warning when the archive of one of the tenant's
+/// other units has a hole after the newest backup (SE2550), quoted in the
+/// user docs ("Gaps in the archive"): one line, no run of spaces.
+pub(crate) const GAP_ELSEWHERE: &str = "archive gap: a unit of this tenant lacks an entry after the tenant's newest backup \
+     (made where another node leads or led it); this node leads the tenant's own unit and takes a new backup";
 
 /// The backup service of one node's engine. Cheap to clone.
 #[derive(Clone)]
@@ -905,64 +972,153 @@ impl BackupService {
         done
     }
 
-    /// SE2426 (b): for each tenant whose own unit this node leads, at most
-    /// every `gap_check_every`, reads the archives of the tenant's units it
-    /// holds and doesn't lead; a hole after the tenant's newest backup asks
+    /// SE2426 (b), SE2550: on the node leading a tenant's own unit, reads
+    /// the archives of the tenant's other units it holds, each at most every
+    /// `gap_check_every` ([`BackupService::gaps_due`]). A hole after the
+    /// tenant's newest backup that this node's copy has applied past asks
     /// for the tenant's rebase here (taken by [`BackupService::daily`]'s
-    /// rebase loop, as a gap noted here). A tenant with no such unit costs
-    /// no read.
+    /// rebase loop, as a gap noted here). A tenant with no such unit, or
+    /// with backups off, costs no read.
     fn check_gaps(&self) {
         let i = &self.inner;
-        let led: std::collections::HashSet<u64> = self.led_tenants().into_iter().collect();
-        let mut away: HashMap<u64, Vec<UnitId>> = HashMap::new();
-        for (u, _) in i.engine.units() {
-            if let Some((t, _)) = crate::units::owner(u)
-                && led.contains(&t)
-                && !self.leads(u)
-            {
-                away.entry(t).or_default().push(u);
+        let mut by_tenant: Vec<(u64, Vec<GapUnit>)> = Vec::new();
+        for g in self.gaps_due() {
+            match by_tenant.iter_mut().find(|(t, _)| *t == g.tenant) {
+                Some((_, v)) => v.push(g),
+                None => by_tenant.push((g.tenant, vec![g])),
             }
         }
-        let held: std::collections::HashSet<UnitId> = away.values().flatten().copied().collect();
-        lock(&i.gap_checked).retain(|t, _| away.contains_key(t));
-        lock(&i.gap_newest).retain(|t, _| away.contains_key(t));
-        lock(&i.gap_clean).retain(|u, _| held.contains(u));
-        let now = std::time::Instant::now();
-        for (t, units) in away {
+        for (t, units) in by_tenant {
             if i.stop.load(Ordering::Relaxed) {
                 break;
             }
-            {
-                let mut c = lock(&i.gap_checked);
-                if c.get(&t).is_some_and(|at| {
-                    now.saturating_duration_since(*at) < i.cfg.archive.gap_check_every
-                }) {
-                    continue;
-                }
-                c.insert(t, now);
-            }
-            if let Some((u, at)) = self.gap_in(t, &units) {
+            if let Some((u, hole)) = self.gap_in(t, &units) {
                 tracing::warn!(
                     tenant = t,
                     unit = u.0,
-                    entry = at,
-                    "archive gap: a unit of this tenant led on another node lacks an entry after the tenant's newest backup;                      this node leads the tenant's own unit and takes a new backup"
+                    entry = hole.at,
+                    to = hole.next - 1,
+                    "{GAP_ELSEWHERE}"
                 );
                 i.archiver.rebase_again(t);
             }
         }
     }
 
-    /// The first of `units` (of `tenant`, held here and led elsewhere)
-    /// whose archive has a hole after the tenant's newest backup, with the
-    /// entry; `None` when none has, or it can't be read now (the next check
-    /// reads again).
-    fn gap_in(&self, tenant: u64, units: &[UnitId]) -> Option<(UnitId, u64)> {
+    /// The units the gap check reads now, marked read: of each tenant whose
+    /// own unit this node leads, the other units it holds that weren't read
+    /// in the last `gap_check_every`, the longest unread first (never read:
+    /// first of all), at most `gap_units_per_tick`, so a larger set goes
+    /// round over the ticks. Both the units led elsewhere and those led
+    /// here: a hole made while another node led one stays after this
+    /// node's take-over, which continues after the head. A unit led here
+    /// that a check found whole under its current leadership isn't read
+    /// again while it keeps it: this node's own archiver notes any later
+    /// gap of it. The tenant's own unit: its archiver notes its gaps. A
+    /// tenant with backups off, unreadable settings or archives only their
+    /// leaders read (SE1536): nothing, its units seen again at the interval.
+    fn gaps_due(&self) -> Vec<GapUnit> {
         let i = &self.inner;
-        if !matches!(self.policy(tenant), Ok(p) if p.enabled) || !self.heads_here(tenant) {
-            return None;
+        let led: std::collections::HashSet<u64> = self.led_tenants().into_iter().collect();
+        let held: Vec<GapUnit> = i
+            .engine
+            .units()
+            .into_iter()
+            .filter_map(|(u, applied)| {
+                let (t, _) = crate::units::owner(u)?;
+                led.contains(&t).then(|| GapUnit {
+                    tenant: t,
+                    unit: u,
+                    applied,
+                    led: self.leads(u).then(|| i.engine.leader_epoch(u)),
+                })
+            })
+            .collect();
+        let ids: std::collections::HashSet<UnitId> = held.iter().map(|g| g.unit).collect();
+        let tenants: std::collections::HashSet<u64> = held.iter().map(|g| g.tenant).collect();
+        lock(&i.gap_checked).retain(|u, _| ids.contains(&UnitId(*u)));
+        lock(&i.gap_newest).retain(|t, _| tenants.contains(t));
+        let now = std::time::Instant::now();
+        let every = i.cfg.archive.gap_check_every;
+        let mut due: Vec<(Option<std::time::Instant>, GapUnit)> = {
+            let mut marks = lock(&i.gap_clean);
+            marks.retain(|u, _| ids.contains(u));
+            let c = lock(&i.gap_checked);
+            held.into_iter()
+                .filter_map(|g| {
+                    let mark = marks.get_mut(&g.unit);
+                    if let Some(m) = mark {
+                        if g.led.is_none() {
+                            m.led = None;
+                        } else if m.clean && m.led == g.led {
+                            return None;
+                        }
+                    }
+                    let at = c.get(&g.unit.0).copied();
+                    at.is_none_or(|at| now.saturating_duration_since(at) >= every)
+                        .then_some((at, g))
+                })
+                .collect()
+        };
+        due.sort_by_key(|(at, g)| (*at, g.unit));
+        let mut on: HashMap<u64, bool> = HashMap::new();
+        let mut out = Vec::new();
+        for (_, g) in due {
+            if out.len() >= i.cfg.archive.gap_units_per_tick.max(1) {
+                break;
+            }
+            let yes = *on.entry(g.tenant).or_insert_with(|| {
+                matches!(self.policy(g.tenant), Ok(p) if p.enabled) && self.heads_here(g.tenant)
+            });
+            lock(&i.gap_checked).insert(g.unit.0, now);
+            if yes {
+                out.push(g);
+            }
         }
+        out
+    }
+
+    /// Uses `target` for the backup location `location` from now on (tests:
+    /// a wrapper that counts the reads).
+    #[doc(hidden)]
+    pub fn use_target(&self, location: &str, target: Arc<dyn BackupTarget>) {
+        lock(&self.inner.targets).insert(location.to_owned(), target);
+    }
+
+    /// The first of `units` (of `tenant`, held here, each with the index
+    /// this node's copy applied) whose archive has a hole after the
+    /// tenant's newest backup that a backup here would cover, with the
+    /// hole; `None` when none has, or it can't be read now (the next check
+    /// reads again).
+    fn gap_in(&self, tenant: u64, units: &[GapUnit]) -> Option<(UnitId, crate::archive::Hole)> {
         let target = self.target(tenant).ok()?;
+        let key = self
+            .inner
+            .keys
+            .key_in(target.as_ref(), tenant)
+            .map_err(|e| tracing::debug!(tenant, error = %e, "gap check: the tenant's key"))
+            .ok()?;
+        let (taken, indexes) = self.gap_newest_backup(tenant, target.as_ref(), &key)?;
+        units.iter().find_map(|g| {
+            let index = indexes
+                .iter()
+                .find(|(x, _)| *x == g.unit.0)
+                .map(|&(_, x)| x)
+                .filter(|x| *x > 0);
+            self.gap_of_unit(target.as_ref(), &key, taken, g, index)
+                .map(|h| (g.unit, h))
+        })
+    }
+
+    /// `tenant`'s newest backup (one listing of its manifests; the newest
+    /// opened only when its name changed): its time and each unit's index.
+    fn gap_newest_backup(
+        &self,
+        tenant: u64,
+        target: &dyn BackupTarget,
+        key: &crate::crypt::DataKey,
+    ) -> Option<(u64, Vec<(u64, u64)>)> {
+        let i = &self.inner;
         let newest = target
             .list(&format!("t{tenant}/backups/"))
             .map_err(|e| tracing::debug!(tenant, error = %e, "gap check: listing backups failed"))
@@ -974,96 +1130,187 @@ impl BackupService {
                     .is_some_and(|e| e.eq_ignore_ascii_case("json"))
             })
             .max()?;
-        let key = i
-            .keys
-            .key_in(target.as_ref(), tenant)
-            .map_err(|e| tracing::debug!(tenant, error = %e, "gap check: the tenant's key"))
-            .ok()?;
-        let cached = lock(&i.gap_newest)
+        if let Some((_, ms, u)) = lock(&i.gap_newest)
             .get(&tenant)
             .filter(|(n, _, _)| *n == newest)
-            .map(|(_, ms, u)| (*ms, u.clone()));
-        let (taken, indexes) = if let Some(c) = cached {
-            c
-        } else {
-            let m: BackupManifest = target
-                .get(&newest)
-                .ok()
-                .flatten()
-                .and_then(|b| key.open(&newest, &b).ok())
-                .and_then(|b| serde_json::from_slice(&b).ok())?;
-            let u: Vec<(u64, u64)> = m.units.iter().map(|x| (x.unit, x.index)).collect();
-            lock(&i.gap_newest).insert(tenant, (newest, m.taken_ms, u.clone()));
-            (m.taken_ms, u)
-        };
-        for &u in units {
-            // A unit at index 0 (or not in the backup) was born after it:
-            // its archive starts at its birth, which a restore reads from
-            // its source's cutover.
-            let Some(&(_, index)) = indexes
-                .iter()
-                .find(|(x, _)| *x == u.0)
-                .filter(|(_, x)| *x > 0)
-            else {
-                continue;
-            };
-            let Ok(head) =
-                crate::archive::head_with(target.as_ref(), &key, u).map(|h| h.map(|(h, _)| h))
-            else {
-                continue;
-            };
-            if lock(&i.gap_clean).get(&u) == Some(&(taken, head)) {
-                continue;
-            }
-            match crate::archive::gap_after(target.as_ref(), tenant, u.0, index) {
-                Ok(None) => {
-                    lock(&i.gap_clean).insert(u, (taken, head));
-                }
-                Ok(Some(at)) => return Some((u, at)),
-                Err(e) => {
-                    tracing::debug!(tenant, unit = u.0, error = %e, "gap check: listing the unit's archive failed");
-                }
-            }
+        {
+            return Some((*ms, u.clone()));
         }
+        let m: BackupManifest = target
+            .get(&newest)
+            .ok()
+            .flatten()
+            .and_then(|b| key.open(&newest, &b).ok())
+            .and_then(|b| serde_json::from_slice(&b).ok())?;
+        let u: Vec<(u64, u64)> = m.units.iter().map(|x| (x.unit, x.index)).collect();
+        lock(&i.gap_newest).insert(tenant, (newest, m.taken_ms, u.clone()));
+        Some((m.taken_ms, u))
+    }
+
+    /// Unit `g`'s hole after the backup taken at `taken` that a backup here
+    /// would cover (by what this copy applied), if it has one. A unit the
+    /// backup holds (at `index`) is walked from there; one it doesn't hold
+    /// (born after it, or backed up where no copy of it was), from its first
+    /// archived segment, as restore does. The walk goes on from where the
+    /// last check of the same backup stopped ([`GapMark`]): only the
+    /// segments after the last one read are listed, and none while the head
+    /// hasn't moved since a clean check. A hole this copy hasn't applied
+    /// past is kept, unread, until it has: a backup taken before wouldn't
+    /// cover it.
+    fn gap_of_unit(
+        &self,
+        target: &dyn BackupTarget,
+        key: &crate::crypt::DataKey,
+        taken: u64,
+        g: &GapUnit,
+        index: Option<u64>,
+    ) -> Option<crate::archive::Hole> {
+        use crate::archive::GapWalk;
+        let i = &self.inner;
+        let (u, applied) = (g.unit, g.applied);
+        let tenant = tenant_of(u);
+        let mark = lock(&i.gap_clean)
+            .get(&u)
+            .filter(|m| m.taken == taken)
+            .cloned();
+        if let Some(h) = mark.as_ref().and_then(|m| m.hole) {
+            return (applied + 1 >= h.next).then_some(h);
+        }
+        let head = crate::archive::head_with(target, key, u)
+            .map(|h| h.map(|(h, _)| h))
+            .ok()?;
+        if mark.as_ref().is_some_and(|m| m.clean && m.head == head) {
+            // As found whole, now under this leadership.
+            if let Some(m) = lock(&i.gap_clean).get_mut(&u) {
+                m.led = g.led;
+            }
+            return None;
+        }
+        let mut walk = mark.map_or_else(
+            || index.map_or_else(GapWalk::from_first, GapWalk::from_index),
+            |m| m.walk,
+        );
+        let found = crate::archive::gap_walk(target, tenant, u.0, &mut walk)
+            .map_err(|e| {
+                tracing::debug!(tenant, unit = u.0, error = %e, "gap check: listing the unit's archive failed");
+            })
+            .ok()?;
+        lock(&i.gap_clean).insert(
+            u,
+            GapMark {
+                taken,
+                walk,
+                head,
+                clean: found.is_none(),
+                hole: found,
+                led: g.led,
+            },
+        );
+        let h = found?;
+        // A backup here holds the unit at what this copy applied: it covers
+        // the hole only once that is past it.
+        if applied + 1 >= h.next {
+            return Some(h);
+        }
+        tracing::debug!(
+            tenant,
+            unit = u.0,
+            entry = h.at,
+            to = h.next - 1,
+            applied,
+            "gap check: a hole this node's copy hasn't applied past; a backup here wouldn't cover it yet"
+        );
         None
     }
 
-    /// Before this node hands `unit`'s leadership to another voter (a move's
-    /// leaving leader, SE2426 (c)): closes the unit at the node's clock and
-    /// uploads its archive up to the index it applied before the call, the
-    /// passes tried again for at most `max` (the close waits at most its own
-    /// 5 s). The voter taking over may have joined by a snapshot: entries this
-    /// node hadn't archived would be in no archive once the last voter
-    /// holding them leaves. Returns whether the archive reached that index;
-    /// `true` too when there's nothing to do (not led here, backups off, or
-    /// an archive the next leader can't continue: SE1536). On `false` the
-    /// caller goes on: the next leader's take-over notes the gap and a new
-    /// backup is taken.
+    /// Before a move takes a voter out of `unit`'s group or hands its
+    /// leadership to another voter (SE2426 (c), SE2551): closes the unit at
+    /// the node's clock and uploads its archive up to the index it applied
+    /// before the call. The voter joining or taking over may have joined by
+    /// a snapshot: entries this node hadn't archived would be in no archive
+    /// once the last voter holding them leaves.
+    ///
+    /// `max` is a cap on the caller's wait (review20 L1): the work runs on a
+    /// thread of its own, each turn a pass of `unit` alone
+    /// ([`crate::archive::Archiver::pass_unit`]), and the caller has an
+    /// answer by `max` whatever the location does. Settings that can't be
+    /// read are read again within the same bound, with no close and no
+    /// pass meanwhile (review20 L2). On anything but [`LeaveArchive::Done`]
+    /// or [`LeaveArchive::NothingToDo`] the caller goes on: a move never
+    /// waits on backups past the bound, and the next leader's take-over
+    /// notes a gap, if there is one, and asks for a new backup.
     #[must_use]
-    pub fn archive_before_leaving(&self, unit: UnitId, max: Duration) -> bool {
-        let i = &self.inner;
+    pub fn archive_before_leaving(&self, unit: UnitId, max: Duration) -> LeaveArchive {
+        let deadline = std::time::Instant::now() + max;
         if !is_tenant_unit(unit) || !self.leads(unit) {
-            return true;
+            return LeaveArchive::NothingToDo;
         }
         let t = tenant_of(unit);
-        if matches!(self.policy(t), Ok(p) if !p.enabled) || !self.heads_here(t) {
-            return true;
+        let p = loop {
+            match self.policy(t) {
+                Ok(p) => break p,
+                Err(e) if std::time::Instant::now() >= deadline => {
+                    tracing::warn!(
+                        unit = unit.0,
+                        tenant = t,
+                        error = %e,
+                        "move: the tenant's settings couldn't be read; the move goes on without the archive pass \
+                         (a gap, if backups are on, is flagged at the next leader's take-over)"
+                    );
+                    return LeaveArchive::Unknown;
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(50)),
+            }
+        };
+        if !p.enabled || !self.heads_here(t) {
+            return LeaveArchive::NothingToDo;
         }
-        let deadline = std::time::Instant::now() + max;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let me = self.clone();
+        let work = move || {
+            let _ = tx.send(me.archive_to_applied(unit, deadline));
+        };
+        if std::thread::Builder::new()
+            .name("sprig-backup-leave".into())
+            .spawn(work)
+            .is_err()
+        {
+            return self.archive_to_applied(unit, deadline);
+        }
+        rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .unwrap_or(LeaveArchive::TimedOut)
+    }
+
+    /// [`BackupService::archive_before_leaving`]'s work: the close, then
+    /// passes of `unit` alone until its head reaches what it applied before,
+    /// until `deadline`.
+    fn archive_to_applied(&self, unit: UnitId, deadline: std::time::Instant) -> LeaveArchive {
+        let i = &self.inner;
         let want = i.engine.last_applied_of(unit);
         // A closed timestamp after it: an entry with a payload, so the
         // archive's head can pass entries without one (a membership change)
         // at the log's end, and the archive is complete through now.
         self.close_units(&[unit]);
         loop {
-            if let Err(e) = self.pass(&|u| u == unit) {
-                tracing::debug!(unit = unit.0, error = %e, "archive pass before a hand-off failed");
+            if !self.leads(unit) {
+                // Its next leader archives from the head on (review20 L3).
+                return LeaveArchive::NotLeader;
+            }
+            if let Err(e) = i.archiver.pass_unit(
+                &i.engine,
+                &|t| self.enabled_target(t),
+                i.keys.as_ref(),
+                &|u| self.leads(u),
+                unit,
+                deadline,
+            ) {
+                tracing::debug!(unit = unit.0, error = %e, "archive pass before a voter leaves failed");
             }
             if i.archiver.head_of(unit).is_some_and(|h| h >= want) {
-                return true;
+                return LeaveArchive::Done;
             }
             if std::time::Instant::now() >= deadline {
-                return false;
+                return LeaveArchive::TimedOut;
             }
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -1123,4 +1370,19 @@ fn has_keys(engine: &Engine, tenant: u64) -> bool {
     let mut it = engine.store().iter(Cf::Data, IterOpts::range(&r));
     it.seek(&r.start);
     it.valid()
+}
+
+#[cfg(test)]
+mod message_tests {
+    /// The gap warning reads as one sentence, as the user docs quote it
+    /// (the literal once held a line break and its indent).
+    #[test]
+    fn the_gap_warning_is_one_line_as_the_docs_quote_it() {
+        let m = super::GAP_ELSEWHERE;
+        assert!(
+            m.starts_with("archive gap: a unit of this tenant lacks an entry after the tenant's newest backup "),
+            "{m}"
+        );
+        assert!(!m.contains("  ") && !m.contains('\n'), "{m:?}");
+    }
 }

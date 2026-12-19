@@ -513,7 +513,7 @@ impl SessionExec for ObservedSession {
     fn lend_engine_txn(
         &mut self,
         txn: Option<sprig_engine::txn::Txn>,
-    ) -> Option<sprig_engine::txn::Txn> {
+    ) -> Option<crate::pipeline::LentBack> {
         self.inner.lend_engine_txn(txn)
     }
 }

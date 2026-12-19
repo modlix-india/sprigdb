@@ -67,6 +67,14 @@ struct Mock {
     opens: Vec<AtomicU64>,
     closes: Vec<AtomicU64>,
     pings: Vec<AtomicU64>,
+    /// Reader sockets (logins naming `sprig_read_from`) answer nothing
+    /// while set (review19 M3).
+    readers_frozen: AtomicBool,
+    /// Logins are answered (`AuthOk`) this many milliseconds late: a node
+    /// busy at login (review19 L7).
+    login_delay_ms: AtomicU64,
+    /// `HELD` is answered once this is set (review19 L6).
+    release: AtomicBool,
 }
 
 impl Mock {
@@ -95,6 +103,9 @@ impl Mock {
             opens: (0..nodes).map(|_| AtomicU64::new(0)).collect(),
             closes: (0..nodes).map(|_| AtomicU64::new(0)).collect(),
             pings: (0..nodes).map(|_| AtomicU64::new(0)).collect(),
+            readers_frozen: AtomicBool::new(false),
+            login_delay_ms: AtomicU64::new(0),
+            release: AtomicBool::new(false),
         });
         for (i, l) in ls.into_iter().enumerate() {
             let mm = Arc::clone(&m);
@@ -290,6 +301,10 @@ async fn serve_one(m: Arc<Mock>, i: usize, s: TcpStream) {
     } else {
         m.served[i].fetch_add(1, Ordering::SeqCst);
     }
+    let delay = m.login_delay_ms.load(Ordering::SeqCst);
+    if delay > 0 {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+    }
     let ok = AuthOk {
         tenant: "acme".into(),
         user: "app".into(),
@@ -302,7 +317,7 @@ async fn serve_one(m: Arc<Mock>, i: usize, s: TcpStream) {
     let mut open: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let node = i64::try_from(i + 1).unwrap();
     while let Some(f) = c.frame().await {
-        if m.is_frozen(i) {
+        if m.is_frozen(i) || (reader && m.readers_frozen.load(Ordering::SeqCst)) {
             std::future::pending::<()>().await;
         }
         match (f.kind, f.channel) {
@@ -360,6 +375,17 @@ async fn serve_one(m: Arc<Mock>, i: usize, s: TcpStream) {
                         let id = f.request;
                         tokio::spawn(async move {
                             tokio::time::sleep(Duration::from_secs(4)).await;
+                            out.int_row(ch, id, node, in_txn).await;
+                        });
+                    }
+                    // Answered once `release` is set.
+                    Some(sql_request::Op::Query(q)) if q == "HELD" => {
+                        let (out, mm) = (out.clone(), Arc::clone(&m));
+                        let id = f.request;
+                        tokio::spawn(async move {
+                            while !mm.release.load(Ordering::SeqCst) {
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                            }
                             out.int_row(ch, id, node, in_txn).await;
                         });
                     }
@@ -1001,4 +1027,244 @@ async fn a_silent_node_s_idle_sockets_close_with_it() {
             "session {k} back after {took:?}; the node was found silent after {detected:?}"
         );
     }
+}
+
+/// Opens a leader session in a transaction (BEGIN; UPDATE a) on `c`.
+async fn in_transaction(c: &Cluster) -> sprig_driver::ClusterSession {
+    let s = c.session(None).await.unwrap();
+    s.query("BEGIN").await.unwrap();
+    s.query("UPDATE a").await.unwrap();
+    s
+}
+
+/// A reader session on node 1 (the only node: no copy, so the leader)
+/// whose socket the liveness check closes silent: it answers nothing.
+async fn silent_reader(m: &Mock, c: &Cluster) {
+    let r = c.reader(None, ReadFrom::Follower).await.unwrap();
+    assert_eq!(int(&r.query("SELECT node").await.unwrap().rows[0][0]), 1);
+    m.readers_frozen.store(true, Ordering::SeqCst);
+    let t0 = Instant::now();
+    let e = r.query("SELECT node").await.unwrap_err();
+    println!("reader socket closed after {:?}: {e}", t0.elapsed());
+    assert!(e.is_retryable(), "{e}");
+    m.readers_frozen.store(false, Ordering::SeqCst);
+}
+
+/// review19 M3: a reader socket that went silent long ago (its session
+/// never reopened there) doesn't make its node silent at the next reader
+/// open: the node's leader socket and its transaction are left alone.
+#[tokio::test]
+async fn a_silence_long_past_doesnt_make_its_node_silent_now() {
+    let m = Mock::start(1, 0, true).await;
+    let c = Cluster::connect(&cfg(&[&m.addrs[0]]), opts())
+        .await
+        .unwrap();
+    let s = in_transaction(&c).await;
+    silent_reader(&m, &c).await;
+    // Past the 5 s a silent node is skipped.
+    tokio::time::sleep(Duration::from_millis(5500)).await;
+    let t0 = Instant::now();
+    let r = c.reader(None, ReadFrom::Follower).await.unwrap();
+    assert_eq!(int(&r.query("SELECT node").await.unwrap().rows[0][0]), 1);
+    let took = t0.elapsed();
+    s.query("UPDATE b").await.expect(
+        "the leader's transaction after a reader open on its node, 5.5 s after an old silence",
+    );
+    s.query("COMMIT").await.unwrap();
+    assert!(
+        took < Duration::from_secs(1),
+        "the reader opened in {took:?}"
+    );
+}
+
+/// review19 M3: a silence from before a login to the node (here a
+/// refresh's) isn't stamped after it: the login shows the node answers.
+#[tokio::test]
+async fn a_silence_before_a_login_doesnt_make_its_node_silent_after_it() {
+    let m = Mock::start(1, 0, true).await;
+    let c = Cluster::connect(&cfg(&[&m.addrs[0]]), opts())
+        .await
+        .unwrap();
+    let s = in_transaction(&c).await;
+    silent_reader(&m, &c).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    c.refresh_layout().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let t0 = Instant::now();
+    let r = c.reader(None, ReadFrom::Follower).await.unwrap();
+    assert_eq!(int(&r.query("SELECT node").await.unwrap().rows[0][0]), 1);
+    let took = t0.elapsed();
+    s.query("UPDATE b")
+        .await
+        .expect("the leader's transaction after a reader open on its node, after a login there");
+    s.query("COMMIT").await.unwrap();
+    assert!(
+        took < Duration::from_secs(1),
+        "the reader opened in {took:?}"
+    );
+}
+
+/// review19 L7: a login that times out on a busy node makes it silent for
+/// new dials only: its working socket (an open transaction here) is kept,
+/// and a new session opens on it.
+#[tokio::test]
+async fn a_slow_login_doesnt_abandon_the_node_s_working_sockets() {
+    let m = Mock::start(1, 0, true).await;
+    let o = ClusterOptions {
+        failover_timeout: Duration::from_secs(1),
+        ..opts()
+    };
+    let c = Cluster::connect(&cfg(&[&m.addrs[0]]), o).await.unwrap();
+    let s = in_transaction(&c).await;
+    // Logins now take 3 s; cfg's connect timeout is 2 s.
+    m.login_delay_ms.store(3000, Ordering::SeqCst);
+    let t0 = Instant::now();
+    assert!(
+        c.reader(None, ReadFrom::Follower).await.is_err(),
+        "a reader login past the connect timeout"
+    );
+    println!("the reader's dial gave up after {:?}", t0.elapsed());
+    let t0 = Instant::now();
+    let s2 = c
+        .session(None)
+        .await
+        .expect("a new session on the busy node's open socket");
+    assert_eq!(int(&s2.query("SELECT node").await.unwrap().rows[0][0]), 1);
+    let took = t0.elapsed();
+    s.query("UPDATE b")
+        .await
+        .expect("the open transaction after a login timed out on its node");
+    s.query("COMMIT").await.unwrap();
+    assert!(
+        took < Duration::from_millis(500),
+        "the session opened in {took:?}"
+    );
+}
+
+/// review19 L6: a client that stalls with a request waiting (here the whole
+/// runtime, as a GC pause, CPU throttling or a paused VM would) isn't taken
+/// for a silent server: the check that wakes late doesn't close the socket,
+/// and the next check, after the reader has read the answer, finds it
+/// alive. A frozen server is still closed, one tick later.
+#[tokio::test]
+async fn a_client_stall_isnt_taken_for_a_silent_server() {
+    let m = Mock::start(1, 0, true).await;
+    let c = Cluster::connect(&cfg(&[&m.addrs[0]]), opts())
+        .await
+        .unwrap();
+    let s = Arc::new(c.session(None).await.unwrap());
+    assert_eq!(int(&s.query("SELECT node").await.unwrap().rows[0][0]), 1);
+    let logins = m.served(0);
+    // A live server: its answer reaches the reader 50 ms after the stall.
+    let ss = Arc::clone(&s);
+    let q = tokio::spawn(async move { ss.query("HELD").await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Every task of this (current-thread) runtime stalls 2.5 s; the
+    // liveness timeout is 2 s.
+    std::thread::sleep(Duration::from_millis(2500));
+    let mm = Arc::clone(&m);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        mm.release.store(true, Ordering::SeqCst);
+    });
+    let r = q.await.unwrap();
+    assert!(
+        r.is_ok(),
+        "a request answered 50 ms after a 2.5 s client stall: {:?}",
+        r.err()
+    );
+    assert_eq!(
+        m.served(0),
+        logins,
+        "the socket was closed and logged in again"
+    );
+    // A frozen server, the same stall: closed within the stall's end plus
+    // two ticks (0.25 s each) and 0.2 s.
+    m.freeze(0);
+    let ss = Arc::clone(&s);
+    let q = tokio::spawn(async move { ss.query("SELECT node").await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    std::thread::sleep(Duration::from_millis(2500));
+    let resumed = Instant::now();
+    let r = tokio::time::timeout(Duration::from_secs(3), q)
+        .await
+        .expect("a frozen server not closed 3 s after the stall")
+        .unwrap();
+    let took = resumed.elapsed();
+    let e = r.expect_err("a frozen server answered");
+    println!("frozen server closed {took:?} after the stall: {e}");
+    assert!(e.is_retryable(), "{e}");
+    assert!(
+        took < Duration::from_millis(700),
+        "a frozen server closed {took:?} after the stall"
+    );
+}
+
+/// SE2655 (review21 L7): a client late on every liveness check (a starved
+/// runtime: here every task of this current-thread runtime, the mock
+/// included, waits 0.9 s at each turn of a busy task; a check is late past
+/// 0.25 s + 0.5 s) still closes a frozen server's socket: a late check
+/// passes over a close once per silence, and the next one closes. Before,
+/// every check was late and none closed. A live server under the same
+/// starvation is kept.
+#[tokio::test]
+async fn a_client_late_on_every_check_still_closes_a_frozen_server() {
+    let m = Mock::start(1, 0, true).await;
+    let c = Cluster::connect(&cfg(&[&m.addrs[0]]), opts())
+        .await
+        .unwrap();
+    let s = Arc::new(c.session(None).await.unwrap());
+    assert_eq!(int(&s.query("SELECT node").await.unwrap().rows[0][0]), 1);
+    let logins = m.served(0);
+    let starve = |stop: Arc<AtomicBool>| {
+        tokio::spawn(async move {
+            while !stop.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(900));
+                tokio::task::yield_now().await;
+            }
+        })
+    };
+    // A live server, a statement answered 4 s later: kept.
+    let stop = Arc::new(AtomicBool::new(false));
+    let busy = starve(Arc::clone(&stop));
+    let ss = Arc::clone(&s);
+    let q = tokio::spawn(async move { ss.query("HELD").await });
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    m.release.store(true, Ordering::SeqCst);
+    let r = q.await.unwrap();
+    stop.store(true, Ordering::SeqCst);
+    busy.await.unwrap();
+    assert!(
+        r.is_ok(),
+        "a live server's statement under a starved client: {:?}",
+        r.err()
+    );
+    assert_eq!(
+        m.served(0),
+        logins,
+        "the live server's socket was closed and logged in again"
+    );
+    // A frozen server: closed within the 2 s timeout and two late checks.
+    m.freeze(0);
+    let stop = Arc::new(AtomicBool::new(false));
+    let busy = starve(Arc::clone(&stop));
+    let t0 = Instant::now();
+    let ss = Arc::clone(&s);
+    let q = tokio::spawn(async move { ss.query("SELECT node").await });
+    let r = tokio::time::timeout(Duration::from_secs(10), q).await;
+    let took = t0.elapsed();
+    stop.store(true, Ordering::SeqCst);
+    busy.await.unwrap();
+    let e = r
+        .expect("a frozen server not closed 10 s on under a starved client")
+        .unwrap()
+        .expect_err("a frozen server answered");
+    println!(
+        "frozen server closed {took:?} after the request, the client late on every check: {e}"
+    );
+    assert!(e.is_retryable(), "{e}");
+    assert!(
+        took < Duration::from_secs(6),
+        "a frozen server closed {took:?} on under a starved client"
+    );
 }

@@ -73,10 +73,24 @@ A transaction commits as one entry in the tenant's log: on one node at once, and
 Schema changes go through SprigDB's catalog, so every gateway sees a new definition at the same moment:
 
 - `ALTER TABLE` makes a new schema version of the table. Adding an index or a unique index and changes that copy the table are built online, with only a short hold at the end, and an unfinished build resumes after a restart. On a table split over shards each shard's leader builds its part, paced by `ddl.backfill_mb_per_second` (16) and `ddl.backfill_parallel` (4); a change that converts a column's values (`MODIFY` to a narrower type or another type family, `NULL` to `NOT NULL`) in a strict-mode session keeps the table open to writes the whole time. `information_schema.SPRIG_DDL_JOBS` shows the changes in flight, and an `ALTER` no longer waits for automatic statistics to finish.
+- On a cluster, a change to a table's definition also waits for the statements and transactions on every other gateway that use the table's older definition, up to `ddl.definition_drain_ms` (2000; tenant, data centre or global) on each gateway. A transaction still open past that wait, which used the table and wrote anything, fails at `COMMIT` with 1412 (`Table definition has changed, please retry transaction`) and commits nothing. Run it again from the start. A read-only transaction commits as usual. `sprig_ddl_definition_drain_left_total` counts the statements and transactions a gateway stopped waiting for.
 - DDL inside a transaction commits it first, as in MySQL.
 - A DDL statement that names a table another DDL statement is still changing waits up to `catalog.ddl_wait_ms` (10000; tenant, data centre or global) for it, then fails with 39071 `ER_SPRIG_CATALOG_CONFLICT`, which is safe to retry.
 - Views and stored programs get your own account as `DEFINER` unless you name another account, which needs `SET_ANY_DEFINER`; see [Definers](tenants-and-accounts.md#definers).
 - A DDL statement of a shape the catalog can't handle fails with 39051.
+
+### Partitioned tables
+
+A statement that states a partitioning (`CREATE TABLE ... PARTITION BY` or `ALTER TABLE ... PARTITION BY`) gets the answer the port's server gives. The expression may use only arithmetic (`+`, `-`, `*`, `DIV`, `MOD`, `%` and unary minus), `ABS`, `CEILING`, `FLOOR`, `MOD` and the servers' date and time functions, on the row's own columns, and must give an integer. Otherwise the statement fails with the server's error:
+
+- 1064 for a comparison or logical operator, a variable, or a function that can give another value for the same row (`RAND()`, `NOW()`, `UUID()`);
+- 1564 for any other operator or function;
+- 1486 for an expression that reads no column, or a date or time function of a column of another type;
+- 1491 for a result that isn't an integer. The ports differ here, as their servers do: `HASH (id + x'01')` is taken on 3306, where MySQL reads `x'01'` as a number, and is 1491 on 3307, where MariaDB reads it as a string.
+
+A table keeps the partitioning it was created with, and the rules above aren't applied to it again. Every other statement works on it from either port: `ALTER TABLE` without `PARTITION BY`, `RENAME TABLE`, `CREATE TABLE ... LIKE`, `SHOW CREATE TABLE`, `information_schema` and `REMOVE PARTITIONING`. So the `x'01'` table created on 3306 works from 3307 too, and only a statement on 3307 that states that partitioning again gets 1491. The same holds for a table created before 18 December 2026 with an expression these rules now refuse. One exception: an `ALTER TABLE` that changes the type of a column the expression reads has the expression's result type checked again, on the `ALTER`'s port. `MODIFY id DECIMAL(10,2)` on a table partitioned by `HASH (id + 1)` fails with 1491.
+
+Known differences: a function neither server has is 1564 here (the servers answer 1064), `DATE '...'` and `INTERVAL` literals in the expression are 1064, and `TO_SECONDS` fails with 39960.
 
 ### Storage engines
 

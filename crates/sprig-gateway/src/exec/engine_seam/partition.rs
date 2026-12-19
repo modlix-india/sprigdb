@@ -25,7 +25,7 @@ use sprig_common::{Result, SprigError};
 use sprig_proto_mysql::StatusFlags;
 use sprig_sql::names::{DdlKind, DdlTarget};
 
-use crate::engine::define::partition::{Change, Method, Spec};
+use crate::engine::define::partition::{Change, Method, Spec, as_function, spec_unsigned};
 use crate::engine::table::TableDef;
 use crate::exec::PassSession;
 use crate::exec::QueryAttrs;
@@ -575,6 +575,8 @@ impl PassSession {
                     _ => None,
                 };
                 if let Some(which) = names {
+                    // The values as the function compares them (SE2626).
+                    let spec = &as_function(spec, spec_unsigned(spec, &old));
                     let Some(cond) = crate::engine::partition::condition(spec, &which) else {
                         return Err(refused(
                             "dropping or truncating a partition of a table partitioned by KEY",
@@ -595,7 +597,8 @@ impl PassSession {
                 && Some(spec) != old.partition.as_ref()
                 && matches!(spec.method, Method::Range | Method::List)
             {
-                check_rows(self, cx, &db, &name.name, spec).await?;
+                let spec = as_function(spec, spec_unsigned(spec, &new));
+                check_rows(self, cx, &db, &name.name, &spec).await?;
             }
             Ok(deleted)
         }

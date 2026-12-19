@@ -281,13 +281,20 @@ fn bin_or_default(cs: &str, binary: bool, mysql: bool) -> String {
     }
 }
 
-/// Reads a type at `t[*i]`; `col` names the column in errors.
+/// Reads a type at `t[*i]`; `col` names the column in errors; `mysql`:
+/// MySQL's limits and wording (a statement on 3306).
 ///
 /// # Errors
 /// 4161 for an unknown type, the length and precision errors, or a syntax
 /// error (`Fail::Syntax`).
 #[allow(clippy::too_many_lines)] // one arm per type spelling
-pub(crate) fn read(t: &[Tok], i: &mut usize, col: &str, spec: &mut CsSpec) -> Result<Ty, Fail> {
+pub(crate) fn read(
+    t: &[Tok],
+    i: &mut usize,
+    col: &str,
+    spec: &mut CsSpec,
+    mysql: bool,
+) -> Result<Ty, Fail> {
     let Some(first) = t.get(*i) else {
         return Err(Fail::Syntax(*i));
     };
@@ -387,11 +394,13 @@ pub(crate) fn read(t: &[Tok], i: &mut usize, col: &str, spec: &mut CsSpec) -> Re
             } else {
                 0
             };
-            if m > 65 {
+            // The scale first, then the precision (both servers, SE2627):
+            // MySQL takes a scale up to 30, MariaDB up to 38.
+            if mysql && d > 30 {
                 return Err(err(
-                    1426,
+                    1425,
                     "42000",
-                    format!("Too big precision specified for '{col}'. Maximum is 65"),
+                    format!("Too big scale {d} specified for column '{col}'. Maximum is 30."),
                 ));
             }
             if d > 38 {
@@ -401,12 +410,25 @@ pub(crate) fn read(t: &[Tok], i: &mut usize, col: &str, spec: &mut CsSpec) -> Re
                     format!("Too big scale specified for '{col}'. Maximum is 38"),
                 ));
             }
+            if m > 65 {
+                return Err(err(
+                    1426,
+                    "42000",
+                    if mysql {
+                        format!("Too-big precision {m} specified for '{col}'. Maximum is 65.")
+                    } else {
+                        format!("Too big precision specified for '{col}'. Maximum is 65")
+                    },
+                ));
+            }
             if m < d {
                 return Err(err(
                     1427,
                     "42000",
                     format!(
-                        "For float(M,D), double(M,D) or decimal(M,D), M must be >= D (column '{col}')"
+                        "For float(M,D), double(M,D) or decimal(M,D), M must be >= D (column \
+                         '{col}'){}",
+                        if mysql { "." } else { "" }
                     ),
                 ));
             }

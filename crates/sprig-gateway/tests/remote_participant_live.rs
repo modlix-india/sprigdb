@@ -2330,3 +2330,245 @@ async fn a_statement_rolled_back_keeps_its_remote_insert_locks_until_the_transac
         "the remote insert locks stayed {took:?}"
     );
 }
+
+// ----- a KILL during a first remote lock wait (killwait, SE2620-SE2621) ----
+
+const KILLWAIT_IGNORE: &str = "live: tools/live/stack.sh up 3 with placement on, SPRIGDB_ENGINE_SHARD_LEADERS=spread, \
+     SPRIGDB_ENGINE_REMOTE_PARTICIPANT=on, SPRIGDB_ENGINE_GLOBAL_SNAPSHOT=off and SPRIGDB_ENGINE_INSECURE_CLUSTER=true";
+
+/// A KILL ends a statement's remote lock wait within this bound.
+const KILLED_WITHIN: Duration = Duration::from_secs(1);
+
+/// The coordinators' `lock` calls to other nodes' participants, over every
+/// gateway (any outcome).
+async fn lock_calls(env: &Env) -> f64 {
+    let mut s = 0.0;
+    for outcome in ["ok", "refused", "gone"] {
+        s += participant_calls(env, "lock", outcome).await;
+    }
+    s
+}
+
+/// Whether gateway `n`'s `SHOW FULL PROCESSLIST` lists connection `id`.
+async fn listed(env: &Env, n: u64, id: u64) -> bool {
+    let mut c = Conn::new(env.opts(n, None)).await.unwrap();
+    let rows: Vec<mysql_async::Row> = c.query("SHOW FULL PROCESSLIST").await.unwrap();
+    rows.iter()
+        .any(|r| r.get_opt::<u64, usize>(0).and_then(Result::ok) == Some(id))
+}
+
+/// A row of `db.acct` (ids `0..rows`) whose shard the coordinator of
+/// gateway `n`'s sessions reaches through another node's participant: its
+/// `FOR UPDATE` adds to the coordinators' `lock` calls.
+async fn remote_row(env: &Env, n: u64, db: &str, rows: u64) -> u64 {
+    let mut c = Conn::new(env.opts(n, Some(db))).await.unwrap();
+    for k in (0..rows).step_by(3) {
+        let before = lock_calls(env).await;
+        c.query_drop("BEGIN").await.unwrap();
+        let r: mysql_async::Result<Option<i64>> = c
+            .query_first(format!("SELECT bal FROM acct WHERE id = {k} FOR UPDATE"))
+            .await;
+        let _ = c.query_drop("ROLLBACK").await;
+        let calls = lock_calls(env).await - before;
+        if r.is_ok() && calls > 0.0 {
+            println!("account {k}: {calls} remote lock call(s) from gateway {n}'s coordinator");
+            return k;
+        }
+    }
+    panic!(
+        "no account of {db} is locked through another node from gateway {n} ({KILLWAIT_IGNORE})"
+    );
+}
+
+/// SE2620: `KILL QUERY` (and `KILL`) of a session whose transaction waits
+/// for its first lock on a shard led on another node. The front end answers
+/// 1317 at once (it drops the statement's future), but before the fix
+/// nothing reached the shard's leader: the first lock had no pin, and the
+/// dropped wait sent nothing. The proxy went on waiting, took the lock once
+/// the holder let it go, and kept it until the killed session's transaction
+/// ended (a third session: 1205 after 10 s). Now the statement answers
+/// within [`KILLED_WITHIN`] and its wait is gone on the shard's leader:
+/// once the holder rolls back, a third session locks the row at once.
+#[tokio::test]
+#[ignore = "live: see KILLWAIT_IGNORE"]
+async fn a_kill_during_a_first_remote_lock_wait_ends_it_at_once() {
+    let rows = 64;
+    let db = "ns2_kw";
+    let b = bank_with(db, rows, 1).await;
+    let env = &b.env;
+    let home = b.home;
+    let k = remote_row(env, home, db, rows).await;
+    let lock_k = format!("SELECT bal FROM acct WHERE id = {k} FOR UPDATE");
+    // Rounds 0 to 2: KILL QUERY through gateways 1, 2 and 3; round 3: KILL.
+    // `SPRIG_KW_ROUNDS` (a comma list) runs only those.
+    let only: Option<Vec<u64>> = std::env::var("SPRIG_KW_ROUNDS")
+        .ok()
+        .map(|v| v.split(',').filter_map(|r| r.trim().parse().ok()).collect());
+    for round in (0..4u64).filter(|r| only.as_ref().is_none_or(|o| o.contains(r))) {
+        let killer_gw = round % 3 + 1;
+        let query_only = round < 3;
+        let mut holder = Conn::new(env.opts(home, Some(db))).await.unwrap();
+        holder.query_drop("BEGIN").await.unwrap();
+        let _: Option<i64> = holder.query_first(&lock_k).await.unwrap();
+        let mut waiter = Conn::new(env.opts(home, Some(db))).await.unwrap();
+        let wid: u64 = waiter
+            .query_first("SELECT CONNECTION_ID()")
+            .await
+            .unwrap()
+            .unwrap();
+        waiter
+            .query_drop("SET SESSION innodb_lock_wait_timeout = 10")
+            .await
+            .unwrap();
+        waiter.query_drop("BEGIN").await.unwrap();
+        let mut killer = Conn::new(env.opts(killer_gw, Some(db))).await.unwrap();
+        let kill = if query_only {
+            format!("KILL QUERY {wid}")
+        } else {
+            format!("KILL {wid}")
+        };
+        let w0 = Instant::now();
+        let (r, killed_at) = tokio::join!(
+            async {
+                let r: mysql_async::Result<Option<i64>> = waiter.query_first(&lock_k).await;
+                (r, w0.elapsed())
+            },
+            async {
+                tokio::time::sleep(Duration::from_millis(700)).await;
+                let at = w0.elapsed();
+                killer.query_drop(&kill).await.unwrap();
+                at
+            }
+        );
+        let (r, answered) = r;
+        let took = answered.saturating_sub(killed_at);
+        println!(
+            "round {round}: {kill} through gateway {killer_gw} (coordinator {home}): {:?} {took:?} after the kill",
+            r.as_ref().map_err(code)
+        );
+        if query_only {
+            assert_eq!(
+                r.as_ref().err().and_then(code),
+                Some(1317),
+                "round {round}: the waiter's answer to {kill} ({took:?}): {r:?}"
+            );
+        } else {
+            assert!(r.is_err(), "round {round}: the waiter got the row: {r:?}");
+            // The session ends once its statement does.
+            let mut gone = None;
+            while w0.elapsed() < Duration::from_secs(15) {
+                if !listed(env, home, wid).await {
+                    gone = Some(w0.elapsed().saturating_sub(killed_at));
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            println!(
+                "round {round}: the killed session left the process list {gone:?} after the kill"
+            );
+            let gone = gone.expect("the killed session never left the process list");
+            assert!(
+                gone < KILLED_WITHIN,
+                "round {round}: the killed session stayed {gone:?}"
+            );
+        }
+        assert!(
+            took < KILLED_WITHIN,
+            "round {round}: {kill} took {took:?} to end the remote lock wait"
+        );
+        // The killed wait is gone on the shard's leader.
+        holder.query_drop("ROLLBACK").await.unwrap();
+        let mut third = Conn::new(env.opts(home, Some(db))).await.unwrap();
+        third
+            .query_drop("SET SESSION innodb_lock_wait_timeout = 10")
+            .await
+            .unwrap();
+        third.query_drop("BEGIN").await.unwrap();
+        let t0 = Instant::now();
+        let r3: mysql_async::Result<Option<i64>> = third.query_first(&lock_k).await;
+        let took3 = t0.elapsed();
+        let _ = third.query_drop("ROLLBACK").await;
+        println!(
+            "round {round}: after the holder's rollback a third session locked it in {took3:?}: {:?}",
+            r3.as_ref().map_err(code)
+        );
+        assert!(r3.is_ok(), "round {round}: the third session: {r3:?}");
+        assert!(
+            took3 < FREED_WITHIN,
+            "round {round}: the killed statement's wait kept the row {took3:?}"
+        );
+        if query_only {
+            waiter.query_drop("ROLLBACK").await.unwrap();
+        }
+    }
+}
+
+/// SE2622 (review19 L3): an interrupt that comes late, as a resend after a
+/// lost answer would (SE2592's hook `interrupt_late` sends each one again a
+/// second later), leaves the next statement's lock wait on the same proxy
+/// alone. Before, the participant ended whatever wait the transaction had
+/// there, so the next statement failed with a spurious 1317 about 1 s in;
+/// now it waits on, and gets the row when the holder rolls back.
+#[tokio::test]
+#[ignore = "live: see KILLWAIT_IGNORE, plus SPRIGDB_TEST_PART_FAULT=interrupt_late"]
+async fn a_late_interrupt_leaves_the_next_statements_lock_wait_alone() {
+    fault_on("interrupt_late");
+    let rows = 64;
+    let db = "ns2_kw2";
+    let b = bank_with(db, rows, 1).await;
+    let env = &b.env;
+    let home = b.home;
+    let k = remote_row(env, home, db, rows).await;
+    let lock_k = format!("SELECT bal FROM acct WHERE id = {k} FOR UPDATE");
+    for round in 0..3u64 {
+        let killer_gw = round % 3 + 1;
+        let mut holder = Conn::new(env.opts(home, Some(db))).await.unwrap();
+        holder.query_drop("BEGIN").await.unwrap();
+        let _: Option<i64> = holder.query_first(&lock_k).await.unwrap();
+        let mut waiter = Conn::new(env.opts(home, Some(db))).await.unwrap();
+        let wid: u64 = waiter
+            .query_first("SELECT CONNECTION_ID()")
+            .await
+            .unwrap()
+            .unwrap();
+        waiter
+            .query_drop("SET SESSION innodb_lock_wait_timeout = 10")
+            .await
+            .unwrap();
+        waiter.query_drop("BEGIN").await.unwrap();
+        let mut killer = Conn::new(env.opts(killer_gw, Some(db))).await.unwrap();
+        let (r, ()) = tokio::join!(waiter.query_first::<Option<i64>, _>(&lock_k), async {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            killer
+                .query_drop(format!("KILL QUERY {wid}"))
+                .await
+                .unwrap();
+        });
+        assert_eq!(
+            r.as_ref().err().and_then(code),
+            Some(1317),
+            "round {round}: the killed statement: {r:?}"
+        );
+        // The next statement waits on the same proxy; the late interrupt
+        // lands about 1 s after the kill; the holder lets go at 2.5 s.
+        let t0 = Instant::now();
+        let (r2, ()) = tokio::join!(waiter.query_first::<Option<i64>, _>(&lock_k), async {
+            tokio::time::sleep(Duration::from_millis(2_500)).await;
+            holder.query_drop("ROLLBACK").await.unwrap();
+        });
+        let took = t0.elapsed();
+        println!(
+            "round {round}: after KILL QUERY through gateway {killer_gw}, the next statement answered {:?} in {took:?}",
+            r2.as_ref().map_err(code)
+        );
+        assert!(
+            r2.is_ok(),
+            "round {round}: the next statement's wait was ended ({took:?}): {r2:?}"
+        );
+        assert!(
+            took >= Duration::from_millis(2_400),
+            "round {round}: the next statement got the row before the holder let go ({took:?})"
+        );
+        waiter.query_drop("ROLLBACK").await.unwrap();
+    }
+}

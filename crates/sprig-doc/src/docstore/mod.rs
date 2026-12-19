@@ -211,10 +211,50 @@ impl DdlRetry {
     }
 }
 
+/// A check another front end attaches to a transaction it borrowed for
+/// statements of its own (the gateway's SQL statements on tables in a
+/// MongoDB transaction, SE2633): it runs before the commit, which it can
+/// refuse, and what it returns is kept until the commit is durable.
+pub trait CommitCheck: Send + Sync {
+    /// Runs before the commit.
+    ///
+    /// # Errors
+    /// The commit is refused (it rolls back).
+    fn check(&mut self) -> Result<Box<dyn CommitScope>, SprigError>;
+}
+
+/// What a passed [`CommitCheck`] keeps until the commit is durable; the
+/// engine's commit call runs between its `enter` and its `leave`, on the
+/// same thread, with the id of the engine transaction committed (SE2631:
+/// the gateway's commit gate meets it there).
+pub trait CommitScope: Send + Sync {
+    /// Right before the commit call of engine transaction `txn`.
+    fn enter(&mut self, _txn: u64) {}
+    /// Right after it, with whether it committed.
+    fn leave(&mut self, _txn: u64, _committed: bool) {}
+}
+
+/// The checks attached to a [`DocTxn`], and what they returned (boxed:
+/// most transactions have none, and every command's future carries a
+/// `DocTxn`).
+#[derive(Default)]
+struct Checks {
+    checks: Vec<Box<dyn CommitCheck>>,
+    kept: Vec<Box<dyn CommitScope>>,
+}
+
+impl std::fmt::Debug for Checks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} commit checks", self.checks.len())
+    }
+}
+
 /// One engine transaction serving document commands.
 #[derive(Debug)]
 pub struct DocTxn {
     txn: Txn,
+    /// Checks before the commit ([`DocTxn::add_commit_check`]).
+    checks: Option<Box<Checks>>,
     /// A multi-document transaction: snapshot reads, and a lock another
     /// transaction holds is a write conflict at once.
     pub multi: bool,
@@ -246,6 +286,7 @@ impl DocTxn {
         };
         Self {
             txn: Txn::begin_on(Arc::clone(path), opts),
+            checks: None,
             multi,
             sql: false,
             sql_snapshot_check: false,
@@ -263,6 +304,7 @@ impl DocTxn {
     pub fn adopt(txn: Txn, snapshot_check: bool) -> Self {
         Self {
             txn,
+            checks: None,
             multi: false,
             sql: true,
             sql_snapshot_check: snapshot_check,
@@ -274,6 +316,12 @@ impl DocTxn {
     /// SQL statement on a table) and given back the same way.
     pub fn swap_engine_txn(&mut self, txn: Txn) -> Txn {
         std::mem::replace(&mut self.txn, txn)
+    }
+
+    /// Runs `c` before the commit (another front end's statements ran in
+    /// the transaction, SE2633); it is dropped with the transaction.
+    pub fn add_commit_check(&mut self, c: Box<dyn CommitCheck>) {
+        self.checks.get_or_insert_with(Box::default).checks.push(c);
     }
 
     /// The engine transaction, back to its owner.
@@ -501,12 +549,33 @@ impl DocTxn {
     /// The log refused or lost the commit.
     pub async fn commit(self) -> Result<(), MongoError> {
         let multi = self.multi;
+        // The checks of statements another front end ran in it (SE2633):
+        // a refusal rolls the transaction back as it is dropped; what they
+        // return is kept until the commit is durable.
+        let mut checks = self.checks;
+        if let Some(c) = checks.as_deref_mut() {
+            for x in &mut c.checks {
+                let k = x.check().map_err(|e| engine_error(&e, multi))?;
+                c.kept.push(k);
+            }
+        }
         let gate = self.txn.reply_gate();
-        let t = self.txn.commit().map_err(|e| engine_error(&e, multi))?;
+        // The id the engine's commit gate gets for this commit.
+        let id = self.txn.id();
+        if let Some(c) = checks.as_deref_mut() {
+            c.kept.iter_mut().for_each(|k| k.enter(id));
+        }
+        let t = self.txn.commit();
+        if let Some(c) = checks.as_deref_mut() {
+            c.kept.iter_mut().for_each(|k| k.leave(id, t.is_ok()));
+        }
+        let t = t.map_err(|e| engine_error(&e, multi))?;
         t.wait_async()
             .await
             .map_err(|e| engine_error(&e, multi).label("UnknownTransactionCommitResult"))?;
-        gate.wait_async().await.map_err(|e| engine_error(&e, multi))
+        let r = gate.wait_async().await.map_err(|e| engine_error(&e, multi));
+        drop(checks);
+        r
     }
 
     /// Waits until everything read so far is durable (a read-only

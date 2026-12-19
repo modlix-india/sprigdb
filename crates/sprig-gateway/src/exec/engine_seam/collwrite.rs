@@ -289,7 +289,7 @@ impl PassSession {
     pub(crate) fn engine_txn_loan(
         &mut self,
         txn: Option<sprig_engine::txn::Txn>,
-    ) -> Option<sprig_engine::txn::Txn> {
+    ) -> Option<crate::pipeline::LentBack> {
         let Some(t) = txn else {
             return self
                 .eng
@@ -298,7 +298,7 @@ impl PassSession {
                 .map(crate::engine::store::Tx::into_lent);
         };
         let Ok(eng) = engine::engine() else {
-            return Some(t);
+            return Some((t, None));
         };
         self.eng
             .txn

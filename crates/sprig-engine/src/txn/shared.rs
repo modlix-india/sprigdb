@@ -184,6 +184,9 @@ pub struct TxnShared {
     /// proposal (SE2370; [`TxnShared::set_commit_probe`]).
     commit_probe: RwLock<Option<CommitProbe>>,
     commit_probe_on: AtomicBool,
+    /// The gate a commit passes just before its commit point
+    /// ([`TxnShared::set_commit_gate`], SE2631).
+    commit_gate: OnceLock<CommitGate>,
     /// Lock owners of prepared XA branches' share records in units led
     /// here whose branch isn't listed here (its record's unit is led by
     /// another node), by unit and XID (SE2290).
@@ -295,6 +298,11 @@ struct QueueState {
 /// SE2370's test seam ([`TxnShared::set_commit_probe`]): runs with the
 /// committing transaction's id.
 pub(crate) type CommitProbe = Arc<dyn Fn(TxnId) + Send + Sync>;
+
+/// The gate of [`TxnShared::set_commit_gate`] (SE2631): runs with the
+/// committing transaction's id just before its commit point, on the
+/// committing thread; an error refuses the commit.
+pub(crate) type CommitGate = Arc<dyn Fn(TxnId) -> Result<()> + Send + Sync>;
 
 /// One queued single-unit commit, owned so the combiner can commit it.
 struct CommitJob {
@@ -429,6 +437,7 @@ impl TxnShared {
             prepared: Mutex::new(HashMap::new()),
             commit_probe: RwLock::new(None),
             commit_probe_on: AtomicBool::new(false),
+            commit_gate: OnceLock::new(),
             xa_shares: Mutex::new(HashMap::new()),
             xa_shares_done: Mutex::new(std::collections::HashSet::new()),
             xa_tries: Mutex::new(HashMap::new()),
@@ -792,6 +801,30 @@ impl TxnShared {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = probe;
         self.commit_probe_on.store(on, Ordering::Release);
+    }
+
+    /// Installs `gate`, which every commit passes on its committing thread
+    /// just before its commit point (SE2631: the gateway refuses a commit
+    /// under a table definition a schema change has gone past, and learns
+    /// which commits are past their point). It runs before the local
+    /// commit's timestamp is taken, under the anchor's latch before a
+    /// commit across units takes its commit point (after the prepares, so
+    /// a refusal aborts them through the coordinator's abort), and before
+    /// a commit decided on another node (one unit led there, or the whole
+    /// transaction coordinated there) is sent. Once per engine: `false`
+    /// when one is installed already. Without one, a commit pays one
+    /// atomic load.
+    pub fn set_commit_gate(&self, gate: Arc<dyn Fn(TxnId) -> Result<()> + Send + Sync>) -> bool {
+        self.commit_gate.set(gate).is_ok()
+    }
+
+    /// The gate of [`TxnShared::set_commit_gate`], when installed.
+    #[inline]
+    pub(super) fn pass_commit_gate(&self, txn: TxnId) -> Result<()> {
+        match self.commit_gate.get() {
+            None => Ok(()),
+            Some(g) => g(txn),
+        }
     }
 
     fn run_commit_probe(&self, txn: TxnId) {
@@ -1205,6 +1238,8 @@ impl TxnShared {
             one_phase: true,
             durability,
         };
+        // Decided there once sent (SE2631).
+        self.pass_commit_gate(txn)?;
         let cts = h.commit(at, &req, &others).map_err(|e| e.error)?;
         self.observe(cts);
         // The commit is durable on the units' leaders: the locks this
@@ -1336,6 +1371,8 @@ impl TxnShared {
                     one_phase: true,
                     durability,
                 };
+                // Committed there on receipt (SE2631).
+                self.pass_commit_gate(txn)?;
                 let cts = h.prepare(at, &req).map_err(|e| e.error)?;
                 // The session's next read view sees it.
                 self.observe(cts);
@@ -1429,6 +1466,8 @@ impl TxnShared {
             }
             _ => None,
         };
+        // Just before the timestamp is taken (SE2631).
+        self.pass_commit_gate(txn)?;
         let (cts, tickets) = if self.commit_batching() && parts.len() == 1 {
             let Some((u, part)) = parts.into_iter().next() else {
                 return Err(sprig_common::SprigError::internal("commit: no part"));

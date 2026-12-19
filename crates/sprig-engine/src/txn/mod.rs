@@ -377,6 +377,18 @@ pub trait CommitPath: Send + Sync {
         let epoch = self.leader_epoch_of(unit);
         Ok((self.follower_read(unit)?, epoch))
     }
+    /// A read view at `ts` is about to read `unit` here, after
+    /// [`CommitPath::follower_read`] gave a timestamp below it: returns once
+    /// this replica holds the unit whole at `ts` (staleseq, SE2643). The
+    /// view can't move down to the copy's timestamp: it may have read other
+    /// units at `ts` already. Nothing by default.
+    ///
+    /// # Errors
+    /// The replica didn't reach `ts` in time (retryable).
+    fn hold_copy_at(&self, unit: u64, ts: Ts) -> Result<()> {
+        let _ = (unit, ts);
+        Ok(())
+    }
     /// Asks for `unit`'s leadership to move to this node (a commit across
     /// units found it led elsewhere). Nothing by default.
     fn request_lead(&self, unit: u64) {
@@ -654,6 +666,10 @@ impl CommitPath for Engine {
 
     fn follower_read_epoch(&self, unit: u64) -> Result<(Option<Ts>, u64)> {
         Engine::follower_read_epoch(self, UnitId(unit))
+    }
+
+    fn hold_copy_at(&self, unit: u64, ts: Ts) -> Result<()> {
+        Engine::hold_copy_at(self, UnitId(unit), ts, remote::READ_AT_WAIT)
     }
 
     fn remote_reads(&self) -> bool {

@@ -1059,9 +1059,38 @@ impl Engine {
         // view once it is finished. Records prepared later belong to
         // commits above the timestamp.
         let ts = applied_ts();
+        self.wait_prepared_here(unit, std::time::Instant::now() + CROSS_READ_WAIT)?;
+        let ts = keys::Ts(ts);
+        // The node's clock and views move past what it now holds.
+        self.txn_shared().observe(ts);
+        // The token moves to what this replica is known to hold of the
+        // unit (the view's timestamp may be the node's highest when the
+        // unit applied nothing since the engine opened, which says nothing
+        // about the unit's own commits).
+        if let Some(p) = &policy {
+            p.raise(self.unit_readable_ts(unit));
+        }
+        Ok(Some(ts))
+    }
+
+    /// On a replica that doesn't lead `unit`: waits until every commit
+    /// across units prepared on it here so far is finished here (its
+    /// versions readable), until `deadline`, off the runtime's worker.
+    /// Called once the replica holds the unit at a read's timestamp: a
+    /// commit at or below it was prepared here before the version (or
+    /// closing) that carries the timestamp was applied, so it is either
+    /// finished or among the records found now; such a commit may be
+    /// acknowledged already.
+    ///
+    /// # Errors
+    /// Such a commit didn't finish here by `deadline`, or no resolver runs
+    /// here (retryable).
+    fn wait_prepared_here(&self, unit: UnitId, deadline: std::time::Instant) -> Result<()> {
         let prepared = self.inner.sm.prepared_of(unit);
-        if !prepared.is_empty() {
-            let deadline = std::time::Instant::now() + CROSS_READ_WAIT;
+        if prepared.is_empty() {
+            return Ok(());
+        }
+        txn::mvcc::off_worker(|| {
             while self.inner.sm.any_prepared(unit, &prepared) {
                 if !self.inner.cross_resolver.load(Ordering::Acquire)
                     || std::time::Instant::now() >= deadline
@@ -1074,18 +1103,90 @@ impl Engine {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
+            Ok(())
+        })
+    }
+
+    /// Tests: this copy's readable timestamp of `unit` is now `ts` (as
+    /// once an applied batch carried it).
+    #[cfg(test)]
+    pub(crate) fn test_set_readable(&self, unit: UnitId, ts: keys::Ts) {
+        self.inner
+            .sm
+            .unit_ts
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(unit, ts.0);
+    }
+
+    /// Tests: `unit` holds the prepare record `key` here, unfinished, with
+    /// the cross-unit resolver running (so waits for it wait).
+    #[cfg(test)]
+    pub(crate) fn test_hold_prepared(&self, unit: UnitId, key: Vec<u8>) {
+        let mut p = self
+            .inner
+            .sm
+            .prepared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        p.entry(unit).or_default().insert(key);
+        self.inner
+            .sm
+            .prepared_units
+            .store(p.len(), Ordering::Release);
+        drop(p);
+        self.inner.cross_resolver.store(true, Ordering::Release);
+    }
+
+    /// A read view at `ts` reads `unit` on this replica's copy, which it
+    /// followed below `ts` (the view was already higher: an uncertainty
+    /// restart moved it, or a read elsewhere opened it at this node's
+    /// visible timestamp; staleseq, SE2643): waits until the copy holds the
+    /// unit whole at `ts`, its readable timestamp at or above it (an idle
+    /// unit's leader is asked to close it there, `want_closed`, again every
+    /// 5 ms, as `copy_wait` does for a shard's copy), then for the commits
+    /// across units prepared here (`wait_prepared_here`). Both waits share
+    /// one bound, `wait`, and run off the runtime's worker. Nothing on a
+    /// unit led here or not replicated.
+    ///
+    /// # Errors
+    /// The copy didn't reach `ts` within `wait`, or a commit prepared here
+    /// didn't finish (retryable, 39110).
+    pub(crate) fn hold_copy_at(
+        &self,
+        unit: UnitId,
+        ts: keys::Ts,
+        wait: std::time::Duration,
+    ) -> Result<()> {
+        if !self.is_replicated_unit(unit) || self.leader_epoch(unit) > 0 {
+            return Ok(());
         }
-        let ts = keys::Ts(ts);
-        // The node's clock and views move past what it now holds.
-        self.txn_shared().observe(ts);
-        // The token moves to what this replica is known to hold of the
-        // unit (the view's timestamp may be the node's highest when the
-        // unit applied nothing since the engine opened, which says nothing
-        // about the unit's own commits).
-        if let Some(p) = &policy {
-            p.raise(self.unit_readable_ts(unit));
+        let started = std::time::Instant::now();
+        if self.unit_readable_ts(unit) < ts.0 {
+            txn::mvcc::off_worker(|| {
+                let mut asked: Option<std::time::Instant> = None;
+                let mut pause = std::time::Duration::from_micros(50);
+                while self.unit_readable_ts(unit) < ts.0 {
+                    if asked.is_none_or(|a| a.elapsed() >= std::time::Duration::from_millis(5)) {
+                        self.want_closed(unit, ts.0);
+                        asked = Some(std::time::Instant::now());
+                    }
+                    if started.elapsed() >= wait {
+                        return Err(SprigError::new(
+                            sprig_common::SprigCode::ShardMoved,
+                            format!(
+                                "ER_SPRIG_SHARD_MOVED: this node's copy of unit {} doesn't hold the read view's timestamp yet; retry",
+                                unit.0
+                            ),
+                        ));
+                    }
+                    std::thread::sleep(pause);
+                    pause = (pause * 2).min(std::time::Duration::from_millis(1));
+                }
+                Ok(())
+            })?;
         }
-        Ok(Some(ts))
+        self.wait_prepared_here(unit, started + wait)
     }
 
     /// On the unit's leader: waits until every commit across units that an

@@ -1148,3 +1148,175 @@ fn a_commit_that_locked_a_row_on_a_participant_takes_its_timestamp_before_that_c
         }
     }
 }
+
+/// A gate (SE2631) refusing every commit while `on`.
+fn refusing(e: &Engine) -> Arc<AtomicBool> {
+    let on = Arc::new(AtomicBool::new(false));
+    let o = Arc::clone(&on);
+    assert!(e.txn_shared().set_commit_gate(Arc::new(move |_| {
+        if o.load(Ordering::SeqCst) {
+            Err(sprig_common::SprigError::standard(
+                1412,
+                *b"HY000",
+                "Table definition has changed, please retry transaction",
+            ))
+        } else {
+            Ok(())
+        }
+    })));
+    on
+}
+
+/// SE2631: a commit across nodes refused at its gate, after its prepare
+/// was sent, aborts it there: no prepare record, lock or proxy is left on
+/// the participant, and neither side's row changed.
+#[test]
+fn a_commit_refused_at_its_gate_after_the_prepare_leaves_nothing_on_the_participant() {
+    let pr = pair();
+    let refuse = refusing(&pr.c);
+    let (a, x) = (key_in(0, "a"), key_in(2, "x"));
+    seed(&pr.c, &[(a.clone(), "100")]);
+    seed(&pr.p, &[(x.clone(), "5")]);
+    let mut t = pr.c.begin(TxnOptions::mariadb()).unwrap();
+    t.lock_get_blocking(&a, LockRequest::for_update()).unwrap();
+    t.lock_get_blocking(&x, LockRequest::for_update()).unwrap();
+    t.put(a.to_vec(), b("90")).unwrap();
+    t.put(x.to_vec(), b("15")).unwrap();
+    refuse.store(true, Ordering::SeqCst);
+    let Err(e) = t.commit() else {
+        panic!("refused at its gate")
+    };
+    assert_eq!(crate::txn::errors::errno(&e), Some(1412), "{e}");
+    assert_eq!(pr.to_p.count("prepare"), 1, "the prepare was sent first");
+    refuse.store(false, Ordering::SeqCst);
+    settle_all(&pr);
+    assert_eq!(latest(&pr.c, &a), Some(b("100")));
+    assert_eq!(latest(&pr.p, &x), Some(b("5")));
+    assert!(
+        !crate::txn::has_prepare_records(&**pr.p.store(), shard_unit(2)).unwrap(),
+        "no prepare record is left on the participant"
+    );
+    assert_eq!(pr.p.proxies_open(), 0);
+    pr.p.set_remote_participant(false);
+    lock_free_now(&pr.p, &x, "5");
+    pr.p.set_remote_participant(true);
+    lock_free_now(&pr.c, &a, "100");
+    // The next commit passes.
+    let mut t = pr.c.begin(TxnOptions::mariadb()).unwrap();
+    t.put(a.to_vec(), b("80")).unwrap();
+    t.put(x.to_vec(), b("25")).unwrap();
+    t.commit().unwrap().wait().unwrap();
+    settle_all(&pr);
+    assert_eq!(latest(&pr.p, &x), Some(b("25")));
+}
+
+/// SE2631: a commit decided on another node (one unit led there) is
+/// refused at its gate before it is sent: the participant never sees it,
+/// and its proxy goes.
+#[test]
+fn a_one_phase_commit_refused_at_its_gate_is_never_sent() {
+    let pr = pair();
+    let refuse = refusing(&pr.c);
+    let x = key_in(2, "x");
+    seed(&pr.p, &[(x.clone(), "5")]);
+    let mut t = pr.c.begin(TxnOptions::mariadb()).unwrap();
+    t.lock_get_blocking(&x, LockRequest::for_update()).unwrap();
+    t.put(x.to_vec(), b("7")).unwrap();
+    refuse.store(true, Ordering::SeqCst);
+    let Err(e) = t.commit() else {
+        panic!("refused at its gate")
+    };
+    assert_eq!(crate::txn::errors::errno(&e), Some(1412), "{e}");
+    assert_eq!(pr.to_p.count("one_phase"), 0);
+    assert_eq!(latest(&pr.p, &x), Some(b("5")));
+    assert_eq!(pr.p.proxies_open(), 0);
+    pr.p.set_remote_participant(false);
+    lock_free_now(&pr.p, &x, "5");
+}
+
+/// A gate (SE2631) recording the transaction id of every call.
+fn recording(e: &Engine) -> Arc<Mutex<Vec<crate::locks::TxnId>>> {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let s = Arc::clone(&seen);
+    assert!(e.txn_shared().set_commit_gate(Arc::new(move |t| {
+        s.lock().unwrap().push(t);
+        Ok(())
+    })));
+    seen
+}
+
+/// SE2631: every path a commit that writes takes passes its gate exactly
+/// once, with the id of the transaction committed (`Txn::id`, what the
+/// gateway keys its hand-over by): a local commit of one unit (batched
+/// and not), across units led here (both protocols), one unit led
+/// elsewhere (one-phase), across nodes, and coordinated elsewhere.
+#[test]
+fn every_commit_path_passes_its_gate_once_with_its_own_id() {
+    use crate::locks::TxnId as Id;
+    let check = |seen: &Arc<Mutex<Vec<Id>>>, id: Id, path: &str| {
+        let got = std::mem::take(&mut *seen.lock().unwrap());
+        assert_eq!(got, vec![id], "{path}: the gate's calls");
+    };
+    let pr = pair();
+    let seen = recording(&pr.c);
+    let (a, a1, x) = (key_in(0, "a"), key_in(1, "a"), key_in(2, "x"));
+    for batching in [false, true] {
+        pr.c.txn_shared().set_commit_batching(batching);
+        let mut t = pr.c.begin(TxnOptions::mariadb()).unwrap();
+        t.put(a.to_vec(), b("1")).unwrap();
+        let id = t.id();
+        t.commit().unwrap().wait().unwrap();
+        check(&seen, id, if batching { "local, batched" } else { "local" });
+    }
+    for wait in [false, true] {
+        pr.c.txn_shared().set_cross_unit_wait(wait);
+        let mut t = pr.c.begin(TxnOptions::mariadb()).unwrap();
+        t.put(a.to_vec(), b("2")).unwrap();
+        t.put(a1.to_vec(), b("2")).unwrap();
+        let id = t.id();
+        t.commit().unwrap().wait().unwrap();
+        check(
+            &seen,
+            id,
+            if wait {
+                "across units, waiting"
+            } else {
+                "across units"
+            },
+        );
+    }
+    pr.c.txn_shared().set_cross_unit_wait(false);
+    let mut t = pr.c.begin(TxnOptions::mariadb()).unwrap();
+    t.put(x.to_vec(), b("3")).unwrap();
+    let id = t.id();
+    t.commit().unwrap().wait().unwrap();
+    check(&seen, id, "one unit elsewhere");
+    assert_eq!(pr.to_p.count("one_phase"), 1);
+    let mut t = pr.c.begin(TxnOptions::mariadb()).unwrap();
+    t.put(a.to_vec(), b("4")).unwrap();
+    t.put(x.to_vec(), b("4")).unwrap();
+    let id = t.id();
+    t.commit().unwrap().wait().unwrap();
+    check(&seen, id, "across nodes");
+    assert_eq!(pr.to_p.count("prepare"), 1);
+    settle_all(&pr);
+    // Coordinated elsewhere: D leads none of its units.
+    let tr = trio();
+    let (c, p, d) = (&tr.e[0], &tr.e[1], &tr.e[2]);
+    let seen = recording(d);
+    let (a, a2, x) = (key_in(0, "a"), key_in(0, "b"), key_in(2, "x"));
+    seed(c, &[(a.clone(), "100"), (a2.clone(), "1")]);
+    seed(p, &[(x.clone(), "5")]);
+    let mut tx = d.begin(TxnOptions::mariadb()).unwrap();
+    for k in [&a, &a2, &x] {
+        tx.lock_get_blocking(k, LockRequest::for_update()).unwrap();
+    }
+    tx.put(a.to_vec(), b("90")).unwrap();
+    tx.put(a2.to_vec(), b("2")).unwrap();
+    tx.put(x.to_vec(), b("15")).unwrap();
+    let id = tx.id();
+    tx.commit().unwrap().wait().unwrap();
+    assert_eq!(tr.r[2].count("commit"), 1, "coordinated elsewhere");
+    check(&seen, id, "coordinated elsewhere");
+    settle_trio(&tr);
+}

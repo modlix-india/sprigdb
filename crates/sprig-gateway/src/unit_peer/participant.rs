@@ -11,7 +11,14 @@
 //!     answers as leader ends the transaction (1213: its locks are gone)
 //!   Resolve: in the background, to the unit's current leader
 //!   Outcome: in the background, to the anchor's current leader
-//!   a killed statement (KILL QUERY) sends Release(interrupt_only)
+//!   a killed statement (its kill flag, or its future dropped by the front
+//!     end) sends Release(interrupt_only) to the node its lock call went to
+//!     (pinned, or a first lock's: no pin yet), again while the call is
+//!     unanswered; a Release while a call is in flight is sent to its node
+//!     and again once it answers, instead of pinning it (SE2620)
+//!   an interrupt ends a proxy's wait there only while a lock request of
+//!     its own statement is served (SE2622), so a late one can't end a
+//!     later statement's wait
 //! participant (UnitPeerService): the engine's part_* on a blocking thread;
 //!   refusals travel in the reply (UnitError) with their scope; a node that
 //!   doesn't lead the unit and has no proxy answers FAILED_PRECONDITION with
@@ -95,6 +102,16 @@ const CALL_EXTRA: Duration = Duration::from_secs(10);
 /// How often a waiting coordinator looks at its statement's kill flag.
 const INTERRUPT_POLL: Duration = Duration::from_millis(50);
 
+/// A killed statement's `Release(interrupt_only)` is sent again after this
+/// pause while its lock call is unanswered (SE2620): a first lock's proxy is
+/// made by the `Lock` itself, so an interrupt that overtakes it (or reaches
+/// a node the call then left for the unit's leader) stops nothing there.
+const INTERRUPT_RESEND: Duration = Duration::from_millis(250);
+
+/// At most this many sends of one statement's interrupt (about 2 s of
+/// them); its lock call's own limit ends the wait after that.
+const INTERRUPT_SENDS: u32 = 8;
+
 /// A `Release` the proxy's node didn't acknowledge is sent again after
 /// these pauses (SE2590): it is idempotent there, and a proxy left behind
 /// keeps its locks until the sweep (30 s of silence). The pauses add up to
@@ -111,14 +128,20 @@ const RELEASE_RETRY: [Duration; 5] = [
 /// Test only (SE2592): `SPRIGDB_TEST_PART_FAULT`, a comma list of
 /// `release_lost` (the first send of each remote `Release` fails as a
 /// refused connection would) and `prepare_unsent` (each remote `Prepare`
-/// fails before its request leaves, as a connect failure would). Honoured
+/// fails before its request leaves, as a connect failure would), and
+/// `interrupt_late` (SE2622: each `Release(interrupt_only)` is sent once more
+/// a second later, as a resend after a lost answer would be). Honoured
 /// only with `SPRIGDB_ENGINE_INSECURE_CLUSTER=true` (test stacks); ignored,
 /// with a warning, anywhere else.
 #[derive(Clone, Copy, Default)]
 struct PartFault {
     release_lost: bool,
     prepare_unsent: bool,
+    interrupt_late: bool,
 }
+
+/// How much later SE2622's `interrupt_late` sends an interrupt again.
+const INTERRUPT_LATE: Duration = Duration::from_secs(1);
 
 fn part_fault() -> PartFault {
     static FAULT: std::sync::OnceLock<PartFault> = std::sync::OnceLock::new();
@@ -131,6 +154,7 @@ fn part_fault() -> PartFault {
             match w {
                 "release_lost" => f.release_lost = true,
                 "prepare_unsent" => f.prepare_unsent = true,
+                "interrupt_late" => f.interrupt_late = true,
                 other => tracing::warn!(fault = other, "SPRIGDB_TEST_PART_FAULT: unknown fault ignored"),
             }
         }
@@ -143,6 +167,7 @@ fn part_fault() -> PartFault {
         tracing::warn!(
             release_lost = f.release_lost,
             prepare_unsent = f.prepare_unsent,
+            interrupt_late = f.interrupt_late,
             "remote participant calls fail on purpose (SPRIGDB_TEST_PART_FAULT, test)"
         );
         f
@@ -560,6 +585,25 @@ pub struct PeerParticipant {
     /// The node holding each (transaction, unit)'s proxy, once a request
     /// reached it.
     pins: Arc<Mutex<HashMap<(GlobalTxn, u64), u64>>>,
+    /// The lock call in flight for each (transaction, unit), if any. Locked
+    /// before `pins` when both are.
+    calls: Arc<Mutex<HashMap<(GlobalTxn, u64), CallRef>>>,
+}
+
+/// A lock call in flight (SE2620): the node it went to (the pinned one, or
+/// each node a first lock routes to while its call runs), whether the
+/// transaction released the unit meanwhile, and whether the call ended.
+#[derive(Default)]
+struct Call {
+    node: Option<u64>,
+    released: bool,
+    done: bool,
+}
+
+type CallRef = Arc<Mutex<Call>>;
+
+fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl std::fmt::Debug for PeerParticipant {
@@ -603,7 +647,7 @@ async fn lock_on(
 ) -> Result<UnitLockReply, CallErr> {
     if node == me() {
         let eng = node_engine::engine().map_err(CallErr::Fatal)?;
-        let r = tokio::task::spawn_blocking(move || eng.part_lock(&at, op))
+        let r = tokio::task::spawn_blocking(move || served_lock(&eng, &at, op))
             .await
             .map_err(|e| CallErr::Fatal(SprigError::internal(format!("lock task: {e}"))))?;
         return Ok(match r {
@@ -629,11 +673,13 @@ fn not_led_here(e: &PartError) -> bool {
 }
 
 /// Routes a first request to `unit`'s leader until [`ROUTE_WAIT`]: the
-/// node that answered and its answer.
+/// node that answered and its answer. `call` names each node called, while
+/// its call runs.
 async fn first_lock(
     at: PartRef,
     op: LockOp,
     limit: Duration,
+    call: &CallRef,
 ) -> Result<(u64, UnitLockReply), PartError> {
     let deadline = Instant::now() + ROUTE_WAIT;
     let mut hint: Option<u64> = None;
@@ -651,18 +697,21 @@ async fn first_lock(
                     at.unit
                 ),
             ),
-            Some(n) => match lock_on(n, at.clone(), op.clone(), limit).await {
-                Ok(r) => return Ok((n, r)),
-                Err(CallErr::NotLed(l)) => {
-                    hint = l.filter(|x| *x != n);
-                    sprig_engine::txn::remote::not_led(at.unit)
+            Some(n) => {
+                held(call).node = Some(n);
+                match lock_on(n, at.clone(), op.clone(), limit).await {
+                    Ok(r) => return Ok((n, r)),
+                    Err(CallErr::NotLed(l)) => {
+                        hint = l.filter(|x| *x != n);
+                        sprig_engine::txn::remote::not_led(at.unit)
+                    }
+                    Err(CallErr::Retry(e)) => {
+                        hint = None;
+                        e
+                    }
+                    Err(CallErr::Fatal(e)) => return Err(PartError::ends(e)),
                 }
-                Err(CallErr::Retry(e)) => {
-                    hint = None;
-                    e
-                }
-                Err(CallErr::Fatal(e)) => return Err(PartError::ends(e)),
-            },
+            }
         };
         if Instant::now() + ROUTE_PAUSE > deadline {
             // Nothing was locked anywhere: only the statement fails.
@@ -707,42 +756,191 @@ impl PeerParticipant {
             .remove(&(at.gtxn, at.unit));
     }
 
-    /// The call itself, on this module's runtime.
+    /// The call itself, on this module's runtime, and its [`Call`].
     fn lock_task(
         &self,
         at: &PartRef,
         op: LockOp,
-    ) -> Result<tokio::task::JoinHandle<PartResult<LockReply>>, PartError> {
+    ) -> Result<(tokio::task::JoinHandle<PartResult<LockReply>>, CallRef), PartError> {
         let pins = Arc::clone(&self.pins);
+        let calls = Arc::clone(&self.calls);
         let pinned = self.pinned(at);
         let limit = call_limit(at);
         let at = at.clone();
         let rt = runtime().map_err(PartError::statement)?;
-        Ok(rt.spawn(async move {
+        let key = (at.gtxn, at.unit);
+        let call: CallRef = Arc::new(Mutex::new(Call {
+            node: pinned,
+            ..Call::default()
+        }));
+        held(&calls).insert(key, Arc::clone(&call));
+        let c = Arc::clone(&call);
+        let task = rt.spawn(async move {
             let started = Instant::now();
-            let (node, reply) = match pinned {
+            let answer = match pinned {
                 Some(n) => match lock_on(n, at.clone(), op.clone(), limit).await {
-                    Ok(r) => (n, r),
+                    Ok(r) => Ok((n, r)),
                     Err(CallErr::NotLed(_)) => {
                         count("lock", "gone");
-                        return Err(proxy_gone(at.unit, "its node no longer leads the unit"));
+                        Err(proxy_gone(at.unit, "its node no longer leads the unit"))
                     }
                     Err(CallErr::Retry(e) | CallErr::Fatal(e)) => {
                         count("lock", "gone");
-                        return Err(proxy_gone(at.unit, &e.message));
+                        Err(proxy_gone(at.unit, &e.message))
                     }
                 },
-                None => first_lock(at.clone(), op.clone(), limit).await?,
+                None => first_lock(at.clone(), op.clone(), limit, &c).await,
             };
-            pins.lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert((at.gtxn, at.unit), node);
+            // The call is over. A Release that came meanwhile (the
+            // transaction ended while it waited: a lost client, KILL) found
+            // no pin, or one this call would bring back: the proxy gets its
+            // Release now instead of a pin.
+            let released = {
+                let mut m = held(&calls);
+                if m.get(&key).is_some_and(|x| Arc::ptr_eq(x, &c)) {
+                    m.remove(&key);
+                }
+                let released = {
+                    let mut g = held(&c);
+                    g.done = true;
+                    g.released
+                };
+                if !released && let Ok((node, _)) = &answer {
+                    held(&pins).insert(key, *node);
+                }
+                released
+            };
+            let (node, reply) = answer?;
+            if released {
+                release_send(node, at.clone());
+            }
             let out = reply_of(&op, reply);
             count("lock", if out.is_ok() { "ok" } else { "refused" });
             metrics::histogram!("sprig_unit_peer_participant_seconds", "call" => "lock")
                 .record(started.elapsed().as_secs_f64());
             out
-        }))
+        });
+        Ok((task, call))
+    }
+}
+
+/// A coordinator's lock call waiting while its statement may be killed
+/// (SE2620): once the kill flag is up, `Release(interrupt_only)` goes to
+/// the call's node (the pinned one, or the one a first lock went to), and
+/// again every [`INTERRUPT_RESEND`] while the call is unanswered, at most
+/// [`INTERRUPT_SENDS`] times. The participant ignores it for a proxy it
+/// doesn't hold (yet), and ends the proxy's lock wait otherwise.
+#[derive(Default)]
+struct KillWatch {
+    killed: bool,
+    sent: u32,
+    last: Option<Instant>,
+}
+
+impl KillWatch {
+    fn poll(&mut self, at: &PartRef, call: &CallRef, interrupted: &(dyn Fn() -> bool + Sync)) {
+        let node = {
+            let g = held(call);
+            if g.done {
+                return;
+            }
+            g.node
+        };
+        if let Some(node) = self.due(Instant::now(), node, interrupted) {
+            interrupt_on(node, at.clone());
+        }
+    }
+
+    /// Whether every send is spent.
+    fn spent(&self) -> bool {
+        self.sent >= INTERRUPT_SENDS
+    }
+
+    /// The node to send the interrupt to now, if any.
+    fn due(
+        &mut self,
+        now: Instant,
+        node: Option<u64>,
+        interrupted: &(dyn Fn() -> bool + Sync),
+    ) -> Option<u64> {
+        if !self.killed {
+            if !interrupted() {
+                return None;
+            }
+            self.killed = true;
+        }
+        if self.sent >= INTERRUPT_SENDS
+            || self
+                .last
+                .is_some_and(|t| now.saturating_duration_since(t) < INTERRUPT_RESEND)
+        {
+            return None;
+        }
+        // None: still looking for the unit's leader, nothing to stop yet.
+        let node = node?;
+        if self.sent == 0 {
+            count("release", "sent");
+        }
+        self.sent += 1;
+        self.last = Some(now);
+        Some(node)
+    }
+}
+
+/// The waiter of an async lock call (SE2620). The front end drops a
+/// statement's future at `KILL QUERY` (and when its client goes): the
+/// call's task goes on, and its proxy would go on waiting and take the lock
+/// for a statement that is gone. Dropped before the call answered, it ends
+/// that wait as a kill does.
+struct Waiter {
+    call: CallRef,
+    at: PartRef,
+    answered: bool,
+}
+
+impl Drop for Waiter {
+    fn drop(&mut self) {
+        if self.answered || held(&self.call).done {
+            return;
+        }
+        let (call, at) = (Arc::clone(&self.call), self.at.clone());
+        let Ok(rt) = runtime() else { return };
+        rt.spawn(async move {
+            let mut kill = KillWatch::default();
+            while !kill.spent() && !held(&call).done {
+                kill.poll(&at, &call, &|| true);
+                tokio::time::sleep(INTERRUPT_POLL).await;
+            }
+        });
+    }
+}
+
+/// One `Release(interrupt_only)` to `node`, in the background (the
+/// caller's [`KillWatch`] sends it again).
+fn interrupt_on(node: u64, at: PartRef) {
+    let Ok(rt) = runtime() else { return };
+    rt.spawn(async move {
+        interrupt_send(node, &at).await;
+        if part_fault().interrupt_late {
+            // SE2622's test hook: once more, late, as a resend after a lost
+            // answer would come (the serving side must leave a later
+            // statement's wait alone).
+            tokio::time::sleep(INTERRUPT_LATE).await;
+            interrupt_send(node, &at).await;
+        }
+    });
+}
+
+async fn interrupt_send(node: u64, at: &PartRef) {
+    if node == me() {
+        if let Ok(eng) = node_engine::engine() {
+            interrupt_here(&eng, at);
+        }
+        return;
+    }
+    if let Err(CallErr::Retry(e) | CallErr::Fatal(e)) = release_on(node, at, true).await {
+        tracing::debug!(node, unit = at.unit, txn = at.gtxn.id, error = %e.message,
+            "UnitPeer: a killed statement's interrupt didn't reach the proxy's node");
     }
 }
 
@@ -753,13 +951,13 @@ impl UnitParticipant for PeerParticipant {
         op: LockOp,
         interrupted: &(dyn Fn() -> bool + Sync),
     ) -> PartResult<LockReply> {
-        let task = self.lock_task(at, op)?;
+        let (task, call) = self.lock_task(at, op)?;
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let rt = runtime().map_err(PartError::statement)?;
         rt.spawn(async move {
             let _ = tx.send(task.await);
         });
-        let mut told = false;
+        let mut kill = KillWatch::default();
         super::blocking(|| {
             loop {
                 match rx.recv_timeout(INTERRUPT_POLL) {
@@ -770,10 +968,7 @@ impl UnitParticipant for PeerParticipant {
                         ))));
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        if !told && interrupted() {
-                            told = true;
-                            self.release(at, true);
-                        }
+                        kill.poll(at, &call, interrupted);
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                         return Err(PartError::statement(SprigError::internal(
@@ -792,20 +987,23 @@ impl UnitParticipant for PeerParticipant {
         interrupted: &'a (dyn Fn() -> bool + Sync),
     ) -> PartFuture<'a, LockReply> {
         Box::pin(async move {
-            let mut task = self.lock_task(at, op)?;
-            let mut told = false;
+            let (mut task, call) = self.lock_task(at, op)?;
+            let mut waiter = Waiter {
+                call: Arc::clone(&call),
+                at: at.clone(),
+                answered: false,
+            };
+            let mut kill = KillWatch::default();
             loop {
                 tokio::select! {
                     r = &mut task => {
+                        waiter.answered = true;
                         return r.unwrap_or_else(|e| Err(PartError::statement(SprigError::internal(
                             format!("a remote lock call ended without an answer: {e}"),
                         ))));
                     }
                     () = tokio::time::sleep(INTERRUPT_POLL) => {
-                        if !told && interrupted() {
-                            told = true;
-                            self.release(at, true);
-                        }
+                        kill.poll(at, &call, interrupted);
                     }
                 }
             }
@@ -849,59 +1047,34 @@ impl UnitParticipant for PeerParticipant {
     }
 
     fn release(&self, at: &PartRef, interrupt_only: bool) {
-        let Some(node) = self.pinned(at) else { return };
-        if !interrupt_only {
-            self.unpin(at);
-        }
+        let key = (at.gtxn, at.unit);
+        // SE2620: a lock call in flight has no pin yet (a first lock) or
+        // would put it back: it is marked, and releases its proxy itself
+        // once it answers; its node gets this Release now too.
+        let node = {
+            let calls = held(&self.calls);
+            let call = calls.get(&key).map(|c| {
+                let mut g = held(c);
+                if !interrupt_only {
+                    g.released = true;
+                }
+                g.node
+            });
+            let pinned = self.pinned(at);
+            if !interrupt_only {
+                self.unpin(at);
+            }
+            pinned.or(call.flatten())
+        };
+        let Some(node) = node else { return };
         count("release", "sent");
-        let at = at.clone();
-        let Ok(rt) = runtime() else { return };
-        rt.spawn(async move {
-            if node == me() {
-                if let Ok(eng) = node_engine::engine() {
-                    eng.part_release(&at, interrupt_only);
-                }
-                return;
-            }
-            // SE2590: sent again until the node acknowledges it (the
-            // serving side is idempotent), or it stops leading the unit (its
-            // proxy is then rolled back there as moved).
-            let lost_once = part_fault().release_lost;
-            for (attempt, pause) in std::iter::once(None)
-                .chain(RELEASE_RETRY.iter().copied().map(Some))
-                .enumerate()
-            {
-                if let Some(p) = pause {
-                    tokio::time::sleep(p).await;
-                }
-                if attempt == 0 && lost_once {
-                    continue;
-                }
-                match release_on(node, &at, interrupt_only).await {
-                    Ok(()) => {
-                        if attempt > 0 {
-                            count("release", "retried");
-                        }
-                        return;
-                    }
-                    Err(CallErr::NotLed(_)) => return,
-                    Err(CallErr::Retry(_)) => {}
-                    Err(CallErr::Fatal(e)) => {
-                        count("release", "failed");
-                        tracing::warn!(node, unit = at.unit, txn = at.gtxn.id, error = %e.message,
-                            "UnitPeer: a remote transaction's Release was refused; its proxy keeps its locks until the sweep");
-                        return;
-                    }
-                }
-            }
-            count("release", "failed");
-            tracing::warn!(
-                node,
-                unit = at.unit,
-                txn = at.gtxn.id,
-                "UnitPeer: a remote transaction's Release had no answer; its proxy keeps its locks until the sweep"
-            );
-        });
+        if interrupt_only {
+            // Not resent until acknowledged (SE2622): a statement's
+            // interrupt is only for the wait it was sent for.
+            interrupt_on(node, at.clone());
+        } else {
+            release_send(node, at.clone());
+        }
     }
 
     fn resolve(&self, req: ResolveReq, done: Done<bool>) {
@@ -958,6 +1131,58 @@ fn writes_of(writes: Vec<UnitWrite>) -> Vec<(Bytes, Option<Bytes>)> {
             )
         })
         .collect()
+}
+
+/// A `Release` of `at`'s proxy (the transaction's end there) to `node`, in
+/// the background: sent again until the node acknowledges it (SE2590).
+fn release_send(node: u64, at: PartRef) {
+    let Ok(rt) = runtime() else { return };
+    rt.spawn(async move {
+        if node == me() {
+            if let Ok(eng) = node_engine::engine() {
+                eng.part_release(&at, false);
+            }
+            return;
+        }
+        // SE2590: sent again until the node acknowledges it (the serving
+        // side is idempotent), or it stops leading the unit (its proxy is
+        // then rolled back there as moved).
+        let lost_once = part_fault().release_lost;
+        for (attempt, pause) in std::iter::once(None)
+            .chain(RELEASE_RETRY.iter().copied().map(Some))
+            .enumerate()
+        {
+            if let Some(p) = pause {
+                tokio::time::sleep(p).await;
+            }
+            if attempt == 0 && lost_once {
+                continue;
+            }
+            match release_on(node, &at, false).await {
+                Ok(()) => {
+                    if attempt > 0 {
+                        count("release", "retried");
+                    }
+                    return;
+                }
+                Err(CallErr::NotLed(_)) => return,
+                Err(CallErr::Retry(_)) => {}
+                Err(CallErr::Fatal(e)) => {
+                    count("release", "failed");
+                    tracing::warn!(node, unit = at.unit, txn = at.gtxn.id, error = %e.message,
+                        "UnitPeer: a remote transaction's Release was refused; its proxy keeps its locks until the sweep");
+                    return;
+                }
+            }
+        }
+        count("release", "failed");
+        tracing::warn!(
+            node,
+            unit = at.unit,
+            txn = at.gtxn.id,
+            "UnitPeer: a remote transaction's Release had no answer; its proxy keeps its locks until the sweep"
+        );
+    });
 }
 
 /// One `Release` to `node` (another node: the caller handles its own).
@@ -1126,6 +1351,44 @@ fn serving() -> Result<Engine, tonic::Status> {
     node_engine::engine().map_err(|e| sprig_api::status::to_status(&e))
 }
 
+/// The lock requests this node serves now, by (transaction, unit): the
+/// coordinator's statement each belongs to (SE2622).
+static SERVING: std::sync::LazyLock<Mutex<HashMap<(GlobalTxn, u64), u32>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// The engine's `part_lock` for a request this node serves (another
+/// node's, or its own), its statement in [`SERVING`] while it runs.
+fn served_lock(eng: &Engine, at: &PartRef, op: LockOp) -> PartResult<LockReply> {
+    let key = (at.gtxn, at.unit);
+    held(&SERVING).insert(key, at.stmt);
+    let r = eng.part_lock(at, op);
+    let mut m = held(&SERVING);
+    if m.get(&key) == Some(&at.stmt) {
+        m.remove(&key);
+    }
+    r
+}
+
+/// `Release(interrupt_only)` here (SE2622): it ends the proxy's lock wait
+/// only while a lock request of the interrupt's own statement is served
+/// (the coordinator's statement number travels with both). An interrupt
+/// that comes late (a resend after a lost answer, or one that overtook
+/// nothing) leaves a later statement's wait alone, and one that came before
+/// its request is sent again by the coordinator while the call waits.
+fn interrupt_here(eng: &Engine, at: &PartRef) {
+    let m = held(&SERVING);
+    if m.get(&(at.gtxn, at.unit)) == Some(&at.stmt) {
+        eng.part_release(at, true);
+    } else {
+        tracing::debug!(
+            unit = at.unit,
+            txn = at.gtxn.id,
+            stmt = at.stmt,
+            "UnitPeer: an interrupt for a statement not waiting here is ignored"
+        );
+    }
+}
+
 /// `Lock` (see the module notes).
 ///
 /// # Errors
@@ -1136,7 +1399,7 @@ pub(super) async fn serve_lock(m: UnitLockRequest) -> Result<UnitLockReply, toni
     let at = part_of_msg(m.part)?;
     let op = op_of(&m)?;
     let unit = at.unit;
-    let r = tokio::task::spawn_blocking(move || eng.part_lock(&at, op))
+    let r = tokio::task::spawn_blocking(move || served_lock(&eng, &at, op))
         .await
         .map_err(|e| tonic::Status::internal(format!("UnitPeer: lock task: {e}")))?;
     match r {
@@ -1210,9 +1473,15 @@ pub(super) async fn serve_release(
     let eng = node_engine::engine().map_err(|e| sprig_api::status::to_status(&e))?;
     let at = part_of_msg(m.part)?;
     let only = m.interrupt_only;
-    tokio::task::spawn_blocking(move || eng.part_release(&at, only))
-        .await
-        .map_err(|e| tonic::Status::internal(format!("UnitPeer: release task: {e}")))?;
+    tokio::task::spawn_blocking(move || {
+        if only {
+            interrupt_here(&eng, &at);
+        } else {
+            eng.part_release(&at, false);
+        }
+    })
+    .await
+    .map_err(|e| tonic::Status::internal(format!("UnitPeer: release task: {e}")))?;
     Ok(UnitReleaseReply {})
 }
 
@@ -1323,6 +1592,76 @@ mod tests {
             let m = op_msg(UnitPartRef::default(), &op);
             assert_eq!(op_of(&m).unwrap(), op);
         }
+    }
+
+    /// SE2620: a kill is sent once the flag is up and a node is known (a
+    /// first lock's, before any pin), then again every `INTERRUPT_RESEND`
+    /// while the call waits, at most `INTERRUPT_SENDS` times.
+    #[test]
+    fn a_kill_is_sent_to_the_called_node_and_sent_again() {
+        let mut k = KillWatch::default();
+        let t0 = Instant::now();
+        assert_eq!(k.due(t0, Some(3), &|| false), None, "no kill yet");
+        assert_eq!(k.due(t0, None, &|| true), None, "no node called yet");
+        assert_eq!(
+            k.due(t0, Some(3), &|| false),
+            Some(3),
+            "the kill is remembered"
+        );
+        assert_eq!(
+            k.due(t0 + INTERRUPT_POLL, Some(3), &|| true),
+            None,
+            "not yet again"
+        );
+        let mut at = t0;
+        for n in 1..INTERRUPT_SENDS {
+            at += INTERRUPT_RESEND;
+            assert_eq!(
+                k.due(at, Some(2), &|| true),
+                Some(2),
+                "send {n}: the node the call went to"
+            );
+        }
+        assert_eq!(
+            k.due(at + INTERRUPT_RESEND * 4, Some(2), &|| true),
+            None,
+            "bounded"
+        );
+    }
+
+    /// SE2620: a Release while a lock call is in flight (no pin yet) marks
+    /// the call, which then releases its proxy instead of pinning it; one
+    /// with only an interrupt doesn't.
+    #[test]
+    fn a_release_during_a_first_lock_marks_the_call() {
+        let p = PeerParticipant::default();
+        let at = PartRef {
+            unit: 9,
+            tenant: 4,
+            gtxn: GlobalTxn {
+                node: 2,
+                id: 78,
+                start: Ts(5),
+            },
+            coord_epoch: 0,
+            opts: TxnOptions::mysql(),
+            view: None,
+            stmt: 1,
+            opened: false,
+        };
+        let call: CallRef = Arc::new(Mutex::new(Call::default()));
+        held(&p.calls).insert((at.gtxn, at.unit), Arc::clone(&call));
+        p.release(&at, true);
+        assert!(
+            !held(&call).released,
+            "an interrupt doesn't end the call's part"
+        );
+        p.release(&at, false);
+        assert!(
+            held(&call).released,
+            "the rollback's Release marks the call"
+        );
+        assert_eq!(p.pinned(&at), None);
     }
 
     /// A part's options, view and statement survive the wire form.

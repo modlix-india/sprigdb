@@ -137,3 +137,107 @@ async fn a_commit_under_an_older_definition_than_noted_gets_1412() {
     e.run_in(TENANT.0, &p, &[], false, &mut tx).await.unwrap();
     tx.finish().await.unwrap();
 }
+
+/// The definition of `sbtest1` at catalog version 1 (`Fake::new`).
+fn d1(f: &Fake) -> Arc<table::TableDef> {
+    match &**f.tables.get("sbtest1").unwrap() {
+        Ok(d) => Arc::clone(d),
+        Err(e) => unreachable!("sbtest1 parses: {e:?}"),
+    }
+}
+
+/// review19 M1 (SE2630): a commit that passed its check before this
+/// gateway first noted the tenant (no entry for it yet) holds the first
+/// note until it is done, as any other checked commit does.
+#[tokio::test]
+async fn a_commit_checked_before_the_first_note_holds_it() {
+    let (e, _f, _d) = sysbench(3).await;
+    // As a commit of a write to sbtest1 (object 10) under version 1: its
+    // check passed; what it returned is kept until it is durable.
+    let passed = defdrain::check(e.addr(), [(TENANT.0, 10, 1)]).unwrap();
+    let (noted_after, ()) = tokio::join!(
+        async {
+            let started = Instant::now();
+            defdrain::settle_on(&e, TENANT.0, &v2(), None).await;
+            started.elapsed()
+        },
+        async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(passed);
+        }
+    );
+    assert!(
+        noted_after >= Duration::from_millis(290),
+        "the first note returned after {noted_after:?}, while a commit that passed its check was still in flight"
+    );
+}
+
+/// review19 L1 (SE2633): an engine transaction a MongoDB transaction lent
+/// to SQL statements, which wrote a table under catalog version 1, can't
+/// commit on the MongoDB side once the gateway noted version 2.
+#[tokio::test]
+async fn a_mongodb_transactions_sql_write_is_checked_at_its_commit() {
+    let (e, f, _d) = sysbench(3).await;
+    let t = e.eng.begin(O::default()).unwrap();
+    let mut tx = super::super::store::Tx::lent(&e, t);
+    let p = bind(&f, "UPDATE sbtest1 SET k = 11 WHERE id = 1")
+        .unwrap()
+        .unwrap();
+    e.run_in(TENANT.0, &p, &[], false, &mut tx).await.unwrap();
+    let dt = lent_back(tx);
+    // Given back, its tables still count as used: the drain waits for it.
+    let left = defdrain::settle_on(&e, TENANT.0, &v2(), Some(Duration::from_millis(100))).await;
+    assert_eq!(left, 1, "the MongoDB transaction counts as a user");
+    let r = dt.commit().await;
+    assert!(
+        r.is_err(),
+        "a write under the older definition committed from the MongoDB side"
+    );
+    assert!(k_of(&e, &newer(), 1).await.contains("10"));
+}
+
+/// review19 L2 (SE2634): a change whose own keyspace's cache entry a newer
+/// definition retired counts itself once: it waits for the entry's other
+/// users only.
+#[tokio::test]
+async fn quiesce_counts_its_caller_once_when_its_entry_was_retired() {
+    let (e, f, _d) = sysbench(3).await;
+    // Another user of version 1: a transaction that wrote.
+    let mut tx = e.begin_session(O::default()).unwrap();
+    let p = bind(&f, "UPDATE sbtest1 SET k = 11 WHERE id = 1")
+        .unwrap()
+        .unwrap();
+    e.run_in(TENANT.0, &p, &[], false, &mut tx).await.unwrap();
+    // The change's own keyspace of version 1, then a statement on version 2
+    // retires the entry both use.
+    let sp0 = e.space(TENANT.0, &d1(&f)).await.unwrap();
+    run(&e, &newer(), "SELECT k FROM sbtest1 WHERE id = 2", &[])
+        .await
+        .unwrap();
+    let r = e.quiesce_for_test(&sp0, Duration::from_millis(300)).await;
+    assert_eq!(
+        r.err().map(|e| e.protocol().mysql_errno),
+        Some(1205),
+        "the other user counts"
+    );
+    tx.rollback();
+    let started = Instant::now();
+    let r = e.quiesce_for_test(&sp0, Duration::from_millis(300)).await;
+    assert!(
+        r.is_ok() && started.elapsed() < Duration::from_millis(200),
+        "alone, the change waited {:?} and got {:?}",
+        started.elapsed(),
+        r.err().map(|e| e.protocol().mysql_errno)
+    );
+}
+
+/// The lent transaction back on the MongoDB side, as `mongo::tables`
+/// takes it back.
+fn lent_back(tx: super::super::store::Tx) -> sprig_doc::docstore::DocTxn {
+    let (t, check) = tx.into_lent();
+    let mut dt = sprig_doc::docstore::DocTxn::adopt(t, false);
+    if let Some(c) = check {
+        dt.add_commit_check(c);
+    }
+    dt
+}

@@ -48,7 +48,10 @@
 //!   is left, and it isn't dialed again meanwhile (a redirect to it, a
 //!   session's reopen), so a frozen leader costs one liveness timeout, not a
 //!   connect timeout per try. When one socket to a node closes silent, the
-//!   node's other sockets close too, so its sessions fail over together.
+//!   node's other sockets close too, so its sessions fail over together; the
+//!   5 s count from that close, and a later login to the node ends them. A
+//!   connect that timed out (a node busy at login) leaves the node's open
+//!   sockets in use: they have their own liveness check.
 //! - **Backoff and the cap.** A session open the server refused without
 //!   naming a new leader waits 20 ms, doubling to 200 ms, before the next
 //!   try; no path opens more than `max_sockets_per_node` sockets to a node
@@ -200,6 +203,9 @@ struct State {
     /// Nodes that answered nothing (a socket closed by the liveness check,
     /// or a connect that timed out): skipped while another node is left.
     silent: HashMap<String, Instant>,
+    /// Nodes one of whose sockets the liveness check closed, from when it
+    /// closed: no session goes there, and their other sockets close.
+    cut: HashMap<String, Instant>,
 }
 
 impl State {
@@ -207,6 +213,49 @@ impl State {
         self.silent
             .get(addr)
             .is_some_and(|at| at.elapsed() < SILENT_FOR)
+    }
+
+    fn is_cut(&self, addr: &str) -> bool {
+        self.cut
+            .get(addr)
+            .is_some_and(|at| at.elapsed() < SILENT_FOR)
+    }
+
+    /// Drops `addr`'s closed sockets (every kind). A socket the liveness
+    /// check closed within the silent window makes the node silent and cut
+    /// from when it closed, not from now (review19 M3).
+    fn prune(&mut self, addr: &str) {
+        let mut at: Option<Instant> = None;
+        for ((a, _), v) in &mut self.socks {
+            if a != addr {
+                continue;
+            }
+            for s in v.iter() {
+                if let Some(t) = s.conn.silent_since() {
+                    at = at.max(Some(t));
+                }
+            }
+            v.retain(|s| !s.conn.is_closed());
+        }
+        if let Some(t) = at.filter(|t| t.elapsed() < SILENT_FOR) {
+            for m in [&mut self.silent, &mut self.cut] {
+                let e = m.entry(addr.to_owned()).or_insert(t);
+                *e = (*e).max(t);
+            }
+        }
+    }
+
+    /// `addr` logged in: it answers, so it is neither silent nor cut, and
+    /// its closed sockets go (a silence from before the login isn't found
+    /// after it).
+    fn answered(&mut self, addr: &str) {
+        self.silent.remove(addr);
+        self.cut.remove(addr);
+        for ((a, _), v) in &mut self.socks {
+            if a == addr {
+                v.retain(|s| !s.conn.is_closed());
+            }
+        }
     }
 
     /// Open sockets to `addr` of kind `read`.
@@ -646,7 +695,7 @@ impl Cluster {
             },
         };
         st.suspects.remove(at);
-        st.silent.remove(at);
+        st.answered(at);
         // Never past the cap: a refresh's socket beyond it closes (dropped:
         // Goaway) now that its layout is read.
         if st.open(at, None) < self.inner.opts.max_sockets_per_node.max(1) {
@@ -675,9 +724,9 @@ impl Cluster {
         if let Some(s) = self.pick(addr, read, false) {
             return Ok((s, addr.to_owned()));
         }
-        let (open, silent) = {
+        let (open, silent, cut) = {
             let st = lock(&self.inner.state);
-            (st.open(addr, read), st.is_silent(addr))
+            (st.open(addr, read), st.is_silent(addr), st.is_cut(addr))
         };
         if open >= self.inner.opts.max_sockets_per_node.max(1) {
             return self
@@ -690,6 +739,11 @@ impl Cluster {
                 });
         }
         if silent {
+            // A connect to it timed out lately (a node busy at login): its
+            // open sockets still serve (review19 L7).
+            if !cut && let Some(s) = self.pick(addr, read, true) {
+                return Ok((s, addr.to_owned()));
+            }
             // It answered nothing lately (its last socket, or a dial, maybe
             // while this caller waited for the lock): find the leader again
             // instead of waiting out a connect timeout.
@@ -710,7 +764,7 @@ impl Cluster {
         let sock = Arc::new(Sock::new(Arc::new(conn)));
         {
             let mut st = lock(&self.inner.state);
-            st.silent.remove(&at);
+            st.answered(&at);
             if st.open(&at, read) >= self.inner.opts.max_sockets_per_node.max(1) {
                 // Redirected to a node already at the cap: this socket
                 // closes, and the session joins the least loaded one.
@@ -732,15 +786,9 @@ impl Cluster {
 
     fn pick(&self, addr: &str, read: Option<ReadFrom>, any: bool) -> Option<Arc<Sock>> {
         let mut st = lock(&self.inner.state);
-        if st
-            .socks
-            .get(&(addr.to_owned(), read))
-            .is_some_and(|v| v.iter().any(|s| s.conn.is_silent()))
-        {
-            // A socket the liveness check closed: its node answered nothing.
-            st.silent.insert(addr.to_owned(), Instant::now());
-        }
-        if st.is_silent(addr) {
+        // A socket the liveness check closed: its node answered nothing.
+        st.prune(addr);
+        if st.is_cut(addr) {
             // No new session goes to a silent node, and its other sockets
             // (every kind) close now, so every session on it fails over
             // together, not each after its own socket's timeout.

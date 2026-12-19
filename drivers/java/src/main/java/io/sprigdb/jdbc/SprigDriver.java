@@ -36,6 +36,9 @@ public final class SprigDriver implements java.sql.Driver {
     private static final Map<String, Cluster> CLUSTERS = new ConcurrentHashMap<>();
     /** One lock per cluster key, so a slow first connect holds up only connections of its own key (review18 smarttp 1). */
     private static final Map<String, Object> MAKING = new ConcurrentHashMap<>();
+    /** closeClusters() calls so far, under CLOSING: a cluster that connected across one isn't kept (review19 L11). */
+    private static final Object CLOSING = new Object();
+    private static long closes;
 
     static {
         try {
@@ -169,8 +172,20 @@ public final class SprigDriver implements java.sql.Driver {
         synchronized (MAKING.computeIfAbsent(key, k -> new Object())) {
             c = CLUSTERS.get(key);
             if (c == null) {
+                long seen;
+                synchronized (CLOSING) {
+                    seen = closes;
+                }
                 c = new Cluster(u.hosts(), u.native0(u.hosts().split(",")[0]), u.options());
-                CLUSTERS.put(key, c);
+                synchronized (CLOSING) {
+                    if (closes == seen) {
+                        CLUSTERS.put(key, c);
+                        return c;
+                    }
+                }
+                // closeClusters() ran while it connected: not kept, and its sockets close.
+                c.close();
+                throw new Cluster.ClusterClosed();
             }
             return c;
         }
@@ -178,12 +193,17 @@ public final class SprigDriver implements java.sql.Driver {
 
     /** Closes every cluster's sockets (their connections end); later connections make new ones. */
     public static void closeClusters() {
-        for (String k : List.copyOf(CLUSTERS.keySet())) {
-            Cluster c = CLUSTERS.remove(k);
-            if (c != null) {
-                c.close();
+        List<Cluster> all = new java.util.ArrayList<>();
+        synchronized (CLOSING) {
+            closes++;
+            for (String k : List.copyOf(CLUSTERS.keySet())) {
+                Cluster c = CLUSTERS.remove(k);
+                if (c != null) {
+                    all.add(c);
+                }
             }
         }
+        all.forEach(Cluster::close);
     }
 
     @Override

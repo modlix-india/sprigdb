@@ -90,11 +90,18 @@ public final class NativeConnection implements AutoCloseable {
     /** Liveness: when the watch last saw no request waiting, and whether it pinged in this silence (watch only). */
     private long idleSeen = System.nanoTime();
     private boolean pinged;
+    /** When the watch last checked (watch only): a check that runs late doesn't close (review19 L6). */
+    private long lastCheck = System.nanoTime();
+    /** The silence (its start, as check() counts it) a late check already passed over a close in (SE2655; watch only). */
+    private long gracedSince = Long.MIN_VALUE;
     private ScheduledFuture<?> watch;
-    /** Closed because the server answered nothing within the liveness timeout. */
+    /** Closed because the server answered nothing within the liveness timeout; when (System.nanoTime). */
     private volatile boolean silent;
-    /** One daemon thread checks every connection's liveness. */
-    private static final ScheduledExecutorService WATCH = Executors.newSingleThreadScheduledExecutor(r -> {
+    private volatile long silentAt;
+    /** The TCP socket under a TLS one (the same socket without TLS): a silent close closes it first (review19 L10). */
+    private Socket tcp;
+    /** One daemon thread checks every connection's liveness (package-private: tests stall it as a pause would). */
+    static final ScheduledExecutorService WATCH = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread t = new Thread(r, "sprigdb-liveness");
         t.setDaemon(true);
         return t;
@@ -191,6 +198,7 @@ public final class NativeConnection implements AutoCloseable {
         try {
             Socket s = new Socket();
             raw = s;
+            tcp = s;
             s.connect(new InetSocketAddress(o.host(), o.port()), o.timeoutMs());
             s.setTcpNoDelay(true);
             s.setSoTimeout(o.timeoutMs());
@@ -292,7 +300,8 @@ public final class NativeConnection implements AutoCloseable {
         if (livenessNs > 0) {
             long period = Math.max(livenessNs / 8, 10_000_000L);
             synchronized (this) {
-                watch = WATCH.scheduleAtFixedRate(this::check, period, period, TimeUnit.NANOSECONDS);
+                // Fixed delay, not rate: after a stall, overdue checks don't run back to back.
+                watch = WATCH.scheduleWithFixedDelay(this::check, period, period, TimeUnit.NANOSECONDS);
             }
             if (closed != null) {
                 stopWatch();
@@ -303,7 +312,11 @@ public final class NativeConnection implements AutoCloseable {
     /**
      * The liveness check (the shared watch thread, every timeout/8): with a request waiting and nothing read for half
      * the timeout, one PING; with nothing read for the whole timeout, the socket closes as silent. Silence is counted
-     * from the last read or from the last check that saw no request waiting, whichever is later.
+     * from the last read or from the last check that saw no request waiting, whichever is later. A check that runs more
+     * than a quarter of the timeout late (the client stalled: a GC pause, CPU throttling, a suspended VM) doesn't close:
+     * the reader may not have read what arrived meanwhile, so it pings and the next check decides (review19 L6). That
+     * grace is given once per silence (SE2655): a client late on every check (a starved watch thread, a throttled
+     * container) still closes a frozen server's socket, within the timeout and two checks.
      */
     private void check() {
         if (closed != null) {
@@ -311,23 +324,31 @@ public final class NativeConnection implements AutoCloseable {
             return;
         }
         long now = System.nanoTime();
+        boolean late = now - lastCheck > Math.max(livenessNs / 8, 10_000_000L) + livenessNs / 4;
+        lastCheck = now;
         if (routes.isEmpty()) {
             idleSeen = now;
             pinged = false;
             return;
         }
-        long quiet = now - Math.max(lastRead, idleSeen);
+        long since = Math.max(lastRead, idleSeen);
+        long quiet = now - since;
         if (quiet < livenessNs / 2) {
             pinged = false;
             return;
         }
-        if (quiet >= livenessNs) {
+        boolean graceNow = late && gracedSince != since;
+        if (graceNow && quiet >= livenessNs) {
+            gracedSince = since;
+        }
+        if (quiet >= livenessNs && !graceNow) {
+            silentAt = System.nanoTime();
             silent = true;
             shut(new SQLNonTransientConnectionException("the server sent nothing for " + livenessNs / 1_000_000
-                    + " ms while a request waited (not even a ping's answer): the connection is closed", "08S01"));
+                    + " ms while a request waited (not even a ping's answer): the connection is closed", "08S01"), true);
             return;
         }
-        if (!pinged) {
+        if (!pinged || late) {
             pinged = true;
             // Off the watch thread: a socket whose peer stopped reading may block the write until it closes.
             Thread t = new Thread(() -> {
@@ -353,6 +374,11 @@ public final class NativeConnection implements AutoCloseable {
         return silent;
     }
 
+    /** When the connection was closed as silent (System.nanoTime); valid when {@link #silent()}. */
+    long silentSince() {
+        return silentAt;
+    }
+
     /**
      * Closes the connection as silent because another socket to the same node answered nothing: its waiting requests
      * fail now, not after their own liveness timeout.
@@ -361,10 +387,11 @@ public final class NativeConnection implements AutoCloseable {
         if (closed != null) {
             return;
         }
+        silentAt = System.nanoTime();
         silent = true;
         shut(new SQLNonTransientConnectionException(
                 "another socket to this node answered nothing within the liveness timeout: the connection is closed",
-                "08S01"));
+                "08S01"), true);
     }
 
     private static byte[] payload(byte[] body) {
@@ -591,6 +618,15 @@ public final class NativeConnection implements AutoCloseable {
 
     /** Closes the connection; reason (null: a plain close) is what later requests fail with. */
     private void shut(SQLException reason) {
+        shut(reason, false);
+    }
+
+    /**
+     * As {@link #shut(SQLException)}; with offThread (a silent close, on the shared watch thread or under a Cluster's
+     * monitor) the waiting requests fail at once and the socket closes on a thread of its own, TCP first: on TLS,
+     * SSLSocket.close() waits for the record lock that a writer blocked on a frozen peer holds (review19 L10).
+     */
+    private void shut(SQLException reason, boolean offThread) {
         synchronized (this) {
             if (closed == null) {
                 closed = reason != null ? reason : new SQLNonTransientConnectionException("the connection is closed", "08S01");
@@ -601,7 +637,20 @@ public final class NativeConnection implements AutoCloseable {
             routes.remove(k);
             Pending.wakeNow(q.offer(GONE));
         });
+        if (!offThread) {
+            closeSocket(false);
+            return;
+        }
+        Thread t = new Thread(() -> closeSocket(true), "sprigdb-close-" + connectionId);
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private void closeSocket(boolean tcpFirst) {
         try {
+            if (tcpFirst && tcp != null && tcp != socket) {
+                tcp.close(); // a blocked TLS write fails now and lets go of its lock
+            }
             socket.close();
         } catch (IOException ignored) {
             // closing

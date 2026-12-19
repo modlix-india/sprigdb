@@ -86,6 +86,55 @@ pub(crate) struct Tx {
     graph: crate::graphs::engine::GraphEnds,
 }
 
+/// The tables SQL statements used in a transaction another front end lent
+/// them ([`Tx::into_lent`]): its commit checks their definitions as
+/// [`Tx::finish`] does, and until then they count as used (SE2633).
+struct LentUses {
+    eng: usize,
+    held: Vec<(Arc<TableDef>, Space)>,
+    /// Rows were written (only a transaction that wrote is checked).
+    wrote: bool,
+}
+
+impl sprig_doc::docstore::CommitCheck for LentUses {
+    fn check(&mut self) -> Result<Box<dyn sprig_doc::docstore::CommitScope>> {
+        if !self.wrote {
+            return Ok(Box::new(LentPassed {
+                _guards: Vec::new(),
+                gating: super::defdrain::Gating::default(),
+            }));
+        }
+        let passed = super::defdrain::check(
+            self.eng,
+            self.held
+                .iter()
+                .map(|(d, sp)| (sp.tenant, sp.object, d.version)),
+        )?;
+        let gating = super::defdrain::gating(&passed);
+        Ok(Box::new(LentPassed {
+            _guards: passed,
+            gating,
+        }))
+    }
+}
+
+/// A lent transaction's passed check: its guards, kept until the commit is
+/// durable, and handed to the gate around the commit call (SE2631).
+struct LentPassed {
+    /// Held until dropped (a note waits for them).
+    _guards: Vec<super::defdrain::Committing>,
+    gating: super::defdrain::Gating,
+}
+
+impl sprig_doc::docstore::CommitScope for LentPassed {
+    fn enter(&mut self, txn: u64) {
+        self.gating.enter(txn);
+    }
+    fn leave(&mut self, txn: u64, committed: bool) {
+        self.gating.leave(txn, committed);
+    }
+}
+
 impl std::fmt::Debug for Tx {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.t.fmt(f)
@@ -185,10 +234,23 @@ impl Tx {
         }
     }
 
-    /// The engine transaction [`Tx::lent`] took, back to its lender.
-    pub(crate) fn into_lent(mut self) -> Txn {
+    /// The engine transaction [`Tx::lent`] took, back to its lender, with
+    /// the definition check its commit owes for the tables the statements
+    /// used (SE2535, SE2633): the lender runs it before it commits, and
+    /// the tables count as used here until then.
+    pub(crate) fn into_lent(mut self) -> (Txn, Option<Box<dyn sprig_doc::docstore::CommitCheck>>) {
+        let wrote = self.counts.tables().next().is_some();
         self.flush_counts();
-        self.t
+        let held = std::mem::take(&mut self.held);
+        let check: Option<Box<dyn sprig_doc::docstore::CommitCheck>> =
+            (!held.is_empty()).then(|| {
+                Box::new(LentUses {
+                    eng: self.eng,
+                    held,
+                    wrote,
+                }) as Box<dyn sprig_doc::docstore::CommitCheck>
+            });
+        (self.t, check)
     }
 
     /// Puts the row changes counted so far into notes of the commit (one
@@ -817,7 +879,14 @@ impl Tx {
         // transaction rolls back as it is dropped.
         self.graph.before_commit(&mut self.t)?;
         let graph = std::mem::take(&mut self.graph);
-        let ticket = self.t.commit()?;
+        // Its gate, inside the call, counts it as past its commit point,
+        // or refuses it if a note doomed it (SE2631).
+        let gating = super::defdrain::gating(
+            self.kept
+                .iter()
+                .filter_map(|k| (**k).downcast_ref::<super::defdrain::Committing>()),
+        );
+        let ticket = gating.around(self.t.id(), || self.t.commit())?;
         ticket.wait_async().await?;
         graph.after_commit();
         for (tenant, def) in &written {

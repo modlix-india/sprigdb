@@ -37,7 +37,11 @@ pub(crate) enum Method {
 /// A bound or list value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Lit {
-    Int(i64),
+    /// An integer as written: `BIGINT UNSIGNED` bounds go up to
+    /// 18446744073709551615 (SE2626). [`check`] refuses one outside
+    /// `i64::MIN..=u64::MAX` (1697); [`as_function`] gives the value a
+    /// signed function compares it as.
+    Int(i128),
     /// A string (`COLUMNS` partitioning of text, date and time columns).
     Str(String),
     Null,
@@ -129,11 +133,20 @@ impl Spec {
         }
     }
 
-    /// `PARTITION_DESCRIPTION` of partition `i`.
+    /// `PARTITION_DESCRIPTION` of partition `i`. Both servers print an
+    /// integer `VALUES LESS THAN` bound as a signed 64-bit value, so one
+    /// above `i64::MAX` shows wrapped (18446744073709551615 as -1), and
+    /// `i64::MAX` itself shows as `MAXVALUE` (black-box, SE2626); a `VALUES
+    /// IN` value shows as written.
     pub(crate) fn description(&self, i: usize) -> Option<String> {
+        let bound = |l: &Lit| match l {
+            Lit::Int(n) if wrap64(*n) == i64::MAX => "MAXVALUE".to_owned(),
+            Lit::Int(n) => wrap64(*n).to_string(),
+            l => l.print(),
+        };
         match &self.parts.get(i)?.values {
             Values::None => None,
-            Values::LessThan(v) => Some(v.iter().map(Lit::print).collect::<Vec<_>>().join(",")),
+            Values::LessThan(v) => Some(v.iter().map(bound).collect::<Vec<_>>().join(",")),
             Values::In(v) => Some(in_text(v, self.columns && self.cols.len() > 1)),
         }
     }
@@ -306,12 +319,65 @@ fn refuse(what: &str) -> Fail {
     ))
 }
 
+/// `n`'s low 64 bits as a signed value: how the servers keep an integer
+/// above `i64::MAX` for a signed function, and print a bound.
+#[allow(clippy::cast_possible_truncation)] // the wrap is the point
+pub(crate) fn wrap64(n: i128) -> i64 {
+    n as i64
+}
+
+/// Whether partitioning expression `e` gives unsigned values, as the
+/// servers type it: an unsigned column, or `+`, `*`, `DIV` or `MOD` of
+/// one; `unsigned(c)` tells a column. Its bounds then compare as written
+/// (a negative one is 1563); a signed function's wrap ([`as_function`]).
+pub(crate) fn unsigned_expr(e: &E, unsigned: &dyn Fn(&str) -> bool) -> bool {
+    match e {
+        E::Col(c) => unsigned(c),
+        E::Bin2("+" | "*" | "DIV" | "MOD" | "%", a, b) => {
+            unsigned_expr(a, unsigned) || unsigned_expr(b, unsigned)
+        }
+        _ => false,
+    }
+}
+
+/// `spec`'s values as its function compares them (`unsigned`: it gives
+/// unsigned values): a signed function's integer above `i64::MAX` wraps
+/// (both servers: `RANGE (s) (.. LESS THAN (0), .. LESS THAN
+/// (9223372036854775808))` on a `BIGINT` is 1493). `COLUMNS` partitioning
+/// compares typed values: unchanged.
+pub(crate) fn as_function(spec: &Spec, unsigned: bool) -> Spec {
+    let mut s = spec.clone();
+    if unsigned || spec.columns {
+        return s;
+    }
+    let wrap = |l: &mut Lit| {
+        if let Lit::Int(n) = l {
+            *n = i128::from(wrap64(*n));
+        }
+    };
+    for p in &mut s.parts {
+        match &mut p.values {
+            Values::LessThan(v) => v.iter_mut().for_each(wrap),
+            Values::In(items) => items.iter_mut().flatten().for_each(wrap),
+            Values::None => {}
+        }
+    }
+    s
+}
+
+/// Whether `spec`'s function over `def` gives unsigned values.
+pub(crate) fn spec_unsigned(spec: &Spec, def: &Def) -> bool {
+    spec.expr
+        .as_ref()
+        .is_some_and(|e| unsigned_expr(e, &|c| def.col(c).is_some_and(|i| def.cols[i].ty.unsigned)))
+}
+
 /// The constant expression `e` gives (a bound or list value).
 pub(crate) fn constant(e: &E) -> Option<Lit> {
     match e {
-        E::Num(n) => n.parse::<i64>().ok().map(Lit::Int),
+        E::Num(n) => n.parse::<i128>().ok().map(Lit::Int),
         E::Unary("-", x) => match &**x {
-            E::Num(n) => n.parse::<i64>().ok().map(|v| Lit::Int(-v)),
+            E::Num(n) => n.parse::<i128>().ok().map(|v| Lit::Int(-v)),
             _ => evaluate(e),
         },
         E::Str(s, _) => Some(Lit::Str(s.clone())),
@@ -339,8 +405,8 @@ fn evaluate(e: &E) -> Option<Lit> {
     let c = sprig_exec::compile(&x, &session).ok()?;
     let mut ctx = sprig_exec::Ctx::with_params(&session, &[]);
     match c.eval(&mut ctx, &[]).ok()? {
-        V::Int(n) => Some(Lit::Int(n)),
-        V::UInt(n) => i64::try_from(n).ok().map(Lit::Int),
+        V::Int(n) => Some(Lit::Int(i128::from(n))),
+        V::UInt(n) => Some(Lit::Int(i128::from(n))),
         V::Null => Some(Lit::Null),
         V::Str(b) => Some(Lit::Str(String::from_utf8_lossy(&b).into_owned())),
         _ => None,
@@ -643,7 +709,8 @@ pub(crate) enum Judge {
 /// wording); `judge`: which expression rules apply.
 ///
 /// # Errors
-/// 1054, 1480, 1481, 1486, 1491, 1492, 1493, 1495, 1503, 1517, 1564, 1659.
+/// 1054, 1480, 1481, 1486, 1491, 1492, 1493, 1495, 1503, 1517, 1563, 1564,
+/// 1659, 1697.
 #[allow(clippy::too_many_lines)] // one check after another, in the servers' order
 pub(crate) fn check(spec: &Spec, def: &Def, mysql: bool, judge: Judge) -> Result<(), Fail> {
     let what = |m: Method| match m {
@@ -723,6 +790,12 @@ pub(crate) fn check(spec: &Spec, def: &Def, mysql: bool, judge: Judge) -> Result
         ));
     }
     let width = if spec.columns { spec.cols.len() } else { 1 };
+    // Values as the function compares them (SE2626).
+    let unsigned = spec_unsigned(spec, def);
+    let compared = as_function(spec, unsigned);
+    if !spec.columns {
+        domain(spec, unsigned)?;
+    }
     let mut names: Vec<String> = Vec::new();
     for (k, part) in spec.parts.iter().enumerate() {
         if names.iter().any(|n| n.eq_ignore_ascii_case(&part.name)) {
@@ -790,7 +863,8 @@ pub(crate) fn check(spec: &Spec, def: &Def, mysql: bool, judge: Judge) -> Result
                     ));
                 }
                 if k > 0
-                    && let Values::LessThan(prev) = &spec.parts[k - 1].values
+                    && let (Values::LessThan(prev), Values::LessThan(v)) =
+                        (&compared.parts[k - 1].values, &compared.parts[k].values)
                     && !increasing(prev, v)
                 {
                     return Err(err(
@@ -827,7 +901,7 @@ pub(crate) fn check(spec: &Spec, def: &Def, mysql: bool, judge: Judge) -> Result
     // A value in two LIST partitions.
     if spec.method == Method::List {
         let mut seen: Vec<&Vec<Lit>> = Vec::new();
-        for part in &spec.parts {
+        for part in &compared.parts {
             if let Values::In(items) = &part.values {
                 for t in items {
                     if seen.contains(&t) {
@@ -870,6 +944,60 @@ pub(crate) fn check(spec: &Spec, def: &Def, mysql: bool, judge: Judge) -> Result
                     "A {which} must include all columns in the table's partitioning function{suffix}"
                 ),
             ));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `ADD PARTITION` of `parts` to `spec` adds a `MAXVALUE` partition
+/// after a bound at or above 9223372036854775807 (as the function compares
+/// it): both servers refuse that (1493), though a `CREATE` takes the same
+/// list (black-box, SE2626: after 9223372036854775806 it's taken; after
+/// 9223372036854775807, 9223372036854775808 or 10000000000000000000 on a
+/// `BIGINT UNSIGNED`, and 9223372036854775807 on a `BIGINT`, it's 1493).
+fn adds_maxvalue_at_top(spec: &Spec, def: &Def, parts: &[Part]) -> bool {
+    if spec.method != Method::Range || spec.columns {
+        return false;
+    }
+    let compared = as_function(spec, spec_unsigned(spec, def));
+    parts
+        .first()
+        .is_some_and(|p| p.values == Values::LessThan(vec![Lit::Max]))
+        && compared.parts.last().is_some_and(|p| {
+            matches!(&p.values, Values::LessThan(v)
+                if matches!(v.first(), Some(Lit::Int(n)) if *n >= i128::from(i64::MAX)))
+        })
+}
+
+/// A bare function's integer values: 1697 outside `i64::MIN..=u64::MAX`
+/// (18446744073709551616 is a decimal), 1563 for a negative one of an
+/// unsigned function (both servers, SE2626).
+fn domain(spec: &Spec, unsigned: bool) -> Result<(), Fail> {
+    for part in &spec.parts {
+        let vals: Vec<&Lit> = match &part.values {
+            Values::LessThan(v) => v.iter().collect(),
+            Values::In(items) => items.iter().flatten().collect(),
+            Values::None => Vec::new(),
+        };
+        for l in vals {
+            let Lit::Int(n) = l else { continue };
+            if *n < i128::from(i64::MIN) || *n > i128::from(u64::MAX) {
+                return Err(err(
+                    1697,
+                    "HY000",
+                    format!(
+                        "VALUES value for partition '{}' must have type INT",
+                        part.name
+                    ),
+                ));
+            }
+            if unsigned && *n < 0 {
+                return Err(err(
+                    1563,
+                    "HY000",
+                    "Partition constant is out of partition function domain",
+                ));
+            }
         }
     }
     Ok(())
@@ -1027,6 +1155,15 @@ pub(crate) fn apply(def: &mut Def, c: &Change, mysql: bool, kept: Judge) -> Resu
             return Ok(());
         }
         Change::Add(parts) => {
+            if let Some(s) = &def.partition
+                && adds_maxvalue_at_top(s, def, parts)
+            {
+                return Err(err(
+                    1493,
+                    "HY000",
+                    "VALUES LESS THAN value must be strictly increasing for each partition",
+                ));
+            }
             let s = def.partition.as_mut().ok_or_else(not_partitioned)?;
             if matches!(s.method, Method::Hash | Method::Key) && !s.named {
                 s.named = true;

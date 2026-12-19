@@ -160,6 +160,11 @@ pub struct ArchiveConfig {
     /// (SE2426 (b)): a gap noted where such a unit is led gets no backup
     /// there, so the tenant's leader takes it.
     pub gap_check_every: Duration,
+    /// The most units whose archive one gap check reads per tick of the
+    /// service's daily thread; the others wait for the next tick, the
+    /// longest unchecked first, so a node holding many units of the
+    /// tenants it leads spreads the reads over the ticks (SE2550).
+    pub gap_units_per_tick: usize,
 }
 
 impl Default for ArchiveConfig {
@@ -178,6 +183,7 @@ impl Default for ArchiveConfig {
             busy_tick: Duration::from_secs(1),
             paced_under_bytes: 64 << 20,
             gap_check_every: Duration::from_secs(60),
+            gap_units_per_tick: 16,
         }
     }
 }
@@ -795,6 +801,13 @@ impl Archiver {
                 continue;
             }
             let Some(target) = targets.get(&u) else {
+                if off.contains(&u) {
+                    // Backups off for its tenant: not a stall, whatever an
+                    // earlier pass noted (one that couldn't read the
+                    // settings yet, SE2490).
+                    lock(&self.stalled).remove(&u);
+                    continue;
+                }
                 // Led, its archive on, and its location failed to open or
                 // its settings to read: stalled (SE1161).
                 if !off.contains(&u)
@@ -805,89 +818,209 @@ impl Archiver {
                 }
                 continue;
             };
-            let Some(mut floor) = engine.log_floor_of(u, FLOOR) else {
-                continue;
-            };
-            report.led += 1;
-            if !prev_led.contains(&u) {
-                // Taken over (or the first pass): continue after the head.
-                match self.take_over(engine, target.as_ref(), keys, u, floor, applied) {
-                    Ok(Some((f, gap))) => {
-                        floor = f;
-                        if gap {
-                            report.gaps.push(u.0);
-                            lock(&self.rebase).insert(tenant_of(u));
-                        }
-                    }
-                    Ok(None) => continue,
-                    Err(e) => {
-                        report.failed.push((u.0, e.to_string()));
-                        self.leader_stalled(engine, u, applied, &e.to_string(), &mut report);
-                        continue;
-                    }
-                }
-            }
-            now_led.insert(u);
-            if floor >= applied {
-                lock(&self.waiting).remove(&u);
-                // Nothing to upload, but the archive may be complete
-                // through more than its head says (an idle unit here, a
-                // retired shard unit): rewritten on a pass that uploads
-                // everything, and once for a retired unit (SE2080).
-                if forced(u) || rule.retired_at.is_some() {
-                    self.refresh_head(target.as_ref(), keys, u, floor, &rule);
-                }
-                // Nothing to upload: a stalled archive (its floor let go,
-                // or the log idle) asks its location whether it answers.
-                if lock(&self.stalled).get(&u).is_some_and(|s| s.passes > 0) {
-                    match read_head(target.as_ref(), keys, u) {
-                        Ok(_) => self.clear_stall(u),
-                        Err(e) => self.note_stall(u, &e.to_string()),
-                    }
-                }
-                continue;
-            }
-            let due = forced(u) || {
-                let mut w = lock(&self.waiting);
-                let since = *w.entry(u).or_insert_with(Instant::now);
-                since.elapsed() >= self.cfg.close_after
-                    || applied - floor >= self.cfg.segment_entries as u64
-                    // A bulk load's large entries: upload before the floor
-                    // holds what raft-engine would rewrite (SE1875), and
-                    // never more than a part of the leader's bound (SE1161).
-                    || due_by_bytes(&self.cfg, engine.log_bytes_above(u, floor))
-            };
-            if !due {
-                continue;
-            }
-            // Behind (a bulk load outran the paced upload): at full speed
-            // until the floor holds little again (SE1875).
-            let behind = archive_behind(&self.cfg, engine.log_bytes_above(u, floor));
-            match crate::target::unpaced_if(behind, || {
-                self.archive_unit(engine, target.as_ref(), keys, u, floor, applied, &rule)
-            }) {
-                Ok((segs, n, bytes, gap)) => {
-                    report.segments += segs;
-                    report.entries += n;
-                    report.bytes += bytes;
-                    if gap {
-                        report.gaps.push(u.0);
-                        lock(&self.rebase).insert(tenant_of(u));
-                    }
-                    lock(&self.waiting).remove(&u);
-                    self.clear_stall(u);
-                }
-                Err(e) => {
-                    tracing::warn!(unit = u.0, error = %e, "archiving a unit's log failed; retrying next pass");
-                    report.failed.push((u.0, e.to_string()));
-                    self.leader_stalled(engine, u, applied, &e.to_string(), &mut report);
-                }
+            if self.led_step(
+                engine,
+                target.as_ref(),
+                keys,
+                u,
+                applied,
+                &rule,
+                forced(u),
+                !prev_led.contains(&u),
+                &mut report,
+            ) {
+                now_led.insert(u);
             }
         }
         lock(&self.heads).retain(|u, _| now_led.contains(u));
         lock(&self.archived).retain(|u| now_led.contains(u));
         *lock(&self.led) = now_led;
         Ok(report)
+    }
+
+    /// One unit's pass (SE2426 (c), review20 L1): what [`Archiver::pass_forcing`]
+    /// does for `u` alone, everything applied uploaded, touching no other
+    /// unit's floor, head or led state. Waits for a pass in progress only
+    /// until `deadline` (`Ok(false)`: it didn't run); `Ok(true)` when it ran
+    /// (or `u` isn't led here, or its tenant's backups are off: nothing to
+    /// do).
+    ///
+    /// # Errors
+    /// The location or the engine failed for `u`.
+    #[allow(clippy::too_many_arguments)] // the pass's inputs for one unit
+    pub fn pass_unit(
+        &self,
+        engine: &Engine,
+        target_for: &dyn Fn(u64) -> Result<Option<Arc<dyn BackupTarget>>>,
+        keys: &dyn KeyProvider,
+        leads: &dyn Fn(UnitId) -> bool,
+        u: UnitId,
+        deadline: Instant,
+    ) -> Result<bool> {
+        // One pass at a time (two could move a floor back), but never
+        // waited for past the caller's bound.
+        let _one = loop {
+            match self.running.try_lock() {
+                Ok(g) => break g,
+                Err(std::sync::TryLockError::Poisoned(p)) => break p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        return Ok(false);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        };
+        if !is_tenant_unit(u) || !leads(u) {
+            return Ok(true);
+        }
+        let Some(target) = target_for(tenant_of(u))? else {
+            return Ok(true);
+        };
+        let visible = {
+            let shared = engine.txn_shared();
+            shared.observe(shared.now());
+            shared.visible_ts().0
+        };
+        let retired = wholly_retired(engine, u);
+        let proposed = engine.consensus().proposed_index(u);
+        if !engine.is_replicated_unit(u) {
+            let settle_by = (Instant::now() + SETTLE).min(deadline);
+            while engine.consensus().applied_index(u) < proposed && Instant::now() < settle_by {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        self.hold(engine, &|x| x == u, &|_| false)?;
+        let Some(applied) = engine
+            .units()
+            .into_iter()
+            .find_map(|(x, a)| (x == u).then_some(a))
+        else {
+            return Ok(true);
+        };
+        let synced = applied.min(engine.consensus().durable_index(u));
+        let rule = Completes {
+            replicated: engine.is_replicated_unit(u),
+            visible: (synced == applied).then_some(visible),
+            proposed,
+            retired_at: (synced == applied && retired).then_some(applied),
+        };
+        let taken_over = !lock(&self.led).contains(&u);
+        let mut report = PassReport::default();
+        if self.led_step(
+            engine,
+            target.as_ref(),
+            keys,
+            u,
+            synced,
+            &rule,
+            true,
+            taken_over,
+            &mut report,
+        ) {
+            lock(&self.led).insert(u);
+        }
+        match report.failed.into_iter().next() {
+            Some((_, e)) => Err(SprigError::internal(e)),
+            None => Ok(true),
+        }
+    }
+
+    /// One led unit's step of a pass (or of [`Archiver::pass_unit`]): its
+    /// take-over when it wasn't led here on the last pass, then the upload
+    /// of what is due (everything applied, when `forced`). Whether the unit
+    /// counts as led here after it.
+    #[allow(clippy::too_many_arguments)] // the pass's state for one unit
+    fn led_step(
+        &self,
+        engine: &Engine,
+        target: &dyn BackupTarget,
+        keys: &dyn KeyProvider,
+        u: UnitId,
+        applied: u64,
+        rule: &Completes,
+        forced: bool,
+        taken_over: bool,
+        report: &mut PassReport,
+    ) -> bool {
+        let Some(mut floor) = engine.log_floor_of(u, FLOOR) else {
+            return false;
+        };
+        report.led += 1;
+        if taken_over {
+            // Taken over (or the first pass): continue after the head.
+            match self.take_over(engine, target, keys, u, floor, applied) {
+                Ok(Some((f, gap))) => {
+                    floor = f;
+                    if gap {
+                        report.gaps.push(u.0);
+                        lock(&self.rebase).insert(tenant_of(u));
+                    }
+                }
+                Ok(None) => return false,
+                Err(e) => {
+                    report.failed.push((u.0, e.to_string()));
+                    self.leader_stalled(engine, u, applied, &e.to_string(), report);
+                    return false;
+                }
+            }
+        }
+        if floor >= applied {
+            lock(&self.waiting).remove(&u);
+            // Nothing to upload, but the archive may be complete
+            // through more than its head says (an idle unit here, a
+            // retired shard unit): rewritten on a pass that uploads
+            // everything, and once for a retired unit (SE2080).
+            if forced || rule.retired_at.is_some() {
+                self.refresh_head(target, keys, u, floor, rule);
+            }
+            // Nothing to upload: a stalled archive (its floor let go,
+            // or the log idle) asks its location whether it answers.
+            if lock(&self.stalled).get(&u).is_some_and(|s| s.passes > 0) {
+                match read_head(target, keys, u) {
+                    Ok(_) => self.clear_stall(u),
+                    Err(e) => self.note_stall(u, &e.to_string()),
+                }
+            }
+            return true;
+        }
+        let due = forced || {
+            let mut w = lock(&self.waiting);
+            let since = *w.entry(u).or_insert_with(Instant::now);
+            since.elapsed() >= self.cfg.close_after
+                || applied - floor >= self.cfg.segment_entries as u64
+                // A bulk load's large entries: upload before the floor
+                // holds what raft-engine would rewrite (SE1875), and
+                // never more than a part of the leader's bound (SE1161).
+                || due_by_bytes(&self.cfg, engine.log_bytes_above(u, floor))
+        };
+        if !due {
+            return true;
+        }
+        // Behind (a bulk load outran the paced upload): at full speed
+        // until the floor holds little again (SE1875).
+        let behind = archive_behind(&self.cfg, engine.log_bytes_above(u, floor));
+        match crate::target::unpaced_if(behind, || {
+            self.archive_unit(engine, target, keys, u, floor, applied, rule)
+        }) {
+            Ok((segs, n, bytes, gap)) => {
+                report.segments += segs;
+                report.entries += n;
+                report.bytes += bytes;
+                if gap {
+                    report.gaps.push(u.0);
+                    lock(&self.rebase).insert(tenant_of(u));
+                }
+                lock(&self.waiting).remove(&u);
+                self.clear_stall(u);
+            }
+            Err(e) => {
+                tracing::warn!(unit = u.0, error = %e, "archiving a unit's log failed; retrying next pass");
+                report.failed.push((u.0, e.to_string()));
+                self.leader_stalled(engine, u, applied, &e.to_string(), report);
+            }
+        }
+        true
     }
 
     /// Rewrites a led unit's head when the archive, ending at `last` with
@@ -1496,9 +1629,27 @@ pub fn segments(
     tenant: u64,
     unit: u64,
 ) -> Result<Vec<(u64, u64, String)>> {
+    segments_after(target, tenant, unit, None)
+}
+
+/// [`segments`] whose names sort after `after` (all of them when `None`),
+/// listed with [`BackupTarget::list_after`]: only those are read from the
+/// storage where it can start a listing past a name (SE2550).
+///
+/// # Errors
+/// The storage failed.
+pub fn segments_after(
+    target: &dyn BackupTarget,
+    tenant: u64,
+    unit: u64,
+    after: Option<&str>,
+) -> Result<Vec<(u64, u64, String)>> {
     let prefix = format!("t{tenant}/log/u{unit:020}/");
-    let mut out: Vec<(u64, u64, String)> = target
-        .list(&prefix)?
+    let names = match after {
+        Some(a) => target.list_after(&prefix, a)?,
+        None => target.list(&prefix)?,
+    };
+    let mut out: Vec<(u64, u64, String)> = names
         .into_iter()
         .filter_map(|n| {
             let base = n.strip_prefix(&prefix)?.strip_suffix(".seg")?;
@@ -1508,6 +1659,78 @@ pub fn segments(
         .collect();
     out.sort();
     Ok(out)
+}
+
+/// Where a walk of a unit's archived segments stands (the gap check,
+/// SE2550): the next index the segments must hold, and the name of the
+/// last segment read, so the next walk lists only the names after it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GapWalk {
+    /// The next index the archive must hold; `None`: a walk from the
+    /// unit's first segment (a unit born after the backup, which restore
+    /// reads from there) that has read none yet.
+    pub need: Option<u64>,
+    /// The name of the last segment read; `None`: none yet (the walk lists
+    /// every segment).
+    pub after: Option<String>,
+}
+
+impl GapWalk {
+    /// A walk from a backup holding the unit at `index`: restore replays
+    /// from `index + 1`.
+    #[must_use]
+    pub fn from_index(index: u64) -> GapWalk {
+        GapWalk {
+            need: Some(index + 1),
+            after: None,
+        }
+    }
+
+    /// A walk from the unit's first archived segment: restore's start for
+    /// a unit the backup doesn't hold when its birth isn't replayed.
+    #[must_use]
+    pub fn from_first() -> GapWalk {
+        GapWalk::default()
+    }
+}
+
+/// A hole in a unit's archive: `at` is the first index missing, `next` the
+/// first index of the segment after it (so `at..next` is missing).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hole {
+    /// The first index missing.
+    pub at: u64,
+    /// The first index archived after the hole.
+    pub next: u64,
+}
+
+/// Walks `unit`'s segments from where `walk` stands, as restore's own gap
+/// check does, reading only the names after `walk.after`; moves `walk` up
+/// to the last segment that follows on. `Some`: a later segment starts past
+/// the next index needed, a hole restore can't cross (the walk stops before
+/// it, so the next call finds it again). `None`: the segments follow on, or
+/// there are none past `walk`.
+///
+/// # Errors
+/// The storage failed.
+pub fn gap_walk(
+    target: &dyn BackupTarget,
+    tenant: u64,
+    unit: u64,
+    walk: &mut GapWalk,
+) -> Result<Option<Hole>> {
+    for (first, last, name) in segments_after(target, tenant, unit, walk.after.as_deref())? {
+        let need = *walk.need.get_or_insert(first);
+        if first > need {
+            return Ok(Some(Hole {
+                at: need,
+                next: first,
+            }));
+        }
+        walk.need = Some(need.max(last + 1));
+        walk.after = Some(name);
+    }
+    Ok(None)
 }
 
 /// The first index after `index` that `unit`'s archived segments lack
@@ -1523,17 +1746,7 @@ pub fn gap_after(
     unit: u64,
     index: u64,
 ) -> Result<Option<u64>> {
-    let mut need = index + 1;
-    for (first, last, _) in segments(target, tenant, unit)? {
-        if last < need {
-            continue;
-        }
-        if first > need {
-            return Ok(Some(need));
-        }
-        need = last + 1;
-    }
-    Ok(None)
+    Ok(gap_walk(target, tenant, unit, &mut GapWalk::from_index(index))?.map(|h| h.at))
 }
 
 /// The applied index unit `u` had in its tenant's newest backup holding
