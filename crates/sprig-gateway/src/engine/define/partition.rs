@@ -327,15 +327,25 @@ pub(crate) fn wrap64(n: i128) -> i64 {
 }
 
 /// Whether partitioning expression `e` gives unsigned values, as the
-/// servers type it: an unsigned column, or `+`, `*`, `DIV` or `MOD` of
-/// one; `unsigned(c)` tells a column. Its bounds then compare as written
-/// (a negative one is 1563); a signed function's wrap ([`as_function`]).
+/// servers type it (black-box, SE2626 and SE2652, alike on both): an
+/// unsigned column; `+`, `-`, `*`, `DIV`, `MOD` (`%`, `MOD(a, b)`) with an
+/// unsigned operand on either side (`s - u` too: it fails 1690 below 0);
+/// unary `+`, `ABS`, `CEILING` and `FLOOR` of an unsigned value. Unary `-`
+/// is signed (`-u`, `ABS(-u)`, `-(u - 1)`), and so is everything else.
+/// `unsigned(c)` tells a column. Its bounds then compare as written (a
+/// negative one is 1563); a signed function's wrap ([`as_function`]).
 pub(crate) fn unsigned_expr(e: &E, unsigned: &dyn Fn(&str) -> bool) -> bool {
     match e {
         E::Col(c) => unsigned(c),
-        E::Bin2("+" | "*" | "DIV" | "MOD" | "%", a, b) => {
+        E::Bin2("+" | "-" | "*" | "DIV" | "MOD" | "%", a, b) => {
             unsigned_expr(a, unsigned) || unsigned_expr(b, unsigned)
         }
+        E::Unary("+", x) => unsigned_expr(x, unsigned),
+        E::Func(n, a) => match (n.as_str(), a.as_slice()) {
+            ("abs" | "ceiling" | "floor", [x]) => unsigned_expr(x, unsigned),
+            ("mod", [x, y]) => unsigned_expr(x, unsigned) || unsigned_expr(y, unsigned),
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -793,7 +803,12 @@ pub(crate) fn check(spec: &Spec, def: &Def, mysql: bool, judge: Judge) -> Result
     // Values as the function compares them (SE2626).
     let unsigned = spec_unsigned(spec, def);
     let compared = as_function(spec, unsigned);
-    if !spec.columns {
+    // The values' domain (SE2626) is judged when the partitioning is
+    // stated, or a column it reads changes type (both servers: 1563 for a
+    // negative bound once the column is unsigned); a partitioning kept as
+    // stored was judged when it was taken (SE2654: a table an older build
+    // took with a negative bound on an unsigned function still alters).
+    if !spec.columns && judge != Judge::Kept {
         domain(spec, unsigned)?;
     }
     let mut names: Vec<String> = Vec::new();

@@ -388,7 +388,7 @@ impl PassSession {
                     let (c, _, _, rule, parts) = &resolved[0];
                     let mut t = sql.to_owned();
                     t.replace_range(c.at..c.end, "");
-                    crate::engine::partition::condition(&rule.spec, parts)
+                    crate::engine::partition::condition(&rule.spec, parts, rule.unsigned)
                         .and_then(|cond| select_splice(&t, &cond))
                         .is_some()
                 } =>
@@ -398,14 +398,16 @@ impl PassSession {
                 let (c, _, _, rule, parts) = &resolved[0];
                 let mut t = sql.to_owned();
                 t.replace_range(c.at..c.end, "");
-                let cond =
-                    crate::engine::partition::condition(&rule.spec, parts).unwrap_or_default();
+                let cond = crate::engine::partition::condition(&rule.spec, parts, rule.unsigned)
+                    .unwrap_or_default();
                 select_splice(&t, &cond).unwrap_or(t)
             }
             "SELECT" | "WITH" => {
                 let mut s = sql.to_owned();
                 for (c, db, _, rule, parts) in resolved.iter().rev() {
-                    let Some(cond) = crate::engine::partition::condition(&rule.spec, parts) else {
+                    let Some(cond) =
+                        crate::engine::partition::condition(&rule.spec, parts, rule.unsigned)
+                    else {
                         return Ok(None);
                     };
                     let alias = if alias_follows(&sql[c.end..]) {
@@ -441,7 +443,9 @@ impl PassSession {
                     let e = refused("PARTITION (...) in an UPDATE or DELETE of several tables");
                     return Ok(Some(self.fail(out, &e).await?));
                 };
-                let Some(cond) = crate::engine::partition::condition(&rule.spec, parts) else {
+                let Some(cond) =
+                    crate::engine::partition::condition(&rule.spec, parts, rule.unsigned)
+                else {
                     return Ok(None);
                 };
                 if kind == "UPDATE" {
@@ -576,8 +580,12 @@ impl PassSession {
                 };
                 if let Some(which) = names {
                     // The values as the function compares them (SE2626).
-                    let spec = &as_function(spec, spec_unsigned(spec, &old));
-                    let Some(cond) = crate::engine::partition::condition(spec, &which) else {
+                    // The rows as stored, those an older build placed by a
+                    // wrapped value too (SE2653).
+                    let unsigned = spec_unsigned(spec, &old);
+                    let spec = &as_function(spec, unsigned);
+                    let Some(cond) = crate::engine::partition::condition(spec, &which, unsigned)
+                    else {
                         return Err(refused(
                             "dropping or truncating a partition of a table partitioned by KEY",
                         ));
@@ -683,7 +691,9 @@ async fn check_rows(
     spec: &Spec,
 ) -> Result<()> {
     let all: Vec<usize> = (0..spec.parts.len()).collect();
-    let Some(cond) = crate::engine::partition::condition(spec, &all) else {
+    // Every row must fit by its value (SE2653: one an older build placed
+    // by a wrapped value doesn't fit a new layout that takes no such value).
+    let Some(cond) = crate::engine::partition::condition(spec, &all, false) else {
         return Ok(());
     };
     let shown = shown_value(spec);

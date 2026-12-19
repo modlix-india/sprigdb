@@ -31,7 +31,10 @@ import java.util.regex.Pattern;
  *       request crosses a node-to-node hop; a readFrom=follower connection reads on a copy. Control: smart=off through
  *       the same non-leader seed is forwarded.
  *   <li>D2: 16 connections run bank transfers while the leader's gateway is killed (kill -9), 3 times: every connection
- *       commits again within the election + 0.3 s, the balances add up, no acknowledged transfer is missing.
+ *       has the new leader's answer to the BEGIN of a transfer begun after the kill within the election + 0.3 s (the
+ *       driver's share; SE2695), the balances add up, no acknowledged transfer is missing. When every connection
+ *       committed again (the new leader's first commits) is printed, not bounded. d2frozen: an answer within
+ *       max(election, the 2 s liveness timeout) + 0.6 s.
  * </ul>
  */
 public final class SmartLive {
@@ -298,58 +301,89 @@ public final class SmartLive {
         final List<Long> commits = new ArrayList<>();
         /** When each acknowledged transfer began. */
         final List<Long> starts = new ArrayList<>();
+        /** When each transfer whose BEGIN was answered began, and the answer (SE2695). */
+        final List<Long> answerStarts = new ArrayList<>();
+        final List<Long> answers = new ArrayList<>();
         final List<String> errs = new ArrayList<>();
     }
 
     static void bank(Connection c, int w, AtomicBoolean stop, Worker rec) {
         long seq = 0;
         long r = 0x9E3779B97F4A7C15L ^ (w + 1);
-        try (PreparedStatement up = c.prepareStatement("UPDATE bank SET bal = bal + ? WHERE id = ?");
-             PreparedStatement led = c.prepareStatement("INSERT INTO ledger VALUES (?)")) {
-            c.setAutoCommit(false);
-            while (!stop.get()) {
-                r ^= r << 13;
-                r ^= r >>> 7;
-                r ^= r << 17;
-                long a = Long.remainderUnsigned(r, 100) + 1, b = Long.remainderUnsigned(r >>> 20, 100) + 1;
-                if (a == b) {
-                    continue;
-                }
-                long x = 1 + Long.remainderUnsigned(r, 7);
-                long uid = w * 100_000_000L + ++seq;
-                long lo = Math.min(a, b), hi = Math.max(a, b), dlo = a < b ? -x : x;
-                long began = System.nanoTime();
-                try {
-                    up.setLong(1, dlo);
-                    up.setLong(2, lo);
-                    up.executeUpdate();
-                    up.setLong(1, -dlo);
-                    up.setLong(2, hi);
-                    up.executeUpdate();
-                    led.setLong(1, uid);
-                    led.executeUpdate();
-                    c.commit();
-                    synchronized (rec) {
-                        rec.acked.add(uid);
-                        rec.commits.add(System.nanoTime());
-                        rec.starts.add(began);
+        // A prepare lost to a leader move (the session closed: "served by another node now") is tried again, as
+        // cluster_live.rs's worker goes on after any error; it used to end the worker (SE2695).
+        while (!stop.get()) {
+            try (PreparedStatement up = c.prepareStatement("UPDATE bank SET bal = bal + ? WHERE id = ?");
+                 PreparedStatement led = c.prepareStatement("INSERT INTO ledger VALUES (?)")) {
+                c.setAutoCommit(false);
+                SprigConnection sc = c.unwrap(SprigConnection.class);
+                ClusterSession cs = cs(c);
+                while (!stop.get()) {
+                    r ^= r << 13;
+                    r ^= r >>> 7;
+                    r ^= r << 17;
+                    long a = Long.remainderUnsigned(r, 100) + 1, b = Long.remainderUnsigned(r >>> 20, 100) + 1;
+                    if (a == b) {
+                        continue;
                     }
-                } catch (SQLException e) {
-                    synchronized (rec) {
-                        if (rec.errs.size() < 3) {
-                            rec.errs.add(e.getClass().getSimpleName() + ": " + e.getMessage());
+                    long x = 1 + Long.remainderUnsigned(r, 7);
+                    long uid = w * 100_000_000L + ++seq;
+                    long lo = Math.min(a, b), hi = Math.max(a, b), dlo = a < b ? -x : x;
+                    long began = System.nanoTime();
+                    try {
+                        // BEGIN on its own, so its answer is timed apart from the first UPDATE's (SE2695).
+                        sc.begin();
+                        long answered = System.nanoTime();
+                        if (cs.inTransaction()) { // a BEGIN went out and was answered (not skipped after a lost one)
+                            synchronized (rec) {
+                                rec.answerStarts.add(began);
+                                rec.answers.add(answered);
+                            }
+                        }
+                        up.setLong(1, dlo);
+                        up.setLong(2, lo);
+                        up.executeUpdate();
+                        up.setLong(1, -dlo);
+                        up.setLong(2, hi);
+                        up.executeUpdate();
+                        led.setLong(1, uid);
+                        led.executeUpdate();
+                        c.commit();
+                        synchronized (rec) {
+                            rec.acked.add(uid);
+                            rec.commits.add(System.nanoTime());
+                            rec.starts.add(began);
+                        }
+                    } catch (SQLException e) {
+                        synchronized (rec) {
+                            if (rec.errs.size() < 3) {
+                                rec.errs.add(e.getClass().getSimpleName() + ": " + e.getMessage());
+                            }
+                        }
+                        try {
+                            c.rollback();
+                        } catch (SQLException ignored) {
+                            // the next transfer tries again
                         }
                     }
-                    try {
-                        c.rollback();
-                    } catch (SQLException ignored) {
-                        // the next transfer tries again
+                }
+            } catch (SQLException e) {
+                synchronized (rec) {
+                    if (rec.errs.size() < 3) {
+                        rec.errs.add("prepare: " + e);
                     }
                 }
-            }
-        } catch (SQLException e) {
-            synchronized (rec) {
-                rec.errs.add("prepare: " + e);
+                try {
+                    c.rollback();
+                } catch (SQLException ignored) {
+                    // the next prepare tries again
+                }
+                try {
+                    Thread.sleep(20);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
             }
         }
     }
@@ -372,14 +406,35 @@ public final class SmartLive {
         List<String> report = new ArrayList<>();
         boolean slow = false;
         for (int round = 1; round <= 3; round++) {
+            // The 16 connections, all on one node: after a restart or a freeze the node that came back may take its
+            // preferred leadership back while they open (a leader move, not a failure), so they open again then (as
+            // cluster_live.rs does; SE2695).
             List<Connection> conns = new ArrayList<>();
             String leader = null;
-            for (int i = 0; i < 16; i++) {
-                Connection c = open(u);
-                conns.add(c);
-                String n = cs(c).node();
-                check(leader == null || leader.equals(n), "connections on " + leader + " and " + n);
-                leader = n;
+            for (int attempt = 1; ; attempt++) {
+                conns.clear();
+                leader = null;
+                String split = null;
+                for (int i = 0; i < 16; i++) {
+                    Connection c = open(u);
+                    conns.add(c);
+                    String n = cs(c).node();
+                    if (leader == null) {
+                        leader = n;
+                    } else if (!leader.equals(n)) {
+                        split = n;
+                    }
+                }
+                if (split == null) {
+                    break;
+                }
+                System.out.println("round " + round + ": connections opened on " + leader + " and " + split
+                        + " (a leader move); again (" + attempt + ")");
+                check(attempt < 10, "round " + round + ": the leader kept moving");
+                for (Connection c : conns) {
+                    c.close();
+                }
+                Thread.sleep(2000);
             }
             int l = gwOf(leader);
             AtomicBoolean stop = new AtomicBoolean();
@@ -428,6 +483,7 @@ public final class SmartLive {
                 t.join();
             }
             long back = 0;
+            long answer = 0;
             List<Long> acked = new ArrayList<>();
             for (int i = 0; i < 16; i++) {
                 Worker rec = recs.get(i);
@@ -441,9 +497,18 @@ public final class SmartLive {
                     }
                 }
                 back = Math.max(back, took);
+                // Answered: the new leader answers the BEGIN of the first transfer begun after the kill (SE2695).
+                long ans = Long.MAX_VALUE;
+                for (int k = 0; k < rec.answers.size(); k++) {
+                    if (rec.answerStarts.get(k) > killed) {
+                        ans = rec.answers.get(k) - killed;
+                        break;
+                    }
+                }
+                answer = Math.max(answer, ans);
                 acked.addAll(rec.acked);
-                System.out.printf("round %d worker %d: %d commits, back after %.3f s, first errors %s%n", round, i,
-                        rec.acked.size(), took / 1e9, rec.errs);
+                System.out.printf("round %d worker %d: %d commits, answered after %.3f s, back after %.3f s, first errors %s%n",
+                        round, i, rec.acked.size(), ans / 1e9, took / 1e9, rec.errs);
             }
             long sum;
             Set<Long> present = new HashSet<>();
@@ -465,19 +530,22 @@ public final class SmartLive {
                 }
             }
             long missing = acked.stream().filter(x -> !present.contains(x)).count();
+            // The driver's share (SE2695): from the election, and for a frozen leader from the liveness timeout too,
+            // until every connection has the new leader's answer. The first commits after it are the server's (commit
+            // share), not bounded.
+            long from = frozen ? Math.max(elected, 2_000_000_000L) : elected;
             String line = String.format(
-                    "D2" + (frozen ? " frozen" : "") + " round %d: " + (frozen ? "froze" : "killed") + " gw%d; new leader named after %.3f s; every connection committing again after %.3f s (driver share %.3f s); %d acknowledged, %d missing, sum %d",
-                    round, l, elected / 1e9, back / 1e9,
-                    // The driver's share: past the election, and for a frozen leader past the liveness timeout too.
-                    (back - (frozen ? Math.max(elected, 2_000_000_000L) : elected)) / 1e9, acked.size(), missing, sum);
+                    "D2" + (frozen ? " frozen" : "") + " round %d: " + (frozen ? "froze" : "killed") + " gw%d; new leader named after %.3f s; every connection answered after %.3f s (driver share %.3f s), committing again after %.3f s (commit share %.3f s); %d acknowledged, %d missing, sum %d",
+                    round, l, elected / 1e9, answer / 1e9, Math.max(0, answer - from) / 1e9, back / 1e9,
+                    (back - from) / 1e9, acked.size(), missing, sum);
             System.out.println(line);
             report.add(line);
             check(sum == 100_000, "round " + round + ": the balances add up to " + sum);
             check(missing == 0, "round " + round + ": acknowledged writes lost");
             check(elected != 0, "round " + round + ": no new leader within 10 s");
-            long bound = frozen ? Math.max(elected, 2_000_000_000L) + 600_000_000L : elected + 300_000_000L;
-            if (back > bound) {
-                System.out.printf("round %d: back after %.3f s, over the bound %.3f s%n", round, back / 1e9, bound / 1e9);
+            long bound = from + (frozen ? 600_000_000L : 300_000_000L);
+            if (answer > bound) {
+                System.out.printf("round %d: answered after %.3f s, over the bound %.3f s%n", round, answer / 1e9, bound / 1e9);
                 slow = true;
             }
             for (Connection c : conns) {
@@ -496,7 +564,7 @@ public final class SmartLive {
             Thread.sleep(5000);
         }
         report.forEach(System.out::println);
-        check(!slow, frozen ? "D2 frozen: a round over max(election, 2.0 s) + 0.6 s" : "D2: a driver share over 0.3 s");
+        check(!slow, frozen ? "D2 frozen: a driver share over 0.6 s past max(election, 2.0 s)" : "D2: a driver share over 0.3 s");
         System.out.println(frozen ? "D2 FROZEN PASS" : "D2 PASS");
     }
 

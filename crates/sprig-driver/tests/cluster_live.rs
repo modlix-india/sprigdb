@@ -8,14 +8,16 @@
 //!   control: its login is forwarded.
 //! - **d2**: 16 sessions run bank transfers while the unit's leader (as the
 //!   nodes report it just before the kill) is killed (`kill -9`), three
-//!   times: every session commits a transfer begun after the kill within
-//!   0.3 s of a survivor naming the new leader (the driver's share; SE2503,
-//!   the Go and Java rule), the balances still add up, and no acknowledged
-//!   transfer is missing.
+//!   times: every session has the new leader's answer to the `BEGIN` of a
+//!   transfer begun after the kill within 0.3 s of a survivor naming the new
+//!   leader (the driver's share; SE2695, after SE2503 and SE2547; the Go and
+//!   Java rule), the balances still add up, and no acknowledged transfer is
+//!   missing. Each round also prints when every session committed again
+//!   (the new leader's first commits: the server's write path, no bound).
 //! - **d2 frozen** (review18 #3): the same, but the leader's process is
 //!   frozen (`stack.sh pause`, SIGSTOP: its sockets stay open and answer
-//!   nothing) and resumed (`cont`) after the round: every session commits
-//!   again within 0.6 s of the later of the election and the liveness
+//!   nothing) and resumed (`cont`) after the round: every session has an
+//!   answer again within 0.6 s of the later of the election and the liveness
 //!   timeout (2 s), which is how long a silent socket is waited for.
 //!
 //! ```sh
@@ -337,6 +339,8 @@ struct Worker {
     /// When each acknowledged transfer began, beside its commit.
     starts: Vec<Instant>,
     commits: Vec<Instant>,
+    /// When each transfer whose `BEGIN` was answered began, and the answer.
+    answers: Vec<(Instant, Instant)>,
     errors: Vec<(Instant, String)>,
 }
 
@@ -346,9 +350,11 @@ async fn transfer(
     a: i64,
     b: i64,
     x: i64,
+    answered: &mut Option<Instant>,
 ) -> sprig_driver::Result<()> {
     let (lo, hi, dlo, dhi) = if a < b { (a, b, -x, x) } else { (b, a, x, -x) };
     s.query("BEGIN").await?;
+    *answered = Some(Instant::now());
     s.query_params(
         "UPDATE bank SET bal = bal + ? WHERE id = ?",
         &[Value::Int(dlo), Value::Int(lo)],
@@ -380,7 +386,13 @@ async fn worker(s: ClusterSession, w: u64, stop: Arc<AtomicBool>, rec: Arc<Mutex
         seq += 1;
         let uid = i64::try_from(w).unwrap() * 100_000_000 + seq;
         let began = Instant::now();
-        match transfer(&s, uid, a, b, 1 + i64::try_from(r % 7).unwrap()).await {
+        let mut answered = None;
+        let x = 1 + i64::try_from(r % 7).unwrap();
+        let res = transfer(&s, uid, a, b, x, &mut answered).await;
+        if let Some(t) = answered {
+            rec.lock().unwrap().answers.push((began, t));
+        }
+        match res {
             Ok(()) => {
                 let mut g = rec.lock().unwrap();
                 g.acked.push(uid);
@@ -524,6 +536,7 @@ async fn d2(frozen: bool) {
             t.await.unwrap();
         }
         let mut back = Vec::new();
+        let mut answer = Vec::new();
         let mut acked = Vec::new();
         for (w, rec) in recs.iter().enumerate() {
             let g = rec.lock().unwrap();
@@ -537,6 +550,14 @@ async fn d2(frozen: bool) {
                 .map(|(_, c)| *c);
             let took = after.map(|t| t - killed);
             back.push(took);
+            // Answered: the new leader answers the BEGIN of the first
+            // transfer begun after the kill (SE2695).
+            let ans = g
+                .answers
+                .iter()
+                .find(|(s, _)| *s > killed)
+                .map(|(_, a)| *a - killed);
+            answer.push(ans);
             acked.extend(g.acked.iter().copied());
             let errs: Vec<&String> = g
                 .errors
@@ -546,7 +567,8 @@ async fn d2(frozen: bool) {
                 .take(3)
                 .collect();
             println!(
-                "round {round} worker {w}: {} commits, back after {took:?}, first errors {errs:?}",
+                "round {round} worker {w}: {} commits, answered after {ans:?}, back after {took:?}, \
+                 first errors {errs:?}",
                 g.acked.len()
             );
         }
@@ -555,12 +577,23 @@ async fn d2(frozen: bool) {
             .map(|t| t.unwrap_or(Duration::MAX))
             .max()
             .unwrap();
-        // The driver's share: past the election, and for a frozen leader
-        // past the liveness timeout too (nothing can tell it sooner).
-        let share = elected.map(|e| max.saturating_sub(if frozen { e.max(liveness) } else { e }));
+        let amax = answer
+            .iter()
+            .map(|t| t.unwrap_or(Duration::MAX))
+            .max()
+            .unwrap();
+        // The driver's share (SE2695): from the election, and for a frozen
+        // leader from the liveness timeout too (nothing can tell it sooner),
+        // until every session has the new leader's answer. The first commits
+        // after it are the server's write path just after an election: shown
+        // (commit share), not bounded.
+        let from = elected.map(|e| if frozen { e.max(liveness) } else { e });
+        let share = from.map(|f| amax.saturating_sub(f));
+        let commit_share = from.map(|f| max.saturating_sub(f));
         println!(
-            "round {round}: {what} gw{l}; new leader named after {elected:?}; \
-             every session committing again after {max:?} (driver share {share:?}); new layout {:?}",
+            "round {round}: {what} gw{l}; new leader named after {elected:?}; every session answered \
+             after {amax:?} (driver share {share:?}), committing again after {max:?} (commit share \
+             {commit_share:?}); new layout {:?}",
             c.layout()
         );
         // Nothing acknowledged is lost, and the money adds up.
@@ -589,7 +622,8 @@ async fn d2(frozen: bool) {
         let missing = acked.iter().filter(|u| !present.contains(*u)).count();
         let line = format!(
             "D2{} round {round}: {what} gw{l}; new leader named after {elected:?}; every session \
-             committing again after {max:?} (driver share {share:?}); {} acknowledged, {missing} missing",
+             answered after {amax:?} (driver share {share:?}), committing again after {max:?} (commit \
+             share {commit_share:?}); {} acknowledged, {missing} missing",
             if frozen { " frozen" } else { "" },
             acked.len()
         );
@@ -601,7 +635,8 @@ async fn d2(frozen: bool) {
         match share {
             None => late.push(format!("round {round}: no new leader named within 10 s")),
             Some(d) if d > bound => late.push(format!(
-                "round {round}: driver share {d:?} over {bound:?} (back after {max:?}, election {elected:?})"
+                "round {round}: driver share {d:?} over {bound:?} (answered after {amax:?}, back after \
+                 {max:?}, election {elected:?})"
             )),
             Some(_) => {}
         }

@@ -821,7 +821,7 @@ impl Engine {
             let batch = tx.scan(&lo, &end, false, WALK_BATCH)?;
             for (k, v) in &batch {
                 let row = row::decode(def, &sp, k, v)?;
-                if let Ok(partition::Placed::In(i)) = rule.place(def, &row, &a)
+                if let Ok(partition::Placed::In(i)) = rule.place_stored(def, &row, &a)
                     && let Some(c) = counts.get_mut(i)
                 {
                     *c += 1;

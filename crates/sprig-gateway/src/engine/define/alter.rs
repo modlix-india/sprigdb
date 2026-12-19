@@ -1078,15 +1078,22 @@ fn run(d: &mut Def, clauses: Vec<Clause>, cx: &Ctx, notes: &mut Vec<Note>) -> Re
     Ok(())
 }
 
-/// The types of the columns a partitioning expression reads, in its order
-/// (`None`: no expression).
-fn expr_types(d: &Def) -> Option<Vec<Option<String>>> {
+/// A column's base type and whether it is unsigned.
+type ReadType = (String, bool);
+
+/// The types of the columns a partitioning expression reads, in its order,
+/// signedness included (SE2654: `MODIFY s BIGINT UNSIGNED` under a bound
+/// of -5 is 1563 on both servers) (`None`: no expression).
+fn expr_types(d: &Def) -> Option<Vec<Option<ReadType>>> {
     let s = d.partition.as_ref()?;
     s.expr.as_ref()?;
     Some(
         s.read_columns(d)
             .iter()
-            .map(|c| d.col(c).map(|i| d.cols[i].ty.base.clone()))
+            .map(|c| {
+                d.col(c)
+                    .map(|i| (d.cols[i].ty.base.clone(), d.cols[i].ty.unsigned))
+            })
             .collect(),
     )
 }

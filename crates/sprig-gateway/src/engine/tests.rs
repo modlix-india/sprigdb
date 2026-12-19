@@ -2347,6 +2347,7 @@ mod kvfilter_differential;
 mod lockrows;
 mod multiwrite;
 mod online;
+mod partstored;
 mod rewrite;
 mod stats;
 mod tenant_wall;

@@ -2015,6 +2015,113 @@ fn a_decimal_scale_3307_took_serves_3306_and_defaults_get_the_ports_bounds() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// SE2652 (review21 L2): a negative bound or list value on a function the
+/// servers type unsigned is 1563 on both ports (black-box,
+/// target/delegate/fix21/probe); one on a signed function (unary `-`, a
+/// signed column) is taken. Before, only `+ * DIV MOD` of an unsigned
+/// column counted.
+#[test]
+fn a_negative_value_of_an_unsigned_function_is_1563_as_both_servers() {
+    let cols = "(u bigint unsigned not null, s bigint not null, i int unsigned not null)";
+    let mut wrong = Vec::new();
+    for c in [on_port(true), on_port(false)] {
+        let port = if c.mysql { 3306 } else { 3307 };
+        for (e, want) in [
+            ("u - 1", 1563),
+            ("s - u", 1563),
+            ("u - s", 1563),
+            ("+u", 1563),
+            ("abs(u)", 1563),
+            ("ceiling(u)", 1563),
+            ("floor(u)", 1563),
+            ("mod(u, 7)", 1563),
+            ("abs(u - 1)", 1563),
+            ("i - 1", 1563),
+            ("-u", 0),
+            ("abs(-u)", 0),
+            ("-(u - 1)", 0),
+            ("s - 1", 0),
+            ("abs(s)", 0),
+        ] {
+            for parts in [
+                "range ({e}) (partition p0 values less than (-5), partition p1 values less than maxvalue)",
+                "list ({e}) (partition p0 values in (-1), partition p1 values in (4, 5, 6, 10))",
+            ] {
+                let sql = format!(
+                    "create table e {cols} partition by {}",
+                    parts.replace("{e}", e)
+                );
+                let got = errno(create(&sql, &c));
+                if got != want {
+                    wrong.push(format!("{port} {sql}: {got}, want {want}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// SE2654 (review21 L4): a table an older build took with a negative bound
+/// on an unsigned function (before SE2626's 1563), as it stored it, takes
+/// every ALTER that keeps its partitioning (`Judge::Kept`, as SE2577). A
+/// statement that states the partitioning gets 1563, and so does a type
+/// change of a column it reads that makes a negative bound fall outside
+/// the function's domain (both servers: `MODIFY s BIGINT UNSIGNED` under a
+/// bound of -5 is 1563).
+#[test]
+fn a_kept_partitioning_with_a_negative_unsigned_bound_still_alters() {
+    let text = shown(
+        "create table t (u bigint unsigned not null, a int) partition by range (u) \
+         (partition p0 values less than (5), partition p1 values less than maxvalue)",
+    );
+    assert!(text.contains("VALUES LESS THAN (5)"), "{text}");
+    let text = text.replace("VALUES LESS THAN (5)", "VALUES LESS THAN (-1)");
+    let d = super::parse_stored(&text).unwrap_or_else(|e| panic!("parse_stored: {e}"));
+    let mut wrong = Vec::new();
+    for mysql in [false, true] {
+        let c = on_port(mysql);
+        for sql in [
+            "ALTER TABLE t ADD COLUMN c INT",
+            "ALTER TABLE t ADD INDEX (a)",
+            "ALTER TABLE t MODIFY a BIGINT",
+            "ALTER TABLE t RENAME COLUMN a TO b",
+            "ALTER TABLE t COMMENT 'x'",
+        ] {
+            if let Err(e) = alter(&d, sql, &c) {
+                wrong.push(format!("{sql} (mysql {mysql}): {e}"));
+            }
+        }
+        let got = errno(alter(
+            &d,
+            "ALTER TABLE t PARTITION BY RANGE (u) (PARTITION p0 VALUES LESS THAN (-1), \
+             PARTITION p1 VALUES LESS THAN MAXVALUE)",
+            &c,
+        ));
+        if got != 1563 {
+            wrong.push(format!("restated (mysql {mysql}): {got}, want 1563"));
+        }
+    }
+    // A signed table retyped unsigned under a negative bound (Retyped).
+    let s = super::parse_stored(&shown(
+        "create table r (s bigint not null) partition by range (s) \
+         (partition p0 values less than (-5), partition p1 values less than maxvalue)",
+    ))
+    .unwrap_or_else(|e| panic!("parse_stored: {e}"));
+    for mysql in [false, true] {
+        let got = errno(alter(
+            &s,
+            "ALTER TABLE r MODIFY s BIGINT UNSIGNED NOT NULL",
+            &on_port(mysql),
+        ));
+        if got != 1563 {
+            wrong.push(format!(
+                "retyped unsigned (mysql {mysql}): {got}, want 1563"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// SE2466, SE2562 (R1): `REFERENCE` (alone, or `= ON|OFF|1|0`) on both
 /// ports: stored in the definition's text and read back from it, never
 /// shown, not copied by `LIKE`, changed by `ALTER TABLE`; with `SHARDS` above

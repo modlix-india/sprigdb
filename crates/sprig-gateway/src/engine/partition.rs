@@ -57,6 +57,8 @@ pub(crate) struct Rule {
     pub expr: Option<CExpr>,
     /// The columns of `COLUMNS` partitioning (positions in the table).
     pub cols: Vec<usize>,
+    /// The function gives unsigned values ([`unsigned_expr`]).
+    pub unsigned: bool,
 }
 
 /// Where a row goes.
@@ -119,7 +121,12 @@ impl Rule {
             })
         });
         let spec = as_function(spec, unsigned);
-        Self { spec, expr, cols }
+        Self {
+            spec,
+            expr,
+            cols,
+            unsigned,
+        }
     }
 
     /// The value the partitioning expression gives `row` (`None`: NULL).
@@ -154,37 +161,74 @@ impl Rule {
                 };
                 Ok(Placed::In(usize::try_from(k).unwrap_or(0)))
             }
-            Method::Range => {
-                let v = self.value(row, a)?;
-                let Some(v) = v else {
-                    return Ok(Placed::In(0));
-                };
-                for (i, p) in self.spec.parts.iter().enumerate() {
-                    if let Values::LessThan(b) = &p.values {
-                        match b.first() {
-                            Some(Lit::Max) => return Ok(Placed::In(i)),
-                            Some(Lit::Int(hi)) if v < *hi => return Ok(Placed::In(i)),
-                            _ => {}
-                        }
+            Method::Range | Method::List => Ok(self.place_value(self.value(row, a)?)),
+        }
+    }
+
+    /// Where a `RANGE` or `LIST` function's value `v` goes (`None`: NULL).
+    fn place_value(&self, v: Option<i128>) -> Placed {
+        if self.spec.method == Method::Range {
+            let Some(v) = v else {
+                return Placed::In(0);
+            };
+            for (i, p) in self.spec.parts.iter().enumerate() {
+                if let Values::LessThan(b) = &p.values {
+                    match b.first() {
+                        Some(Lit::Max) => return Placed::In(i),
+                        Some(Lit::Int(hi)) if v < *hi => return Placed::In(i),
+                        _ => {}
                     }
                 }
-                Ok(Placed::Nowhere(v.to_string()))
             }
-            Method::List => {
-                let v = self.value(row, a)?;
-                let want = v.map_or(Lit::Null, Lit::Int);
-                for (i, p) in self.spec.parts.iter().enumerate() {
-                    if let Values::In(items) = &p.values
-                        && items.iter().any(|t| t.first() == Some(&want))
-                    {
-                        return Ok(Placed::In(i));
-                    }
-                }
-                Ok(Placed::Nowhere(
-                    v.map_or_else(|| "NULL".to_owned(), |x| x.to_string()),
-                ))
+            return Placed::Nowhere(v.to_string());
+        }
+        let want = v.map_or(Lit::Null, Lit::Int);
+        for (i, p) in self.spec.parts.iter().enumerate() {
+            if let Values::In(items) = &p.values
+                && items.iter().any(|t| t.first() == Some(&want))
+            {
+                return Placed::In(i);
             }
         }
+        Placed::Nowhere(v.map_or_else(|| "NULL".to_owned(), |x| x.to_string()))
+    }
+
+    /// Where a stored `row` is (SE2653): where [`Rule::place`] puts it;
+    /// else, for an unsigned function's value above `i64::MAX` that no
+    /// partition takes, where builds before SE2626 put it: by its wrapped
+    /// signed value. Those builds took such rows (the servers answer 1526),
+    /// so `PARTITION (p)`, `DROP` / `TRUNCATE PARTITION` and the counts
+    /// find them there; a new value is judged by [`Rule::place`] alone.
+    ///
+    /// # Errors
+    /// The expression's.
+    pub(crate) fn place_stored(
+        &self,
+        def: &TableDef,
+        row: &[Datum],
+        a: &Args<'_>,
+    ) -> Result<Placed> {
+        let placed = self.place(def, row, a)?;
+        if !matches!(placed, Placed::Nowhere(_)) || !self.wraps_stored() {
+            return Ok(placed);
+        }
+        match self.value(row, a)? {
+            Some(v) if v > i128::from(i64::MAX) => {
+                match self.place_value(Some(i128::from(wrap64(v)))) {
+                    Placed::In(i) => Ok(Placed::In(i)),
+                    _ => Ok(placed),
+                }
+            }
+            _ => Ok(placed),
+        }
+    }
+
+    /// Whether rows builds before SE2626 placed by a wrapped value can be
+    /// stored under this rule: an unsigned `RANGE` or `LIST` function.
+    fn wraps_stored(&self) -> bool {
+        self.unsigned
+            && !self.spec.columns
+            && matches!(self.spec.method, Method::Range | Method::List)
     }
 
     /// Row value `d` of column `c` against literal `l`.
@@ -591,15 +635,28 @@ pub(crate) fn not_selected() -> SprigError {
 
 /// The partition checks of a row version written to `def` (object
 /// `object`): 1526 when no partition takes it, 1748 when the statement's
-/// `PARTITION (...)` doesn't name its partition.
+/// `PARTITION (...)` doesn't name its partition. `old`: the version an
+/// `UPDATE` replaces; one that keeps the function's value stays where it is
+/// stored ([`Rule::place_stored`], SE2653).
 ///
 /// # Errors
 /// As above; the expression's.
-pub(crate) fn check_row(def: &TableDef, row: &[Datum], a: &Args<'_>) -> Result<()> {
+pub(crate) fn check_row(
+    def: &TableDef,
+    row: &[Datum],
+    old: Option<&[Datum]>,
+    a: &Args<'_>,
+) -> Result<()> {
     let Some(rule) = &def.partition else {
         return Ok(());
     };
-    let placed = rule.place(def, row, a)?;
+    let mut placed = rule.place(def, row, a)?;
+    if matches!(placed, Placed::Nowhere(_))
+        && let Some(old) = old
+        && rule.value(old, a)? == rule.value(row, a)?
+    {
+        placed = rule.place_stored(def, row, a)?;
+    }
     if let Placed::Nowhere(v) = &placed {
         return Err(nowhere(v));
     }
@@ -654,9 +711,12 @@ fn below(cols: &[String], bound: &[Lit]) -> Option<String> {
 
 /// SQL text true for exactly the rows of partitions `which` of `spec`, over
 /// the table's columns unqualified; `None` for `KEY` partitioning, whose
-/// hash isn't known here.
+/// hash isn't known here. `stored` (an unsigned `RANGE` or `LIST`
+/// function's rows as stored, SE2653): also the rows builds before SE2626
+/// placed there by their wrapped value ([`Rule::place_stored`]); a new
+/// layout's check judges rows by the values alone.
 #[allow(clippy::too_many_lines)] // one arm per method
-pub(crate) fn condition(spec: &Spec, which: &[usize]) -> Option<String> {
+pub(crate) fn condition(spec: &Spec, which: &[usize], stored: bool) -> Option<String> {
     use super::define::expr::{print, quote_name};
     let n = spec.parts.len();
     // `MOD` as `%`: the statement this goes into reads only `%` (SE2530).
@@ -786,12 +846,81 @@ pub(crate) fn condition(spec: &Spec, which: &[usize]) -> Option<String> {
             _ => return None,
         };
         ors.push(c);
+        if stored
+            && !spec.columns
+            && let Some(e) = &e
+            && let Some(w) = wrapped_rows(spec, i, e)
+        {
+            ors.push(w);
+        }
     }
     Some(if ors.is_empty() {
         "0".to_owned()
     } else {
         format!("({})", ors.join(" OR "))
     })
+}
+
+/// 2^64: an unsigned value above `i64::MAX` is its wrapped value plus this.
+const TWO_64: i128 = 1 << 64;
+
+/// SQL text true for the rows of partition `i` of `spec` (an unsigned
+/// function `e`) that no partition takes by their value and that builds
+/// before SE2626 placed in `i` by their wrapped value `e - 2^64`
+/// ([`Rule::place_stored`]); `None` when there can be none.
+fn wrapped_rows(spec: &Spec, i: usize, e: &str) -> Option<String> {
+    let top = i128::from(i64::MAX) + 1;
+    let max = i128::from(u64::MAX);
+    match (&spec.method, &spec.parts.get(i)?.values) {
+        (Method::Range, Values::LessThan(hi)) => {
+            // Taken by no partition: at or above the last bound.
+            let last = match spec.parts.last()?.values {
+                Values::LessThan(ref b) => match b.first()? {
+                    Lit::Int(l) => *l,
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            let hi = match hi.first()? {
+                Lit::Int(h) => *h + TWO_64,
+                _ => return None,
+            };
+            let lo = match i.checked_sub(1).map(|k| &spec.parts[k].values) {
+                Some(Values::LessThan(b)) => match b.first()? {
+                    Lit::Int(l) => *l + TWO_64,
+                    _ => return None,
+                },
+                _ => i128::MIN,
+            };
+            let lo = lo.max(top).max(last);
+            if lo > max || lo >= hi {
+                return None;
+            }
+            Some(if hi > max {
+                format!("{e} >= {lo}")
+            } else {
+                format!("({e} >= {lo} AND {e} < {hi})")
+            })
+        }
+        (Method::List, Values::In(items)) => {
+            let listed = |v: i128| {
+                spec.parts.iter().any(|p| {
+                    matches!(&p.values, Values::In(t) if t.iter().any(|x| x.first() == Some(&Lit::Int(v))))
+                })
+            };
+            let vals: Vec<String> = items
+                .iter()
+                .filter_map(|t| match t.first() {
+                    Some(Lit::Int(v)) if *v < 0 && *v >= i128::from(i64::MIN) => Some(*v + TWO_64),
+                    _ => None,
+                })
+                .filter(|c| !listed(*c))
+                .map(|c| c.to_string())
+                .collect();
+            (!vals.is_empty()).then(|| format!("{e} IN ({})", vals.join(", ")))
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -998,10 +1127,10 @@ mod tests {
             "PARTITION BY LIST (id MOD 3) (PARTITION x VALUES IN (0), \
              PARTITION y VALUES IN (1), PARTITION z VALUES IN (2))",
         );
-        let c = condition(&rule.spec, &[0, 2]).unwrap();
+        let c = condition(&rule.spec, &[0, 2], false).unwrap();
         assert_eq!(c, "(((`id` % 3) IN (0)) OR ((`id` % 3) IN (2)))");
         let (_, rule) = rule_of("PARTITION BY HASH (id MOD 7) PARTITIONS 4");
-        let c = condition(&rule.spec, &[1]).unwrap();
+        let c = condition(&rule.spec, &[1], false).unwrap();
         assert!(!c.contains(" MOD "), "{c}");
         assert_eq!(
             c,
@@ -1188,9 +1317,40 @@ mod tests {
         // written.
         let (_, rule) = wide_rule(ub);
         assert_eq!(
-            condition(&rule.spec, &[2]).unwrap(),
+            condition(&rule.spec, &[2], false).unwrap(),
             "(((`u`) >= 9223372036854775808 AND (`u`) < 10000000000000000000))"
         );
+    }
+
+    /// SE2652 (review21 L2): `-`, unary `+`, `ABS`, `CEILING`, `FLOOR` and
+    /// `MOD(..)` of an unsigned value give unsigned values on both servers
+    /// (black-box, target/delegate/fix21/probe): a bound above `i64::MAX`
+    /// stays itself, so `u = 5` is in p0. Unary `-` is signed: its bound
+    /// wraps to `i64::MIN`, and `u = 5` is in p1. Before, every function but
+    /// `+ * DIV MOD` counted as signed, so `u - 1` put `u = 5` in p1.
+    #[test]
+    fn unsigned_functions_keep_bounds_above_i64_max_as_both_servers() {
+        for (e, want) in [
+            ("`u` - 1", "p0"),
+            ("`u` - `s`", "p0"),
+            ("+`u`", "p0"),
+            ("abs(`u`)", "p0"),
+            ("ceiling(`u`)", "p0"),
+            ("floor(`u`)", "p0"),
+            ("abs(`u`) - 1", "p0"),
+            ("mod(`u`, 7)", "p0"),
+            ("(`u` - 1) * 2", "p0"),
+            ("-`u`", "p1"),
+            ("abs(-`u`)", "p1"),
+            ("`s` - 1", "p1"),
+        ] {
+            let (def, rule) = wide_rule(&format!(
+                "PARTITION BY RANGE ({e}) (PARTITION p0 VALUES LESS THAN (9223372036854775808), \
+                 PARTITION p1 VALUES LESS THAN MAXVALUE)"
+            ));
+            let row = vec![Datum::UInt(5), Datum::Int(1)];
+            assert_eq!(placed(&rule, &def, &row), want, "RANGE ({e}), u = 5");
+        }
     }
 
     /// SE2626: lists, unsigned expressions and hashes of `BIGINT UNSIGNED`

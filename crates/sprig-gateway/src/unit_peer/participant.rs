@@ -130,14 +130,19 @@ const RELEASE_RETRY: [Duration; 5] = [
 /// refused connection would) and `prepare_unsent` (each remote `Prepare`
 /// fails before its request leaves, as a connect failure would), and
 /// `interrupt_late` (SE2622: each `Release(interrupt_only)` is sent once more
-/// a second later, as a resend after a lost answer would be). Honoured
+/// a second later, as a resend after a lost answer would be), and
+/// `interrupt_lost` (SE2651: the first send of each killed lock call's
+/// interrupt is lost, so the resend [`INTERRUPT_RESEND`] later is the first
+/// to arrive, as after a failed call or one that overtook its `Lock`). Honoured
 /// only with `SPRIGDB_ENGINE_INSECURE_CLUSTER=true` (test stacks); ignored,
 /// with a warning, anywhere else.
 #[derive(Clone, Copy, Default)]
+#[allow(clippy::struct_excessive_bools)] // independent test switches
 struct PartFault {
     release_lost: bool,
     prepare_unsent: bool,
     interrupt_late: bool,
+    interrupt_lost: bool,
 }
 
 /// How much later SE2622's `interrupt_late` sends an interrupt again.
@@ -155,6 +160,7 @@ fn part_fault() -> PartFault {
                 "release_lost" => f.release_lost = true,
                 "prepare_unsent" => f.prepare_unsent = true,
                 "interrupt_late" => f.interrupt_late = true,
+                "interrupt_lost" => f.interrupt_lost = true,
                 other => tracing::warn!(fault = other, "SPRIGDB_TEST_PART_FAULT: unknown fault ignored"),
             }
         }
@@ -168,6 +174,7 @@ fn part_fault() -> PartFault {
             release_lost = f.release_lost,
             prepare_unsent = f.prepare_unsent,
             interrupt_late = f.interrupt_late,
+            interrupt_lost = f.interrupt_lost,
             "remote participant calls fail on purpose (SPRIGDB_TEST_PART_FAULT, test)"
         );
         f
@@ -847,6 +854,11 @@ impl KillWatch {
             g.node
         };
         if let Some(node) = self.due(Instant::now(), node, interrupted) {
+            if self.sent == 1 && part_fault().interrupt_lost {
+                // SE2651's test hook: this send is lost; the next one goes
+                // INTERRUPT_RESEND later.
+                return;
+            }
             interrupt_on(node, at.clone());
         }
     }
@@ -1351,22 +1363,50 @@ fn serving() -> Result<Engine, tonic::Status> {
     node_engine::engine().map_err(|e| sprig_api::status::to_status(&e))
 }
 
-/// The lock requests this node serves now, by (transaction, unit): the
-/// coordinator's statement each belongs to (SE2622).
-static SERVING: std::sync::LazyLock<Mutex<HashMap<(GlobalTxn, u64), u32>>> =
+/// The lock requests this node serves now, by (transaction, unit, the
+/// coordinator's statement): how many (SE2622). Each request counts only
+/// under its own statement (SE2651): a later statement's request, refused
+/// at once because the killed statement's request still holds the proxy,
+/// leaves that statement's entry alone, so its interrupts still land.
+static SERVING: std::sync::LazyLock<Mutex<HashMap<ServedKey, u32>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// (transaction, unit, the coordinator's statement).
+type ServedKey = (GlobalTxn, u64, u32);
+
+/// A lock request's place in [`SERVING`] while it runs.
+struct Served(ServedKey);
+
+impl Served {
+    fn enter(at: &PartRef) -> Self {
+        let key = (at.gtxn, at.unit, at.stmt);
+        *held(&SERVING).entry(key).or_insert(0) += 1;
+        Self(key)
+    }
+}
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        let mut m = held(&SERVING);
+        if let Some(n) = m.get_mut(&self.0) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                m.remove(&self.0);
+            }
+        }
+    }
+}
+
+/// Whether a lock request of `at`'s statement is served here now.
+fn serves(m: &HashMap<ServedKey, u32>, at: &PartRef) -> bool {
+    m.contains_key(&(at.gtxn, at.unit, at.stmt))
+}
 
 /// The engine's `part_lock` for a request this node serves (another
 /// node's, or its own), its statement in [`SERVING`] while it runs.
 fn served_lock(eng: &Engine, at: &PartRef, op: LockOp) -> PartResult<LockReply> {
-    let key = (at.gtxn, at.unit);
-    held(&SERVING).insert(key, at.stmt);
-    let r = eng.part_lock(at, op);
-    let mut m = held(&SERVING);
-    if m.get(&key) == Some(&at.stmt) {
-        m.remove(&key);
-    }
-    r
+    let _served = Served::enter(at);
+    eng.part_lock(at, op)
 }
 
 /// `Release(interrupt_only)` here (SE2622): it ends the proxy's lock wait
@@ -1377,7 +1417,7 @@ fn served_lock(eng: &Engine, at: &PartRef, op: LockOp) -> PartResult<LockReply> 
 /// its request is sent again by the coordinator while the call waits.
 fn interrupt_here(eng: &Engine, at: &PartRef) {
     let m = held(&SERVING);
-    if m.get(&(at.gtxn, at.unit)) == Some(&at.stmt) {
+    if serves(&m, at) {
         eng.part_release(at, true);
     } else {
         tracing::debug!(
@@ -1662,6 +1702,42 @@ mod tests {
             "the rollback's Release marks the call"
         );
         assert_eq!(p.pinned(&at), None);
+    }
+
+    /// SE2651 (review21 L1): statement 7's lock request is served (its
+    /// proxy waits); statement 8's request comes in, is refused at once
+    /// (the proxy is busy) and leaves. Statement 7's entry stays, so its
+    /// interrupt still lands; 8's late interrupt doesn't. Two requests of
+    /// one statement count apart.
+    #[test]
+    fn a_refused_request_leaves_the_waiting_statements_entry() {
+        let at = |stmt| PartRef {
+            unit: 9,
+            tenant: 4,
+            gtxn: GlobalTxn {
+                node: 2,
+                id: 9_901,
+                start: Ts(5),
+            },
+            coord_epoch: 0,
+            opts: TxnOptions::mysql(),
+            view: None,
+            stmt,
+            opened: true,
+        };
+        let is_served = |stmt| serves(&held(&SERVING), &at(stmt));
+        let waiting = Served::enter(&at(7));
+        {
+            let _refused = Served::enter(&at(8));
+            assert!(is_served(8));
+        }
+        assert!(is_served(7), "the killed statement's wait is still served");
+        assert!(!is_served(8), "the refused request left");
+        let again = Served::enter(&at(7));
+        drop(waiting);
+        assert!(is_served(7), "statement 7's second request still runs");
+        drop(again);
+        assert!(!is_served(7));
     }
 
     /// A part's options, view and statement survive the wire form.

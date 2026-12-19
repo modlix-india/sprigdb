@@ -10,13 +10,16 @@ package sprig
 //     node-to-node hop; a readFrom=follower connection reads on a copy. The
 //     control: smart=off through the same non-leader seed is forwarded.
 //   - D2: 16 connections run bank transfers while the leader's gateway is
-//     killed (kill -9), 3 times: every connection commits again within the
-//     election + 0.3 s, the balances add up, no acknowledged transfer is
-//     missing.
+//     killed (kill -9), 3 times: every connection has the new leader's
+//     answer to the BEGIN of a transfer begun after the kill within the
+//     election + 0.3 s (the driver's share; SE2695), the balances add up, no
+//     acknowledged transfer is missing. When every connection committed
+//     again (the new leader's first commits) is printed, not bounded.
 //   - D2 frozen (review18 #3): the same with the leader's gateway stopped
 //     (SIGSTOP, `stack.sh pause`) instead of killed, so no reset reaches
-//     the driver: every connection commits again within max(election,
-//     the 2 s liveness timeout) + 0.6 s; the gateway is continued after.
+//     the driver: every connection has an answer again within
+//     max(election, the 2 s liveness timeout) + 0.6 s; the gateway is
+//     continued after.
 
 import (
 	"context"
@@ -375,10 +378,12 @@ type bankWorker struct {
 	acked   []int64
 	commits []time.Time
 	starts  []time.Time // when each acknowledged transfer began
+	// When each transfer whose BEGIN was answered began, and the answer.
+	answers [][2]time.Time
 	errs    []string
 }
 
-func transfer(ctx context.Context, c *sql.Conn, uid, a, b, x int64) error {
+func transfer(ctx context.Context, c *sql.Conn, uid, a, b, x int64, answered *time.Time) error {
 	lo, hi, dlo, dhi := a, b, -x, x
 	if a > b {
 		lo, hi, dlo, dhi = b, a, x, -x
@@ -387,6 +392,7 @@ func transfer(ctx context.Context, c *sql.Conn, uid, a, b, x int64) error {
 	if err != nil {
 		return err
 	}
+	*answered = time.Now()
 	for _, q := range []struct {
 		sql  string
 		args []any
@@ -417,8 +423,12 @@ func bankLoop(ctx context.Context, c *sql.Conn, w int64, stop *atomic.Bool, rec 
 		seq++
 		uid := w*100_000_000 + seq
 		began := time.Now()
-		err := transfer(ctx, c, uid, a, b, 1+int64(r%7))
+		var answered time.Time
+		err := transfer(ctx, c, uid, a, b, 1+int64(r%7), &answered)
 		rec.mu.Lock()
+		if !answered.IsZero() {
+			rec.answers = append(rec.answers, [2]time.Time{began, answered})
+		}
 		if err == nil {
 			rec.acked = append(rec.acked, uid)
 			rec.commits = append(rec.commits, time.Now())
@@ -460,21 +470,40 @@ func smartD2(t *testing.T, frozen bool) {
 	db.SetMaxIdleConns(17)
 	var report []string
 	for round := 1; round <= 3; round++ {
+		// The 16 connections, all on one node: after a restart or a freeze
+		// the node that came back may take its preferred leadership back
+		// while they open (a leader move, not a failure), so they open
+		// again then (as cluster_live.rs does; SE2695).
 		conns := make([]*sql.Conn, 16)
 		leader := ""
-		for i := range conns {
-			if conns[i], err = db.Conn(ctx); err != nil {
-				t.Fatal(err)
+		for attempt := 1; ; attempt++ {
+			leader = ""
+			split := ""
+			for i := range conns {
+				if conns[i], err = db.Conn(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := conns[i].ExecContext(ctx, "SELECT 1"); err != nil {
+					t.Fatal(err)
+				}
+				n := rawCluster(t, conns[i]).Node()
+				if leader == "" {
+					leader = n
+				} else if n != leader {
+					split = n
+				}
 			}
-			if _, err := conns[i].ExecContext(ctx, "SELECT 1"); err != nil {
-				t.Fatal(err)
+			if split == "" {
+				break
 			}
-			n := rawCluster(t, conns[i]).Node()
-			if leader == "" {
-				leader = n
-			} else if n != leader {
-				t.Fatalf("connections on %s and %s", leader, n)
+			t.Logf("round %d: connections opened on %s and %s (a leader move); again (%d)", round, leader, split, attempt)
+			if attempt >= 10 {
+				t.Fatalf("round %d: the leader kept moving", round)
 			}
+			for _, c := range conns {
+				c.Close()
+			}
+			time.Sleep(2 * time.Second)
 		}
 		l := gwOf(t, leader)
 		var stop atomic.Bool
@@ -523,7 +552,7 @@ func smartD2(t *testing.T, frozen bool) {
 		time.Sleep(8 * time.Second)
 		stop.Store(true)
 		wg.Wait()
-		var back time.Duration
+		var back, answer time.Duration
 		var acked []int64
 		for i, r := range recs {
 			took := time.Duration(1 << 62)
@@ -536,19 +565,32 @@ func smartD2(t *testing.T, frozen bool) {
 				}
 			}
 			back = max(back, took)
+			// Answered: the new leader answers the BEGIN of the first
+			// transfer begun after the kill (SE2695).
+			ans := time.Duration(1 << 62)
+			for _, x := range r.answers {
+				if x[0].After(killed) {
+					ans = x[1].Sub(killed)
+					break
+				}
+			}
+			answer = max(answer, ans)
 			acked = append(acked, r.acked...)
-			t.Logf("round %d worker %d: %d commits, back after %v, first errors %v", round, i, len(r.acked), took, r.errs)
+			t.Logf("round %d worker %d: %d commits, answered after %v, back after %v, first errors %v", round, i, len(r.acked), ans, took, r.errs)
 		}
-		// Killed: the driver's share is what follows the election. Frozen:
+		// Killed: the driver's share is what follows the election until
+		// every connection has the new leader's answer (SE2695). Frozen:
 		// nothing tells the driver, so its share starts when the liveness
 		// check may close the socket, or at the election if that is later.
+		// The first commits after it are the server's (commit share), not
+		// bounded.
 		from, bound := elected, 300*time.Millisecond
 		if frozen {
 			from, bound = max(elected, DefaultLivenessTimeout), 600*time.Millisecond
 		}
-		share := back - from
-		line := fmt.Sprintf("D2 round %d: %s gw%d; new leader named after %v; every connection committing again after %v (driver share %v); %d acknowledged",
-			round, how, l, elected, back, share, len(acked))
+		share := max(answer-from, 0)
+		line := fmt.Sprintf("D2 round %d: %s gw%d; new leader named after %v; every connection answered after %v (driver share %v), committing again after %v (commit share %v); %d acknowledged",
+			round, how, l, elected, answer, share, back, back-from, len(acked))
 		if frozen {
 			line = "frozen " + line
 		}

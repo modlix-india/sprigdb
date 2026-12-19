@@ -607,7 +607,12 @@ fn generated_given(
 /// The table's `CHECK` constraints and partitioning on a new row version: the server's
 /// error (4025 on MariaDB's port, 3819 on MySQL's) for the first that is
 /// false.
-fn check_constraints(plan: &Plan, row: &[Datum], a: &Args<'_>) -> Result<()> {
+fn check_constraints(
+    plan: &Plan,
+    row: &[Datum],
+    old: Option<&[Datum]>,
+    a: &Args<'_>,
+) -> Result<()> {
     let def = &*plan.table;
     if !def.checks.is_empty()
         && let Some(ch) = def.failed_check(row, a, None)?
@@ -619,7 +624,7 @@ fn check_constraints(plan: &Plan, row: &[Datum], a: &Args<'_>) -> Result<()> {
     }
     // A partitioned table: a partition takes the row (1526), one the
     // statement's `PARTITION (...)` names (1748).
-    super::partition::check_row(def, row, a)
+    super::partition::check_row(def, row, old, a)
 }
 
 /// 1020 as MariaDB 11.8 words it, naming the table the client wrote.
@@ -1173,7 +1178,7 @@ impl Engine {
         if new == old {
             return Ok(false);
         }
-        check_constraints(plan, &new, a)?;
+        check_constraints(plan, &new, Some(old.as_slice()), a)?;
         if let Some(g) = w.fks {
             let mut chain = super::fk::Chain::of(def.object, &key, true);
             self.fk_children(
@@ -1377,7 +1382,7 @@ impl Engine {
                     assign::store(&mut cx, c, v).map_err(|e| fx_error(def, ci, e, row_no, a))?;
             }
             check_new_row(plan, &row, a)?;
-            check_constraints(plan, &row, a)?;
+            check_constraints(plan, &row, None, a)?;
             if def.hidden {
                 row.push(Datum::UInt(self.next_rowid(sp)?));
             }
@@ -1447,7 +1452,7 @@ impl Engine {
                                     o.affected += 1;
                                 }
                             } else {
-                                check_constraints(plan, &new, a)?;
+                                check_constraints(plan, &new, Some(old.as_slice()), a)?;
                                 replace_row(sp, def, tx, ckey, &old, &new).await?;
                                 o.affected += 2;
                             }
