@@ -1245,6 +1245,10 @@ pub fn tenant_leader(tenant: u64) -> UnitLeader {
 /// first write starts it.
 #[must_use]
 pub fn unit_leader(unit: u64) -> UnitLeader {
+    #[cfg(test)]
+    if let Some(l) = leader_seam::answer(unit) {
+        return l;
+    }
     let Some(raft) = RAFT.get() else {
         return if replicated_from_env() {
             UnitLeader::Unknown
@@ -1257,6 +1261,44 @@ pub fn unit_leader(unit: u64) -> UnitLeader {
         None => unstarted_leader(raft, unit, me),
         Some(st) if st.is_leader => UnitLeader::Here,
         Some(st) => st.leader.map_or(UnitLeader::Unknown, UnitLeader::Node),
+    }
+}
+
+/// A test's own answer for [`unit_leader`] (SE2641): `unit_leader` reads
+/// process-wide state (`RAFT`, the environment), which a lib test can't
+/// set per test. Per thread, so tests running side by side don't see each
+/// other's answer, and gone when the guard drops (a test that panics too).
+/// Compiled into tests only.
+#[cfg(test)]
+pub(crate) mod leader_seam {
+    use std::cell::RefCell;
+
+    use super::UnitLeader;
+
+    type Answer = Box<dyn Fn(u64) -> Option<UnitLeader>>;
+
+    thread_local! {
+        static ANSWER: RefCell<Option<Answer>> = const { RefCell::new(None) };
+    }
+
+    /// While the guard lives, [`super::unit_leader`] on this thread answers
+    /// `f(unit)` where it is `Some`, and as usual where it is `None`.
+    pub(crate) fn set(f: impl Fn(u64) -> Option<UnitLeader> + 'static) -> Guard {
+        ANSWER.with(|a| *a.borrow_mut() = Some(Box::new(f)));
+        Guard(())
+    }
+
+    pub(crate) fn answer(unit: u64) -> Option<UnitLeader> {
+        ANSWER.with(|a| a.borrow().as_ref().and_then(|f| f(unit)))
+    }
+
+    /// Clears this thread's answer when dropped.
+    pub(crate) struct Guard(());
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ANSWER.with(|a| *a.borrow_mut() = None);
+        }
     }
 }
 

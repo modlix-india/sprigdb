@@ -388,3 +388,92 @@ fn replies_turn_into_reads() {
     };
     assert!(get_reply(&[b"a"], bad).is_err());
 }
+
+/// A read at `unit` from a coordinator on this node (`route`'s input).
+fn read_at(unit: u64) -> ReadAt {
+    ReadAt {
+        unit,
+        tenant: TENANT,
+        txn: 1,
+        isolation: Isolation::RepeatableRead,
+        rts: Ts(1 << 16),
+        uncertainty_limit: Ts(0),
+        observed: Ts(0),
+    }
+}
+
+/// SE2641's fail-closed path (IMPOSSIBLE.md row 17): a node that knows no
+/// leader for the unit (outside the home DC it has no descriptor for it)
+/// keeps looking it up every `ROUTE_PAUSE`, then fails with a retryable
+/// 39110 after `ROUTE_WAIT`. It reads nothing, here or anywhere.
+#[test]
+fn a_read_with_no_leader_known_fails_closed_after_route_wait() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let u = unit();
+    let lookups = Rc::new(Cell::new(0u32));
+    let seen = Rc::clone(&lookups);
+    let _seam = node_engine::leader_seam::set(move |asked| {
+        (asked == u).then(|| {
+            seen.set(seen.get() + 1);
+            UnitLeader::Unknown
+        })
+    });
+    let at = read_at(u);
+    let call = Call::Get(UnitGetRequest {
+        at: Some(read_at_msg(&at)),
+        keys: vec![key("a")],
+    });
+    let read_here = Cell::new(false);
+    let answered = Cell::new(false);
+    let started = Instant::now();
+    let r: Result<()> = route(
+        &at,
+        &call,
+        |_| {
+            read_here.set(true);
+            Ok(())
+        },
+        |_| {
+            answered.set(true);
+            Ok(())
+        },
+    );
+    let took = started.elapsed();
+    let e = r.expect_err("a read with no leader known must fail");
+    assert_eq!(e.code(), Some(SprigCode::ShardMoved), "{e}");
+    assert!(e.to_string().contains("no leader known"), "{e}");
+    assert!(!read_here.get(), "the read ran on this node");
+    assert!(!answered.get(), "a reply came back from somewhere");
+    assert!(
+        took >= ROUTE_WAIT.saturating_sub(ROUTE_PAUSE)
+            && took < ROUTE_WAIT + Duration::from_secs(1),
+        "failed after {took:?}, not about ROUTE_WAIT ({ROUTE_WAIT:?})"
+    );
+    let min = u32::try_from(ROUTE_WAIT.as_millis() / ROUTE_PAUSE.as_millis()).unwrap() - 2;
+    assert!(
+        lookups.get() >= min,
+        "the leader was looked up {} times in {took:?}, not every {ROUTE_PAUSE:?}",
+        lookups.get()
+    );
+}
+
+/// The seam itself: another thread doesn't see this thread's answer, and
+/// none is left once its guard drops.
+#[test]
+fn the_seam_is_per_thread_and_cleared() {
+    let u = unit();
+    {
+        let _seam = node_engine::leader_seam::set(|_| Some(UnitLeader::Node(9)));
+        assert_eq!(
+            node_engine::leader_seam::answer(u),
+            Some(UnitLeader::Node(9))
+        );
+        assert_eq!(node_engine::unit_leader(u), UnitLeader::Node(9));
+        let other = std::thread::spawn(move || node_engine::leader_seam::answer(u))
+            .join()
+            .unwrap();
+        assert_eq!(other, None, "another thread saw this thread's answer");
+    }
+    assert_eq!(node_engine::leader_seam::answer(u), None);
+}

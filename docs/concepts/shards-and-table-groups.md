@@ -18,6 +18,7 @@ A tenant's data is one **placement unit**: one Raft group, copied to other nodes
 - SQL doesn't change: a split table answers every statement as before.
 - A **distribution key** keeps related rows together: rows with equal values in the leading primary-key columns you name land in one shard, and a **table group** splits several tables by the same key, so one customer's orders and order lines share a shard.
 - `CREATE TABLE ... SHARDS = n` splits a new table as soon as it is made.
+- A **reference table** (`CREATE TABLE ... REFERENCE`) lives in a unit of its own with a copy on every node that holds the tenant, so joins read it where they run; see [Reference tables](../sql/reference-tables.md).
 - A Redis database splits by hash slot, as Redis Cluster does.
 - A MongoDB collection splits by a hash of `_id` through MongoDB's `shardCollection`, a graph splits by graph slot, and a tenant's queues split by queue slot.
 - A table with a `FULLTEXT`, search or `VECTOR` index stays whole for now.
@@ -138,4 +139,5 @@ A table with a `FULLTEXT` key, a search index (`CREATE SEARCH INDEX`) or a `VECT
 - [How SprigDB works](overview.md)
 - [Clusters and data centres](clusters-and-data-centres.md)
 - [Sharding in SQL](../sql/sharding.md)
+- [Reference tables](../sql/reference-tables.md)
 - [Clusters](../operate/clusters.md)

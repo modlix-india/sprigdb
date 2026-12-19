@@ -171,7 +171,7 @@ A node can stop answering without closing its connections: a frozen process, a h
 - While a request waits on a socket and nothing has arrived for half the timeout, the driver sends a `Ping`. The gateway answers it even while a statement runs, so a long statement isn't cut.
 - When nothing at all has arrived for the whole timeout, the driver closes the socket. The requests waiting on it fail as on a broken connection, with error 2013 `NO_ANSWER` (SQLSTATE `08S01`; in Java an `SQLException` with SQLSTATE `08S01`). Such a request may or may not have run. In the smart driver (below), the sessions on the socket reopen at their next call, on the node that leads the tenant then.
 - A socket with nothing waiting sends nothing, so `native.idle_timeout_seconds` still closes idle connections.
-- A pause of the client itself, such as a garbage-collection pause or a suspended VM, doesn't close the connection. A check that runs late sends a `Ping` and leaves the decision to the next check.
+- A pause of the client itself, such as a garbage-collection pause or a suspended VM, doesn't close the connection. A check that runs late sends a `Ping` and leaves the decision to the next check, but only once per silence: a client that runs late on every check (a starved runtime, a busy JVM, a throttled container) still closes a frozen node's socket, within the liveness timeout plus two checks.
 
 | Driver | Option | Turn it off |
 |---|---|---|

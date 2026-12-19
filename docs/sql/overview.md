@@ -24,6 +24,7 @@ Both see the same data. Each port follows its server where MySQL and MariaDB dif
 - **DDL.** Functional key parts typed from the table's columns, MySQL's answers about long names and descending index parts, and `SHOW CREATE TABLE` in MySQL's spelling.
 - **Metadata.** `information_schema` with MySQL 8.4's columns, `performance_schema` and `sys` for your tenant, and `EXPLAIN` with each server's columns, and `FORMAT=JSON`. See [information_schema and SHOW](information-schema.md) and [EXPLAIN and workload](explain-and-workload.md).
 - **Errors.** MySQL's error numbers and wording where they differ from MariaDB's, such as a duplicate key naming `table.PRIMARY`.
+- **`DECIMAL` scale.** On 3306 a scale above 30, in a column or a `CAST`, fails with MySQL's 1425; on 3307 the limit is MariaDB's 38, also in a `CAST`. A table created on 3307 with a scale of 31 to 38 still works from 3306.
 
 The plans are SprigDB's own planner's: a cost-based planner with each table's statistics, which `ANALYZE TABLE` refreshes and the node refreshes by itself after 10% of a table's rows are updated or deleted, or once the table has doubled in size.
 
@@ -90,7 +91,11 @@ A statement that states a partitioning (`CREATE TABLE ... PARTITION BY` or `ALTE
 
 A table keeps the partitioning it was created with, and the rules above aren't applied to it again. Every other statement works on it from either port: `ALTER TABLE` without `PARTITION BY`, `RENAME TABLE`, `CREATE TABLE ... LIKE`, `SHOW CREATE TABLE`, `information_schema` and `REMOVE PARTITIONING`. So the `x'01'` table created on 3306 works from 3307 too, and only a statement on 3307 that states that partitioning again gets 1491. The same holds for a table created before 18 December 2026 with an expression these rules now refuse. One exception: an `ALTER TABLE` that changes the type of a column the expression reads has the expression's result type checked again, on the `ALTER`'s port. `MODIFY id DECIMAL(10,2)` on a table partitioned by `HASH (id + 1)` fails with 1491.
 
-Known differences: a function neither server has is 1564 here (the servers answer 1064), `DATE '...'` and `INTERVAL` literals in the expression are 1064, and `TO_SECONDS` fails with 39960.
+**Unsigned values above 9223372036854775807.** On a `BIGINT UNSIGNED` column, or an unsigned expression of one (`u - 1`, `u DIV 2`, `ABS(u)`, `MOD(u, 7)`, unary `+`), `RANGE` bounds and `LIST` values go up to 18446744073709551615, and each row goes to the partition the port's server puts it in. A negative bound or value on such an expression fails with 1563, and a value with no partition for it with 1526, as on the servers.
+
+A table created before 19 December 2026 with an unsigned partitioning expression and no `MAXVALUE` partition may hold rows above 9223372036854775807: the older build placed them by their value wrapped to a negative number, where the servers answer 1526. Those rows stay where that build put them, and `SELECT`, `UPDATE` and `DELETE ... PARTITION (p)`, `DROP PARTITION`, `TRUNCATE PARTITION` and `information_schema.PARTITIONS` find them there. An `UPDATE` that leaves the partitioning value as it is keeps such a row in place; any other write of such a value fails with 1526. To place them by value, add a `MAXVALUE` partition (`ALTER TABLE ... REORGANIZE PARTITION <last> INTO (..., PARTITION pmax VALUES LESS THAN MAXVALUE)`), or delete them (`DELETE ... WHERE u > 9223372036854775807`).
+
+Known differences: a function neither server has is 1564 here (the servers answer 1064), `DATE '...'` and `INTERVAL` literals in the expression are 1064, and `TO_SECONDS` fails with 39960. A `LIST` of unsigned values above 9223372036854775807 is taken and placed by value on both ports, as MariaDB does (MySQL refuses some such lists with 1495 and answers 1526 for a listed value). A `RANGE COLUMNS` bound above 9223372036854775807 on an unsigned column is served on both ports, where both servers take the table and then answer 1654 to every statement on it.
 
 ### Storage engines
 

@@ -843,10 +843,38 @@ pub(crate) fn sprig_statement(text: &[u8], persona: Persona) -> bool {
             {
                 return true;
             }
-            matches!(object.as_str(), "TABLE" | "DATABASE" | "SCHEMA") && any(SPRIG_WORDS)
+            matches!(object.as_str(), "TABLE" | "DATABASE" | "SCHEMA")
+                && (any(SPRIG_WORDS) || (object == "TABLE" && reference_option(&t, text)))
         }
         _ => false,
     }
+}
+
+/// SprigDB's `REFERENCE` table option (SE2466): `CREATE TABLE ...
+/// REFERENCE`, `ALTER TABLE t REFERENCE = ON|OFF` (SE2732). The word alone
+/// doesn't make a statement SprigDB's (a column may be named `reference`,
+/// and a foreign key says `REFERENCES`): only outside parentheses, followed
+/// by `=` or ending the statement, or right after the column list.
+fn reference_option(t: &[Token], text: &[u8]) -> bool {
+    let mut depth = 0i32;
+    for (i, tok) in t.iter().enumerate() {
+        match tok.bytes(text) {
+            b"(" => depth += 1,
+            b")" => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 && word(t, text, i) == "REFERENCE" {
+            let next = t.get(i + 1).map(|n| n.bytes(text));
+            let after_columns = i
+                .checked_sub(1)
+                .and_then(|p| t.get(p))
+                .is_some_and(|p| p.bytes(text) == b")");
+            if matches!(next, None | Some(b"=")) || after_columns {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// `EXPLAIN FORMAT=<name>` naming a format the port's server doesn't
@@ -1745,6 +1773,37 @@ pub(super) fn near_error(text: &[u8], at: Option<usize>, mysql: bool) -> SprigEr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SE2732: the `REFERENCE` table option, as docs/sql/reference-tables.md
+    /// writes it, is SprigDB's own syntax on both ports (the servers' 1064
+    /// must not judge it); a foreign key's `REFERENCES` and a column named
+    /// `reference` leave a statement the servers' to judge.
+    #[test]
+    fn the_reference_option_is_sprigdbs_own_syntax() {
+        let own = [
+            "CREATE TABLE currencies (\n  code CHAR(3) PRIMARY KEY,\n  name VARCHAR(64) NOT NULL,\n  rate DECIMAL(18,8) NOT NULL\n) REFERENCE;",
+            "ALTER TABLE countries REFERENCE = ON;",
+            "ALTER TABLE countries REFERENCE = OFF",
+            "CREATE TABLE c (id INT PRIMARY KEY) REFERENCE ENGINE = InnoDB",
+            "ALTER TABLE db.c REFERENCE=ON",
+        ];
+        let theirs = [
+            "CREATE TABLE o (id INT PRIMARY KEY, c CHAR(2), FOREIGN KEY (c) REFERENCES countries (code))",
+            "ALTER TABLE o ADD FOREIGN KEY (c) REFERENCES countries (code)",
+            "ALTER TABLE o ADD CONSTRAINT f FOREIGN KEY (c) REFERENCES countries(code) ON DELETE CASCADE",
+            "CREATE TABLE r (id INT PRIMARY KEY, reference INT)",
+            "ALTER TABLE r ADD reference INT",
+            "ALTER TABLE r ADD COLUMN reference VARCHAR(10) NOT NULL",
+        ];
+        for p in [Persona::MySql84, Persona::MariaDb] {
+            for s in own {
+                assert!(sprig_statement(s.as_bytes(), p), "{p:?}: {s}");
+            }
+            for s in theirs {
+                assert!(!sprig_statement(s.as_bytes(), p), "{p:?}: {s}");
+            }
+        }
+    }
 
     fn code(e: &SprigError) -> u16 {
         e.protocol().mysql_errno

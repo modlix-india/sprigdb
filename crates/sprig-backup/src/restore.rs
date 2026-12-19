@@ -348,6 +348,21 @@ pub fn set_before_write(f: Box<dyn Fn() + Send + Sync>) {
     let _ = BEFORE_WRITE.set(f);
 }
 
+/// What a restore waits for once its target is marked, before its first
+/// write (SE2713): the gateway refuses the target tenant's open sessions on
+/// this node at once (not at the restore guard's next look) and waits until
+/// none of them runs a statement. Called with the target tenant's id; an
+/// error stops the restore before it writes (its mark is removed).
+pub type Quiesce = std::sync::Arc<dyn Fn(u64) -> Result<()> + Send + Sync>;
+
+static QUIESCE: std::sync::OnceLock<Quiesce> = std::sync::OnceLock::new();
+
+/// Sets what restores wait for before their first write (the gateway, once
+/// per process).
+pub fn set_quiesce(f: Quiesce) {
+    let _ = QUIESCE.set(f);
+}
+
 /// The scratch engine's settings. Its files are sealed with `keyring`
 /// (the live engine's, so the SST files it exports ingest there, SE2023), or
 /// with a keyring that lives only in memory (SE2028); plaintext only when
@@ -1318,14 +1333,26 @@ fn marker(work: &Path, into: u64) -> PathBuf {
     work.join(format!("restoring-t{into}.json"))
 }
 
-/// Whether `unit` holds nothing on `engine`: no keys, no log, no applied
-/// index.
 /// Whether `unit` holds keys here (its log aside: a one-step ingest a
 /// kill stopped leaves a log over no keys once recovered, SE1941).
 fn unit_holds_keys(engine: &Engine, unit: UnitId) -> Result<bool> {
     Ok(engine.unit_checksum(unit)?.entries > 0)
 }
 
+/// Whether `unit` holds keys once every entry proposed to it so far is in
+/// the store (SE2712): a commit still in the overlay or the log counts, as
+/// its client was or will be told it committed. Waits for those entries.
+fn unit_holds_data(engine: &Engine, unit: UnitId) -> Result<bool> {
+    let c = engine.consensus();
+    let proposed = c.proposed_index(unit);
+    if c.applied_index(unit) < proposed {
+        c.wait_applied(unit, proposed)?;
+    }
+    unit_holds_keys(engine, unit)
+}
+
+/// Whether `unit` holds nothing on `engine`: no keys, no log, no applied
+/// index.
 fn unit_is_empty(engine: &Engine, unit: UnitId) -> Result<bool> {
     // The engine's own test for an ingest (snapshot.rs `check_empty`): a
     // log the ingest started counts even before its applied index reached
@@ -1370,7 +1397,7 @@ pub fn restore_into(
         ));
     }
     let into_unit = Engine::unit_of_tenant(into);
-    if unit_holds_keys(engine, into_unit)? && !replace {
+    if !replace && unit_holds_data(engine, into_unit)? {
         return Err(invalid(format!(
             "tenant {into} already holds data on this engine (replace it explicitly)"
         )));
@@ -1432,9 +1459,26 @@ pub fn restore_into(
     // The target refuses clients from before the first write until a
     // restore finishes or an operator cancels (SE1960).
     let unfinished = crate::unfinished::Mark::new(tenant, into, to_ms, stamp, mode, &units);
+    // A retry finds the mark of the restore it retries: a refusal below
+    // keeps it, as the target still holds neither its old data nor the
+    // restored data.
+    let had_mark = crate::unfinished::get(engine, into)?.is_some();
     if let Err(e) = crate::unfinished::begin(engine, &unfinished, empty) {
         drop(built);
         let _ = std::fs::remove_dir_all(&scratch);
+        return Err(e);
+    }
+    // Nothing written yet but the mark: a refusal here takes it away (one a
+    // retried restore left stays) and leaves the target as it was (SE2713).
+    if let Err(e) = quiesce_target(engine, &units, into, replace, empty) {
+        drop(built);
+        let _ = std::fs::remove_dir_all(&scratch);
+        if had_mark {
+            return Err(e);
+        }
+        if let Err(undo) = crate::unfinished::finish(engine, into) {
+            tracing::warn!(tenant = into, error = %undo, "a refused restore's mark can't be removed");
+        }
         return Err(e);
     }
     write_synced(
@@ -1566,7 +1610,11 @@ fn check_target(
     // would be, losing nothing (SE1941).
     let (mut has_keys, mut has_log) = (false, false);
     for (u, _) in &built.units {
-        has_keys |= unit_holds_keys(engine, *u)?;
+        has_keys |= if replace {
+            unit_holds_keys(engine, *u)?
+        } else {
+            unit_holds_data(engine, *u)?
+        };
         has_log |= !unit_is_empty(engine, *u)?;
     }
     if has_keys && !replace {
@@ -1577,6 +1625,42 @@ fn check_target(
     let empty = !has_log && !replicated;
     prepare_parts(engine, built, tenant, into, empty)?;
     Ok(empty)
+}
+
+/// After the mark, before the first write (SE2713): the target's sessions
+/// on this node are refused and their running statements drained
+/// ([`set_quiesce`]); then the target is checked again, as a write may have
+/// reached it since [`check_target`]. Without `replace` it must still hold
+/// no data; a one-step ingest's target must still hold nothing at all (an
+/// ingest refuses a unit with a log, and its undo would empty it).
+fn quiesce_target(
+    engine: &Engine,
+    units: &[UnitId],
+    into: u64,
+    replace: bool,
+    empty: bool,
+) -> Result<()> {
+    if let Some(q) = QUIESCE.get() {
+        q(into)?;
+    }
+    for u in units {
+        if !replace && unit_holds_data(engine, *u)? {
+            return Err(invalid(format!(
+                "tenant {into} took a write as the restore started, so it holds data on this \
+                 engine now; nothing was restored (replace it explicitly)"
+            )));
+        }
+        if empty && !unit_is_empty(engine, *u)? {
+            return Err(SprigError::new(
+                SprigCode::ShardMoved,
+                format!(
+                    "tenant {into} took a write as the restore started; nothing was restored; \
+                     retry"
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Every unit a restore writes through its log is led here before
