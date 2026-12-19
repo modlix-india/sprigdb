@@ -9,7 +9,7 @@ source: the metric macros in the source tree, and docs/metrics-help.toml
 
 Every metric SprigDB records, as exported on each process's telemetry port (`/metrics`, Prometheus text) and through OTLP. Counters end in `_total`; durations are histograms in seconds.
 
-486 metrics in 58 groups.
+488 metrics in 59 groups.
 
 ## `sprig_advisor_*`
 
@@ -576,6 +576,13 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_redis_connections` | gauge | `dc` | sprig-gateway | - |
 | `sprig_redis_keyspace_events_total` | counter | - | sprig-gateway | - |
 | `sprig_redis_pubsub_messages_total` | counter | `kind` | sprig-gateway | Redis pub/sub messages routed between gateways; `kind` is the message kind. Unit: count. |
+
+## `sprig_reference_*`
+
+| Metric | Type | Labels | Recorded by | Description |
+|---|---|---|---|---|
+| `sprig_reference_copy_wait_seconds` | histogram | - | sprig-gateway | How long this node's copy of a tenant's reference unit (SE2466) waited to serve a read at the statement's timestamp: for its readable timestamp to reach the read's, then its read barrier. A read that waited out `sharding.reference_max_lag_ms` went to the unit's leader instead (`sprig_reference_reads_total` `served=behind`). Unit: seconds. |
+| `sprig_reference_reads_total` | counter | `served` | sprig-gateway | Reads of a tenant's reference unit (its reference tables, SE2466) on a node that holds a copy of it but doesn't lead it, once per statement, by `served`: `copy` (on this node's copy, at the statement's timestamp), `primary` (on the unit's leader, as `sharding.reference_reads = primary` says), or on the leader because the copy couldn't serve: `not_ready` (no ready copy here), `stale` (its last catch-up took longer than `sharding.reference_max_lag_ms`; until a recheck finds it caught up), `behind` (it didn't hold the read's timestamp within that lag, or its barrier failed) or `refused` (it refused the read after its waits). Unit: reads. |
 
 ## `sprig_retrieval_*`
 

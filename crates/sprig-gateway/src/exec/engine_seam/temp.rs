@@ -525,6 +525,11 @@ impl PassSession {
         let sql = String::from_utf8_lossy(text);
         let mut after = define::alter(&before, &sql, &define::Ctx { mysql, db_cs })?;
         old.name.clone_into(&mut after.name);
+        if after.reference {
+            return Err(define::reference_refusal(
+                "is temporary (it belongs to its session)",
+            ));
+        }
         if !after.fks.is_empty() {
             return Err(no_foreign_keys(mysql, &db_name, &old.name));
         }
@@ -840,6 +845,12 @@ impl PassSession {
                 return Err(not_on_engine(&why));
             }
             match define::create(&text, &define::Ctx { mysql, db_cs })? {
+                // SE2562: a temporary table is the session's own.
+                define::Created::Def(d) if d.reference => {
+                    return Err(define::reference_refusal(
+                        "is temporary (it belongs to its session)",
+                    ));
+                }
                 define::Created::Def(d) if d.partition.is_some() => {
                     return Err(if mysql {
                         SprigError::standard(

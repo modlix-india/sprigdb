@@ -140,6 +140,10 @@
 //!   peer (`<raft id> <ms>`, `<host>:<port> <ms>`), re-read every 100 ms:
 //!   Raft frames and peer gRPC calls to a listed peer wait that long
 //!   (`sprig_common::link_delay`). Unset: the transport isn't wrapped.
+//! - `SPRIGDB_TEST_HOLD_APPLY_FILE`: test clusters only. A file of unit
+//!   ids, re-read every 100 ms: this node holds back each listed unit's
+//!   apply (its copy goes on storing the unit's entries but applies none),
+//!   as a copy cut off from its apply (SE2569). Unset: nothing is held.
 //!
 //! If it can't open, every caller gets the same error, naming the
 //! directory; nothing falls back to MariaDB.
@@ -412,6 +416,61 @@ fn follow_cut_file(transport: Arc<sprig_raft::tcp::TcpTransport>) {
         });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "engine: the raft cut file isn't followed");
+    }
+}
+
+/// Test clusters only (with [`INSECURE_CLUSTER_VAR`]` = true`): a file of
+/// unit ids whose apply this node holds back (SE2569's live test of a stale
+/// reference copy).
+pub const TEST_HOLD_APPLY_FILE_VAR: &str = "SPRIGDB_TEST_HOLD_APPLY_FILE";
+
+/// For live tests ([`TEST_HOLD_APPLY_FILE_VAR`]): every 100 ms, this node
+/// holds back the apply of each unit the file lists
+/// (`sprig_raft::Node::hold_apply`) and lets go of those no longer listed;
+/// an empty or missing file holds nothing. A unit not here yet is held once
+/// its replica starts.
+fn follow_hold_apply_file() {
+    let Ok(path) = std::env::var(TEST_HOLD_APPLY_FILE_VAR) else {
+        return;
+    };
+    if !std::env::var(INSECURE_CLUSTER_VAR).is_ok_and(|v| v.trim().eq_ignore_ascii_case("true")) {
+        tracing::warn!(
+            "{TEST_HOLD_APPLY_FILE_VAR} ignored: test clusters only ({INSECURE_CLUSTER_VAR}=true)"
+        );
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("sprig-hold-apply".into())
+        .spawn(move || {
+            let mut held = std::collections::BTreeSet::new();
+            loop {
+                let want = std::fs::read_to_string(&path)
+                    .map(|t| cut_ids(&t))
+                    .unwrap_or_default();
+                if let Some(node) = raft_node() {
+                    for u in want.difference(&held).copied().collect::<Vec<_>>() {
+                        if node.hold_apply(u, true) {
+                            tracing::warn!(
+                                unit = u,
+                                "engine: live test: this node holds back the unit's apply"
+                            );
+                            held.insert(u);
+                        }
+                    }
+                    for u in held.difference(&want).copied().collect::<Vec<_>>() {
+                        let _ = node.hold_apply(u, false);
+                        tracing::warn!(
+                            unit = u,
+                            "engine: live test: this node applies the unit again"
+                        );
+                        held.remove(&u);
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "engine: the hold-apply file isn't followed");
     }
 }
 
@@ -1834,6 +1893,7 @@ fn start_raft(engine: &Engine, r: &RaftSetup, dir: PathBuf) -> Result<()> {
         placed,
         on_peer,
     });
+    follow_hold_apply_file();
     Ok(())
 }
 

@@ -72,6 +72,32 @@ pub fn is_reference(d: &UnitDescriptor) -> bool {
 
 /// How long a node that left the target set keeps its learner of the
 /// reference unit.
+/// What the read-copy pass does with a unit's learners (SE2640).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pass {
+    /// Not a reference unit: `placement.read_copies` alone.
+    Plain,
+    /// A reference unit with the DC's cluster version at this build: a
+    /// learner on each target node too (SE2565).
+    Reference,
+    /// A reference unit below the cluster-version flip: left as it is,
+    /// neither widened to its targets nor trimmed back to
+    /// `placement.read_copies`, so leaders of two builds don't add and
+    /// remove its learners in turn (review19 L4).
+    Leave,
+}
+
+/// [`Pass`] for `d`, with `writable` whether the DC's cluster version is at
+/// this build (`ops::dcs::fields_writable`, SE2100's rule).
+#[must_use]
+pub fn pass(d: &UnitDescriptor, writable: bool) -> Pass {
+    match (is_reference(d), writable) {
+        (false, _) => Pass::Plain,
+        (true, true) => Pass::Reference,
+        (true, false) => Pass::Leave,
+    }
+}
+
 pub(super) const GRACE: Duration = Duration::from_secs(20);
 
 /// A unit not looked at for this long is seen afresh (its leadership left
@@ -335,6 +361,21 @@ mod tests {
 
     /// P1: each node leading a shard of the tenant gets a learner, unless
     /// it holds a voter; after the read copies, in id order, each once.
+    /// SE2640 (review19 L4): below the cluster-version flip the pass
+    /// leaves a reference unit's learners as they are; at this build it
+    /// places them; a plain unit follows `placement.read_copies` either way.
+    #[test]
+    fn below_the_cluster_version_a_reference_unit_is_left_as_it_is() {
+        let r = reference(&[1, 2, 3], &[4, 5]);
+        assert_eq!(pass(&r, false), Pass::Leave);
+        assert_eq!(pass(&r, true), Pass::Reference);
+        let mut plain = r.clone();
+        plain.reference = false;
+        plain.unit = plain.tenant;
+        assert_eq!(pass(&plain, false), Pass::Plain);
+        assert_eq!(pass(&plain, true), Pass::Plain);
+    }
+
     #[test]
     fn a_reference_unit_gets_a_learner_on_each_node_leading_a_shard() {
         let all = nodes(&[1, 2, 3, 4, 5, 6]);

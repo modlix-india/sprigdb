@@ -60,6 +60,26 @@
 //! while transfers run (SE2230). With `SPRIGDB_TEST_LINK_DELAY_FILE` set
 //! for the stack, it also makes the copy lag (150 ms) and checks the same
 //! answers. Works in `rcr_db`.
+//!
+//! `a_reader_session_sees_new_rows_of_a_shard_led_on_its_node` (SE2645;
+//! 3 gateways, spread shard leaders, remote participants for the writes):
+//!
+//! ```sh
+//! SPRIGDB_ENGINE_SHARD_LEADERS=spread SPRIGDB_ENGINE_REMOTE_PARTICIPANT=on \
+//!   SPRIGDB_ENGINE_SESSIONS_ANYWHERE=on SPRIG_LIVE_PLACEMENT=on tools/live/stack.sh up 3
+//! tools/live/stack.sh tenant live   # then as above
+//! ```
+//!
+//! A table split four ways; a gateway that leads one of its shard units
+//! but not the tenant's unit. 5 rounds of an `UPDATE` of one row of that
+//! shard through gateway 1 (it touches that shard unit only), each followed
+//! at once by an exact reader read on that gateway (`READ_FROM(follower)`),
+//! which must see it, and a bounded one (`@replica`), which must see it
+//! within `reads.nearest_max_lag_ms` (5 s) plus 1 s; then, after 30 s with
+//! no writes, a reader's sum over the table there equals gateway 1's.
+//! Before SE2645 those reads answered the old row: the view stayed at the
+//! last version the tenant unit's copy there applied, and the shard led
+//! there was read from its store at that view. Works in `rcl_db`.
 
 #![allow(
     clippy::unwrap_used,
@@ -1466,4 +1486,189 @@ async fn a_reader_session_reads_split_tables_on_its_read_copy() {
             "10 exact reads on the lagging copy's node took {took:?}"
         );
     }
+}
+
+/// Whether gateway `n` leads `unit` (its Admin API's unit list); `None`
+/// when it doesn't answer or holds no replica.
+async fn leads(gw: u64, unit: u64) -> Option<bool> {
+    let addr = format!("127.0.0.1:{}", base() + 100 * gw + 1);
+    let mut conn = tokio::net::TcpStream::connect(&addr).await.ok()?;
+    let req = format!("GET /admin/v1/engine/units HTTP/1.0\r\nHost: {addr}\r\n\r\n");
+    conn.write_all(req.as_bytes()).await.ok()?;
+    let mut out = Vec::new();
+    let _ = conn.read_to_end(&mut out).await;
+    let text = String::from_utf8_lossy(&out);
+    let (_, body) = text.split_once("\r\n\r\n")?;
+    let lo = body.find('{')?;
+    let hi = body.rfind('}')?;
+    let v: serde_json::Value = serde_json::from_str(&body[lo..=hi]).ok()?;
+    v["units"]
+        .as_array()?
+        .iter()
+        .find(|u| u["unit"].as_u64() == Some(unit))
+        .map(|u| u["leading"].as_bool() == Some(true))
+}
+
+/// The gateway (1..=3) leading `unit`, if one says so.
+async fn leader_of(unit: u64) -> Option<u64> {
+    for n in 1..=3u64 {
+        if leads(n, unit).await == Some(true) {
+            return Some(n);
+        }
+    }
+    None
+}
+
+/// The first row's first column of `q` on `c`, as text (`None`: no row).
+async fn first_text(c: &mut Conn, q: &str) -> Result<Option<String>, String> {
+    let r: Option<mysql_async::Row> = c.query_first(q).await.map_err(|e| code(&e))?;
+    Ok(r.and_then(|r| {
+        r.get_opt::<mysql_async::Value, _>(0)
+            .and_then(Result::ok)
+            .map(|v| match v {
+                mysql_async::Value::Bytes(b) => String::from_utf8_lossy(&b).into_owned(),
+                other => other.as_sql(true),
+            })
+    }))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "live: tools/live/stack.sh up 3 with placement on, spread shard leaders and remote participants (SE2645, see the module doc), and a tenant"]
+async fn a_reader_session_sees_new_rows_of_a_shard_led_on_its_node() {
+    const DBL: &str = "rcl_db";
+    const ROWS_L: i64 = 400;
+    let (global, _) = stores().await;
+    let tenant = tenant_id(global.as_ref(), &var("SPRIG_LIVE_TENANT")).await;
+    sql(1, "", &format!("DROP DATABASE IF EXISTS {DBL}")).await;
+    sql(1, "", &format!("CREATE DATABASE {DBL}")).await;
+    sql(
+        1,
+        DBL,
+        "CREATE TABLE s (id INT NOT NULL PRIMARY KEY, v INT NOT NULL) SHARDS = 4",
+    )
+    .await;
+    let vals: Vec<String> = (1..=ROWS_L).map(|i| format!("({i},{i})")).collect();
+    sql(1, DBL, &format!("INSERT INTO s VALUES {}", vals.join(","))).await;
+    // A gateway leading a shard unit of the table but not the tenant's
+    // unit, the same for 2 s.
+    let shards: Vec<(u32, u64)> = (2..=5u32)
+        .filter_map(|s| sprig_engine::shards::shard_unit(tenant, s).map(|u| (s, u.0)))
+        .collect();
+    let t0 = Instant::now();
+    let (n, mine) = loop {
+        let home = leader_of(tenant).await;
+        let mut found = None;
+        for (s, u) in &shards {
+            if let Some(l) = leader_of(*u).await
+                && Some(l) != home
+            {
+                found = Some((l, *s));
+                break;
+            }
+        }
+        if let Some((l, s)) = found {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let u = sprig_engine::shards::shard_unit(tenant, s).unwrap().0;
+            if leader_of(u).await == Some(l) && leader_of(tenant).await == home {
+                let led: BTreeSet<u32> = {
+                    let mut m = BTreeSet::new();
+                    for (s2, u2) in &shards {
+                        if leads(l, *u2).await == Some(true) {
+                            m.insert(*s2);
+                        }
+                    }
+                    m
+                };
+                println!("rcl: gw{l} leads shards {led:?}, the tenant's unit is led on gw{home:?}");
+                break (l, led);
+            }
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(120),
+            "no gateway leads a shard unit without leading the tenant's (spread shard leaders?)"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    // Rows of those shards, by the plan's partition of a point read.
+    let mut c1 = Conn::new(opts(1, DBL)).await.unwrap();
+    let mut ids = Vec::new();
+    for id in 1..=ROWS_L {
+        let row: Option<mysql_async::Row> = c1
+            .query_first(format!("EXPLAIN SELECT v FROM s WHERE id = {id}"))
+            .await
+            .unwrap();
+        let partitions: Option<String> =
+            row.and_then(|r| r.get_opt("partitions").and_then(Result::ok));
+        if let Some(p) = partitions
+            && let Some(s) = p.strip_prefix("shard").and_then(|x| x.parse::<u32>().ok())
+            && mine.contains(&s)
+        {
+            ids.push(id);
+            if ids.len() == 5 {
+                break;
+            }
+        }
+    }
+    assert_eq!(ids.len(), 5, "rows of gw{n}'s shards {mine:?}");
+    let mut rc = Conn::new(opts(n, &format!("{DBL}@replica"))).await.unwrap();
+    let bound = Duration::from_secs(6);
+    let (mut stale_exact, mut late_bounded) = (Vec::new(), Vec::new());
+    for (i, id) in ids.iter().enumerate() {
+        // No statement of this test writes the tenant's unit meanwhile.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let want = (id + 1000 * (i as i64 + 1)).to_string();
+        sql(1, DBL, &format!("UPDATE s SET v = {want} WHERE id = {id}")).await;
+        let exact = first_text(
+            &mut rc,
+            &format!("/*+ READ_FROM(follower) */ SELECT v FROM s WHERE id = {id}"),
+        )
+        .await;
+        if exact != Ok(Some(want.clone())) {
+            stale_exact.push(format!("row {id}: {exact:?}, want {want}"));
+        }
+        let t0 = Instant::now();
+        loop {
+            let got = first_text(&mut rc, &format!("SELECT v FROM s WHERE id = {id}")).await;
+            if got == Ok(Some(want.clone())) {
+                break;
+            }
+            if t0.elapsed() > bound {
+                late_bounded.push(format!(
+                    "row {id}: {got:?} after {:?}, want {want}",
+                    t0.elapsed()
+                ));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        println!(
+            "rcl: row {id}: exact {exact:?}; bounded saw it after {:?}",
+            t0.elapsed()
+        );
+    }
+    println!("rcl: 30 s with no writes");
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    let mut rc = Conn::new(opts(n, &format!("{DBL}@replica"))).await.unwrap();
+    let reader_sum = first_text(&mut rc, "SELECT SUM(v) FROM s").await;
+    let plain_sum = first_text(&mut c1, "SELECT SUM(v) FROM s").await;
+    println!(
+        "rcl: gw{n} (shards {mine:?}): exact stale {stale_exact:?}; bounded late {late_bounded:?}; \
+         after 30 s idle: reader sum {reader_sum:?}, gw1 sum {plain_sum:?}"
+    );
+    assert!(
+        stale_exact.is_empty(),
+        "exact reads that missed the write before them: {stale_exact:?}"
+    );
+    assert!(
+        late_bounded.is_empty(),
+        "bounded reads beyond their bound: {late_bounded:?}"
+    );
+    assert!(
+        plain_sum.as_ref().is_ok_and(Option::is_some),
+        "gw1's sum: {plain_sum:?}"
+    );
+    assert_eq!(
+        reader_sum, plain_sum,
+        "a reader's sum on gw{n} after 30 s idle"
+    );
 }

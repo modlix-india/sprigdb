@@ -198,6 +198,23 @@ pub struct Placement {
     pub pushed: Vec<String>,
 }
 
+impl Placement {
+    /// The placement `EXPLAIN` shows of what storage reports (SE2465): none
+    /// for a reference table (SE2466, SE2569), whose one unit is read on
+    /// this node's copy: it is listed with no `partitions` and no `remote`,
+    /// as a table that isn't split.
+    #[must_use]
+    pub fn shown(p: Option<Placement>) -> Option<Placement> {
+        p.filter(|p| {
+            p.shards.is_empty()
+                || !p
+                    .shards
+                    .iter()
+                    .all(|s| s.shard == sprig_engine::shards::REFERENCE_SHARD)
+        })
+    }
+}
+
 /// The storage under the planner's row sources.
 pub trait Storage: Send + Sync {
     /// The table's row count, as well as storage knows it.

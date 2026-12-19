@@ -96,6 +96,19 @@
 //! that answered from them would be stale: every read must still go to the
 //! owner, and the invariants don't change.
 //!
+//! **A reference table (`reference`, SE2466, SE2569).** The bank has
+//! [`REF_ACCOUNTS`] more accounts in a table of their own, which setup
+//! moves out of the tenant's unit by an ordinary single-target split of
+//! shard 0 into the tenant's reference unit (`shards::REFERENCE_SHARD`).
+//! Transfers between those accounts and the split table's commit across
+//! units; the reference unit has an owner like a shard (spread: `n2`),
+//! and every node's statements (not only reader sessions) read it through
+//! the engine's copy path for reference units, the copy here offered as
+//! ready. Units here aren't Raft-replicated, so every copy but the owner's
+//! is the setup's, never written again: every such read must still be
+//! answered by the owner (the copy path falls back, and says so), and the
+//! invariants don't change.
+//!
 //! (When the clock stop exists, M12 step 8: a node beyond the clock bound
 //! stops serving and none of its reads are counted. `SnapshotRunStats`
 //! already counts reads served by a node a clock probe would find beyond
@@ -138,6 +151,16 @@ const OBJECT: u32 = 1;
 const SHARDS: [u32; 4] = [2, 3, 4, 5];
 /// The split job that makes them.
 const JOB: u64 = 1;
+/// `reference`: the reference table.
+const REF_OBJECT: u32 = 2;
+/// `reference`: its accounts, ids from [`REF_BASE`].
+pub const REF_ACCOUNTS: u64 = 4;
+/// `reference`: the first reference account's id (the table's accounts
+/// are `0..accounts`).
+const REF_BASE: u64 = 1 << 32;
+/// `reference`: the split that moves the reference table into the
+/// tenant's reference unit.
+const REF_JOB: u64 = 9;
 
 /// The simulated cluster's shape, clocks and workload.
 #[derive(Debug, Clone)]
@@ -209,6 +232,10 @@ pub struct SnapshotSimConfig {
     /// Reads under a read policy, the home's stale copies of shards owned
     /// elsewhere offered as ready copies (SE2230); needs `spread`.
     pub copy_reads: bool,
+    /// A reference table beside the split one (SE2466, SE2569): its
+    /// accounts in the tenant's reference unit, read through the engine's
+    /// copy path for reference units; needs `global_snapshot`.
+    pub reference: bool,
 }
 
 impl Default for SnapshotSimConfig {
@@ -236,6 +263,7 @@ impl Default for SnapshotSimConfig {
             write_pause_ms: 0,
             parent_locks: false,
             copy_reads: false,
+            reference: false,
         }
     }
 }
@@ -300,6 +328,19 @@ pub struct SnapshotRunStats {
     pub parent_locks: u64,
     /// `copy_reads`: shard copies offered to reads as ready.
     pub copy_offers: u64,
+    /// `reference`: acknowledged transfers between a reference account and
+    /// one of the split table's (commits across the reference unit and a
+    /// shard's).
+    pub acked_reference: u64,
+    /// `reference`: copies of the reference unit offered to reads as ready
+    /// (every statement's, not only reader sessions').
+    pub reference_offers: u64,
+    /// `reference`: reads of the reference unit its copy path sent to the
+    /// owner (the primary) after the copy couldn't serve.
+    pub reference_fallbacks: u64,
+    /// `reference`: reads of the reference unit served on a copy here (the
+    /// setup's stale copies: must stay 0).
+    pub reference_copy_served: u64,
 }
 
 impl SnapshotRunStats {
@@ -330,6 +371,10 @@ impl SnapshotRunStats {
         self.lock_audits += o.lock_audits;
         self.parent_locks += o.parent_locks;
         self.copy_offers += o.copy_offers;
+        self.acked_reference += o.acked_reference;
+        self.reference_offers += o.reference_offers;
+        self.reference_fallbacks += o.reference_fallbacks;
+        self.reference_copy_served += o.reference_copy_served;
     }
 }
 
@@ -339,12 +384,14 @@ fn node_name(i: usize) -> Node {
 }
 
 /// An account's logical key: the table's key under shard 0, which the
-/// engine places in the shard its hash routes to.
+/// engine places in the shard its hash routes to (a reference account's,
+/// id [`REF_BASE`] and up: the reference table's, placed in the reference
+/// unit).
 fn account_key(id: u64) -> Vec<u8> {
     let mut k = KeyPrefix {
         tenant: TENANT,
         shard: 0,
-        object: OBJECT,
+        object: if id >= REF_BASE { REF_OBJECT } else { OBJECT },
         kind: kind::PRIMARY,
         index: 0,
     }
@@ -365,6 +412,45 @@ fn table_range() -> KeyRange {
         }
         .to_vec(),
     )
+}
+
+/// `reference`: the reference table's logical range.
+fn ref_range() -> KeyRange {
+    KeyRange::prefix(
+        &KeyPrefix {
+            tenant: TENANT,
+            shard: 0,
+            object: REF_OBJECT,
+            kind: kind::PRIMARY,
+            index: 0,
+        }
+        .to_vec(),
+    )
+}
+
+/// `reference`: the reference table out of the tenant's unit into its
+/// reference unit, an ordinary split with one target (SE2466).
+fn ref_spec() -> SplitSpec {
+    SplitSpec {
+        job: REF_JOB,
+        tenant: TENANT,
+        sources: vec![0],
+        objects: vec![REF_OBJECT],
+        targets: vec![Target {
+            lo: 0,
+            shard: shards::REFERENCE_SHARD,
+        }],
+        dist: Vec::new(),
+    }
+}
+
+/// Where a shard's owner is in the cluster's owners: `SHARDS` order, then
+/// the reference unit's (with `reference`).
+fn owner_slot(shard: u32) -> Option<usize> {
+    if shard == shards::REFERENCE_SHARD {
+        return Some(SHARDS.len());
+    }
+    SHARDS.iter().position(|s| *s == shard)
 }
 
 /// The split: the table out of the tenant's unit into four shards, each a
@@ -525,7 +611,8 @@ pub struct SnapshotCluster {
     world: World,
     cfg: SnapshotSimConfig,
     members: Vec<Arc<Member>>,
-    /// Each shard's owner (index into `members`), in `SHARDS` order.
+    /// Each shard's owner (index into `members`), in `SHARDS` order, then
+    /// the reference unit's with `reference` ([`owner_slot`]).
     owners: Vec<usize>,
     /// Each account's shard.
     shard_of: Vec<u32>,
@@ -655,6 +742,13 @@ impl SnapshotCluster {
         if cfg.remote_participant && !cfg.spread {
             return Err("sim::snapshot: the remote participant needs spread shard owners".into());
         }
+        if cfg.reference && !cfg.global_snapshot {
+            return Err(
+                "sim::snapshot: a reference table is read through copies at one timestamp \
+                 (global_snapshot)"
+                    .into(),
+            );
+        }
         if cfg.copy_reads && !cfg.spread {
             return Err("sim::snapshot: copy reads need shards owned elsewhere (spread)".into());
         }
@@ -705,13 +799,17 @@ impl SnapshotCluster {
             .collect();
         // Every shard on the home node: today's rule (SE584); spread: round
         // robin (S1a).
-        let owners: Vec<usize> = (0..SHARDS.len())
+        let mut owners: Vec<usize> = (0..SHARDS.len())
             .map(|i| match (cfg.spread, cfg.two_on_one && n >= 3) {
                 (false, _) => 0,
                 (true, true) => [0, 1, 1, 2][i],
                 (true, false) => i % n,
             })
             .collect();
+        // The reference unit: the home's on today's paths, else n2's.
+        if cfg.reference {
+            owners.push(if cfg.spread { 1 % n } else { 0 });
+        }
         let c = Arc::new(Self {
             world: world.clone(),
             cfg,
@@ -756,7 +854,7 @@ impl SnapshotCluster {
                 ..TxnOptions::default()
             })
             .map_err(err)?;
-        for id in 0..self.cfg.accounts {
+        for id in self.ids() {
             t.put(
                 account_key(id),
                 Row {
@@ -809,9 +907,12 @@ impl SnapshotCluster {
             e.propose_cutover(tu, JOB, vec![1], 0, Durability::Local)
                 .map_err(err)?,
         )?;
+        if self.cfg.reference {
+            Self::setup_reference(&e, &err, &settle)?;
+        }
         // Every account reads back from its shard.
         let mut t = e.begin(TxnOptions::default()).map_err(err)?;
-        for id in 0..self.cfg.accounts {
+        for id in self.ids() {
             let got = t
                 .get_snapshot(&account_key(id))
                 .map_err(err)?
@@ -824,6 +925,60 @@ impl SnapshotCluster {
         e.log().close();
         drop(e);
         Ok(())
+    }
+
+    /// `reference`: the reference table into the tenant's reference unit,
+    /// one split job with one target (build, copy, cutover) after the
+    /// table's own.
+    fn setup_reference(
+        e: &Engine,
+        err: &dyn Fn(SprigError) -> String,
+        settle: &dyn Fn(sprig_engine::log::Ticket) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let spec = ref_spec();
+        spec.validate()
+            .map_err(|x| format!("the reference split doesn't validate: {x}"))?;
+        let tu = UnitId(TENANT);
+        settle(
+            e.propose_split(tu, &SplitCmd::Build(spec), Durability::Local)
+                .map_err(err)?,
+        )?;
+        let mut after = Vec::new();
+        while let Some((from, to)) = e.next_split_chunk(tu, &after, 4_096).map_err(err)? {
+            settle(
+                e.propose_split(
+                    tu,
+                    &SplitCmd::Chunk {
+                        job: REF_JOB,
+                        from,
+                        to: to.clone(),
+                    },
+                    Durability::Local,
+                )
+                .map_err(err)?,
+            )?;
+            after = to;
+        }
+        settle(
+            e.propose_cutover(tu, REF_JOB, vec![1], 0, Durability::Local)
+                .map_err(err)?,
+        )?;
+        let placed = e.placed_unit(&account_key(REF_BASE));
+        if !shards::is_reference_unit(placed) {
+            return Err(format!(
+                "a reference account is placed in unit {}, not the reference unit",
+                placed.0
+            ));
+        }
+        Ok(())
+    }
+
+    /// Every account's id: the split table's, then the reference table's.
+    fn ids(&self) -> Vec<u64> {
+        let refs = if self.cfg.reference { REF_ACCOUNTS } else { 0 };
+        (0..self.cfg.accounts)
+            .chain(REF_BASE..REF_BASE + refs)
+            .collect()
     }
 
     fn spawn_member(&self, m: &Arc<Member>) {
@@ -946,7 +1101,7 @@ impl SnapshotCluster {
     /// The node that serves a transaction over `shards`: their owner when
     /// one node owns them all (always, on today's paths).
     fn coordinator(&self, shards: &[u32]) -> Option<usize> {
-        let owner = |s: u32| SHARDS.iter().position(|x| *x == s).map(|i| self.owners[i]);
+        let owner = |s: u32| owner_slot(s).and_then(|i| self.owners.get(i).copied());
         let first = owner(*shards.first()?)?;
         shards
             .iter()
@@ -1234,6 +1389,9 @@ impl SnapshotCluster {
 
     /// Account `id`'s shard.
     fn shard(&self, id: u64) -> u32 {
+        if id >= REF_BASE {
+            return shards::REFERENCE_SHARD;
+        }
         usize::try_from(id)
             .ok()
             .and_then(|i| self.shard_of.get(i))
@@ -1250,6 +1408,9 @@ impl SnapshotCluster {
     /// chance (when the shards allow it). With spread owners, on shards one
     /// node owns (a commit stays on one node until S2).
     fn pick_pair(&self, rng: &SimRng) -> (u64, u64) {
+        if self.cfg.reference {
+            return self.pick_pair_in(rng, &self.ids());
+        }
         let n = self.cfg.accounts.max(2);
         let a = rng.below(n);
         let want_cross = rng.chance(self.cfg.cross_shard);
@@ -1271,6 +1432,33 @@ impl SnapshotCluster {
             }
         }
         (a, (a + 1) % n)
+    }
+
+    /// [`SnapshotCluster::pick_pair`] over `ids` (`reference`: the split
+    /// table's accounts and the reference table's).
+    fn pick_pair_in(&self, rng: &SimRng, ids: &[u64]) -> (u64, u64) {
+        let pick = || ids[rng.index(ids.len())];
+        let a = pick();
+        let want_cross = rng.chance(self.cfg.cross_shard);
+        let one_owner = |a: u64, b: u64| {
+            !self.cfg.spread
+                || self.cfg.remote_participant
+                || self.coordinator(&[self.shard(a), self.shard(b)]).is_some()
+        };
+        for _ in 0..32 {
+            let b = pick();
+            if b != a && (self.shard(a) != self.shard(b)) == want_cross && one_owner(a, b) {
+                return (a, b);
+            }
+        }
+        for _ in 0..64 {
+            let b = pick();
+            if b != a && one_owner(a, b) {
+                return (a, b);
+            }
+        }
+        let i = ids.iter().position(|x| *x == a).unwrap_or(0);
+        (a, ids[(i + 1) % ids.len()])
     }
 
     /// One transfer from a client on writer `w`'s node.
@@ -1332,6 +1520,9 @@ impl SnapshotCluster {
                         s.acked += 1;
                         if cross {
                             s.acked_cross += 1;
+                        }
+                        if (a >= REF_BASE) != (b >= REF_BASE) {
+                            s.acked_reference += 1;
                         }
                         if remote {
                             s.acked_remote += 1;
@@ -1486,7 +1677,10 @@ impl SnapshotCluster {
     /// One read of every account from a client on reader `r`'s node.
     async fn read(&self, r: u64, rng: &SimRng) {
         let client = self.client_node(r);
-        let all: Vec<u32> = SHARDS.to_vec();
+        let mut all: Vec<u32> = SHARDS.to_vec();
+        if self.cfg.reference {
+            all.push(shards::REFERENCE_SHARD);
+        }
         let coord = if self.cfg.sessions_anywhere {
             Some(client)
         } else {
@@ -1578,6 +1772,7 @@ impl SnapshotCluster {
             owners: self.owners.clone(),
             max_offset_ms: self.cfg.max_offset_ms.unsigned_abs(),
             copies: self.cfg.copy_reads.then(|| Arc::new(AtomicU64::new(0))),
+            reference: self.cfg.reference.then(|| Arc::new(RefCounts::default())),
         });
         // `copy_reads`: the read runs as a reader session's statement.
         let policy = self.cfg.copy_reads.then(|| {
@@ -1633,6 +1828,12 @@ impl SnapshotCluster {
         if let Some(n) = sim.copies.as_ref() {
             lock(&self.stats).copy_offers += n.load(Ordering::Relaxed);
         }
+        if let Some(r) = sim.reference.as_ref() {
+            let mut s = lock(&self.stats);
+            s.reference_offers += r.offers.load(Ordering::Relaxed);
+            s.reference_fallbacks += r.fallbacks.load(Ordering::Relaxed);
+            s.reference_copy_served += r.served.load(Ordering::Relaxed);
+        }
         seen
     }
 
@@ -1662,7 +1863,7 @@ impl SnapshotCluster {
         self.step_on(coord, inc).await?;
         match style {
             0 => {
-                let mut ids: Vec<u64> = (0..self.cfg.accounts).collect();
+                let mut ids = self.ids();
                 rng.shuffle(&mut ids);
                 for id in ids {
                     self.step_on(coord, inc).await?;
@@ -1679,7 +1880,7 @@ impl SnapshotCluster {
                 }
             }
             1 => {
-                let keys: Vec<Vec<u8>> = (0..self.cfg.accounts).map(account_key).collect();
+                let keys: Vec<Vec<u8>> = self.ids().into_iter().map(account_key).collect();
                 let refs: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
                 let got = t.get_snapshot_many(&refs)?;
                 for (k, v) in keys.iter().zip(got) {
@@ -1692,6 +1893,12 @@ impl SnapshotCluster {
                 let limit = usize::try_from(self.cfg.accounts).unwrap_or(usize::MAX) + 8;
                 for (k, v) in t.scan(&table_range(), Dir::Forward, limit, ReadMode::Snapshot)? {
                     put(&k, &v)?;
+                }
+                if self.cfg.reference {
+                    self.step_on(coord, inc).await?;
+                    for (k, v) in t.scan(&ref_range(), Dir::Forward, limit, ReadMode::Snapshot)? {
+                        put(&k, &v)?;
+                    }
                 }
             }
         }
@@ -1731,9 +1938,13 @@ impl SnapshotCluster {
 
     /// Invariants 1–3 on one read that started at true time `started`.
     fn check_read(&self, seen: &BTreeMap<u64, Row>, started: f64) -> Result<(), String> {
-        let n = self.cfg.accounts;
+        let ids = self.ids();
+        let n = ids.len() as u64;
         if seen.len() as u64 != n {
-            let missing: Vec<u64> = (0..n).filter(|id| !seen.contains_key(id)).collect();
+            let missing: Vec<u64> = ids
+                .into_iter()
+                .filter(|id| !seen.contains_key(id))
+                .collect();
             return Err(format!("accounts missing: {missing:?}"));
         }
         let total: i64 = seen.values().map(|r| r.balance).sum();
@@ -1965,6 +2176,18 @@ struct SimPath {
     /// `copy_reads`: the home's copies of shards owned elsewhere are offered
     /// as ready (counted here).
     copies: Option<Arc<AtomicU64>>,
+    /// `reference`: this node's copy of the reference unit is offered as
+    /// ready to every statement, and how its reads were served counted.
+    reference: Option<Arc<RefCounts>>,
+}
+
+/// `reference`: the reference unit's copy offers and how its reads were
+/// served (`UnitReader::reference_read`), for one read.
+#[derive(Default)]
+struct RefCounts {
+    offers: AtomicU64,
+    fallbacks: AtomicU64,
+    served: AtomicU64,
 }
 
 impl SimPath {
@@ -1973,10 +2196,7 @@ impl SimPath {
         if t != TENANT {
             return None;
         }
-        SHARDS
-            .iter()
-            .position(|s| *s == shard)
-            .map(|i| self.owners[i])
+        owner_slot(shard).and_then(|i| self.owners.get(i).copied())
     }
 }
 
@@ -2070,8 +2290,10 @@ impl CommitPath for SimPath {
                 from: Arc::clone(&self.members[self.coord]),
                 to: Arc::clone(&self.members[owner]),
                 copies: self.copies.clone(),
+                reference: self.reference.clone(),
             }) as Arc<dyn UnitReader>;
-            // A reader session's statement: the engine's copy path decides.
+            // A reader session's statement, or any statement's read of the
+            // reference unit: the engine's copy path decides.
             self.local.with_copy_reads(unit, leader)
         })
     }
@@ -2095,6 +2317,9 @@ struct SimReader {
     /// `copy_reads`: the coordinator's own (stale) copy is offered as
     /// ready, and each offer counted.
     copies: Option<Arc<AtomicU64>>,
+    /// `reference`: the coordinator's own (stale) copy of the reference
+    /// unit is offered as ready, and its reads counted.
+    reference: Option<Arc<RefCounts>>,
 }
 
 impl SimReader {
@@ -2158,10 +2383,7 @@ impl SimParticipant {
         if t != TENANT {
             return None;
         }
-        SHARDS
-            .iter()
-            .position(|s| *s == shard)
-            .map(|i| self.owners[i])
+        owner_slot(shard).and_then(|i| self.owners.get(i).copied())
     }
 
     fn target(&self, unit: u64) -> sprig_common::Result<Engine> {
@@ -2325,11 +2547,34 @@ impl UnitReader for SimReader {
     fn scan(&self, at: &ReadAt, req: &ScanReq<'_>) -> sprig_common::Result<RemoteRead<ScanPage>> {
         self.owner(at)?.read_at_scan(at, req)
     }
-    fn copy_ready(&self, _unit: u64) -> bool {
+    fn copy_ready(&self, unit: u64) -> bool {
+        if shards::is_reference_unit(UnitId(unit)) {
+            return self.reference.as_ref().is_some_and(|r| {
+                r.offers.fetch_add(1, Ordering::Relaxed);
+                true
+            });
+        }
         self.copies.as_ref().is_some_and(|n| {
             n.fetch_add(1, Ordering::Relaxed);
             true
         })
+    }
+    fn reference_read(
+        &self,
+        _unit: u64,
+        served: sprig_engine::txn::remote::ReferenceServed,
+        _waited: Duration,
+    ) {
+        use sprig_engine::txn::remote::ReferenceServed as S;
+        if let Some(r) = self.reference.as_ref() {
+            match served {
+                S::Copy => r.served.fetch_add(1, Ordering::Relaxed),
+                S::Behind | S::Refused | S::NotReady | S::Stale => {
+                    r.fallbacks.fetch_add(1, Ordering::Relaxed)
+                }
+                S::Primary => 0,
+            };
+        }
     }
 }
 

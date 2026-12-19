@@ -542,6 +542,9 @@ pub(crate) struct TableDef {
     /// The state of the next row generation an online rewrite builds
     /// (SE1665): writes keep it ([`super::nextgen`]).
     pub next_gen: Option<GenState>,
+    /// A reference table (SE2466, SE2562: `REFERENCE=ON` in the stored
+    /// text): its rows belong in the tenant's reference unit.
+    pub reference: bool,
 }
 
 /// A vector index's distance (MariaDB's `DISTANCE` option).
@@ -2090,9 +2093,15 @@ pub(crate) fn parse(object: ObjectId, version: u64, db: DbId, create_sql: &str) 
     let mut t_charset: Option<String> = None;
     let mut t_collation: Option<String> = None;
     let mut auto_inc_start = 1u64;
+    let mut reference = false;
     while let Some(tok) = p.next() {
         if let Tok::Word(w) = tok {
             match w.as_str() {
+                "REFERENCE" => {
+                    p.punct('=');
+                    reference =
+                        matches!(p.next(), Some(Tok::Word(v)) if v.eq_ignore_ascii_case("ON"));
+                }
                 "CHARSET" => {
                     p.punct('=');
                     t_charset = p.ident();
@@ -2518,6 +2527,7 @@ pub(crate) fn parse(object: ObjectId, version: u64, db: DbId, create_sql: &str) 
         search: Vec::new(),
         vectors: Vec::new(),
         next_gen,
+        reference,
     };
     def.index_sigs = super::indexes::sigs(&def);
     for (n, l, parser) in fts {

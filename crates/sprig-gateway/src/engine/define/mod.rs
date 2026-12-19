@@ -204,6 +204,11 @@ pub(crate) struct Def {
     /// `SHARDS=n` (N2P-12): split into `n` shards when created. A creation
     /// instruction, not part of the stored definition (never rendered).
     pub shards: Option<u64>,
+    /// A reference table (SE2466, SE2562): its rows live in the tenant's
+    /// reference unit, of which every node holding a copy of the tenant's
+    /// unit holds a copy. Stored (`REFERENCE=ON` in the definition's text),
+    /// never shown ([`crate::engine::show::visible`] takes it out).
+    pub reference: bool,
 }
 
 impl Def {
@@ -641,6 +646,8 @@ pub(crate) struct Opts {
     pub stats_persistent: Option<String>,
     /// `SHARDS=n` (N2P-12).
     pub shards: Option<u64>,
+    /// `REFERENCE`, `REFERENCE = ON|OFF` (SE2466, SE2562).
+    pub reference: Option<bool>,
 }
 
 /// One element of a `CREATE TABLE` list.
@@ -1415,6 +1422,10 @@ pub(crate) fn table_options(p: &mut P<'_>, o: &mut Opts) -> Result<(), Fail> {
             // SprigDB's own (N2P-12): split the new table into n shards.
             p.eat_op("=");
             o.shards = Some(p.number()?);
+        } else if p.eat("REFERENCE") {
+            // SprigDB's own (SE2466): a reference table. `REFERENCE`
+            // alone is ON.
+            o.reference = Some(if p.eat_op("=") { on_off(p)? } else { true });
         } else if p.eat("KEY_BLOCK_SIZE") {
             p.eat_op("=");
             o.key_block_size = Some(p.number()?);
@@ -1461,6 +1472,27 @@ pub(crate) fn table_options(p: &mut P<'_>, o: &mut Opts) -> Result<(), Fail> {
     }
 }
 
+/// `ON` or `OFF` (also `1`, `0`, `TRUE`, `FALSE`, `DEFAULT`: off), for
+/// `REFERENCE = ...`.
+fn on_off(p: &mut P<'_>) -> Result<bool, Fail> {
+    let at = p.i;
+    let v = match p.peek().map(|t| &t.t) {
+        Some(T::Word(w)) if w.eq_ignore_ascii_case("ON") || w.eq_ignore_ascii_case("TRUE") => true,
+        Some(T::Word(w))
+            if w.eq_ignore_ascii_case("OFF")
+                || w.eq_ignore_ascii_case("FALSE")
+                || w.eq_ignore_ascii_case("DEFAULT") =>
+        {
+            false
+        }
+        Some(T::Num(n)) if n == "1" => true,
+        Some(T::Num(n)) if n == "0" => false,
+        _ => return Err(Fail::Syntax(at)),
+    };
+    p.i += 1;
+    Ok(v)
+}
+
 /// Normalizes a definition as read (see the module docs).
 pub(crate) fn finish(name: String, raw: Raw, cx: &Ctx) -> Result<Def, Fail> {
     let Raw {
@@ -1487,6 +1519,14 @@ pub(crate) fn finish(name: String, raw: Raw, cx: &Ctx) -> Result<Def, Fail> {
             ),
         ));
     }
+    // SE2562: a reference table lives whole in one unit.
+    if opts.reference == Some(true)
+        && let Some(n) = opts.shards.filter(|n| *n > 1)
+    {
+        return Err(Fail::Err(reference_refusal(&format!(
+            "asks for SHARDS {n} too: a reference table lives whole in its tenant's reference unit"
+        ))));
+    }
     let mut def = Def {
         name,
         cols: Vec::new(),
@@ -1501,6 +1541,7 @@ pub(crate) fn finish(name: String, raw: Raw, cx: &Ctx) -> Result<Def, Fail> {
         stats_persistent: opts.stats_persistent,
         partition: None,
         shards: opts.shards,
+        reference: opts.reference == Some(true),
     };
     let mut keys = Vec::new();
     for rc in rcols {
@@ -2622,10 +2663,24 @@ pub(crate) fn render(def: &Def) -> String {
     if let Some(c) = def.comment.as_ref().filter(|c| !c.is_empty()) {
         _ = write!(s, " COMMENT={}", quote_str(c).replace("\\'", "''"));
     }
+    // SE2562: stored, never shown (`show::visible` clears it); before the
+    // partitioning, which `table::parse` reads off the text's end.
+    if def.reference {
+        s.push_str(" REFERENCE=ON");
+    }
     if let Some(p) = &def.partition {
         s.push_str(&p.print());
     }
     s
+}
+
+/// 39471 (`SplitNotAllowed`) for a table that can't be a reference table
+/// (SE2562); `why` names the cause, after "a reference table".
+pub(crate) fn reference_refusal(why: &str) -> SprigError {
+    SprigError::new(
+        sprig_common::SprigCode::SplitNotAllowed,
+        format!("This table can't be a reference table: it {why}"),
+    )
 }
 
 fn column_text(def: &Def, c: &Col) -> String {
@@ -2760,6 +2815,9 @@ pub(crate) fn like(src: &Def, name: &str) -> Def {
     let mut d = src.clone();
     name.clone_into(&mut d.name);
     d.fks.clear();
+    // A copy is a table of its own: `REFERENCE` is the source's placement,
+    // as `SHOW CREATE TABLE` (which `LIKE` follows) doesn't show it.
+    d.reference = false;
     // An online rewrite's state is the source's own (SE1665).
     set_next_gen(&mut d, None);
     d.keys

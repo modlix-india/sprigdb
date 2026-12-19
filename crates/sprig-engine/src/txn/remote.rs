@@ -46,6 +46,20 @@
 //! [`COPY_SLOW_MEASURES`] times in a row serves nothing until a recheck
 //! finds it fast again; a statement over several
 //! units runs their copies' waits side by side ([`prepare_all`]).
+//!
+//! **Reference units (SE2466 4(a), SE2569).** A tenant's reference unit
+//! (`crate::shards::is_reference_unit`) has a copy on every node holding a
+//! copy of the tenant's unit, so every statement reads it here, not only a
+//! reader session's: the same copy read at the view's timestamp, with the
+//! reader's [`ReferencePolicy`] (`sharding.reference_reads`,
+//! `sharding.reference_max_lag_ms`) in place of [`COPY_CLOSE_WAIT`] and
+//! [`COPY_LAG_BOUND`]. The copy waits up to the policy's lag for the read
+//! timestamp, then the read goes to the unit's leader (the primary); a copy
+//! whose catch-up took longer than the lag once is stale, and reads go to
+//! the primary at once until a recheck finds it caught up. With
+//! `sharding.reference_reads = primary` every read goes to the primary.
+//! The reader is told how each read was served
+//! ([`UnitReader::reference_read`]).
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -96,9 +110,111 @@ pub const COPY_RECHECK: Duration = Duration::from_secs(1);
 /// makes a slow copy serve again.
 pub const COPY_SLOW_MEASURES: u32 = 3;
 
-/// The catch-up noted for a copy whose barrier failed: beyond the bound.
-fn slow_mark() -> Duration {
-    COPY_LAG_BOUND * 2
+/// `sharding.reference_max_lag_ms`'s default (LLD 15): the policy a reader
+/// that names none gives a reference unit ([`ReferencePolicy::default`]).
+pub const DEFAULT_REFERENCE_MAX_LAG: Duration = Duration::from_millis(2_000);
+
+/// How a node reads a tenant's reference unit that it holds a copy of but
+/// doesn't lead (SE2466 4(a), SE2569): the reader's settings, asked once per
+/// transaction and unit ([`UnitReader::reference_policy`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReferencePolicy {
+    /// `sharding.reference_reads = local`: read this node's copy at the
+    /// view's timestamp; `primary` (false): read the unit's leader.
+    pub local: bool,
+    /// `sharding.reference_max_lag_ms`: how long a read waits for the copy
+    /// to hold its timestamp before it reads the primary, and the longest
+    /// catch-up that keeps the copy serving.
+    pub max_lag: Duration,
+}
+
+impl Default for ReferencePolicy {
+    fn default() -> Self {
+        Self {
+            local: true,
+            max_lag: DEFAULT_REFERENCE_MAX_LAG,
+        }
+    }
+}
+
+/// How one read of a reference unit this node doesn't lead was served
+/// ([`UnitReader::reference_read`]): on this node's copy, or on the primary
+/// (the unit's leader) and why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReferenceServed {
+    /// On this node's copy, after its waits.
+    Copy,
+    /// On the primary: `sharding.reference_reads = primary`.
+    Primary,
+    /// On the primary: no copy here is ready (none placed here, or it
+    /// hasn't caught up with what its group committed).
+    NotReady,
+    /// On the primary, without waiting: the copy's last catch-up took
+    /// longer than `sharding.reference_max_lag_ms` (stale until a recheck).
+    Stale,
+    /// On the primary: the copy didn't hold the read timestamp within
+    /// `sharding.reference_max_lag_ms`, or its read barrier failed.
+    Behind,
+    /// On the primary: the copy refused the read after its waits (the
+    /// timestamp is below what it keeps, for one).
+    Refused,
+}
+
+impl ReferenceServed {
+    /// The metric label.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Copy => "copy",
+            Self::Primary => "primary",
+            Self::NotReady => "not_ready",
+            Self::Stale => "stale",
+            Self::Behind => "behind",
+            Self::Refused => "refused",
+        }
+    }
+}
+
+/// The bounds a copy read waits and is judged by: a shard's for a reader
+/// session (SE2230), or a reference unit's policy (SE2569).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CopyBound {
+    /// How long a read waits for the copy to hold its timestamp.
+    wait: Duration,
+    /// The longest catch-up that keeps the copy serving.
+    lag: Duration,
+    /// Measures in a row beyond `lag` that make the copy slow.
+    measures: u32,
+    /// The catch-up measured is the whole wait (the timestamp and the
+    /// barrier), not the barrier alone.
+    whole: bool,
+}
+
+impl CopyBound {
+    /// A shard copy serving reader sessions (SE2230).
+    pub(crate) const SHARD: CopyBound = CopyBound {
+        wait: COPY_CLOSE_WAIT,
+        lag: COPY_LAG_BOUND,
+        measures: COPY_SLOW_MEASURES,
+        whole: false,
+    };
+
+    /// A reference unit's copy under `p` (SE2569): it waits up to the lag,
+    /// and one catch-up beyond it makes it stale.
+    pub(crate) fn reference(p: &ReferencePolicy) -> Self {
+        Self {
+            wait: p.max_lag,
+            lag: p.max_lag,
+            measures: 1,
+            whole: true,
+        }
+    }
+
+    /// The catch-up noted for a copy whose barrier failed: beyond the
+    /// bound.
+    fn slow_mark(&self) -> Duration {
+        self.lag * 2
+    }
 }
 
 /// Most keys one [`UnitReader::get`] carries (the proto's limit).
@@ -292,6 +408,22 @@ pub trait UnitReader: Send + Sync {
     fn prepare(&self, at: &ReadAt) {
         let _ = at;
     }
+
+    /// How this node reads `unit`, a tenant's reference unit it doesn't
+    /// lead (SE2569): the tenant's `sharding.reference_reads` and
+    /// `sharding.reference_max_lag_ms`. The defaults (`local`, 2 s) by
+    /// default.
+    fn reference_policy(&self, unit: u64) -> ReferencePolicy {
+        let _ = unit;
+        ReferencePolicy::default()
+    }
+
+    /// Notes how a read of `unit`, a reference unit this node doesn't lead,
+    /// was served, and how long its copy's waits took (zero when they
+    /// didn't run). Nothing by default.
+    fn reference_read(&self, unit: u64, served: ReferenceServed, waited: Duration) {
+        let _ = (unit, served, waited);
+    }
 }
 
 /// Runs [`UnitReader::prepare`] for every reader that has waits to run,
@@ -417,6 +549,11 @@ pub(crate) struct CopyReader {
     /// establish (the copy holds the unit at `rts`, and every commit
     /// acknowledged before the view opened) stays true.
     ready: Mutex<Option<(Ts, bool)>>,
+    /// What the copy's waits are bounded and judged by.
+    bound: CopyBound,
+    /// A tenant's reference unit (SE2569): how each read was served goes
+    /// to the leader's reader ([`UnitReader::reference_read`]).
+    reference: bool,
 }
 
 impl CopyReader {
@@ -435,13 +572,31 @@ impl CopyReader {
         if let Some(here) = self.found(at) {
             return Ok(here);
         }
-        let here = match self.engine.copy_wait(at) {
+        let started = Instant::now();
+        let here = match self.engine.copy_wait(at, self.bound) {
             Ok(()) => true,
             Err(e) if e.retryable && e.code() == Some(SprigCode::ShardMoved) => false,
             Err(e) => return Err(e),
         };
+        if self.reference {
+            let served = if here {
+                ReferenceServed::Copy
+            } else {
+                ReferenceServed::Behind
+            };
+            self.leader
+                .reference_read(at.unit, served, started.elapsed());
+        }
         *self.ready.lock().unwrap_or_else(PoisonError::into_inner) = Some((at.rts, here));
         Ok(here)
+    }
+
+    /// A read the copy refused after its waits goes to the leader.
+    fn refused(&self, at: &ReadAt) {
+        if self.reference {
+            self.leader
+                .reference_read(at.unit, ReferenceServed::Refused, Duration::ZERO);
+        }
     }
 }
 
@@ -449,7 +604,9 @@ impl UnitReader for CopyReader {
     fn get(&self, at: &ReadAt, keys: &[&[u8]]) -> Result<RemoteRead<Vec<Option<Bytes>>>> {
         if self.here(at)? {
             match self.engine.read_at_keys_on(at, keys, true) {
-                Err(e) if e.retryable && e.code() == Some(SprigCode::ShardMoved) => {}
+                Err(e) if e.retryable && e.code() == Some(SprigCode::ShardMoved) => {
+                    self.refused(at);
+                }
                 r => return r,
             }
         }
@@ -459,7 +616,9 @@ impl UnitReader for CopyReader {
     fn scan(&self, at: &ReadAt, req: &ScanReq<'_>) -> Result<RemoteRead<ScanPage>> {
         if self.here(at)? {
             match self.engine.read_at_scan_on(at, req, true) {
-                Err(e) if e.retryable && e.code() == Some(SprigCode::ShardMoved) => {}
+                Err(e) if e.retryable && e.code() == Some(SprigCode::ShardMoved) => {
+                    self.refused(at);
+                }
                 r => return r,
             }
         }
@@ -486,6 +645,8 @@ struct CopyLag {
     at: Instant,
     /// A measure in the background is running.
     checking: bool,
+    /// The bound it was measured against.
+    bound: CopyBound,
 }
 
 /// The engine's remote-read switch and reader.
@@ -729,6 +890,11 @@ impl crate::Engine {
     /// the reader says the copy is ready and it keeps up
     /// ([`crate::Engine::with_copy_reads`], SE2230): the leader's answer at
     /// the view's timestamp, given here.
+    ///
+    /// A shard unit led here is read from this node's state, except where
+    /// [`Engine::led_here_reads_through_reader`] says otherwise: then the
+    /// installed reader itself, whose leader path on this node reads at the
+    /// view's timestamp with its uncertainty window (SE2645).
     pub(crate) fn remote_reader_for(&self, unit: u64) -> Option<Arc<dyn UnitReader>> {
         let slot = self.remote_slot();
         if !slot.on.load(Ordering::Acquire) {
@@ -740,9 +906,10 @@ impl crate::Engine {
             && unit != 0
             && self.sessions_anywhere()
             && crate::reads::current().is_none();
+        let led = self.leader_epoch(u) > 0;
         if (crate::shards::shard_of_unit(u).is_none() && !own)
             || !self.is_replicated_unit(u)
-            || self.leader_epoch(u) > 0
+            || (led && (own || !self.led_here_reads_through_reader(u)))
         {
             return None;
         }
@@ -751,7 +918,36 @@ impl crate::Engine {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()?;
+        if led {
+            return Some(reader);
+        }
         Some(self.with_copy_reads(unit, reader))
+    }
+
+    /// Whether a snapshot read of `unit`, a shard unit led here, goes
+    /// through the installed reader (the leader path: `read_at_keys` /
+    /// `read_at_scan` on this node, at the view's timestamp with the view's
+    /// uncertainty window, SE1613) instead of this node's store at the
+    /// view's timestamp alone (SE2645).
+    ///
+    /// Today: under a reader session's statement (a read policy in scope,
+    /// SE2230). Its view may have been opened at another unit's copy, at
+    /// the highest version that copy applied (`Txn::follow`), which can be
+    /// far below what this node has committed to the units it leads since:
+    /// read from the store at that view, their newer rows would be missed
+    /// with no error and no bound. Through the leader path a newer version
+    /// in the window restarts the statement above it, as a copy read on a
+    /// unit led elsewhere does. Other statements open their views here
+    /// (this node's visible timestamp, which covers every commit to a unit
+    /// it leads) and keep the plain local read.
+    ///
+    /// Further cases where a view's timestamp may sit below a unit's
+    /// versions on this node (SE2599: a unit whose leadership started after
+    /// the view opened) are added to this function.
+    #[allow(clippy::unused_self)] // The seam: SE2599's case reads this engine's leadership starts.
+    fn led_here_reads_through_reader(&self, unit: UnitId) -> bool {
+        let _ = unit;
+        crate::reads::current().is_some()
     }
 
     /// The reader of `unit` (a unit this node doesn't lead) for the
@@ -765,15 +961,51 @@ impl crate::Engine {
     /// ([`crate::Engine::copy_wait`]), and sends the read to `leader` when
     /// it can't. Public for paths that install their own readers (the
     /// simulators).
+    ///
+    /// A tenant's reference unit is read on this node's copy by every
+    /// statement, under the reader's [`ReferencePolicy`]
+    /// (SE2569).
     pub fn with_copy_reads(&self, unit: u64, leader: Arc<dyn UnitReader>) -> Arc<dyn UnitReader> {
+        if crate::shards::is_reference_unit(UnitId(unit)) {
+            return self.reference_reads(unit, leader);
+        }
         if crate::reads::current().is_some() && leader.copy_ready(unit) && self.copy_keeps_up(unit)
         {
             return Arc::new(CopyReader {
                 engine: self.clone(),
                 leader,
                 ready: Mutex::new(None),
+                bound: CopyBound::SHARD,
+                reference: false,
             });
         }
+        leader
+    }
+
+    /// The reader of `unit`, a tenant's reference unit this node doesn't
+    /// lead, for any statement (SE2466 4(a), SE2569): this node's copy
+    /// under the reader's [`ReferencePolicy`] when the policy reads locally,
+    /// a copy here is ready ([`UnitReader::copy_ready`]) and it isn't stale
+    /// (its last catch-up within the policy's lag); `leader`, the primary,
+    /// otherwise, noted with the reason ([`UnitReader::reference_read`]).
+    fn reference_reads(&self, unit: u64, leader: Arc<dyn UnitReader>) -> Arc<dyn UnitReader> {
+        let policy = leader.reference_policy(unit);
+        let served = if !policy.local {
+            ReferenceServed::Primary
+        } else if !leader.copy_ready(unit) {
+            ReferenceServed::NotReady
+        } else if !self.copy_keeps_up(unit) {
+            ReferenceServed::Stale
+        } else {
+            return Arc::new(CopyReader {
+                engine: self.clone(),
+                leader,
+                ready: Mutex::new(None),
+                bound: CopyBound::reference(&policy),
+                reference: true,
+            });
+        };
+        leader.reference_read(unit, served, Duration::ZERO);
         leader
     }
 
@@ -805,11 +1037,18 @@ impl crate::Engine {
     /// leader (a read barrier's time, or a wait for the read timestamp that
     /// ran out). A copy turning slow ([`COPY_SLOW_MEASURES`] in a row over
     /// [`COPY_LAG_BOUND`]) or serving again is logged.
+    #[cfg(test)]
     pub(crate) fn note_copy_lag(&self, unit: u64, took: Duration) {
+        self.note_copy_lag_within(unit, took, CopyBound::SHARD);
+    }
+
+    /// [`crate::Engine::note_copy_lag`] against `bound` (a reference unit's
+    /// policy, SE2569).
+    pub(crate) fn note_copy_lag_within(&self, unit: u64, took: Duration, bound: CopyBound) {
         let (was_slow, slow) = {
             let mut lags = self.copy_lags();
             let before = lags.get(&unit).copied();
-            let over = if took > COPY_LAG_BOUND {
+            let over = if took > bound.lag {
                 before.map_or(0, |l| l.over).saturating_add(1)
             } else {
                 0
@@ -821,11 +1060,12 @@ impl crate::Engine {
                     over,
                     at: Instant::now(),
                     checking: false,
+                    bound,
                 },
             );
             (
-                before.is_some_and(|l| l.over >= COPY_SLOW_MEASURES),
-                over >= COPY_SLOW_MEASURES,
+                before.is_some_and(|l| l.over >= l.bound.measures),
+                over >= bound.measures,
             )
         };
         let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
@@ -833,7 +1073,7 @@ impl crate::Engine {
             tracing::info!(
                 unit,
                 took_ms = ms(took),
-                bound_ms = ms(COPY_LAG_BOUND),
+                bound_ms = ms(bound.lag),
                 "this node's copy of a unit is slow to catch up with its leader: reader sessions read the unit on its leader"
             );
         } else if was_slow && !slow {
@@ -856,13 +1096,14 @@ impl crate::Engine {
         let Some(l) = lags.get_mut(&unit) else {
             return true;
         };
-        if l.over < COPY_SLOW_MEASURES {
+        if l.over < l.bound.measures {
             return true;
         }
         if !l.checking && l.at.elapsed() >= COPY_RECHECK {
             l.checking = true;
+            let bound = l.bound;
             drop(lags);
-            self.recheck_copy(unit);
+            self.recheck_copy(unit, bound);
         }
         false
     }
@@ -870,7 +1111,7 @@ impl crate::Engine {
     /// Measures this node's copy of `unit` again, on a thread of its own:
     /// one read barrier, timed. Without replication (or when the thread
     /// can't start) the copy stays slow until the next recheck.
-    fn recheck_copy(&self, unit: u64) {
+    fn recheck_copy(&self, unit: u64, bound: CopyBound) {
         let weak = self.downgrade();
         let spawned = std::thread::Builder::new()
             .name("copy-recheck".into())
@@ -883,7 +1124,15 @@ impl crate::Engine {
                     crate::repl::ReplicatedLog::read_barrier(&*r, UnitId(unit)).is_ok()
                 });
                 let took = started.elapsed();
-                e.note_copy_lag(unit, if ok { took } else { took.max(slow_mark()) });
+                e.note_copy_lag_within(
+                    unit,
+                    if ok {
+                        took
+                    } else {
+                        took.max(bound.slow_mark())
+                    },
+                    bound,
+                );
             });
         if let Err(e) = spawned {
             tracing::debug!(error = %e, "could not start a copy's recheck");
@@ -1104,7 +1353,7 @@ impl crate::Engine {
     ///   is at or above it (within a unit commits follow log order, so no
     ///   commit at or below it comes later). An idle unit is asked to close
     ///   its timestamp there ([`crate::Engine::want_closed`]), and the wait
-    ///   lasts up to [`COPY_CLOSE_WAIT`];
+    ///   lasts up to the bound's wait ([`COPY_CLOSE_WAIT`] for a shard);
     /// - then the session's barrier ([`crate::Engine::follower_read`]: a
     ///   read barrier for an exact read, the bound for a bounded one), and
     ///   the wait for commits across units prepared here. After a read
@@ -1124,7 +1373,11 @@ impl crate::Engine {
     /// isn't replicated here (a copy outside the replicated log can't show
     /// it holds the leader's commits), the copy didn't reach `at.rts` in
     /// time, or its barrier failed.
-    pub(crate) fn copy_wait(&self, at: &ReadAt) -> Result<()> {
+    ///
+    /// `bound` is a shard copy's ([`CopyBound::SHARD`]), or a reference
+    /// unit's policy (SE2569): it waits up to the policy's lag for the
+    /// timestamp, and its whole wait is its catch-up.
+    pub(crate) fn copy_wait(&self, at: &ReadAt, bound: CopyBound) -> Result<()> {
         let unit = UnitId(at.unit);
         if !self.is_replicated_unit(unit) {
             return Err(SprigError::new(
@@ -1153,8 +1406,8 @@ impl crate::Engine {
                         self.want_closed(unit, at.rts.0);
                         asked = Some(Instant::now());
                     }
-                    if started.elapsed() >= COPY_CLOSE_WAIT {
-                        self.note_copy_lag(at.unit, started.elapsed());
+                    if started.elapsed() >= bound.wait {
+                        self.note_copy_lag_within(at.unit, started.elapsed(), bound);
                         return Err(SprigError::new(
                             SprigCode::ShardMoved,
                             format!(
@@ -1176,10 +1429,11 @@ impl crate::Engine {
         let barrier = Instant::now();
         let read = self.follower_read(unit);
         let took = barrier.elapsed();
+        let took = if bound.whole { started.elapsed() } else { took };
         match &read {
-            Ok(_) if exact => self.note_copy_lag(at.unit, took),
+            Ok(_) if exact => self.note_copy_lag_within(at.unit, took, bound),
             Ok(_) => {}
-            Err(_) => self.note_copy_lag(at.unit, took.max(slow_mark())),
+            Err(_) => self.note_copy_lag_within(at.unit, took.max(bound.slow_mark()), bound),
         }
         if read?.is_none() {
             // It leads the unit now: the leader's own checks.

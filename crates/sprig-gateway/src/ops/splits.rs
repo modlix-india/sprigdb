@@ -77,6 +77,9 @@ pub struct SplitCatalog {
     /// index or a `VECTOR` key), with the kind of the first: they don't
     /// split until those files follow shard units (SE1654).
     pub index_files: HashMap<u32, &'static str>,
+    /// The tables defined as reference tables (SE2466): they live whole in
+    /// the tenant's reference unit, and never split.
+    pub reference: std::collections::HashSet<u32>,
 }
 
 /// The kind of the first index of `def` whose files live beside its unit
@@ -405,8 +408,13 @@ fn tick() {
         return;
     };
     let rt = tokio::runtime::Handle::current();
+    // Reference tables placed as their definitions say (SE2560).
+    super::reference::tick(&e, &rt);
     for (unit, st) in e.split_sources() {
+        // A reference job gives birth to nothing, and its source (the
+        // reference unit, for a leave) keeps its descriptor.
         if st.phase == Phase::Retired
+            && !st.spec.is_reference()
             && e.leader_epoch(unit) != 0
             && node_engine::shard_placement_own()
             && !adopted()
@@ -549,6 +557,9 @@ fn abort_if_half(e: &Engine, spec: &SplitSpec, sources: &[UnitId]) -> Result<boo
 /// `Ok(true)` once every source cut over here.
 #[allow(clippy::too_many_lines)]
 fn drive(e: &Engine, spec: &SplitSpec) -> Result<bool> {
+    if spec.is_reference() {
+        return super::reference::drive(e, spec);
+    }
     let sources = spec.source_units();
     // Every source of the job must be led here (a tenant's units are led
     // on its home); else the node that leads them carries it out.
@@ -861,8 +872,20 @@ async fn adopt(spec: &SplitSpec) {
     let mut ok = true;
     let with_tenant = from.with_tenant || holds_tenant_served(spec);
     for t in spec.target_units() {
+        // The tenant's reference unit (SE2466): marked `reference`, and
+        // led where a copy of the tenant's unit is.
+        let reference = shards::is_reference_unit(t);
         if let Some(have) = dir.get(t.0).filter(|d| d.unit == t.0) {
-            if with_tenant && !have.with_tenant {
+            if reference && !(have.reference && have.with_tenant) {
+                match sprig_catalog::units::mark_reference(dc.as_ref(), spec.tenant, t.0).await {
+                    Ok(Some(stored)) => dir.put(stored),
+                    Ok(None) => {}
+                    Err(e) => {
+                        ok = false;
+                        tracing::debug!(unit = t.0, error = %e, "split: the reference unit's descriptor wasn't marked now");
+                    }
+                }
+            } else if with_tenant && !have.with_tenant {
                 match sprig_catalog::units::mark_with_tenant(dc.as_ref(), spec.tenant, t.0).await {
                     Ok(Some(stored)) => dir.put(stored),
                     Ok(None) => {}
@@ -879,7 +902,8 @@ async fn adopt(spec: &SplitSpec) {
         d.moving = None;
         d.last_move = None;
         d.learners.clear();
-        d.with_tenant = with_tenant;
+        d.with_tenant = with_tenant || reference;
+        d.reference = reference;
         match sprig_catalog::units::place_once(dc.as_ref(), &d, &[]).await {
             Ok(stored) => {
                 tracing::info!(tenant = spec.tenant, unit = t.0, voters = ?stored.voters, home = stored.home, "split: a new shard is placed on its own");
@@ -908,7 +932,7 @@ async fn adopt(spec: &SplitSpec) {
     }
 }
 
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     u64::try_from(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -918,7 +942,8 @@ fn now_ms() -> u64 {
     .unwrap_or(0)
 }
 
-/// Every shard id `tenant`'s jobs known here use.
+/// Every shard id `tenant`'s jobs known here use, but the reference shard
+/// (SE2466), which is the last id and is never handed out.
 fn used_shards(e: &Engine, tenant: u64) -> BTreeSet<u32> {
     let mut used = BTreeSet::new();
     for (_, st) in e.split_sources() {
@@ -927,6 +952,7 @@ fn used_shards(e: &Engine, tenant: u64) -> BTreeSet<u32> {
             used.extend(st.spec.targets.iter().map(|t| t.shard));
         }
     }
+    used.remove(&shards::REFERENCE_SHARD);
     used
 }
 
@@ -1297,6 +1323,7 @@ fn given_up(tenant: u64) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+#[allow(clippy::too_many_lines)] // one block per kind of map
 fn list(e: &Engine, tenant: u64) -> Value {
     let given_up = given_up(tenant);
     let jobs: Vec<Value> = e
@@ -1318,11 +1345,19 @@ fn list(e: &Engine, tenant: u64) -> Value {
         })
         .collect();
     let mut maps = Vec::new();
-    for (o, size) in shard0_objects(e, tenant) {
+    // Reference tables (SE2466) keep only their `META` keys in shard 0.
+    let mut listed = shard0_objects(e, tenant);
+    for o in super::reference::objects(e, tenant) {
+        if !listed.iter().any(|(l, _)| *l == o) {
+            listed.push((o, 0));
+        }
+    }
+    for (o, size) in listed {
         let map = e.object_map(tenant, o);
         maps.push(json!({
             "object": o,
             "shard0_bytes": size,
+            "reference": map.as_ref().is_some_and(|m| m.ranges == [(0, shards::REFERENCE_SHARD)]),
             "map": map.map(|m| m.ranges.iter().map(|(lo, s)| json!({
                 "lo": format!("{lo:#018x}"),
                 "shard": s,
@@ -1603,6 +1638,7 @@ fn split(e: &Engine, tenant: u64, body: &Value, cat: &SplitCatalog) -> Result<Va
                 .into_iter()
                 .filter(|(o, _)| {
                     e.object_map(tenant, *o).is_none()
+                        && !cat.reference.contains(o)
                         && model_of_id(*o) != Some("graph")
                         && not_a_table(*o, models.get(o).copied()).is_none()
                         && !cat.index_files.contains_key(o)
@@ -1660,6 +1696,14 @@ fn split(e: &Engine, tenant: u64, body: &Value, cat: &SplitCatalog) -> Result<Va
                 return Err(index_files_refusal(
                     &format!("object {object}"),
                     &format!("has a {kind} index"),
+                ));
+            }
+            if cat.reference.contains(&object) {
+                return Err(SprigError::new(
+                    SprigCode::SplitNotAllowed,
+                    format!(
+                        "object {object} is a reference table: it lives whole in its tenant's reference unit (ALTER TABLE ... REFERENCE = OFF first)"
+                    ),
                 ));
             }
             if e.object_map(tenant, object).is_some() {
@@ -1863,7 +1907,7 @@ fn colocation(
 /// 39470 when one of `tables` of `tenant` has an online schema change in
 /// flight (SE1660): a split or merge waits for it; the change, for its
 /// part, waits for a split building over its table.
-fn ddl_busy(tenant: u64, tables: &[u32]) -> Result<()> {
+pub(super) fn ddl_busy(tenant: u64, tables: &[u32]) -> Result<()> {
     let Ok(g) = crate::engine::engine() else {
         return Ok(());
     };
@@ -1904,7 +1948,7 @@ const GATHER_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// The pause between looks at those leaderships.
 const GATHER_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
 
-fn start_job(e: &Engine, spec: &SplitSpec, tables: &[u32]) -> Result<Value> {
+pub(super) fn start_job(e: &Engine, spec: &SplitSpec, tables: &[u32]) -> Result<Value> {
     spec.validate()?;
     ddl_busy(spec.tenant, tables)?;
     // SE1600: with shard leaders spread a source shard may be led by

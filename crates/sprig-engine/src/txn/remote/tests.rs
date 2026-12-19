@@ -455,10 +455,388 @@ fn a_reader_session_reads_a_shard_on_a_ready_copy_here() {
     leader.ready.store(false, Ordering::Relaxed);
     let r = crate::reads::sync_scope(policy(), || routed(&e));
     assert!(Arc::ptr_eq(&r, &installed));
-    // Led here: no routing at all.
+    // Led here: an ordinary statement isn't routed at all; a reader
+    // session's statement reads through the installed reader itself, never
+    // a copy reader (SE2645).
     leader.ready.store(true, Ordering::Relaxed);
     let _ = e.lead(UnitId(shard));
-    assert!(crate::reads::sync_scope(policy(), || e.remote_reader_for(shard)).is_none());
+    assert!(e.remote_reader_for(shard).is_none());
+    let led = crate::reads::sync_scope(policy(), || e.remote_reader_for(shard));
+    assert!(
+        led.as_ref().is_some_and(|r| Arc::ptr_eq(r, &installed)),
+        "a reader session's read of a shard led here goes through the installed reader"
+    );
+}
+
+/// The leader path on this engine, as the gateway's reader serves a unit
+/// led here (`UnitPeer`'s route `Here`): `read_at_keys` / `read_at_scan` at
+/// the view's timestamp with its window; counted. While `next` is set and
+/// this engine refuses (it no longer leads), the read goes there instead,
+/// as the route goes to the unit's new leader.
+struct HereReader {
+    e: Engine,
+    next: Mutex<Option<Engine>>,
+    reads: AtomicUsize,
+    refused: AtomicUsize,
+}
+
+impl HereReader {
+    fn new(e: &Engine) -> Arc<Self> {
+        Arc::new(Self {
+            e: e.clone(),
+            next: Mutex::new(None),
+            reads: AtomicUsize::new(0),
+            refused: AtomicUsize::new(0),
+        })
+    }
+
+    fn reads(&self) -> usize {
+        self.reads.load(Ordering::Relaxed)
+    }
+
+    fn route<T>(&self, f: impl Fn(&Engine) -> Result<T>) -> Result<T> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        match f(&self.e) {
+            Err(e) if e.retryable && e.code() == Some(SprigCode::ShardMoved) => {
+                self.refused.fetch_add(1, Ordering::Relaxed);
+                match self.next.lock().unwrap().as_ref() {
+                    Some(n) => f(n),
+                    None => Err(e),
+                }
+            }
+            r => r,
+        }
+    }
+}
+
+impl UnitReader for HereReader {
+    fn get(&self, at: &ReadAt, keys: &[&[u8]]) -> Result<RemoteRead<Vec<Option<Bytes>>>> {
+        self.route(|e| e.read_at_keys(at, keys))
+    }
+    fn scan(&self, at: &ReadAt, req: &ScanReq<'_>) -> Result<RemoteRead<ScanPage>> {
+        self.route(|e| e.read_at_scan(at, req))
+    }
+}
+
+/// An engine as a reader session's node sees it: the tenant's own unit is
+/// a copy here (not led), whose read barrier answers `copy_ts`, the
+/// highest version the copy applied (`Engine::follower_barrier`); every
+/// other unit is the engine's own, led or not, and routed by it. It keeps
+/// `hold_copy_at`'s default no-op: its store is the engine's own, so the
+/// "copy" holds every version and SE2643's wait has nothing to wait for.
+struct CopyHere {
+    e: Engine,
+    copy_ts: Ts,
+}
+
+impl CommitPath for CopyHere {
+    fn store(&self) -> &dyn crate::store::SortedStore {
+        CommitPath::store(&self.e)
+    }
+    fn shared(&self) -> &crate::txn::TxnShared {
+        self.e.txn_shared()
+    }
+    fn propose(
+        &self,
+        payload: Vec<u8>,
+        durability: Option<crate::log::Durability>,
+    ) -> Result<crate::txn::DurableTicket> {
+        CommitPath::propose(&self.e, payload, durability)
+    }
+    fn applied_index(&self) -> u64 {
+        CommitPath::applied_index(&self.e)
+    }
+    fn unit_of(&self, key: &[u8]) -> u64 {
+        CommitPath::unit_of(&self.e, key)
+    }
+    fn leader_epoch_of(&self, unit: u64) -> u64 {
+        if unit == TENANT {
+            0
+        } else {
+            CommitPath::leader_epoch_of(&self.e, unit)
+        }
+    }
+    fn follows(&self) -> bool {
+        true
+    }
+    fn follower_read_epoch(&self, unit: u64) -> Result<(Option<Ts>, u64)> {
+        if unit == TENANT {
+            Ok((Some(self.copy_ts), 0))
+        } else {
+            CommitPath::follower_read_epoch(&self.e, unit)
+        }
+    }
+    fn remote_reads(&self) -> bool {
+        CommitPath::remote_reads(&self.e)
+    }
+    fn remote_reader(&self, unit: u64) -> Option<Arc<dyn UnitReader>> {
+        CommitPath::remote_reader(&self.e, unit)
+    }
+    fn max_offset_ms(&self) -> u64 {
+        CommitPath::max_offset_ms(&self.e)
+    }
+}
+
+/// Waits (at most 5 s) until an ordinary read on `e` sees `key`.
+fn shows(e: &Engine, key: &[u8]) {
+    let t0 = std::time::Instant::now();
+    loop {
+        let mut t = e.begin(TxnOptions::mariadb()).unwrap();
+        let got = t.get_snapshot(key).unwrap();
+        t.rollback();
+        if got.is_some() {
+            return;
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "the row never showed"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// A replicated engine leading shard 2, with `rows` written into the shard
+/// above `copy_ts` (on another engine, then restored here: this one has no
+/// log to commit through); its reader is the leader path on itself.
+fn led_with_rows_above(dir: &TempDir, rows: &[(&str, &str)]) -> (Engine, Arc<HereReader>, Ts) {
+    let e = open_with(dir, true);
+    let src_dir = TempDir::new("readat-ledhere-src");
+    let src = open(&src_dir);
+    let copy_ts = src.txn_shared().visible_ts();
+    std::thread::sleep(Duration::from_millis(3));
+    let ks: Vec<(Vec<u8>, &str)> = rows.iter().map(|(k, v)| (key(k), *v)).collect();
+    let mut w = src.begin(TxnOptions::mariadb()).unwrap();
+    for (k, v) in &ks {
+        w.put(k.clone(), Bytes::copy_from_slice(v.as_bytes()))
+            .unwrap();
+    }
+    let ticket = w.commit().unwrap();
+    let row_ts = ticket.commit_ts().unwrap();
+    ticket.wait().unwrap();
+
+    // Applied to its store before it is exported: a commit's ticket is
+    // durable before its versions are in the store, and a read sees them
+    // earlier, from the pending overlay, so a read that shows the row
+    // isn't enough (the export reads the store; it missed the rows about
+    // once in 600 runs).
+    let first = key(rows[0].0);
+    shows(&src, &first);
+    let t0 = std::time::Instant::now();
+    while src.applied_max_ts() < row_ts {
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "the rows never reached the store"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let unit = UnitId(shard_unit());
+    let mut buf = Vec::new();
+    src.export_unit_to(unit, &mut buf).unwrap();
+    e.replace_unit_from(unit, &mut buf.as_slice()).unwrap();
+    let _ = e.lead(unit);
+    // This node has made the rows visible, as a leader's own commits are
+    // (restored rows carry the other engine's clock), and holds them.
+    e.txn_shared().observe(row_ts);
+    shows(&e, &first);
+    assert!(
+        e.txn_shared().visible_ts() >= row_ts && row_ts > copy_ts,
+        "the rows are visible here, above the copy's timestamp"
+    );
+    e.set_global_snapshot(true);
+    let reader = HereReader::new(&e);
+    e.set_unit_reader(Some(Arc::clone(&reader) as Arc<dyn UnitReader>));
+    (e, reader, copy_ts)
+}
+
+fn exact() -> crate::reads::ReadPolicy {
+    crate::reads::ReadPolicy::new(crate::reads::ReadMode::Exact, Duration::ZERO, 0)
+}
+
+/// What a read the caller may restart gives: its rows, or (an uncertainty
+/// conflict) the restart and the rows read again.
+fn read_restarting<T>(t: &mut Txn, f: impl Fn(&mut Txn) -> Result<T>) -> T {
+    for _ in 0..4 {
+        match f(t) {
+            Ok(v) => return v,
+            Err(e) if uncertain_of(&e).is_some() => {
+                assert!(t.restart_statement().unwrap().is_some(), "restarts: {e}");
+            }
+            Err(e) => panic!("read failed: {e}"),
+        }
+    }
+    panic!("no answer after 4 restarts");
+}
+
+/// SE2645: a reader session's statement whose view a copy opened (at the
+/// highest version the tenant unit's copy here applied) reads a shard led
+/// here through the leader path: the rows this node committed to the shard
+/// above the view restart the statement and are seen, never missed. Before
+/// SE2645 the shard was read from the store at the view's timestamp and
+/// the rows came back missing, with no error. An ordinary statement still
+/// reads the shard led here from the store, through no reader.
+#[test]
+fn a_reader_sessions_view_sees_rows_a_unit_led_here_committed_above_it() {
+    let dir = TempDir::new("readat-ledhere");
+    let (e, reader, copy_ts) = led_with_rows_above(&dir, &[("a", "1"), ("b", "2")]);
+    let path = || -> Arc<dyn CommitPath> {
+        Arc::new(CopyHere {
+            e: e.clone(),
+            copy_ts,
+        })
+    };
+    let own = key_in(TENANT, 0, "catalog");
+    // A point read.
+    let (got, limit, view) = crate::reads::sync_scope(exact(), || {
+        let mut t = Txn::begin_on(path(), TxnOptions::mariadb());
+        t.begin_statement();
+        // The tenant's own unit first, as a statement's catalog read: the
+        // view opens at the copy's timestamp.
+        assert_eq!(t.get_snapshot(&own).unwrap(), None);
+        assert_eq!(t.read_view(), Some(copy_ts), "the copy opened the view");
+        let limit = t.uncertainty_limit();
+        let v = read_restarting(&mut t, |t| t.get_snapshot(&key("a")));
+        let view = t.read_view();
+        t.rollback();
+        (v, limit, view)
+    });
+    assert_eq!(
+        got,
+        Some(b("1")),
+        "a reader's read of a unit led here missed a row committed above its view \
+         (view {copy_ts:?} then {view:?}, limit {limit:?}, visible here {:?}, reader reads {})",
+        e.txn_shared().visible_ts(),
+        reader.reads()
+    );
+    assert!(reader.reads() >= 1, "read through the leader path");
+    // A scan.
+    let got = crate::reads::sync_scope(exact(), || {
+        let mut t = Txn::begin_on(path(), TxnOptions::mariadb());
+        t.begin_statement();
+        assert_eq!(t.get_snapshot(&own).unwrap(), None);
+        let v = read_restarting(&mut t, |t| {
+            t.scan(&shard_range(), Dir::Forward, 100, ReadMode::Snapshot)
+        });
+        t.rollback();
+        v
+    });
+    assert_eq!(got.len(), 2, "a reader's scan of a unit led here: {got:?}");
+    // An ordinary statement (no read policy): this node's store, no reader.
+    let before = reader.reads();
+    let mut t = e.begin(TxnOptions::mariadb()).unwrap();
+    assert_eq!(t.get_snapshot(&key("a")).unwrap(), Some(b("1")));
+    t.rollback();
+    assert_eq!(
+        reader.reads(),
+        before,
+        "an ordinary read of a unit led here stays local"
+    );
+    e.set_unit_reader(None);
+}
+
+/// SE2645: the unit led here steps down in the middle of a reader
+/// session's statement (after its first read of the unit). The next read
+/// of it in the view goes through the same reader, which this engine now
+/// refuses (39110, retryable, at once), so the read goes to the new leader
+/// (as the gateway's route does) at the same view: the answer is the
+/// rows, no stale or empty one, and nothing waits.
+#[test]
+fn a_reader_sessions_unit_led_here_moving_mid_statement_reads_on_its_new_leader() {
+    let dir = TempDir::new("readat-ledhere-move");
+    let (e, reader, copy_ts) = led_with_rows_above(&dir, &[("a", "1"), ("b", "2")]);
+    // The new leader: another engine holding the same rows.
+    let next_dir = TempDir::new("readat-ledhere-next");
+    let next = open_with(&next_dir, true);
+    let unit = UnitId(shard_unit());
+    let mut buf = Vec::new();
+    e.export_unit_to(unit, &mut buf).unwrap();
+    next.replace_unit_from(unit, &mut buf.as_slice()).unwrap();
+    let _ = next.lead(unit);
+    let path: Arc<dyn CommitPath> = Arc::new(CopyHere {
+        e: e.clone(),
+        copy_ts,
+    });
+    let own = key_in(TENANT, 0, "catalog");
+    let (a, b2, waited) = crate::reads::sync_scope(exact(), || {
+        let mut t = Txn::begin_on(path, TxnOptions::mariadb());
+        t.begin_statement();
+        assert_eq!(t.get_snapshot(&own).unwrap(), None);
+        let a = read_restarting(&mut t, |t| t.get_snapshot(&key("a")));
+        assert_eq!(a, Some(b("1")), "the first read, on this node");
+        // The leadership moves on.
+        e.step_down(unit);
+        *reader.next.lock().unwrap() = Some(next.clone());
+        let t0 = std::time::Instant::now();
+        let b2 = read_restarting(&mut t, |t| t.get_snapshot(&key("b")));
+        let waited = t0.elapsed();
+        t.rollback();
+        (a, b2, waited)
+    });
+    assert_eq!(a, Some(b("1")));
+    assert_eq!(b2, Some(b("2")), "read on the new leader at the view");
+    assert!(
+        reader.refused.load(Ordering::Relaxed) >= 1,
+        "this engine refused once it no longer led"
+    );
+    assert!(waited < Duration::from_secs(1), "no wait: {waited:?}");
+    // This engine alone, without a new leader: a typed retryable 39110 at
+    // once, never rows.
+    *reader.next.lock().unwrap() = None;
+    let w = at(e.txn_shared().visible_ts());
+    let err = reader.get(&w, &[&key("a")]).unwrap_err();
+    assert_eq!(err.code(), Some(SprigCode::ShardMoved));
+    assert!(err.retryable);
+    e.set_unit_reader(None);
+}
+
+/// SE2645's cost, measured on demand (`--ignored --nocapture`), as
+/// SE2599's was: a read of one key in a fresh view, 20,000 each,
+/// interleaved; p50 and p99 in microseconds. A reader session's point read
+/// of a unit led here, before (the plain local read: no read policy) and
+/// after (a read policy in scope: through the installed reader, the leader
+/// path on this engine).
+#[test]
+#[ignore = "a measurement, not a check"]
+fn a_reader_sessions_read_of_a_unit_led_here_costs() {
+    let dir = TempDir::new("readat-ledhere-cost");
+    let (e, reader, _) = led_with_rows_above(&dir, &[("a", "1")]);
+    let ka = key("a");
+    let policy = || {
+        crate::reads::ReadPolicy::new(
+            crate::reads::ReadMode::Bounded {
+                max_lag: Duration::from_secs(5),
+            },
+            Duration::ZERO,
+            0,
+        )
+    };
+    let (mut plain, mut through) = (Vec::new(), Vec::new());
+    for _ in 0..20_000 {
+        let t0 = std::time::Instant::now();
+        let mut t = e.begin(TxnOptions::mariadb()).unwrap();
+        assert_eq!(t.get_snapshot(&ka).unwrap(), Some(b("1")));
+        t.rollback();
+        plain.push(t0.elapsed());
+        let t1 = std::time::Instant::now();
+        crate::reads::sync_scope(policy(), || {
+            let mut t = e.begin(TxnOptions::mariadb()).unwrap();
+            assert_eq!(t.get_snapshot(&ka).unwrap(), Some(b("1")));
+            t.rollback();
+        });
+        through.push(t1.elapsed());
+    }
+    assert!(reader.reads() >= 20_000, "the reader path was taken");
+    let pct = |v: &mut Vec<Duration>, p: usize| {
+        v.sort_unstable();
+        v[(v.len() * p / 100).min(v.len() - 1)].as_secs_f64() * 1e6
+    };
+    eprintln!(
+        "SE2645 cost: plain local read p50 {:.1} us p99 {:.1} us; through the reader p50 {:.1} us p99 {:.1} us",
+        pct(&mut plain, 50),
+        pct(&mut plain, 99),
+        pct(&mut through, 50),
+        pct(&mut through, 99)
+    );
+    e.set_unit_reader(None);
 }
 
 /// SE2230: a copy that lags (it hasn't applied the unit up to the read's
@@ -607,6 +985,239 @@ fn a_copy_slower_than_the_bound_is_read_on_the_leader_until_it_keeps_up() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(!on_copy(&e), "no replication: still slow");
+}
+
+/// `TENANT`'s reference unit (SE2466).
+fn reference_unit() -> u64 {
+    crate::shards::reference_unit(TENANT).unwrap().0
+}
+
+/// A read of `TENANT`'s reference unit at `rts`.
+fn ref_at(rts: Ts) -> ReadAt {
+    ReadAt {
+        unit: reference_unit(),
+        ..at(rts)
+    }
+}
+
+/// A reader for the reference unit's leader: its policy, whether a copy
+/// here is ready, the values its leader answers, and how each read was
+/// served (`UnitReader::reference_read`).
+struct RefLeader {
+    policy: Mutex<ReferencePolicy>,
+    ready: AtomicBool,
+    asked: AtomicUsize,
+    served: Mutex<Vec<(ReferenceServed, Duration)>>,
+}
+
+impl RefLeader {
+    fn new(policy: ReferencePolicy) -> Arc<Self> {
+        Arc::new(Self {
+            policy: Mutex::new(policy),
+            ready: AtomicBool::new(true),
+            asked: AtomicUsize::new(0),
+            served: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn served(&self) -> Vec<ReferenceServed> {
+        self.served
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(s, _)| *s)
+            .collect()
+    }
+}
+
+impl UnitReader for RefLeader {
+    fn get(&self, _: &ReadAt, keys: &[&[u8]]) -> Result<RemoteRead<Vec<Option<Bytes>>>> {
+        self.asked.fetch_add(1, Ordering::Relaxed);
+        Ok(RemoteRead {
+            outcome: ReadOutcome::Rows(vec![Some(b("primary")); keys.len()]),
+            observed: Ts(0),
+            waited: Duration::ZERO,
+        })
+    }
+    fn scan(&self, _: &ReadAt, _: &ScanReq<'_>) -> Result<RemoteRead<ScanPage>> {
+        unreachable!()
+    }
+    fn copy_ready(&self, _: u64) -> bool {
+        self.ready.load(Ordering::Relaxed)
+    }
+    fn reference_policy(&self, unit: u64) -> ReferencePolicy {
+        assert_eq!(unit, reference_unit());
+        *self.policy.lock().unwrap()
+    }
+    fn reference_read(&self, unit: u64, served: ReferenceServed, waited: Duration) {
+        assert_eq!(unit, reference_unit());
+        self.served.lock().unwrap().push((served, waited));
+    }
+}
+
+/// SE2569 (SE2466 4(a)): an ordinary statement (no read policy: not a
+/// reader session) reads a tenant's reference unit on this node's ready
+/// copy; a shard unit beside it still goes to its leader. With
+/// `sharding.reference_reads = primary`, or no ready copy here, the
+/// reference unit is read on its leader too, and the reader is told why.
+#[test]
+fn an_ordinary_statement_reads_the_reference_unit_on_a_ready_copy_here() {
+    let dir = TempDir::new("readat-ref-copy");
+    let e = open_with(&dir, true);
+    let r = reference_unit();
+    let leader = RefLeader::new(ReferencePolicy::default());
+    let installed: Arc<dyn UnitReader> = leader.clone();
+    e.set_global_snapshot(true);
+    e.set_unit_reader(Some(Arc::clone(&installed)));
+    assert!(crate::reads::current().is_none(), "not a reader session");
+    let routed = e
+        .remote_reader_for(r)
+        .expect("a reference unit led elsewhere");
+    assert!(
+        !Arc::ptr_eq(&routed, &installed),
+        "an ordinary statement reads the reference unit on the copy here"
+    );
+    // Nothing is noted until the copy's waits run (at the first read).
+    assert!(leader.served().is_empty());
+    // A shard unit: only a reader session reads its copy (SE2230).
+    assert!(Arc::ptr_eq(
+        &e.remote_reader_for(shard_unit()).unwrap(),
+        &installed
+    ));
+    // `primary`: the leader, noted.
+    leader.policy.lock().unwrap().local = false;
+    assert!(Arc::ptr_eq(&e.remote_reader_for(r).unwrap(), &installed));
+    assert_eq!(leader.served(), vec![ReferenceServed::Primary]);
+    // No ready copy here: the leader, noted.
+    leader.policy.lock().unwrap().local = true;
+    leader.ready.store(false, Ordering::Relaxed);
+    assert!(Arc::ptr_eq(&e.remote_reader_for(r).unwrap(), &installed));
+    assert_eq!(
+        leader.served(),
+        vec![ReferenceServed::Primary, ReferenceServed::NotReady]
+    );
+    // A reader session reads the reference unit under the same policy.
+    leader.ready.store(true, Ordering::Relaxed);
+    let policy = || crate::reads::ReadPolicy::new(crate::reads::ReadMode::Exact, Duration::ZERO, 0);
+    leader.policy.lock().unwrap().local = false;
+    let p = crate::reads::sync_scope(policy(), || e.remote_reader_for(r).unwrap());
+    assert!(
+        Arc::ptr_eq(&p, &installed),
+        "primary for reader sessions too"
+    );
+    // Led here: read here, no routing at all.
+    let _ = e.lead(UnitId(r));
+    assert!(e.remote_reader_for(r).is_none());
+}
+
+/// SE2569: a reference copy that lags (it holds nothing of the unit at the
+/// read's timestamp) never answers from what it holds. It waits up to
+/// `sharding.reference_max_lag_ms` (here 150 ms, three times a shard
+/// copy's `COPY_CLOSE_WAIT`), then the read goes to the primary, whose
+/// value comes back; the reader is told `Behind` with the wait. That one
+/// catch-up beyond the lag makes the copy stale: the next statement reads
+/// the primary at once (`Stale`), until a measure within the lag.
+#[test]
+fn a_lagging_reference_copy_waits_its_lag_then_reads_the_primary() {
+    let dir = TempDir::new("readat-ref-lag");
+    let e = open_with(&dir, true);
+    let r = reference_unit();
+    let lag = Duration::from_millis(150);
+    let leader = RefLeader::new(ReferencePolicy {
+        local: true,
+        max_lag: lag,
+    });
+    let installed: Arc<dyn UnitReader> = leader.clone();
+    e.set_global_snapshot(true);
+    e.set_unit_reader(Some(Arc::clone(&installed)));
+    let copy = e.remote_reader_for(r).unwrap();
+    assert!(!Arc::ptr_eq(&copy, &installed), "the copy first");
+    let rts = e.txn_shared().now();
+    assert!(e.unit_readable_ts(UnitId(r)) < rts.0);
+    let ka = key_in(TENANT, crate::shards::REFERENCE_SHARD, "a");
+    let t0 = std::time::Instant::now();
+    let got = copy.get(&ref_at(rts), &[&ka]).unwrap();
+    let took = t0.elapsed();
+    assert_eq!(
+        rows(got),
+        vec![Some(b("primary"))],
+        "the primary's value, not the copy's"
+    );
+    assert_eq!(leader.asked.load(Ordering::Relaxed), 1);
+    assert!(took >= lag, "it waited the policy's lag first ({took:?})");
+    let noted = leader.served.lock().unwrap().clone();
+    assert_eq!(noted.len(), 1, "{noted:?}");
+    assert_eq!(noted[0].0, ReferenceServed::Behind);
+    assert!(noted[0].1 >= lag, "{noted:?}");
+    // A second read at the same timestamp doesn't wait again.
+    let t0 = std::time::Instant::now();
+    copy.get(&ref_at(rts), &[&ka]).unwrap();
+    assert!(t0.elapsed() < lag, "{:?}", t0.elapsed());
+    assert_eq!(leader.served().len(), 1);
+    // Stale after one catch-up beyond the lag: the primary at once.
+    assert!(e.copy_lag(r).is_some_and(|l| l > lag));
+    let next = e.remote_reader_for(r).unwrap();
+    assert!(Arc::ptr_eq(&next, &installed), "a stale copy isn't read");
+    assert_eq!(
+        leader.served(),
+        vec![ReferenceServed::Behind, ReferenceServed::Stale]
+    );
+    // A catch-up within the lag (a recheck's) makes it serve again.
+    e.note_copy_lag_within(
+        r,
+        Duration::from_millis(5),
+        CopyBound::reference(&ReferencePolicy {
+            local: true,
+            max_lag: lag,
+        }),
+    );
+    assert!(!Arc::ptr_eq(&e.remote_reader_for(r).unwrap(), &installed));
+}
+
+/// SE2569: a reference copy's catch-up is judged against the policy's lag,
+/// not a shard copy's 20 ms bound: catch-ups of 25 ms (beyond
+/// `COPY_LAG_BOUND`, again and again) keep it serving under a 2 s lag; one
+/// beyond the lag makes it stale, and its recheck notes a failed barrier
+/// beyond the lag (not a shard's mark, which is below it).
+#[test]
+fn a_reference_copy_is_judged_by_its_policys_lag() {
+    let dir = TempDir::new("readat-ref-bound");
+    let e = open_with(&dir, true);
+    let r = reference_unit();
+    let leader = RefLeader::new(ReferencePolicy::default());
+    let installed: Arc<dyn UnitReader> = leader.clone();
+    e.set_global_snapshot(true);
+    e.set_unit_reader(Some(Arc::clone(&installed)));
+    let bound = CopyBound::reference(&ReferencePolicy::default());
+    let on_copy = |e: &Engine| !Arc::ptr_eq(&e.remote_reader_for(r).unwrap(), &installed);
+    for _ in 0..(COPY_SLOW_MEASURES * 2) {
+        e.note_copy_lag_within(r, COPY_LAG_BOUND + Duration::from_millis(5), bound);
+    }
+    assert!(on_copy(&e), "well within the reference lag: the copy");
+    e.note_copy_lag_within(
+        r,
+        DEFAULT_REFERENCE_MAX_LAG + Duration::from_millis(1),
+        bound,
+    );
+    assert!(!on_copy(&e), "one catch-up beyond the lag: stale");
+    // The recheck (replication never started here: its barrier fails)
+    // keeps it stale.
+    assert_eq!(e.age_copy_lag(r, COPY_RECHECK), Some(false));
+    assert!(!on_copy(&e));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let checking = e.age_copy_lag(r, Duration::ZERO).unwrap();
+        if !checking && e.copy_lag(r) == Some(DEFAULT_REFERENCE_MAX_LAG * 2) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the recheck never noted ({:?})",
+            e.copy_lag(r)
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!on_copy(&e), "a failed recheck: still stale");
 }
 
 /// SE2230: a unit that isn't replicated here (a copy outside the

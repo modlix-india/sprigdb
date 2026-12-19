@@ -100,6 +100,32 @@ pub fn shard_unit(tenant: u64, shard: u32) -> Option<UnitId> {
         .then(|| UnitId(SHARD_UNIT | (tenant << SHARD_BITS) | u64::from(shard)))
 }
 
+/// Marks a reference job's id (SE2466 (A), SE2560): a table moving into
+/// its tenant's reference unit, or back out of it. Below 2^53, so the id
+/// stays exact in JSON; a job id is the start's Unix milliseconds, far
+/// below it.
+pub const REFERENCE_JOB: u64 = 1 << 50;
+
+/// What a job does (SE2560).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobMode {
+    /// A split or merge: new shard units, copied at apply (the targets
+    /// are born at the cutover).
+    Split,
+    /// A table moves from the tenant's unit into its reference unit,
+    /// which exists already.
+    Join,
+    /// A table moves from the reference unit back to the tenant's unit.
+    Leave,
+}
+
+/// A job's start time (its id without the [`REFERENCE_JOB`] mark): jobs
+/// of one object are ordered by it.
+#[must_use]
+pub const fn job_time(job: u64) -> u64 {
+    job & !REFERENCE_JOB
+}
+
 /// The tenant and shard of a shard's unit; `None` for any other unit.
 #[must_use]
 pub fn shard_of_unit(unit: UnitId) -> Option<(u64, u32)> {
@@ -339,6 +365,73 @@ pub fn logical_hash_by(l: &[u8], dist: Option<&DistKey>) -> Option<u64> {
 }
 
 impl SplitSpec {
+    /// A reference job moving table `object` of `tenant` into its
+    /// reference unit (SE2560): one log entry of each unit, started at
+    /// `at_ms`.
+    #[must_use]
+    pub fn join(at_ms: u64, tenant: u64, object: u32) -> SplitSpec {
+        SplitSpec {
+            job: job_time(at_ms) | REFERENCE_JOB,
+            tenant,
+            sources: vec![0],
+            objects: vec![object],
+            targets: vec![Target {
+                lo: 0,
+                shard: REFERENCE_SHARD,
+            }],
+            dist: Vec::new(),
+        }
+    }
+
+    /// A reference job moving table `object` of `tenant` out of its
+    /// reference unit, home (SE2560).
+    #[must_use]
+    pub fn leave(at_ms: u64, tenant: u64, object: u32) -> SplitSpec {
+        SplitSpec {
+            job: job_time(at_ms) | REFERENCE_JOB,
+            tenant,
+            sources: vec![REFERENCE_SHARD],
+            objects: vec![object],
+            targets: vec![Target { lo: 0, shard: 0 }],
+            dist: Vec::new(),
+        }
+    }
+
+    /// What the job does.
+    #[must_use]
+    pub fn mode(&self) -> JobMode {
+        if self.job & REFERENCE_JOB == 0 {
+            JobMode::Split
+        } else if self.sources == [REFERENCE_SHARD] {
+            JobMode::Leave
+        } else {
+            JobMode::Join
+        }
+    }
+
+    /// Whether it is a reference job ([`JobMode::Join`] or
+    /// [`JobMode::Leave`]): both its units exist; nothing is born, copied
+    /// at apply or mirrored.
+    #[must_use]
+    pub fn is_reference(&self) -> bool {
+        self.job & REFERENCE_JOB != 0
+    }
+
+    /// The units a reference job's entries go to: its source's and its
+    /// target's (each records the job; empty for a split or merge).
+    #[must_use]
+    pub fn reference_units(&self) -> Vec<UnitId> {
+        if !self.is_reference() {
+            return Vec::new();
+        }
+        let unit = |s: u32| shard_unit(self.tenant, s).unwrap_or(UnitId(self.tenant));
+        self.sources
+            .iter()
+            .chain(self.targets.iter().map(|t| &t.shard))
+            .map(|s| unit(*s))
+            .collect()
+    }
+
     /// The distribution key this job gives `object`, if any.
     #[must_use]
     pub fn dist_of(&self, object: u32) -> Option<&DistKey> {
@@ -371,8 +464,9 @@ impl SplitSpec {
             return false;
         }
         // The tenant's unit gives up the objects named (shard 0's tables,
-        // shard 1's graphs, SE1651); a shard unit all of itself.
-        if self.objects.is_empty() || source >= FIRST_UNIT_SHARD {
+        // shard 1's graphs, SE1651); a shard unit all of itself, but the
+        // reference unit only the table a reference job names (SE2560).
+        if self.objects.is_empty() || (source >= FIRST_UNIT_SHARD && !self.is_reference()) {
             return true;
         }
         let object = u32::from_be_bytes(key[12..16].try_into().unwrap_or([0; 4]));
@@ -383,7 +477,7 @@ impl SplitSpec {
     /// The key ranges `source`'s span covers.
     #[must_use]
     pub fn span_ranges(&self, source: u32) -> Vec<KeyRange> {
-        if self.objects.is_empty() || source >= FIRST_UNIT_SHARD {
+        if self.objects.is_empty() || (source >= FIRST_UNIT_SHARD && !self.is_reference()) {
             return vec![keys::shard_range(self.tenant, source)];
         }
         self.objects
@@ -392,9 +486,13 @@ impl SplitSpec {
             .collect()
     }
 
-    /// The units of the targets.
+    /// The units the job gives birth to: none for a reference job, whose
+    /// target exists already.
     #[must_use]
     pub fn target_units(&self) -> Vec<UnitId> {
+        if self.is_reference() {
+            return Vec::new();
+        }
         self.targets
             .iter()
             .filter_map(|t| shard_unit(self.tenant, t.shard))
@@ -422,6 +520,20 @@ impl SplitSpec {
         }
         if self.tenant >= MAX_SHARDED_TENANT {
             return Err(bad("this tenant's id is too large for shard units"));
+        }
+        if self.is_reference() {
+            return self.validate_reference();
+        }
+        if self.sources.contains(&REFERENCE_SHARD) {
+            return Err(bad("the reference unit doesn't split or merge"));
+        }
+        if self.targets.iter().any(|t| t.shard == REFERENCE_SHARD)
+            && (self.sources != [0] || self.targets.len() != 1 || self.objects.len() != 1)
+        {
+            return Err(bad(
+                "the reference unit is made only by its tenant's first reference table, \
+                 split out of shard 0 whole",
+            ));
         }
         for w in self.targets.windows(2) {
             if w[0].lo >= w[1].lo {
@@ -459,6 +571,31 @@ impl SplitSpec {
                 "object {o} needs its model's placement rule (a Redis database splits by hash \
                  slot, a graph by graph slot, the queues by queue slot)"
             )));
+        }
+        Ok(())
+    }
+
+    /// [`SplitSpec::validate`] for a reference job: one SQL table, from
+    /// shard 0 to the reference shard (a join) or back (a leave), its
+    /// target covering the whole routing hash.
+    fn validate_reference(&self) -> Result<()> {
+        let bad = |m: &str| Err(SprigError::new(SprigCode::SplitNotAllowed, m.to_owned()));
+        let [object] = self.objects[..] else {
+            return bad("a reference job moves one table");
+        };
+        if rules::default_rule(object).is_some()
+            || rules::GRAPH_OBJECTS.contains(&object)
+            || object == keys::QUEUES_OBJECT
+        {
+            return bad("only SQL tables are reference tables");
+        }
+        let fits = match (&self.sources[..], &self.targets[..]) {
+            ([0], [t]) => t.lo == 0 && t.shard == REFERENCE_SHARD,
+            ([REFERENCE_SHARD], [t]) => t.lo == 0 && t.shard == 0,
+            _ => false,
+        };
+        if !fits || !self.dist.is_empty() {
+            return bad("a reference job moves a table between shard 0 and the reference shard");
         }
         Ok(())
     }
@@ -895,6 +1032,14 @@ impl SplitCmd {
     pub fn encode(&self) -> Vec<u8> {
         let mut e = Enc(Vec::with_capacity(64));
         match self {
+            // A reference job's build has a tag of its own (SE2560): a
+            // build that doesn't know it skips it, instead of taking it
+            // for a split whose abort would delete the reference unit's
+            // keys.
+            SplitCmd::Build(s) if s.is_reference() => {
+                e.u8(6);
+                e.spec(s);
+            }
             SplitCmd::Build(s) => {
                 e.u8(1);
                 e.spec(s);
@@ -959,11 +1104,21 @@ impl SplitCmd {
         let c = match d.u8()? {
             1 => {
                 let mut s = d.spec()?;
+                if s.is_reference() {
+                    return Err(corrupt());
+                }
                 if !d.0.is_empty() {
                     s.dist = d.dist()?;
                 }
                 if !d.0.is_empty() {
                     s.dist.extend(d.rules()?);
+                }
+                SplitCmd::Build(s)
+            }
+            6 => {
+                let s = d.spec()?;
+                if !s.is_reference() {
+                    return Err(corrupt());
                 }
                 SplitCmd::Build(s)
             }
@@ -1033,17 +1188,29 @@ impl SplitCmd {
 }
 
 impl SourceState {
+    /// Whether this unit is the job's target, not its source: a reference
+    /// job's target records it too (SE2560), and takes the table's keys.
+    #[must_use]
+    pub fn receives(&self) -> bool {
+        self.spec.is_reference() && !self.spec.sources.contains(&self.shard)
+    }
+
     fn encode(&self) -> Vec<u8> {
         let mut e = Enc(Vec::with_capacity(64));
         // Version 2 only with distribution keys, 3 with model rules
         // (SE1645), so states written without them stay readable by builds
         // that don't know them.
         let ruled = self.spec.dist.iter().any(|(_, p)| p.dist().is_none());
-        e.u8(match (self.spec.dist.is_empty(), ruled) {
-            (true, _) => 1,
-            (false, false) => 2,
-            (false, true) => 3,
-        });
+        // Version 4: a reference job's state (SE2560), laid out as version
+        // 1, which a build that doesn't know it refuses to read.
+        e.u8(
+            match (self.spec.is_reference(), self.spec.dist.is_empty(), ruled) {
+                (true, _, _) => 4,
+                (false, true, _) => 1,
+                (false, false, false) => 2,
+                (false, false, true) => 3,
+            },
+        );
         e.spec(&self.spec);
         e.u32(self.shard);
         e.u8(match self.phase {
@@ -1063,10 +1230,13 @@ impl SourceState {
     fn decode(b: &[u8]) -> Result<SourceState> {
         let mut d = Dec(b);
         let version = d.u8()?;
-        if !matches!(version, 1..=3) {
+        if !matches!(version, 1..=4) {
             return Err(corrupt());
         }
         let mut spec = d.spec()?;
+        if spec.is_reference() != (version == 4) {
+            return Err(corrupt());
+        }
         let shard = d.u32()?;
         let phase = match d.u8()? {
             1 => Phase::Building,
@@ -1074,7 +1244,7 @@ impl SourceState {
             _ => return Err(corrupt()),
         };
         let cut_ts = d.u64()?;
-        if version >= 2 {
+        if matches!(version, 2 | 3) {
             spec.dist = d.dist()?;
         }
         if version == 3 {
@@ -1228,6 +1398,11 @@ pub struct ObjectMap {
     /// shard 0: a distribution key (N2P-12) or a model's rule; `None`:
     /// entries are placed by their whole key.
     pub rule: Option<Placement>,
+    /// A read view older than this reads none of the object (39424): the
+    /// cutover timestamp of the reference job that placed it last
+    /// (SE2561), which copied only its newest rows. 0 for a split's map,
+    /// whose copy kept every version.
+    pub since_ts: u64,
 }
 
 impl ObjectMap {
@@ -1411,6 +1586,9 @@ pub(crate) struct Shards {
     /// How many sources are building (read without the lock on every
     /// commit that holds locks, [`Shards::hold_cutovers`]).
     building_n: AtomicUsize,
+    /// How many reference job states there are (read without the lock on
+    /// every snapshot read, [`Shards::placement_since`]; SE2561).
+    reference_n: AtomicUsize,
     /// Per source with a job: its gate.
     gates: RwLock<HashMap<UnitId, Arc<Gate>>>,
     /// Called (after the batch is in the store) with each unit born here;
@@ -1556,7 +1734,9 @@ impl Shards {
         let mut t = write(&self.targets);
         t.clear();
         let mut building = 0;
+        let mut reference = 0;
         for (u, v) in m {
+            reference += v.iter().filter(|x| x.spec.is_reference()).count();
             for st in v.iter().filter(|x| x.phase == Phase::Building) {
                 building += 1;
                 for target in st.spec.target_units() {
@@ -1565,6 +1745,7 @@ impl Shards {
             }
         }
         self.building_n.store(building, Ordering::Release);
+        self.reference_n.store(reference, Ordering::Release);
         let mut maps = write(&self.maps);
         maps.clear();
         self.changes.fetch_add(1, Ordering::AcqRel);
@@ -1704,8 +1885,17 @@ impl Shards {
     }
 
     /// The sharded object `(tenant, object)`'s map: `None` when it isn't
-    /// sharded here (no table split out of shard 0 has cut over).
+    /// sharded here (no table split out of shard 0 has cut over, or a
+    /// reference table went home, SE2560).
     pub(crate) fn object_map(&self, tenant: u64, object: u32) -> Option<Arc<ObjectMap>> {
+        self.placement(tenant, object)
+            .filter(|m| !m.ranges.is_empty())
+    }
+
+    /// `(tenant, object)`'s placement: its map, or (no ranges) the epoch
+    /// and cut of the leave that took it home (SE2560); `None` when no job
+    /// placed it.
+    pub(crate) fn placement(&self, tenant: u64, object: u32) -> Option<Arc<ObjectMap>> {
         if !self.any() {
             return None;
         }
@@ -1716,6 +1906,27 @@ impl Shards {
         let m = self.derive_map(tenant, object).map(Arc::new);
         self.cache_map(changes, tenant, object, m.clone());
         m
+    }
+
+    /// [`crate::txn::CommitPath::placement_since`]: for a logical key of a
+    /// tenant's object placed last by a reference job (SE2561), that job's
+    /// cut; 0 for any other key, and for a table's `META` keys, which stay
+    /// home.
+    pub(crate) fn placement_since(&self, key: &[u8]) -> u64 {
+        if self.reference_n.load(Ordering::Acquire) == 0
+            || key.len() < keys::PREFIX_LEN
+            || logical_shard_at(key).is_none()
+        {
+            return 0;
+        }
+        if meta_stays_home(key) {
+            return 0;
+        }
+        let (Ok(t), Ok(o)) = (key[..8].try_into(), key[12..16].try_into()) else {
+            return 0;
+        };
+        self.placement(u64::from_be_bytes(t), u32::from_be_bytes(o))
+            .map_or(0, |m| m.since_ts)
     }
 
     /// Caches a map derived from the sources as they were at `changes`, unless
@@ -1766,6 +1977,10 @@ impl Shards {
         let Some(first) = spec.targets.first() else {
             return Ok(());
         };
+        // A reference job covers the whole hash by its shape (validated).
+        if spec.is_reference() {
+            return Ok(());
+        }
         if spec.sources == [0] {
             if first.lo != 0 {
                 return bad(format!(
@@ -1810,6 +2025,10 @@ impl Shards {
         Ok(())
     }
 
+    /// Where `(tenant, object)` is placed, from the tenant unit's newest
+    /// retired job naming it: a split's map, followed through later splits
+    /// and merges of its shards; a join's (SE2560), the reference shard;
+    /// a leave's, home (no ranges, with the leave's epoch and cut).
     fn derive_map(&self, tenant: u64, object: u32) -> Option<ObjectMap> {
         let m = read(&self.sources);
         let retired = |unit: UnitId, job: u64| {
@@ -1818,13 +2037,36 @@ impl Shards {
                     .any(|x| x.spec.job == job && x.phase == Phase::Retired)
             })
         };
-        let first = m.get(&UnitId(tenant))?.iter().find(|x| {
-            x.phase == Phase::Retired && x.spec.tenant == tenant && x.spec.objects.contains(&object)
-        })?;
+        let first = m
+            .get(&UnitId(tenant))?
+            .iter()
+            .filter(|x| {
+                x.phase == Phase::Retired
+                    && x.spec.tenant == tenant
+                    && x.spec.objects.contains(&object)
+            })
+            .max_by_key(|x| job_time(x.spec.job))?;
+        if first.spec.is_reference() {
+            // Epochs of reference placements are their jobs' times: never
+            // a split map's count, and never repeated, so a transaction
+            // that locked the object under one placement sees any later
+            // one as a change (SE2140), home again included.
+            return Some(ObjectMap {
+                ranges: if first.receives() {
+                    Vec::new()
+                } else {
+                    vec![(0, REFERENCE_SHARD)]
+                },
+                epoch: job_time(first.spec.job),
+                rule: None,
+                since_ts: first.cut_ts,
+            });
+        }
         let mut map = ObjectMap {
             ranges: first.spec.targets.iter().map(|t| (t.lo, t.shard)).collect(),
             epoch: 1,
             rule: first.spec.rule_of(object).cloned(),
+            since_ts: 0,
         };
         // Follow later jobs on its shards, each once all its sources cut
         // over.
@@ -1837,7 +2079,10 @@ impl Shards {
                 if t != tenant || !map.ranges.iter().any(|(_, x)| *x == s) {
                     continue;
                 }
-                for st in v.iter().filter(|x| x.phase == Phase::Retired) {
+                for st in v
+                    .iter()
+                    .filter(|x| x.phase == Phase::Retired && !x.spec.is_reference())
+                {
                     let whole = st
                         .spec
                         .source_units()
@@ -2017,7 +2262,7 @@ impl Shards {
     /// heard from the target's leader first; its keys are its own).
     pub(crate) fn building_ranges(&self, store: &dyn SortedStore, unit: UnitId) -> Vec<KeyRange> {
         match self.building(unit) {
-            Some(s) => s
+            Some(s) if !s.spec.is_reference() => s
                 .spec
                 .targets
                 .iter()
@@ -2040,7 +2285,9 @@ impl Shards {
         let Some(s) = self.building(unit) else {
             return;
         };
-        if s.phase != Phase::Building {
+        // A reference job copies by transactions, into a unit with a log of
+        // its own: nothing is mirrored (SE2560).
+        if s.phase != Phase::Building || s.spec.is_reference() {
             return;
         }
         let mut extra: Vec<BatchOp> = Vec::new();
@@ -2194,9 +2441,11 @@ impl Shards {
                 } else {
                     shard
                 };
+                // A reference job is recorded by its target too (SE2560).
                 let fits = spec.validate().is_ok()
                     && spec.tenant == unit_tenant(unit)
-                    && spec.sources.contains(&shard);
+                    && (spec.sources.contains(&shard)
+                        || (spec.is_reference() && spec.targets.iter().any(|t| t.shard == shard)));
                 if !fits {
                     tracing::warn!(
                         unit = unit.0,
@@ -2235,13 +2484,37 @@ impl Shards {
                 if self.states(unit).iter().any(|x| x.spec.job == spec.job) {
                     return Ok(Vec::new());
                 }
-                if shard >= FIRST_UNIT_SHARD && !self.states(unit).is_empty() {
+                if shard >= FIRST_UNIT_SHARD
+                    && !spec.is_reference()
+                    && !self.states(unit).is_empty()
+                {
                     tracing::warn!(
                         unit = unit.0,
                         job = spec.job,
                         "shards: a shard's unit splits or merges once; build skipped"
                     );
                     return Ok(Vec::new());
+                }
+                // The reference unit is born once, by the tenant's first
+                // reference table; a join moves a table into it only once
+                // it was (SE2560). Every replica of the tenant's unit reads
+                // the same retired states.
+                if shard == 0 {
+                    let born = self.states(unit).iter().any(|x| {
+                        x.phase == Phase::Retired
+                            && !x.spec.is_reference()
+                            && x.spec.targets.iter().any(|t| t.shard == REFERENCE_SHARD)
+                    });
+                    let makes = spec.targets.iter().any(|t| t.shard == REFERENCE_SHARD);
+                    if makes && born != (spec.mode() == JobMode::Join) {
+                        tracing::warn!(
+                            unit = unit.0,
+                            job = spec.job,
+                            born,
+                            "shards: a job into the reference unit doesn't fit its state here; build skipped"
+                        );
+                        return Ok(Vec::new());
+                    }
                 }
                 let st = SourceState {
                     spec: spec.clone(),
@@ -2257,7 +2530,10 @@ impl Shards {
                 let Some(s) = self.building(unit) else {
                     return Ok(Vec::new());
                 };
-                if s.spec.job != *job || s.phase != Phase::Building {
+                // A reference job's chunk copies nothing: its runner
+                // proposes one as a barrier behind the writes admitted
+                // before the build (SE2560).
+                if s.spec.job != *job || s.phase != Phase::Building || s.spec.is_reference() {
                     return Ok(Vec::new());
                 }
                 let mut copied: Vec<BatchOp> = Vec::new();
@@ -2363,7 +2639,8 @@ impl Shards {
                 let prepared = it.valid();
                 it.status()?.expect_ready()?;
                 drop(it);
-                if prepared {
+                // A reference job's target gives nothing up (SE2560).
+                if prepared && !s.receives() {
                     tracing::info!(
                         unit = unit.0,
                         job = *job,
@@ -2477,7 +2754,9 @@ impl Shards {
                 if s.spec.job != *job || s.phase != Phase::Building {
                     return Ok(Vec::new());
                 }
-                for t in &s.spec.targets {
+                // A reference job's target exists apart from the job: its
+                // runner deletes what it copied there (SE2560).
+                for t in s.spec.targets.iter().filter(|_| !s.spec.is_reference()) {
                     let r = keys::shard_range(s.spec.tenant, t.shard);
                     batch.delete_range(Cf::Data, r.start, r.end.unwrap_or_default());
                     if let Some(u) = shard_unit(s.spec.tenant, t.shard) {
@@ -2604,12 +2883,17 @@ impl Shards {
             return Ok(Admitted(None));
         }
         let mut building = false;
-        for s in &states {
+        for s in deciding(&states) {
             if !writes_span(s, unit, payload) {
                 continue;
             }
             if s.phase == Phase::Retired {
                 return Err(moved(s));
+            }
+            // A reference job's source takes no write into the table while
+            // its rows are copied (SE2560): the copy reads them once.
+            if s.spec.is_reference() {
+                return Err(frozen(s));
             }
             building = true;
         }
@@ -2661,7 +2945,7 @@ impl Shards {
             .iter()
             .filter_map(|(u, v)| {
                 v.iter()
-                    .find(|s| s.phase == Phase::Building)
+                    .find(|s| s.phase == Phase::Building && !s.receives())
                     .map(|s| (*u, Arc::clone(s)))
             })
             .filter(|(_, s)| held.iter().any(|(t, _, _)| *t == s.spec.tenant))
@@ -2747,11 +3031,12 @@ impl Shards {
         let mut gates: Vec<(Arc<Gate>, u64)> = Vec::new();
         for k in keys {
             let unit = crate::engine::unit_of_key(k);
-            for s in self.states(unit) {
+            let states = self.states(unit);
+            for s in deciding(&states) {
                 if !s.spec.in_span(s.shard, k) {
                     continue;
                 }
-                if s.phase == Phase::Retired {
+                if s.phase == Phase::Retired || s.spec.is_reference() {
                     return Err(changed());
                 }
                 // A merge one of whose sources cut over already: its other
@@ -2841,18 +3126,37 @@ impl Shards {
             return;
         }
         let mut gates: Vec<Arc<Gate>> = Vec::new();
+        let mut frozen: Vec<(UnitId, u64)> = Vec::new();
         for k in keys {
             let unit = crate::engine::unit_of_key(k);
             if let Some(s) = self.building(unit)
                 && s.phase == Phase::Building
+                && !s.receives()
                 && s.spec.in_span(s.shard, k)
-                && let Some(g) = self.gate(unit)
-                && !gates.iter().any(|x| Arc::ptr_eq(x, &g))
             {
-                gates.push(g);
+                // A reference job's source takes no write into the table
+                // until its cutover (SE2560): wait for it, as for a fence.
+                if s.spec.is_reference() {
+                    if !frozen.contains(&(unit, s.spec.job)) {
+                        frozen.push((unit, s.spec.job));
+                    }
+                } else if let Some(g) = self.gate(unit)
+                    && !gates.iter().any(|x| Arc::ptr_eq(x, &g))
+                {
+                    gates.push(g);
+                }
             }
         }
         let deadline = Instant::now() + FENCE_WAIT;
+        while frozen.iter().any(|(u, job)| {
+            self.building(*u)
+                .is_some_and(|s| s.spec.job == *job && s.phase == Phase::Building)
+        }) {
+            if Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
         for g in gates {
             let mut st = lock(&g.st);
             while st.fenced {
@@ -3052,12 +3356,103 @@ impl crate::Engine {
                 "shards: a cutover is proposed under its fence",
             ));
         }
+        if let SplitCmd::Build(spec) = cmd
+            && spec.is_reference()
+            && !spec.reference_units().contains(&unit)
+        {
+            return Err(SprigError::internal(
+                "shards: a reference job's build goes to its two units",
+            ));
+        }
         if let SplitCmd::Build(spec) = cmd {
             spec.validate()?;
             self.shards().fits_map(spec)?;
         }
         self.consensus()
             .propose(unit, cmd.payload(unit), durability)
+    }
+
+    /// Proposes the cutover of reference job `job` (SE2560) on `unit`,
+    /// led here: on its source under the fence, as a split's (the table's
+    /// span there retires, and on the tenant's unit its map changes); on
+    /// its target as it is (the job's record there ends). `copied_ts` is
+    /// the commit timestamp of the job's last copy transaction: the cut is
+    /// at least that and the unit's newest version, and a read view older
+    /// than the cut of the tenant unit's state gets 39424 (SE2561), so a
+    /// view that may miss copied rows is never served. Not the clock's
+    /// now: a view opened just after the move would be older than it.
+    ///
+    /// # Errors
+    /// Not led here, `unit` isn't building `job`, or the log refused.
+    pub fn propose_reference_cutover(
+        &self,
+        unit: UnitId,
+        job: u64,
+        copied_ts: u64,
+        durability: crate::Durability,
+    ) -> Result<crate::log::Ticket> {
+        let s = self
+            .shards()
+            .building(unit)
+            .filter(|s| s.spec.job == job && s.spec.is_reference())
+            .ok_or_else(|| not_building(unit))?;
+        if !s.receives() {
+            return self.propose_cutover_at(unit, job, Vec::new(), 0, Some(copied_ts), durability);
+        }
+        let cmd = SplitCmd::Cutover {
+            job,
+            voters: Vec::new(),
+            init_index: 0,
+            cut_ts: copied_ts,
+        };
+        self.consensus()
+            .propose(unit, cmd.payload(unit), durability)
+    }
+
+    /// What still holds rows of reference job `job`'s span on its source
+    /// `unit` (SE2560), which its copy must wait for: a commit across units
+    /// prepared there with writes into the span (it finishes through the
+    /// frozen span), or a prepared XA branch holding rows of it (its XA
+    /// COMMIT would be refused: the job gives way to it). `None` once
+    /// neither does; also when `unit` isn't building `job` here.
+    #[must_use]
+    pub fn reference_span_held(&self, unit: UnitId, job: u64) -> Option<String> {
+        let s = self.shards().building(unit)?;
+        if s.spec.job != job || s.receives() {
+            return None;
+        }
+        if let Some(xid) = self
+            .txn_shared()
+            .xa_holding(self, &|k| s.spec.in_span(s.shard, k))
+        {
+            return Some(format!(
+                "a prepared XA transaction (XID {})",
+                xid_text(&xid)
+            ));
+        }
+        let pr = KeyRange::prefix(&keys::unit_meta_key(unit.0, crate::txn::CROSS_PREPARE));
+        let mut it = self.store().iter(Cf::Data, IterOpts::range(&pr));
+        it.seek(&pr.start);
+        while it.valid() {
+            if crate::txn::prepared_write_keys(it.value())
+                .iter()
+                .any(|k| s.spec.in_span(s.shard, k))
+            {
+                return Some("a commit across units prepared with writes into the table".into());
+            }
+            it.next();
+        }
+        None
+    }
+
+    /// `(tenant, object)`'s placement as the jobs applied here shaped it:
+    /// its map, or, with no ranges, the epoch and cut of the reference
+    /// job that took it home (SE2560); `None` when no job placed it.
+    #[must_use]
+    pub fn placement_of(&self, tenant: u64, object: u32) -> Option<ObjectMap> {
+        self.shards()
+            .placement(tenant, object)
+            .map(|m| (*m).clone())
     }
 
     /// `unit`'s split epoch (SE1663): the newest split or merge job it was a
@@ -3190,6 +3585,20 @@ impl crate::Engine {
         init_index: u64,
         durability: crate::Durability,
     ) -> Result<crate::log::Ticket> {
+        self.propose_cutover_at(unit, job, voters, init_index, None, durability)
+    }
+
+    /// [`Engine::propose_cutover`], with the cut at `cut` when given (a
+    /// reference job's: its copy's last commit), else from the clock.
+    fn propose_cutover_at(
+        &self,
+        unit: UnitId,
+        job: u64,
+        voters: Vec<u64>,
+        init_index: u64,
+        cut: Option<u64>,
+        durability: crate::Durability,
+    ) -> Result<crate::log::Ticket> {
         let store = Arc::clone(self.store());
         let prepared = move || {
             let pr = KeyRange::prefix(&keys::unit_meta_key(unit.0, crate::txn::CROSS_PREPARE));
@@ -3215,7 +3624,7 @@ impl crate::Engine {
                     job,
                     voters,
                     init_index,
-                    cut_ts: self.txn_shared().now().0,
+                    cut_ts: cut.unwrap_or_else(|| self.txn_shared().now().0),
                 };
                 self.consensus()
                     .propose(unit, cmd.payload(unit), durability)
@@ -3408,6 +3817,22 @@ fn not_building(unit: UnitId) -> SprigError {
 /// The refusal for a write into a retired span: retryable, naming where
 /// the span's keys went.
 fn moved(s: &SourceState) -> SprigError {
+    if s.spec.is_reference() {
+        return SprigError::new(
+            SprigCode::ShardMoved,
+            format!(
+                "table {} of tenant {} moved {} its reference unit (job {}); retry",
+                s.spec.objects.first().copied().unwrap_or(0),
+                s.spec.tenant,
+                if s.spec.mode() == JobMode::Join {
+                    "into"
+                } else {
+                    "out of"
+                },
+                s.spec.job
+            ),
+        );
+    }
     let targets: Vec<String> = s
         .spec
         .targets
@@ -3447,6 +3872,43 @@ fn finishes_prepare(unit: UnitId, payload: &[u8]) -> bool {
     b.ops()
         .iter()
         .any(|o| matches!(o, BatchOp::Delete { cf: Cf::Data, key } if key.starts_with(&tp)))
+}
+
+/// Whether a later job state of the same unit naming one of `s`'s
+/// objects decides those keys instead (SE2560): a reference table moved
+/// out and back again, whose older retired state would refuse it.
+fn superseded(s: &SourceState, all: &[Arc<SourceState>]) -> bool {
+    !s.spec.objects.is_empty()
+        && all.iter().any(|x| {
+            job_time(x.spec.job) > job_time(s.spec.job)
+                && x.spec.is_reference()
+                && x.spec.objects.iter().any(|o| s.spec.objects.contains(o))
+        })
+}
+
+/// The states of a unit that decide its keys' admission: not a
+/// reference job's target (it takes the table's keys) and not superseded.
+fn deciding(all: &[Arc<SourceState>]) -> impl Iterator<Item = &Arc<SourceState>> {
+    all.iter().filter(|s| !s.receives() && !superseded(s, all))
+}
+
+/// A write into the span of a reference job building on its source
+/// (SE2560): its rows are being copied to the other unit.
+fn frozen(s: &SourceState) -> SprigError {
+    SprigError::new(
+        SprigCode::ShardMoved,
+        format!(
+            "table {} of tenant {} is moving {} its reference unit (job {}); retry",
+            s.spec.objects.first().copied().unwrap_or(0),
+            s.spec.tenant,
+            if s.spec.mode() == JobMode::Join {
+                "into"
+            } else {
+                "out of"
+            },
+            s.spec.job
+        ),
+    )
 }
 
 /// Whether a payload of `unit` writes into `s`'s span: directly, or by a

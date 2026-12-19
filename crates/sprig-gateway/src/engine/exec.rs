@@ -1570,7 +1570,18 @@ async fn conflict(
     Ok(None)
 }
 
+/// SE2563: a table defined as a reference table takes no write before it
+/// is placed in its tenant's reference unit (the definition is published
+/// first; its rows then move): the write waits, then 39110.
+async fn reference_placed(sp: &Space, def: &TableDef) -> Result<()> {
+    if !def.reference {
+        return Ok(());
+    }
+    crate::ops::reference::writable(sp.tenant, sp.object).await
+}
+
 async fn insert_row(sp: &Space, def: &TableDef, tx: &mut Tx, row: &[Datum]) -> Result<()> {
+    reference_placed(sp, def).await?;
     let key = keys::row_key_of(sp, def, row)
         .ok_or_else(|| SprigError::internal("engine: a key value of the wrong type"))?;
     if !tx
@@ -1627,6 +1638,7 @@ pub(crate) async fn delete_row(
     key: Bytes,
     old: &[Datum],
 ) -> Result<()> {
+    reference_placed(sp, def).await?;
     tx.delete(key).await?;
     for ix in 0..def.indexes.len() {
         if let Some((k, _)) = keys::index_entry(sp, def, ix, old) {
@@ -1650,6 +1662,7 @@ pub(crate) async fn replace_row(
     old: &[Datum],
     new: &[Datum],
 ) -> Result<()> {
+    reference_placed(sp, def).await?;
     // The key's bytes decide: values that differ can still share a key
     // (`'a'` and `'A'` under a case-insensitive collation).
     let nk = keys::row_key_of(sp, def, new)

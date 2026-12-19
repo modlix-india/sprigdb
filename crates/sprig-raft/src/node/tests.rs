@@ -2318,6 +2318,46 @@ fn a_slow_apply_holds_up_neither_the_driver_nor_proposals() {
     c.converged(4);
 }
 
+/// SE2569 (the live test's hook for a stale copy): a replica whose apply is
+/// held goes on storing and acknowledging the group's entries, so writes
+/// commit, while its applied index stands still; let go, it applies them
+/// all and converges. A release with no hold left does nothing.
+#[test]
+fn a_held_apply_stands_still_while_the_group_commits() {
+    let c = stalling(RaftConfig::default(), &[1, 2, 3], Duration::ZERO);
+    c.create(4, &[1, 2, 3]);
+    c.put(4, 1, 1);
+    let leader = c.leader(4);
+    let held = [1, 2, 3].into_iter().find(|id| *id != leader).unwrap();
+    let n = c.node(held).clone();
+    until("the replica applied the first write", || {
+        n.status(4)
+            .filter(|s| s.applied >= s.committed && s.committed > 0)
+            .map(|_| ())
+    });
+    assert!(!n.hold_apply(99, true), "no such group here");
+    assert!(n.hold_apply(4, true));
+    let before = n.status(4).unwrap().applied;
+    for i in 2..12 {
+        c.put(4, i, i);
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let st = n.status(4).unwrap();
+    assert_eq!(st.applied, before, "a held replica applied: {st:?}");
+    assert!(
+        st.committed > before,
+        "its group went on committing: {st:?}"
+    );
+    assert!(n.hold_apply(4, false));
+    assert!(!n.hold_apply(4, false), "no hold left to let go of");
+    until("the replica applied what was held", || {
+        n.status(4)
+            .filter(|s| s.applied >= st.committed)
+            .map(|_| ())
+    });
+    assert_eq!(c.converged(4).data()[&11].last(), Some(&11));
+}
+
 /// SE1092: an apply thread far behind (more than `apply_queue_bytes` handed
 /// to it) holds back its group's persisted mark: raft-rs hands out no newer
 /// committed entries until it catches up, and every write still commits and

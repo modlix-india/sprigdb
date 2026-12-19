@@ -1005,6 +1005,11 @@ fn run(d: &mut Def, clauses: Vec<Clause>, cx: &Ctx, notes: &mut Vec<Note>) -> Re
                         "SHARDS in ALTER TABLE (it is given at CREATE TABLE; split an existing table with `sprigctl shard split`)",
                     ));
                 }
+                // SE2562: the table moves into or out of the tenant's
+                // reference unit once the definition is published.
+                if let Some(r) = o.reference {
+                    d.reference = r;
+                }
                 if let Some(e) = &o.engine
                     && !e.eq_ignore_ascii_case("InnoDB")
                 {

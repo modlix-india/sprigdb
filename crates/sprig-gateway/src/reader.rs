@@ -209,6 +209,19 @@ fn load_in_background(tenant: u64) {
     }
 }
 
+/// `tenant`'s latest catalog from the cache reads from copies use (loaded
+/// when the cached one is older); `None` when it can't be had (no cache
+/// set, or the load failed). For background loops (SE2560's reconciler).
+pub(crate) async fn tenant_catalog_latest(
+    tenant: u64,
+) -> Option<std::sync::Arc<sprig_catalog::TenantCatalog>> {
+    let cache = &CACHE.get()?.cache;
+    cache
+        .get(TenantId(tenant), sprig_catalog::Freshness::Latest)
+        .await
+        .ok()
+}
+
 /// `setting` in `ts` (the tenant's rows, its ancestors', dc and global).
 fn resolve_in<T: SettingValue>(
     live: &LiveSettings,

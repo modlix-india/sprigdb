@@ -201,6 +201,8 @@ pub(crate) fn with_counter_for(def: &Def, next: Option<u64>, mysql: bool) -> Str
 /// tools never see them. Plans still read them; `EXPLAIN` names them.
 pub(crate) fn visible(def: Def, show_auto: bool) -> Def {
     let mut d = def;
+    // Where the rows live is SprigDB's own (SE2562), as `SHARDS` is.
+    d.reference = false;
     // An online change's state (SE1661) is the engine's own: a key in
     // `delete_only` shows as the `IGNORED` key it is to users.
     for k in &mut d.keys {

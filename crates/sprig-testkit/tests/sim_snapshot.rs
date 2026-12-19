@@ -25,6 +25,11 @@
 //! while the home merges two shards and splits another under the
 //! transfers.
 //!
+//! `a_reference_table_is_read_through_copies_and_written_across_units`
+//! (SE2466 step 3, SE2569): the same bank with a reference table, moved
+//! into the tenant's reference unit by a single-target split, written in
+//! transfers across units and read through every node's copy path.
+//!
 //! `SPRIG_SIM_SEEDS=10000 cargo test -p sprig-testkit --test sim_snapshot`
 //! runs the gate's 10,000 seeds; CI runs the default (its
 //! `SPRIG_SIM_SEEDS`). Regression cases in `tests/regressions/snapshot/` run
@@ -333,6 +338,86 @@ fn sessions_anywhere_transfers_from_every_node_stay_whole() {
         );
         assert!(s.restarts > 0, "no node was ever killed: {s:?}");
     }
+}
+
+/// SE2466 step 3 (SE2569, Q6): a reference table in the bank's world. Its
+/// accounts move at setup into the tenant's reference unit by an ordinary
+/// single-target split of shard 0 (which validates), owned by n2 with the
+/// shards spread and sessions on every node: transfers between it and the
+/// split table commit across units (often across nodes), and every
+/// statement on a node that doesn't own it reads it through the engine's
+/// copy path for reference units, its stale setup copy offered as ready.
+/// No such read is answered from the copy (units here aren't replicated,
+/// so it must fall back to the owner, and says so), and every invariant
+/// holds. The gate runs it at 1,000 seeds (`SPRIG_SIM_SEEDS=1000`).
+#[test]
+fn a_reference_table_is_read_through_copies_and_written_across_units() {
+    let totals = Arc::new(Mutex::new((0u64, SnapshotRunStats::default())));
+    let cfg = SnapshotSimConfig {
+        spread: true,
+        global_snapshot: true,
+        remote_participant: true,
+        sessions_anywhere: true,
+        reference: true,
+        skew_ms: 100,
+        drift_ppm: 500,
+        beyond_bound: 0.0,
+        ..SnapshotSimConfig::default()
+    };
+    let plan_cfg = SnapshotSimConfig {
+        max_offset_ms: 200,
+        ..cfg.clone()
+    };
+    let t = Arc::clone(&totals);
+    Sim::new("snapshot_reference")
+        .seeds(200)
+        .max_time(Duration::from_secs(600))
+        .run_with_faults(
+            move |rng| SnapshotCluster::plan(rng, &plan_cfg),
+            move |world, plan| body(world, plan, cfg.clone(), Some(Arc::clone(&t))),
+        );
+    let t = totals.lock().unwrap();
+    eprintln!("sim snapshot reference: {} runs, totals {:?}", t.0, t.1);
+    if t.0 >= 10 {
+        let s = &t.1;
+        assert!(
+            s.acked_reference > 0 && s.acked_remote > 0 && s.reads > 0 && s.reads_overlapped > 0,
+            "a part of the workload never ran: {s:?}"
+        );
+        assert!(
+            s.reference_offers > 0 && s.reference_fallbacks > 0,
+            "reads of the reference unit never took its copy path: {s:?}"
+        );
+        assert_eq!(
+            s.reference_copy_served, 0,
+            "a stale setup copy answered: {s:?}"
+        );
+        assert!(s.restarts > 0, "no node was ever killed: {s:?}");
+    }
+}
+
+/// SE2569: without the global snapshot a reference table isn't set up
+/// (its reads go through copies at one timestamp).
+#[test]
+fn a_reference_table_needs_the_global_snapshot() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    let r = rt.block_on(async {
+        let w = sprig_testkit::sim::World::new(1);
+        let cfg = SnapshotSimConfig {
+            reference: true,
+            ..SnapshotSimConfig::default()
+        };
+        body(w, FaultPlan::default(), cfg, None).await
+    });
+    let e = r.unwrap_err().to_string();
+    assert!(
+        e.contains("a reference table is read through copies"),
+        "{e}"
+    );
 }
 
 /// SE2035: transfers that also share-lock a third account they don't write

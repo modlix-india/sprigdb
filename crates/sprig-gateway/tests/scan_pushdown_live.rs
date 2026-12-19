@@ -45,7 +45,10 @@
 //!   `EXPLAIN FORMAT=TREE` and `EXPLAIN ANALYZE` carry one `-> Remote read
 //!   on node <n>: <shards> (pushed: condition)` line per node of that
 //!   `remote` (SE2513 (c)); off, and in a fresh session, the tree is the
-//!   same text with no such line; on 3307 the flag changes nothing.
+//!   same text with no such line; on 3307 the flag changes nothing. A
+//!   reference table (SE2466, SE2569) is listed with no partitions and no
+//!   `remote`, on both ports, alone and joined to the split table (whose
+//!   step still names its shards).
 //!
 //! ```sh
 //! SPRIGDB_ENGINE_GLOBAL_SNAPSHOT=on SPRIGDB_ENGINE_SHARD_LEADERS=spread \
@@ -368,6 +371,21 @@ async fn run_retrying(c: &mut Conn, opts: &OptsBuilder, q: &str) {
             Err(e) => panic!("{}: {e}", &q[..q.len().min(200)]),
         }
     }
+}
+
+/// `q`'s rows, retrying a read that met a newer version inside the clock
+/// uncertainty window (1213) or a unit in a move (39110), as a client does.
+async fn query_retrying(c: &mut Conn, q: &str) -> Vec<Row> {
+    for attempt in 0..50 {
+        match c.query(q).await {
+            Ok(rows) => return rows,
+            Err(e) if attempt < 49 && matches!(code(&e), Some(39110 | 1213)) => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(e) => panic!("{q}: {e}"),
+        }
+    }
+    unreachable!()
 }
 
 /// The shard units of `tenant` (shards 1 to 16 that some gateway reports).
@@ -1513,6 +1531,80 @@ async fn maria_flag_changes_nothing(env: &Env, n: u64, db: &str) -> bool {
     true
 }
 
+/// `pd_7`'s reference table (SE2569, Q5): `rsmall`, made with `REFERENCE`
+/// once the DC's cluster version reaches this build (SE2564), is listed by
+/// `EXPLAIN` from every gateway with no partitions and no `remote`: 3306's
+/// traditional form, alone and joined to the split table, and the JSON form
+/// on both ports.
+async fn pd7_reference(env: &Env, db: &str) {
+    let v = env!("CARGO_PKG_VERSION");
+    let t0 = Instant::now();
+    while let Err(e) =
+        sprig_catalog::cluster_version::finalize(env.dc.as_ref(), v, "scan_pushdown_live").await
+    {
+        assert!(t0.elapsed() < Duration::from_secs(60), "finalize {v}: {e}");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    let opts = env.opts(1, Some(db), false);
+    let mut c = Conn::new(opts.clone()).await.unwrap();
+    run_retrying(&mut c, &opts, "DROP TABLE IF EXISTS rsmall").await;
+    run_retrying(
+        &mut c,
+        &opts,
+        "CREATE TABLE rsmall (k INT NOT NULL PRIMARY KEY, v INT NOT NULL) REFERENCE",
+    )
+    .await;
+    run_retrying(&mut c, &opts, "INSERT INTO rsmall VALUES (7, 1), (8, 2)").await;
+    for n in [1u64, 2, 3] {
+        let mut c = env.conn(n, db, false).await;
+        let alone = query_retrying(&mut c, "EXPLAIN SELECT * FROM rsmall WHERE k = 7").await;
+        // 3306's traditional form always has MySQL's `partitions` column;
+        // a table that isn't split leaves it NULL.
+        let at = alone[0]
+            .columns_ref()
+            .iter()
+            .position(|c| c.name_str() == "partitions");
+        if let Some(i) = at {
+            let parts: Option<String> = alone[0].get(i).unwrap();
+            assert_eq!(
+                parts, None,
+                "gw{n}: a reference table alone shows partitions"
+            );
+        }
+        let joined = query_retrying(
+            &mut c,
+            "EXPLAIN SELECT b.id, r.v FROM big b JOIN rsmall r ON r.k = b.k",
+        )
+        .await;
+        let mut saw_split = false;
+        for row in &joined {
+            let table: Option<String> = row.get(2).unwrap();
+            let parts: Option<String> = row.get(3).unwrap();
+            match table.as_deref() {
+                Some("r") => assert_eq!(parts, None, "gw{n}: the reference table's partitions"),
+                Some("b") => {
+                    saw_split = parts.is_some_and(|p| p.split(',').count() == 4);
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_split, "gw{n}: the split table's step lost its shards");
+        for maria in [false, true] {
+            if maria && !env.maria.contains_key(&n) {
+                continue;
+            }
+            let t = first_table(
+                &json_plan(env, n, db, maria, "SELECT * FROM rsmall WHERE k = 7").await,
+            );
+            assert!(
+                t["partitions"].is_null() && t["remote"].is_null(),
+                "gw{n} maria={maria}: a reference table: {t}"
+            );
+        }
+        println!("pd7: gw{n}: the reference table shows no partitions and no remote");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "live: 3 gateways with spread shard leaders and global snapshot (see the module doc)"]
 async fn pd_7_explain_shows_shards_nodes_and_push_down() {
@@ -1704,6 +1796,7 @@ async fn pd_7_explain_shows_shards_nodes_and_push_down() {
         }
     }
     env.pushdown(true).await;
+    pd7_reference(&env, db).await;
     println!(
         "pd7: {checked} JSON checks; {trees} tree-note checks (3306), {flags} flag checks (3307); push-down off checked: {seen_off}; leaders {leaders:?}"
     );

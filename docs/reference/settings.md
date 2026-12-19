@@ -9,7 +9,7 @@ source: the settings registry (sprig-settings)
 
 Every setting SprigDB declares, with its default, the scopes that may set it, hard bounds and when a change applies. Settings resolve from the most specific scope: object, database, tenant and its ancestors, cluster, data center, global, then the built-in default. Read them with `SHOW SPRIG SETTINGS`, change them with `ALTER TENANT|DATABASE|TABLE … SPRIG SET (key = value)` or `sprigctl settings`.
 
-594 settings in 57 groups.
+597 settings in 58 groups.
 
 ## `advisor`
 
@@ -719,6 +719,14 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 | `search.overfetch_factor` | int | `3` | dc, global | 1 to 100 | live | Page multiplier for residual filters and facets |
 | `search.scoring` | text | `global` | dc, global | - | live | global or local statistics |
 | `search.wait_timeout_ms` | int | `2000` | dc, global | 0 to 600000 | live | Longest consistency wait |
+
+## `sharding`
+
+| Key | Type | Default | Scopes | Bounds | Applies | Description |
+|---|---|---|---|---|---|---|
+| `sharding.reference_max_lag_ms` | int | `2000` | tenant, dc, global | 1 to 3600000 | live | A node's copy of the tenant's reference tables lagging more than this serves no reads; they are read on the primary |
+| `sharding.reference_max_mb` | int | `64` | tenant, global | 1 to 65536 | live | Largest table, in MB of data and indexes, that ALTER TABLE ... REFERENCE = ON makes a reference table |
+| `sharding.reference_reads` | text | `local` | object, database, tenant, global | local, primary | live | Where reads of reference tables go: local (this node's copy) or primary |
 
 ## `sink`
 

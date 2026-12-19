@@ -422,6 +422,13 @@ pub trait CommitPath: Send + Sync {
     fn map_epoch(&self, _tenant: u64, _object: u32) -> u64 {
         0
     }
+    /// The timestamp a read view must be at or above to read logical key
+    /// `key`'s object here: the cut of the reference job that placed it
+    /// last (SE2561), which copied only its newest rows; 0 for any other
+    /// key.
+    fn placement_since(&self, _key: &[u8]) -> u64 {
+        0
+    }
     /// A count that moves whenever any shard map here may have changed: a
     /// transaction that found its maps held at one count needn't look again
     /// until it moves (SE2190). Constant where `map_epoch` is.
@@ -521,8 +528,12 @@ impl CommitPath for Engine {
 
     fn map_epoch(&self, tenant: u64, object: u32) -> u64 {
         self.shards()
-            .object_map(tenant, object)
+            .placement(tenant, object)
             .map_or(0, |m| m.epoch)
+    }
+
+    fn placement_since(&self, key: &[u8]) -> u64 {
+        self.shards().placement_since(key)
     }
 
     fn map_gen(&self) -> u64 {

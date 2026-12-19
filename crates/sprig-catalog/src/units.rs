@@ -105,9 +105,12 @@ pub struct UnitDescriptor {
     pub with_tenant: bool,
     /// The tenant's reference unit (SE2466): the unit its reference tables
     /// live in, one per tenant, with a descriptor of its own. Its leader
-    /// keeps a learner of it on every node leading one of the tenant's shard
-    /// units that holds no voter of it (`read_copies`), so a join there
-    /// reads the reference rows on its own node.
+    /// keeps a learner of it on every node of this DC holding a copy of the
+    /// tenant's unit (a voter or a read copy) that holds no voter of it
+    /// (`read_copies`, SE2565), so a join there reads the reference rows on
+    /// its own node. In other DCs it gets copies only by the general rules
+    /// (a standby placed as the tenant's is), and sessions there can't log
+    /// in yet (SE2641, until N3).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reference: bool,
 }
@@ -532,6 +535,27 @@ pub async fn mark_with_tenant(
 ) -> Result<Option<UnitDescriptor>> {
     update_unit(store, tenant, unit, |d| {
         let new = !d.with_tenant;
+        d.with_tenant = true;
+        new
+    })
+    .await
+}
+
+/// Marks `tenant`'s unit `unit` (a descriptor of its own) as its
+/// reference unit (SE2466): `reference` and `with_tenant`, compare-and-set;
+/// a descriptor marked already is left as it is, so reruns write nothing.
+/// `None` when the unit has no descriptor.
+///
+/// # Errors
+/// The store's.
+pub async fn mark_reference(
+    store: &dyn MetaStore,
+    tenant: u64,
+    unit: u64,
+) -> Result<Option<UnitDescriptor>> {
+    update_unit(store, tenant, unit, |d| {
+        let new = !d.reference || !d.with_tenant;
+        d.reference = true;
         d.with_tenant = true;
         new
     })
@@ -2186,6 +2210,35 @@ mod tests {
         set_home_unit(s.as_ref(), 30, 31, 2).await.unwrap();
         let back = read_unit(s.as_ref(), 30, 31).await.unwrap().unwrap();
         assert_eq!((back.home, back.with_tenant), (2, true));
+    }
+
+    /// SE2466: `reference` reads as false from a record without it, is
+    /// left out when false, and `mark_reference` sets it with
+    /// `with_tenant`, once.
+    #[tokio::test]
+    async fn the_reference_mark_reads_writes_and_stays() {
+        let s = store();
+        let old: UnitDescriptor =
+            serde_json::from_str(r#"{"tenant":30,"unit":32,"voters":[1,2,3],"home":1}"#).unwrap();
+        assert!(!old.reference);
+        assert!(!serde_json::to_string(&old).unwrap().contains("reference"));
+        let d = UnitDescriptor {
+            unit: 32,
+            ..desc(30, &[1, 2, 3])
+        };
+        place_once(s.as_ref(), &d, &[]).await.unwrap();
+        let marked = mark_reference(s.as_ref(), 30, 32).await.unwrap().unwrap();
+        assert!(marked.reference && marked.with_tenant, "{marked:?}");
+        let back = read_unit(s.as_ref(), 30, 32).await.unwrap().unwrap();
+        assert_eq!((back.reference, back.with_tenant), (true, true));
+        assert!(
+            serde_json::to_string(&back)
+                .unwrap()
+                .contains("\"reference\":true")
+        );
+        let again = mark_reference(s.as_ref(), 30, 32).await.unwrap().unwrap();
+        assert_eq!(again, back, "a rerun writes nothing new");
+        assert!(mark_reference(s.as_ref(), 30, 99).await.unwrap().is_none());
     }
 
     /// SE2390 (lead): a descriptor an older build wrote (no `with_tenant`,

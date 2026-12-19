@@ -29,7 +29,7 @@ use sprig_exec::{
 };
 use sqlparser::ast;
 
-use crate::access::{Counters, Fetch, KeyRange, Storage, key_holds};
+use crate::access::{Counters, Fetch, KeyRange, Placement, Storage, key_holds};
 use crate::catalog::{Catalog, IndexPart, KeyId, TableDef};
 use crate::explain::{ExplainRow, key_len, part_names};
 use crate::exprs::{self, slot_ref};
@@ -2649,7 +2649,11 @@ impl<'a> Cx<'a> {
                             crate::explain::describe_vector(row, index, *key_len, *shown);
                         }
                         if cx.describing {
-                            row.placement = cx.storage.placement(table, path.key, &path.ranges);
+                            row.placement = Placement::shown(cx.storage.placement(
+                                table,
+                                path.key,
+                                &path.ranges,
+                            ));
                             row.parts = cx.described_parts(table, base, &info.local);
                         }
                         let scan = ScanSource {
@@ -2802,9 +2806,11 @@ impl<'a> Cx<'a> {
                     }
                     // A lookup per outer row: any of the key's entries.
                     if self.describing {
-                        row.placement =
-                            self.storage
-                                .placement(table, lookup.key, &[KeyRange::all()]);
+                        row.placement = Placement::shown(self.storage.placement(
+                            table,
+                            lookup.key,
+                            &[KeyRange::all()],
+                        ));
                         row.parts = self.described_parts(table, base, &info.local);
                     }
                     let inner: Box<dyn InnerSource> = Box::new(LookupInner {

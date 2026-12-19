@@ -1,4 +1,4 @@
-use super::{Created, Ctx, alter, alter_noting, create, render};
+use super::{Created, Ctx, alter, alter_noting, create, like, parse_stored, render};
 
 fn cx() -> Ctx {
     Ctx {
@@ -2013,4 +2013,79 @@ fn a_decimal_scale_3307_took_serves_3306_and_defaults_get_the_ports_bounds() {
         ));
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// SE2466, SE2562 (R1): `REFERENCE` (alone, or `= ON|OFF|1|0`) on both
+/// ports: stored in the definition's text and read back from it, never
+/// shown, not copied by `LIKE`, changed by `ALTER TABLE`; with `SHARDS` above
+/// 1, 39471.
+#[test]
+fn reference_is_stored_and_never_shown() {
+    for mysql in [false, true] {
+        let cx = Ctx {
+            mysql,
+            db_cs: ("utf8mb4".into(), "utf8mb4_uca1400_ai_ci".into()),
+        };
+        for (sql, on) in [
+            (
+                "create table r1 (id int primary key, n varchar(20)) reference",
+                true,
+            ),
+            (
+                "create table r1 (id int primary key) engine=InnoDB reference = on",
+                true,
+            ),
+            (
+                "create table r1 (id int primary key) REFERENCE=1 comment 'c'",
+                true,
+            ),
+            ("create table r1 (id int primary key) reference=off", false),
+            ("create table r1 (id int primary key) reference = 0", false),
+        ] {
+            let Ok(Created::Def(d)) = create(sql, &cx) else {
+                panic!("{sql} (mysql {mysql})")
+            };
+            assert_eq!(d.reference, on, "{sql} (mysql {mysql})");
+            let stored = render(&d);
+            assert_eq!(stored.contains("REFERENCE=ON"), on, "{stored}");
+            let back = parse_stored(&stored).expect("stored text reads back");
+            assert_eq!(back.reference, on, "{stored}");
+            let shown = render(&crate::engine::show::visible(back.clone(), false));
+            assert!(!shown.to_ascii_uppercase().contains("REFERENCE"), "{shown}");
+            assert!(!like(&back, "r2").reference, "LIKE copies no placement");
+            let served = crate::engine::table::parse(
+                sprig_common::ids::ObjectId(5),
+                1,
+                sprig_common::ids::DbId(1),
+                &stored,
+            )
+            .expect("served");
+            assert_eq!(served.reference, on, "{stored}");
+        }
+        let Err(e) = create(
+            "create table r3 (id int primary key) reference shards=2",
+            &cx,
+        ) else {
+            panic!("REFERENCE with SHARDS 2")
+        };
+        assert_eq!(e.protocol().mysql_errno, 39471, "{}", e.message);
+        assert!(e.message.contains("SHARDS 2"), "{}", e.message);
+        assert!(
+            create(
+                "create table r3 (id int primary key) reference = maybe",
+                &cx
+            )
+            .is_err(),
+            "a value that isn't ON or OFF"
+        );
+        let Ok(Created::Def(plain)) = create("create table r4 (id int primary key)", &cx) else {
+            panic!()
+        };
+        let on = alter(&plain, "alter table r4 reference = on", &cx).expect("ON");
+        assert!(on.reference);
+        let off = alter(&on, "alter table r4 reference=off", &cx).expect("OFF");
+        assert!(!off.reference);
+        let kept = alter(&on, "alter table r4 comment 'x'", &cx).expect("another change");
+        assert!(kept.reference, "a reference table stays one");
+    }
 }

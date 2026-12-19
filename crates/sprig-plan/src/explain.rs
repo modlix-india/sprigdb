@@ -703,6 +703,42 @@ mod tests {
         assert_eq!(r.remote_reads(), vec![(3, vec!["shard2".to_owned()])]);
     }
 
+    /// SE2569 (SE2465, SE2466): a reference table's step, whose storage
+    /// placement is the reference shard (read on this node's copy, or on
+    /// its leader elsewhere), lists no partitions and no remote reads, and
+    /// the MySQL port's rows stay at eleven columns; a split table's
+    /// placement is shown as before.
+    #[test]
+    fn a_reference_table_shows_no_partitions_and_no_remote() {
+        let reference = Placement {
+            shards: vec![ShardRead {
+                shard: sprig_engine::shards::REFERENCE_SHARD,
+                remote: Some(2),
+            }],
+            pushed: Vec::new(),
+        };
+        assert_eq!(Placement::shown(Some(reference.clone())), None);
+        let split = Placement {
+            shards: vec![ShardRead {
+                shard: 2,
+                remote: Some(3),
+            }],
+            pushed: Vec::new(),
+        };
+        assert_eq!(Placement::shown(Some(split.clone())), Some(split));
+        assert_eq!(Placement::shown(None), None);
+        let mut r = ExplainRow::new(1, "SIMPLE", "city");
+        r.placement = Placement::shown(Some(reference));
+        assert!(r.partitions().is_empty(), "{:?}", r.partitions());
+        assert!(r.remote_reads().is_empty(), "{:?}", r.remote_reads());
+        let my = Session::new(Persona::MySql);
+        assert_eq!(
+            names(&as_rows(std::slice::from_ref(&r), &my, true, false).1),
+            sprig_sql_columns(),
+            "no partitions column for a reference table"
+        );
+    }
+
     fn sprig_sql_columns() -> Vec<&'static str> {
         vec![
             "id",

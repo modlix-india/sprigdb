@@ -164,6 +164,19 @@ pub fn map_changed() -> SprigError {
     )
 }
 
+/// A snapshot read of a table at a view older than the move that last
+/// placed it (into or out of its tenant's reference unit, SE2561): the
+/// move copied only its newest rows. The transaction was rolled back and
+/// can be retried.
+#[must_use]
+pub fn view_before_move() -> SprigError {
+    SprigError::new(
+        sprig_common::SprigCode::ShardMapChanged,
+        "a table this transaction read moved into or out of its tenant's reference unit after \
+         the transaction's snapshot was taken; the transaction was rolled back: retry it",
+    )
+}
+
 /// The log failed before the outcome was durable: the transaction did not
 /// happen. Reported as 1213 so clients and ORMs retry it.
 #[must_use]

@@ -978,6 +978,15 @@ impl Storage for TxStorage {
             .collect();
         let prefix = key_prefix(b, key).ok()?;
         let shards = shards_read(b, key, ranges, &bytes, &prefix)?;
+        // A reference table (SE2466): its one unit is read on this node's
+        // copy, so EXPLAIN lists it as a table that isn't split (SE2569).
+        if !shards.is_empty()
+            && shards
+                .iter()
+                .all(|s| *s == sprig_engine::shards::REFERENCE_SHARD)
+        {
+            return None;
+        }
         let mut out = Placement {
             shards: Vec::with_capacity(shards.len()),
             pushed: b.pushed.clone(),

@@ -466,10 +466,21 @@ async fn shard_catalog(core: &Arc<Core>, tenant: u64) -> Option<crate::ops::spli
                 .collect()
         })
         .unwrap_or_default();
+    // SE2466: reference tables never split.
+    let reference = ec
+        .map(|ec| {
+            ec.tables
+                .iter()
+                .filter(|(_, parsed)| parsed.as_ref().as_ref().is_ok_and(|d| d.reference))
+                .filter_map(|(id, _)| u32::try_from(id.0).ok())
+                .collect()
+        })
+        .unwrap_or_default();
     Some(crate::ops::splits::SplitCatalog {
         models,
         keys,
         index_files,
+        reference,
     })
 }
 

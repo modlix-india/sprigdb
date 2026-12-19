@@ -25,6 +25,8 @@
 //!   SE1652);
 //! - [`splits`]: on the node leading a table's shards, its splits and
 //!   merges are carried out (`POST /admin/v1/engine/shards:<action>`);
+//! - [`reference`]: on a tenant's leader, its reference tables are placed
+//!   in its reference unit, and taken out again (SE2466, SE2560);
 //! - [`report`]: the node's unit and replication gauges.
 //!
 //! All of it runs only on a node whose engine replicates with units placed
@@ -37,6 +39,7 @@ pub mod groups;
 pub mod moves;
 pub mod nodes;
 pub mod peers;
+pub mod reference;
 pub mod replicate;
 pub mod report;
 pub mod splits;

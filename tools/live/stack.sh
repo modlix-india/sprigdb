@@ -320,6 +320,12 @@ start() {
             "SPRIGDB_ENGINE_RAFT_ID=$n" "SPRIGDB_ENGINE_RAFT_PEERS=${peers%,}"
             "SPRIGDB_ENGINE_RAFT_LISTEN=127.0.0.1:$(port "$n" raft)"
             "SPRIGDB_ENGINE_RAFT_CUT_FILE=$S/cut-$n")
+        # SE2569: on a test cluster, a file of unit ids whose apply this
+        # gateway holds back (a stale copy, for reference_reads_live).
+        if [[ ${SPRIGDB_ENGINE_INSECURE_CLUSTER:-} == true ]]; then
+            : >>"$S/hold-apply-$n"
+            extra+=("SPRIGDB_TEST_HOLD_APPLY_FILE=$S/hold-apply-$n")
+        fi
         # WAN delay between DCs (and stack.sh link): a delay file per gateway.
         if dc_stack || [[ ${SPRIG_LIVE_LINK_DELAY:-0} == 1 ]]; then
             : >>"$S/delay-$n"

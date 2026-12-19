@@ -5785,6 +5785,45 @@ impl Node {
         self.inner.wake.notify_one();
     }
 
+    /// Tests: holds back (`on`) or lets go of (`!on`) the apply of
+    /// `group`'s committed entries on this replica, as a copy whose apply is
+    /// cut off: entries still arrive, are stored and acknowledged, and wait
+    /// in the group's apply queue, so its applied index stands still while
+    /// the group goes on committing (SE2569's live test of a stale
+    /// reference copy). Holds nest with a snapshot build's. Only with apply
+    /// threads ([`RaftConfig::apply_off_driver`]); false when they are off,
+    /// the group isn't here, or there is no hold to let go of.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn hold_apply(&self, group: GroupId, on: bool) -> bool {
+        if !self.apply_off() {
+            return false;
+        }
+        let Some(cell) = self.cell(group) else {
+            return false;
+        };
+        let resume = {
+            let mut q = lock(&cell.aq);
+            if on {
+                q.hold += 1;
+                false
+            } else if q.hold == 0 {
+                return false;
+            } else {
+                q.hold -= 1;
+                let r = q.hold == 0 && !q.entries.is_empty() && !q.scheduled && !q.closed;
+                if r {
+                    q.scheduled = true;
+                }
+                r
+            }
+        };
+        if resume {
+            self.schedule(&cell);
+        }
+        true
+    }
+
     /// Tests: every snapshot built off the driver waits `d` after its
     /// file is written, before it is offered (a slow host after a large
     /// export, while the driver goes on turning).

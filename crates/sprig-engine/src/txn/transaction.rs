@@ -477,6 +477,10 @@ pub struct Txn {
     /// leaders (`super::remote`, S3): the engine's switch when the
     /// transaction began, on a replicated engine, below SERIALIZABLE.
     remote_on: bool,
+    /// Keys are taken as given, never placed by a shard map: a reference
+    /// job's copy writing a table's rows home while its map still places
+    /// them in the reference unit (SE2560, [`Txn::set_unplaced`]).
+    unplaced: bool,
     /// Units this read view reads on their leaders elsewhere.
     pub(super) remote: Vec<RemoteUnit>,
     /// With `remote_on`: the open view's uncertainty limit (SE1612), taken
@@ -757,6 +761,7 @@ impl Txn {
             followed: Vec::new(),
             lead_seen: 0,
             remote_on,
+            unplaced: false,
             remote: Vec::new(),
             limit: Ts(0),
             view_read: 0,
@@ -1121,12 +1126,58 @@ impl Txn {
         self.path.store()
     }
 
+    /// Takes every key as given from now on, without placing it by its
+    /// object's shard map (SE2560): for a reference job's copy, which
+    /// writes a table's keys in the unit the job moves it to while the map
+    /// still places them in the other. Its reads and writes are of
+    /// physical keys only.
+    pub fn set_unplaced(&mut self) {
+        self.unplaced = true;
+    }
+
+    fn place_key(&self, key: &[u8]) -> Option<Vec<u8>> {
+        if self.unplaced {
+            return None;
+        }
+        self.path.place_key(key)
+    }
+
+    fn place_range(&self, range: &KeyRange) -> Option<Vec<KeyRange>> {
+        if self.unplaced {
+            return None;
+        }
+        self.path.place_range(range)
+    }
+
+    /// 39424, with the transaction rolled back, for a snapshot read at
+    /// `at` of logical key `key`'s object placed by a reference job since
+    /// (SE2561): the job copied only its newest rows, so the view would
+    /// find none of the rows it should see. A statement run again reads at
+    /// a newer view.
+    fn check_since(&mut self, key: &[u8], at: Option<Ts>) -> Result<()> {
+        if self.unplaced {
+            return Ok(());
+        }
+        let since = self.path.placement_since(key);
+        if since == 0 {
+            return Ok(());
+        }
+        let at = match at {
+            Some(t) => t,
+            None => self.read_ts(),
+        };
+        if at.0 >= since {
+            return Ok(());
+        }
+        Err(self.abort(AbortReason::MapChanged, errors::view_before_move()))
+    }
+
     /// The physical key of `key`: under the shard its sharded object's map
     /// routes it to (a table split into shard units), else `key` itself.
     /// Locks, reads and writes all use physical keys; scans of a sharded
     /// object read every shard and merge.
     fn phys<'k>(&self, key: &'k [u8]) -> std::borrow::Cow<'k, [u8]> {
-        match self.path.place_key(key) {
+        match self.place_key(key) {
             Some(k) => std::borrow::Cow::Owned(k),
             None => std::borrow::Cow::Borrowed(key),
         }
@@ -2074,6 +2125,7 @@ impl Txn {
     }
 
     fn get_snapshot_once(&mut self, key: &[u8]) -> Result<Option<Bytes>> {
+        self.check_since(key, None)?;
         let key = &*self.phys(key);
         self.ensure_active()?;
         if let Some(v) = self.writes.get(key) {
@@ -2114,6 +2166,9 @@ impl Txn {
     }
 
     fn get_snapshot_many_once(&mut self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        for k in keys {
+            self.check_since(k, None)?;
+        }
         let placed: Vec<std::borrow::Cow<'_, [u8]>> = keys.iter().map(|k| self.phys(k)).collect();
         let placed_refs: Vec<&[u8]> = placed.iter().map(AsRef::as_ref).collect();
         let keys = placed_refs.as_slice();
@@ -2337,7 +2392,7 @@ impl Txn {
         if !self.remote_on {
             return false;
         }
-        match self.path.place_range(range) {
+        match self.place_range(range) {
             Some(parts) => parts
                 .iter()
                 .any(|p| p.end.is_some() && self.remote_of(&p.start).is_some()),
@@ -2350,7 +2405,7 @@ impl Txn {
     /// placed range holds about this many times its `limit` (SE2242).
     #[must_use]
     pub fn placed_parts(&self, range: &KeyRange) -> usize {
-        self.path.place_range(range).map_or(1, |p| p.len().max(1))
+        self.place_range(range).map_or(1, |p| p.len().max(1))
     }
 
     /// Snapshot reads of several ranges, each up to `limit` live keys in
@@ -2378,7 +2433,7 @@ impl Txn {
         limit: usize,
     ) -> Result<Vec<Vec<(Bytes, Bytes)>>> {
         self.ensure_active()?;
-        if self.path.place_range(outer).is_some() {
+        if self.place_range(outer).is_some() {
             let rts = self.read_ts_checked()?;
             let mut out = Vec::with_capacity(ranges.len());
             for r in ranges {
@@ -2433,7 +2488,10 @@ impl Txn {
         limit: usize,
         at: Ts,
     ) -> Result<Vec<(Bytes, Bytes)>> {
-        if let Some(parts) = self.path.place_range(range) {
+        if at != Ts::MAX {
+            self.check_since(&range.start, Some(at))?;
+        }
+        if let Some(parts) = self.place_range(range) {
             self.prepare_copies(&parts, at);
             if SCAN_FILTER.with(|f| f.borrow().is_some()) {
                 return self.scan_placed_filtered(parts, range, dir, limit, at);
@@ -3399,7 +3457,7 @@ impl Txn {
             return Ok(());
         }
         self.hold_map(&range.start)?;
-        if let Some(parts) = self.path.place_range(range) {
+        if let Some(parts) = self.place_range(range) {
             for r in &parts {
                 self.lock_gap(r)?;
             }
@@ -3567,7 +3625,7 @@ impl Txn {
         how: How,
     ) -> Result<Vec<(Bytes, Bytes)>> {
         self.hold_map(&range.start)?;
-        let Some(parts) = self.path.place_range(range) else {
+        let Some(parts) = self.place_range(range) else {
             if let Some(i) = self.part_of(&range.start) {
                 let rows = self.part_scan(i, range, dir, limit, req, keep, how).await?;
                 self.check_maps()?;
@@ -4033,7 +4091,7 @@ impl Txn {
 
     fn write_entry(&mut self, key: Bytes, value: Option<Bytes>) -> Result<()> {
         self.hold_map(&key)?;
-        let key = self.path.place_key(&key).map_or(key, Bytes::from);
+        let key = self.place_key(&key).map_or(key, Bytes::from);
         self.ensure_active()?;
         self.ensure_writable()?;
         if self.admitted_seq != self.stmt_seq {

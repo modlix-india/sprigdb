@@ -113,6 +113,317 @@ fn target_of(spec: &SplitSpec, k: &[u8]) -> u32 {
     spec.route(entry_hash(k).unwrap())
 }
 
+/// SE2466: a tenant's reference unit is the unit of its last shard id,
+/// told by its id alone: not the tenant's own unit, not a split's shard,
+/// and never a reference unit of another tenant.
+#[test]
+fn the_reference_unit_is_read_off_its_id() {
+    let r = reference_unit(T).expect("a tenant below the shard-unit limit has a reference unit");
+    assert!(
+        is_reference_unit(r),
+        "the reference unit is marked by its id"
+    );
+    assert_eq!(shard_of_unit(r), Some((T, REFERENCE_SHARD)));
+    assert_eq!(unit_tenant(r), T);
+    assert_eq!(REFERENCE_SHARD, (1 << SHARD_BITS) - 1);
+    assert!(!is_reference_unit(UnitId(T)), "the tenant's own unit");
+    assert!(
+        !is_reference_unit(shard_unit(T, 2).unwrap()),
+        "a split's shard"
+    );
+    assert!(!is_reference_unit(
+        shard_unit(T, REFERENCE_SHARD - 1).unwrap()
+    ));
+    assert_ne!(reference_unit(T + 1), Some(r), "one per tenant");
+    assert_eq!(reference_unit(MAX_SHARDED_TENANT), None);
+    // A key under the reference shard belongs to the reference unit.
+    assert_eq!(crate::unit_of_key(&key(REFERENCE_SHARD, 9, 1)), r);
+}
+
+/// A reference job's copy as the gateway's runner does it (SE2560): each
+/// of the source's newest rows written to the target by a transaction that
+/// writes keys as given; the last copy's commit timestamp.
+fn ref_copy(e: &Engine, from: u32, to: u32, object: u32, n: i32) -> u64 {
+    let mut last = 0;
+    for i in 0..n {
+        let mut t = e.begin(TxnOptions::default()).unwrap();
+        t.set_unplaced();
+        let v = t
+            .get(&key(from, object, i), ReadMode::Snapshot)
+            .unwrap()
+            .expect_ready()
+            .unwrap();
+        match v {
+            Some(v) => t.put(key(to, object, i), v.to_vec()).unwrap(),
+            None => t.delete(key(to, object, i)).unwrap(),
+        }
+        let c = t.commit().unwrap();
+        last = last.max(c.cts().0);
+        c.wait().unwrap();
+    }
+    last
+}
+
+fn ref_cutover(e: &Engine, unit: UnitId, job: u64, copied: u64) {
+    let t = e
+        .propose_reference_cutover(unit, job, copied, Durability::Local)
+        .unwrap();
+    settle(e, &t);
+}
+
+/// SE2560, SE2561 (R3's engine side): the tenant's first reference table
+/// gives birth to its reference unit by a split; a second joins the unit
+/// that exists by a reference job in both units' logs (the table frozen on
+/// its source until the cutover, reads older than the move 39424); it
+/// leaves again (`REFERENCE = OFF`) and joins once more, which an abort
+/// gives up, each with every row where it belongs.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn a_reference_table_joins_and_leaves_the_reference_unit() {
+    const N: i32 = 300;
+    let dir = TempDir::new("shards");
+    let e = Engine::open(cfg(dir.path())).unwrap();
+    let tu = UnitId(T);
+    let ru = reference_unit(T).unwrap();
+    for i in 0..N {
+        put(&e, key(0, 1, i), &format!("a{i}")).unwrap();
+        put(&e, key(0, 2, i), &format!("b{i}")).unwrap();
+    }
+    // A join before the unit is born is refused at apply: the first
+    // reference table makes it by a split.
+    let early = SplitSpec::join(1, T, 2);
+    let t = e
+        .propose_split(tu, &SplitCmd::Build(early.clone()), Durability::Local)
+        .unwrap();
+    settle(&e, &t);
+    assert!(
+        e.split_states(tu).iter().all(|s| s.spec.job != early.job),
+        "a join before the reference unit is born builds nothing"
+    );
+    let first = SplitSpec {
+        job: 2,
+        tenant: T,
+        sources: vec![0],
+        objects: vec![1],
+        targets: vec![Target {
+            lo: 0,
+            shard: REFERENCE_SHARD,
+        }],
+        dist: Vec::new(),
+    };
+    step(&e, tu, &SplitCmd::Build(first.clone()));
+    copy_all(&e, tu, 2, 1 << 20);
+    cutover(&e, tu, 2);
+    assert_eq!(
+        e.object_map(T, 1).unwrap().ranges,
+        vec![(0, REFERENCE_SHARD)]
+    );
+    assert_eq!(get(&e, &key(0, 1, 7)).as_deref(), Some("a7"));
+    assert_eq!(get(&e, &key(REFERENCE_SHARD, 1, 7)).as_deref(), Some("a7"));
+    // A second split into the reference shard is refused: it exists.
+    let mut again = first.clone();
+    again.job = 3;
+    again.objects = vec![2];
+    let t = e
+        .propose_split(tu, &SplitCmd::Build(again), Durability::Local)
+        .unwrap();
+    settle(&e, &t);
+    assert!(e.split_states(tu).iter().all(|s| s.spec.job != 3));
+
+    // Table 2 joins.
+    let join = SplitSpec::join(10, T, 2);
+    assert_eq!(join.mode(), JobMode::Join);
+    assert_eq!(join.reference_units(), vec![tu, ru]);
+    step(&e, tu, &SplitCmd::Build(join.clone()));
+    step(&e, ru, &SplitCmd::Build(join.clone()));
+    assert!(
+        e.split_states(ru)
+            .iter()
+            .any(|s| s.spec.job == join.job && s.receives())
+    );
+    // Frozen on the source: a write is refused (retryable) rather than
+    // waited for, with waits off.
+    e.shards().set_no_wait(true);
+    let err = put(&e, key(0, 2, 1), "frozen").unwrap_err();
+    assert_eq!(err.code(), Some(SprigCode::ShardMoved), "{err}");
+    assert!(err.to_string().contains("into its reference unit"), "{err}");
+    e.shards().set_no_wait(false);
+    // Table 1 (in the reference unit) and other tables take writes.
+    put(&e, key(0, 1, 8), "a8'").unwrap();
+    // The barrier: a reference job's chunk copies nothing.
+    step(
+        &e,
+        tu,
+        &SplitCmd::Chunk {
+            job: join.job,
+            from: Vec::new(),
+            to: Vec::new(),
+        },
+    );
+    assert_eq!(
+        get(&e, &key(REFERENCE_SHARD, 2, 1)),
+        None,
+        "no copy at apply"
+    );
+    assert_eq!(e.reference_span_held(tu, join.job), None);
+    // A view taken before the copy ended.
+    let mut old = e.begin(TxnOptions::default()).unwrap();
+    let _ = old.get(&key(0, 3, 0), ReadMode::Snapshot).unwrap();
+    let copied = ref_copy(&e, 0, REFERENCE_SHARD, 2, N);
+    ref_cutover(&e, tu, join.job, copied);
+    ref_cutover(&e, ru, join.job, copied);
+    let m = e.object_map(T, 2).unwrap();
+    assert_eq!(m.ranges, vec![(0, REFERENCE_SHARD)]);
+    assert_eq!(m.epoch, job_time(join.job));
+    assert!(m.since_ts > 0);
+    for i in [0, 1, 150, N - 1] {
+        assert_eq!(get(&e, &key(0, 2, i)), Some(format!("b{i}")), "row {i}");
+    }
+    put(&e, key(0, 2, 5), "late").unwrap();
+    assert_eq!(
+        get(&e, &key(REFERENCE_SHARD, 2, 5)).as_deref(),
+        Some("late")
+    );
+    let err = old
+        .get(&key(0, 2, 1), ReadMode::Snapshot)
+        .and_then(crate::store::Read::expect_ready)
+        .unwrap_err();
+    assert_eq!(err.code(), Some(SprigCode::ShardMapChanged), "{err}");
+
+    // Table 2 leaves (REFERENCE = OFF).
+    let leave = SplitSpec::leave(20, T, 2);
+    assert_eq!(leave.mode(), JobMode::Leave);
+    assert_eq!(leave.reference_units(), vec![ru, tu]);
+    step(&e, ru, &SplitCmd::Build(leave.clone()));
+    step(&e, tu, &SplitCmd::Build(leave.clone()));
+    e.shards().set_no_wait(true);
+    let err = put(&e, key(0, 2, 1), "frozen").unwrap_err();
+    assert_eq!(err.code(), Some(SprigCode::ShardMoved), "{err}");
+    assert!(
+        err.to_string().contains("out of its reference unit"),
+        "{err}"
+    );
+    e.shards().set_no_wait(false);
+    step(
+        &e,
+        ru,
+        &SplitCmd::Chunk {
+            job: leave.job,
+            from: Vec::new(),
+            to: Vec::new(),
+        },
+    );
+    let copied = ref_copy(&e, REFERENCE_SHARD, 0, 2, N);
+    ref_cutover(&e, ru, leave.job, copied);
+    ref_cutover(&e, tu, leave.job, copied);
+    assert!(e.object_map(T, 2).is_none(), "home again");
+    let home = e.placement_of(T, 2).unwrap();
+    assert!(home.ranges.is_empty());
+    assert_eq!(home.epoch, job_time(leave.job));
+    assert!(home.since_ts >= m.since_ts);
+    assert_eq!(get(&e, &key(0, 2, 5)).as_deref(), Some("late"));
+    assert_eq!(get(&e, &key(0, 2, 6)).as_deref(), Some("b6"));
+    put(&e, key(0, 2, 6), "home").unwrap();
+    assert_eq!(get(&e, &key(0, 2, 6)).as_deref(), Some("home"));
+    // Table 1 stays in the reference unit.
+    assert_eq!(get(&e, &key(0, 1, 8)).as_deref(), Some("a8'"));
+
+    // It joins once more (a retired state doesn't refuse it), and the job
+    // is given up: nothing moved, the table takes writes at home.
+    let rejoin = SplitSpec::join(30, T, 2);
+    step(&e, tu, &SplitCmd::Build(rejoin.clone()));
+    step(&e, ru, &SplitCmd::Build(rejoin.clone()));
+    assert!(
+        e.split_states(tu)
+            .iter()
+            .any(|s| s.spec.job == rejoin.job && s.phase == Phase::Building)
+    );
+    step(&e, ru, &SplitCmd::Abort { job: rejoin.job });
+    step(&e, tu, &SplitCmd::Abort { job: rejoin.job });
+    assert!(e.object_map(T, 2).is_none());
+    put(&e, key(0, 2, 6), "after").unwrap();
+    assert_eq!(get(&e, &key(0, 2, 6)).as_deref(), Some("after"));
+    // Table 1's keys stayed in the reference unit throughout.
+    assert_eq!(get(&e, &key(REFERENCE_SHARD, 1, 8)).as_deref(), Some("a8'"));
+}
+
+/// SE2560: a reference job's entries round-trip, under their own tag and
+/// state version (unknown to older builds, written only once the cluster
+/// version allows); its shape is checked.
+#[test]
+fn reference_jobs_encode_apart_and_validate() {
+    let join = SplitSpec::join(77, T, 4);
+    let leave = SplitSpec::leave(78, T, 4);
+    for spec in [&join, &leave] {
+        assert!(spec.is_reference());
+        assert!(spec.validate().is_ok(), "{spec:?}");
+        assert!(spec.target_units().is_empty(), "nothing is born");
+        let c = SplitCmd::Build((*spec).clone());
+        let bytes = c.encode();
+        assert_eq!(bytes[0], 6, "a reference job's build has its own tag");
+        assert_eq!(SplitCmd::decode(&bytes).unwrap(), c);
+        let st = SourceState {
+            shard: spec.sources[0],
+            spec: (*spec).clone(),
+            phase: Phase::Building,
+            cut_ts: 0,
+        };
+        let enc = st.encode();
+        assert_eq!(enc[0], 4, "a reference job's state has its own version");
+        assert_eq!(SourceState::decode(&enc).unwrap(), st);
+    }
+    // A split's build keeps tag 1, and a tag that contradicts the job is
+    // corrupt.
+    let split = SplitSpec {
+        job: 5,
+        tenant: T,
+        sources: vec![0],
+        objects: vec![4],
+        targets: vec![Target {
+            lo: 0,
+            shard: REFERENCE_SHARD,
+        }],
+        dist: Vec::new(),
+    };
+    assert!(
+        split.validate().is_ok(),
+        "the first reference table's split"
+    );
+    let mut b = SplitCmd::Build(split).encode();
+    assert_eq!(b[0], 1);
+    b[0] = 6;
+    assert!(SplitCmd::decode(&b).is_err());
+    let mut b = SplitCmd::Build(join.clone()).encode();
+    b[0] = 1;
+    assert!(SplitCmd::decode(&b).is_err());
+    // Shapes refused.
+    let mut two = join.clone();
+    two.objects = vec![4, 5];
+    assert!(two.validate().is_err(), "one table");
+    let mut wrong = join.clone();
+    wrong.targets[0].shard = 2;
+    assert!(
+        wrong.validate().is_err(),
+        "shard 0 and the reference shard only"
+    );
+    let mut graph = join.clone();
+    graph.objects = vec![rules::GRAPH_OBJECTS.start];
+    assert!(graph.validate().is_err(), "SQL tables only");
+    let out_of_ref = SplitSpec {
+        job: 6,
+        tenant: T,
+        sources: vec![REFERENCE_SHARD],
+        objects: vec![],
+        targets: vec![Target { lo: 0, shard: 2 }],
+        dist: Vec::new(),
+    };
+    let err = out_of_ref.validate().unwrap_err();
+    assert!(
+        err.to_string().contains("reference unit doesn't split"),
+        "{err}"
+    );
+}
+
 #[test]
 fn ids_and_hash_are_frozen() {
     let u = shard_unit(T, 7).unwrap();

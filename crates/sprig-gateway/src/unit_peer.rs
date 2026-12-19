@@ -49,6 +49,7 @@ use sprig_api::proto::internal::{
 use sprig_common::{Result, SprigCode, SprigError};
 use sprig_engine::keys::KeyRange;
 use sprig_engine::txn::remote::{MAX_GET_KEYS, check_scope, not_led};
+use sprig_engine::txn::remote::{ReferencePolicy, ReferenceServed};
 use sprig_engine::txn::{
     Isolation, ReadAt, ReadOutcome, RemoteRead, ScanPage, ScanReq, Uncertain, UnitReader,
 };
@@ -219,6 +220,41 @@ impl UnitReader for PeerReader {
 
     fn copy_ready(&self, unit: u64) -> bool {
         crate::reader::copy_ready(unit)
+    }
+
+    fn reference_policy(&self, unit: u64) -> ReferencePolicy {
+        reference_policy(sprig_engine::shards::unit_tenant(sprig_engine::UnitId(
+            unit,
+        )))
+    }
+
+    fn reference_read(&self, _unit: u64, served: ReferenceServed, waited: Duration) {
+        metrics::counter!("sprig_reference_reads_total", "served" => served.label()).increment(1);
+        if matches!(served, ReferenceServed::Copy | ReferenceServed::Behind) {
+            metrics::histogram!("sprig_reference_copy_wait_seconds").record(waited.as_secs_f64());
+        }
+    }
+}
+
+/// How this node reads `tenant`'s reference unit where it holds a copy but
+/// doesn't lead it (SE2466 4(a), SE2569): `sharding.reference_reads` and
+/// `sharding.reference_max_lag_ms` at the tenant's scope (its own rows, its
+/// ancestors', the DC's, global). While the tenant's settings aren't known
+/// here (SE760) the primary: never looser than a value the tenant may have
+/// set.
+fn reference_policy(tenant: u64) -> ReferencePolicy {
+    use crate::ops::reference::{REFERENCE_MAX_LAG_MS, REFERENCE_READS};
+    let reads = crate::reader::tenant_value(&REFERENCE_READS, tenant);
+    let lag = crate::reader::tenant_value(&REFERENCE_MAX_LAG_MS, tenant);
+    match (reads, lag) {
+        (Some(reads), Some(lag)) => ReferencePolicy {
+            local: reads.as_ref() != "primary",
+            max_lag: Duration::from_millis(lag.max(1)),
+        },
+        _ => ReferencePolicy {
+            local: false,
+            ..ReferencePolicy::default()
+        },
     }
 }
 

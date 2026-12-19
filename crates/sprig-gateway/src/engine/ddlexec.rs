@@ -111,6 +111,10 @@ pub(crate) struct Hook {
     /// The tables this statement created, split into shards once it is
     /// published (N2P-12's presplit): (database, table, its `SHARDS`).
     created: Mutex<Vec<(DbId, String, Option<u64>)>>,
+    /// The tables this statement moves into or out of the tenant's
+    /// reference unit (SE2562): (object, into). The statement waits for
+    /// their placement once it is published.
+    placed: Mutex<Vec<(u32, bool)>>,
 }
 
 impl std::fmt::Debug for Hook {
@@ -146,6 +150,7 @@ impl Hook {
             routine: None,
             routines: Mutex::new(Vec::new()),
             created: Mutex::new(Vec::new()),
+            placed: Mutex::new(Vec::new()),
         }
     }
 
@@ -366,6 +371,37 @@ impl Hook {
             define::fkcheck::check(cx, child, f, parent)?;
         }
         Ok(())
+    }
+
+    /// SE2562: every foreign key of `fks` of reference table `child` of `db`
+    /// has a reference table for its parent (or `child` itself).
+    ///
+    /// # Errors
+    /// 39471 naming the first that doesn't.
+    fn reference_parents(&self, db: DbId, child: &define::Def, fks: &[&define::Fk]) -> Result<()> {
+        for f in fks {
+            if self.self_reference(db, &child.name, f) {
+                continue;
+            }
+            let parent = self
+                .parent_db(db, f)
+                .and_then(|pdb| self.stored_def(pdb, &f.ref_table));
+            if !parent.is_some_and(|p| p.reference) {
+                return Err(crate::ops::reference::parent_refusal(&f.name, &f.ref_table));
+            }
+        }
+        Ok(())
+    }
+
+    /// SE2562: the first reference table with a foreign key to `def` (other
+    /// than `def` itself), whatever `foreign_key_checks` says.
+    fn reference_child(&self, def: &TableDef) -> Option<String> {
+        let names = self.names()?;
+        super::plan::Names::referencing(&names, def.db, &def.name)
+            .into_iter()
+            .filter(|(c, _)| c.object != def.object && c.reference)
+            .map(|(c, _)| c.name.clone())
+            .min()
     }
 
     /// Column changes of `ALTER TABLE` (`a`, from `old` to `new`, of table
@@ -716,6 +752,7 @@ impl Hook {
     }
 
     /// The catalog answered.
+    #[allow(clippy::too_many_lines)] // each effect's follow-up, in order
     pub(crate) async fn done(self, outcome: Outcome<'_>) -> Report {
         let staged =
             std::mem::take(&mut *self.staged.lock().unwrap_or_else(PoisonError::into_inner));
@@ -818,6 +855,16 @@ impl Hook {
                 let Some(object) = found.and_then(|o| u32::try_from(o.0).ok()) else {
                     continue;
                 };
+                // SE2562: a reference table goes whole into the tenant's
+                // reference unit before the statement answers.
+                if found
+                    .and_then(|o| ec.tables.get(o))
+                    .and_then(|p| p.as_ref().as_ref().ok())
+                    .is_some_and(|d| d.reference)
+                {
+                    crate::ops::reference::await_placed(self.tenant.0, object, true).await;
+                    continue;
+                }
                 // SE1654: a table with search or vector indexes stays
                 // whole (the tenant's `placement.presplit` passes it by).
                 if let Some(kind) = found
@@ -832,6 +879,16 @@ impl Hook {
                 if let Err(e) = crate::ops::splits::presplit(self.tenant.0, object, ways).await {
                     tracing::warn!(tenant = %self.tenant, table = %name, ways, error = %e, "presplit: the new table wasn't split; it is served whole");
                 }
+            }
+        }
+        // SE2562: a table moved into or out of the reference unit, before
+        // the statement answers (it goes on in the background past the
+        // wait).
+        let placed =
+            std::mem::take(&mut *self.placed.lock().unwrap_or_else(PoisonError::into_inner));
+        if matches!(outcome, Outcome::Published(_)) {
+            for (object, into) in placed {
+                crate::ops::reference::await_placed(self.tenant.0, object, into).await;
             }
         }
         report
@@ -875,7 +932,7 @@ impl EngineDdl<'_> {
     }
 
     /// `CREATE TABLE` (or `CREATE TABLE ... LIKE`) of `name` in `schema`.
-    fn create(&self, stmt: &PhysicalDdl, name: &str) -> Result<()> {
+    async fn create(&self, stmt: &PhysicalDdl, name: &str) -> Result<()> {
         let Some(db) = stmt.schema.db() else {
             return Err(SprigError::internal(
                 "engine: CREATE TABLE outside a database",
@@ -923,6 +980,17 @@ impl EngineDdl<'_> {
                 ),
                 &format!("has a {kind} index"),
             ));
+        }
+        // SE2562: a reference table, checked before anything is produced
+        // (its size isn't: a new table is empty).
+        // What the table can't be comes first, then whether the cluster
+        // can make one.
+        if def.reference {
+            if let Some(e) = crate::ops::reference::shape_refusal(&served, false) {
+                return Err(e);
+            }
+            self.hook.reference_parents(db, &def, &fks)?;
+            crate::ops::reference::allowed(self.hook.tenant.0).await?;
         }
         // `CREATE OR REPLACE`: the table it replaces goes.
         if !self.hook.creates
@@ -1013,6 +1081,8 @@ impl EngineDdl<'_> {
             .filter(|f| !old.fks.iter().any(|o| o.name.eq_ignore_ascii_case(&f.name)))
             .collect();
         self.hook.check_fks(d0.db, &new, &added)?;
+        self.reference_change(&a, &old, &new, d0, &d1, &added)
+            .await?;
         let mut copied = None;
         if !self.hook.sess.env.no_fk_checks {
             let lower = stmt.sql.to_lowercase();
@@ -1046,6 +1116,62 @@ impl EngineDdl<'_> {
         s.conds.splice(0..0, skipped);
         self.staged(s);
         self.hook.produce(stmt.schema, name, Some(new_text));
+        Ok(())
+    }
+}
+
+impl EngineDdl<'_> {
+    /// SE2562: `ALTER TABLE ... REFERENCE = ON|OFF` (from `old` to `new`, of
+    /// table `d0`, served as `d1`), and any change of a reference table,
+    /// checked: the shape, the foreign keys both ways, the size at ON. A
+    /// table that moves is noted for the wait after publishing.
+    ///
+    /// # Errors
+    /// 39471 for what a reference table can't be; 39960 (not yet, or a
+    /// `REFERENCE` change among other changes).
+    async fn reference_change(
+        &self,
+        a: &alter::Alter,
+        old: &define::Def,
+        new: &define::Def,
+        d0: &TableDef,
+        d1: &TableDef,
+        added: &[&define::Fk],
+    ) -> Result<()> {
+        if !old.reference && !new.reference {
+            return Ok(());
+        }
+        let tenant = self.hook.tenant.0;
+        let object = u32::try_from(d0.object.0)
+            .map_err(|_| SprigError::internal("engine: a table's object id is too large"))?;
+        if old.reference == new.reference {
+            // A reference table stays one: what it gains must suit one.
+            if let Some(e) = crate::ops::reference::shape_refusal(d1, false) {
+                return Err(e);
+            }
+            return self.hook.reference_parents(d0.db, new, added);
+        }
+        if a.specs.len() != 1 {
+            return Err(crate::ops::reference::alone_refusal());
+        }
+        if new.reference {
+            let split = crate::node_engine::engine()
+                .is_ok_and(|e| crate::ops::splits::sharded_or_splitting(&e, tenant, object));
+            if let Some(e) = crate::ops::reference::shape_refusal(d1, split) {
+                return Err(e);
+            }
+            let fks: Vec<&define::Fk> = new.fks.iter().collect();
+            self.hook.reference_parents(d0.db, new, &fks)?;
+            crate::ops::reference::check_size(tenant, object).await?;
+            crate::ops::reference::allowed(tenant).await?;
+        } else if let Some(child) = self.hook.reference_child(d0) {
+            return Err(crate::ops::reference::child_refusal(&child));
+        }
+        self.hook
+            .placed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((object, new.reference));
         Ok(())
     }
 }
@@ -1294,7 +1420,7 @@ impl DdlExecutor for EngineDdl<'_> {
             Effect::Create {
                 kind: ObjectKind::Table,
                 name,
-            } => self.create(stmt, name),
+            } => self.create(stmt, name).await,
             Effect::Truncate { name } => {
                 let Some(def) = self.hook.table(&stmt.schema, name) else {
                     return Err(unknown_table(&stmt.schema.to_string(), name));

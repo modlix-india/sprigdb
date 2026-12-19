@@ -164,6 +164,7 @@ async fn apply_settings(dir: &UnitDirectory, store_arc: &Arc<dyn MetaStore>) {
         return;
     };
     let mut nodes: Option<Vec<NodeRecord>> = None;
+    let mut writable: Option<bool> = None;
     for g in node.groups() {
         if g >= sprig_engine::NODE_UNIT.0 || engine.leader_epoch(sprig_engine::UnitId(g)) == 0 {
             continue;
@@ -189,8 +190,21 @@ async fn apply_settings(dir: &UnitDirectory, store_arc: &Arc<dyn MetaStore>) {
         };
         let dcs = wanted_dcs(d.tenant, store).await;
         // The tenant's reference unit also keeps a learner on each node of
-        // its target set (SE2466, SE2565).
-        let targets = reference::is_reference(&d).then(|| reference::wanted(&node, dir, &d));
+        // its target set (SE2466, SE2565), once the DC's cluster version is
+        // this build's; below it the unit is left alone (SE2640).
+        let pass = if reference::is_reference(&d) {
+            if writable.is_none() {
+                writable = Some(crate::ops::dcs::fields_writable(store).await);
+            }
+            reference::pass(&d, writable == Some(true))
+        } else {
+            reference::Pass::Plain
+        };
+        let targets = match pass {
+            reference::Pass::Plain => None,
+            reference::Pass::Reference => Some(reference::wanted(&node, dir, &d)),
+            reference::Pass::Leave => continue,
+        };
         if targets.is_none()
             && dcs.is_empty()
             && d.learners.len() == want
