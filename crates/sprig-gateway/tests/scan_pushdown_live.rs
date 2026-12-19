@@ -1425,7 +1425,7 @@ async fn tree_notes_remote_reads(env: &Env, n: u64, db: &str, want: &Value) -> b
     };
     let lines = lines_for("condition");
     // What `ANALYZE` sends with its remote reads, by 3307's JSON form.
-    let analyze_pushed = if env.maria.contains_key(&n) {
+    let analyze_pushed = {
         let mut maria = env.conn(n, db, true).await;
         let doc = tree_of(&mut maria, &format!("ANALYZE FORMAT=JSON {q}")).await;
         let entry = first_table(&serde_json::from_str(&doc).unwrap());
@@ -1439,8 +1439,6 @@ async fn tree_notes_remote_reads(env: &Env, n: u64, db: &str, want: &Value) -> b
         } else {
             sent.join(", ")
         }
-    } else {
-        "none".to_owned()
     };
     let analyzed_lines = lines_for(&analyze_pushed);
     let mut c = env.conn(n, db, false).await;
@@ -1459,8 +1457,30 @@ async fn tree_notes_remote_reads(env: &Env, n: u64, db: &str, want: &Value) -> b
         &format!("EXPLAIN FORMAT=TREE {q}"),
     )
     .await;
+    // COM_RESET_CONNECTION and COM_CHANGE_USER turn the flag off
+    // (review20 L11), as a pool resetting a borrowed connection expects.
+    c.query_drop("SET @sprig_explain_remote = ON")
+        .await
+        .unwrap();
+    assert!(
+        c.reset().await.unwrap(),
+        "gw{n}: COM_RESET_CONNECTION unsupported"
+    );
+    let after_reset = tree_of(&mut c, &format!("EXPLAIN FORMAT=TREE {q}")).await;
+    c.query_drop("SET @sprig_explain_remote = ON")
+        .await
+        .unwrap();
+    c.change_user(mysql_async::ChangeUserOpts::default())
+        .await
+        .unwrap();
+    let after_change = tree_of(&mut c, &format!("EXPLAIN FORMAT=TREE {q}")).await;
     println!(
         "pd7: gw{n} tree with the note:\n{noted}pd7: gw{n} EXPLAIN ANALYZE with the note:\n{analyzed}"
+    );
+    // A note missing altogether is a wrong tree, not moved leaders.
+    assert!(
+        lines.is_empty() || !note_lines(&noted).is_empty(),
+        "gw{n}: no remote-read note with the flag on, against {lines:?}: {noted}"
     );
     if note_lines(&noted) != lines || note_lines(&analyzed) != analyzed_lines {
         println!(
@@ -1491,6 +1511,11 @@ async fn tree_notes_remote_reads(env: &Env, n: u64, db: &str, want: &Value) -> b
     );
     assert_eq!(off, plain, "gw{n}: the tree after `= OFF`");
     assert_eq!(fresh, plain, "gw{n}: a fresh session's tree");
+    assert_eq!(
+        after_reset, plain,
+        "gw{n}: the tree after COM_RESET_CONNECTION"
+    );
+    assert_eq!(after_change, plain, "gw{n}: the tree after COM_CHANGE_USER");
     // The note is the only difference, one level under the table's line.
     let indent = |l: &str| l.len() - l.trim_start().len();
     for t in [&noted, &analyzed] {
@@ -1513,6 +1538,36 @@ async fn tree_notes_remote_reads(env: &Env, n: u64, db: &str, want: &Value) -> b
     true
 }
 
+/// review20 L8 from gateway `n`: with the flag on, the point read of id 42
+/// (`const`, its shard `part` led on node `on`, not `n`) is noted under
+/// "Rows fetched before execution" as `FORMAT=JSON` names it. `false` when
+/// the note names another node (the leaders may have moved).
+async fn const_read_noted(env: &Env, n: u64, db: &str, on: u64, part: &str) -> bool {
+    let mut c = env.conn(n, db, false).await;
+    let q = "EXPLAIN FORMAT=TREE SELECT * FROM big WHERE id = 42";
+    let plain = tree_of(&mut c, q).await;
+    c.query_drop("SET @sprig_explain_remote = ON")
+        .await
+        .unwrap();
+    let noted = tree_of(&mut c, q).await;
+    println!("pd7: gw{n} point read with the note:\n{noted}");
+    assert!(
+        plain.starts_with("-> Rows fetched before execution") && note_lines(&plain).is_empty(),
+        "gw{n}: the point read's tree: {plain}"
+    );
+    let got = note_lines(&noted);
+    assert!(
+        !got.is_empty(),
+        "gw{n}: no note on the point read of {part} on node {on}: {noted}"
+    );
+    let want = format!("-> Remote read on node {on}: {part}");
+    if got.len() != 1 || !got[0].starts_with(&format!("{want} (pushed: ")) {
+        println!("pd7: gw{n}: point read note {got:?} against {want}");
+        return false;
+    }
+    true
+}
+
 /// SE2513 (c) on 3307 from gateway `n`: `SET @sprig_explain_remote = ON`
 /// answers OK and `EXPLAIN FORMAT=JSON` stays the same document. `false`
 /// when the two documents differ (the leaders may have moved).
@@ -1524,6 +1579,17 @@ async fn maria_flag_changes_nothing(env: &Env, n: u64, db: &str) -> bool {
         .await
         .unwrap();
     let after = tree_of(&mut c, q).await;
+    // The gateway took the SET: the engine never got the user variable
+    // (review20 L10: the JSON alone can't tell).
+    let seen: Option<String> = c
+        .query_first("SELECT @sprig_explain_remote")
+        .await
+        .unwrap()
+        .flatten();
+    assert_eq!(
+        seen, None,
+        "gw{n} 3307: the flag reached the engine as a user variable"
+    );
     if before != after {
         println!("pd7: gw{n} 3307: the JSON moved with the flag on:\n{before}\n{after}");
         return false;
@@ -1609,6 +1675,13 @@ async fn pd7_reference(env: &Env, db: &str) {
 #[ignore = "live: 3 gateways with spread shard leaders and global snapshot (see the module doc)"]
 async fn pd_7_explain_shows_shards_nodes_and_push_down() {
     let env = env().await;
+    // SE2557's 3307 half is checked, not skipped (review20 L10).
+    for n in [1u64, 2, 3] {
+        assert!(
+            env.maria.contains_key(&n),
+            "pd_7 needs gw{n}'s 3307 listener: SPRIG_LIVE_GW{n}_MARIADB isn't set"
+        );
+    }
     let rows = num("SPRIG_PD_XROWS", 2_000);
     let tenant = env.tenant_id().await;
     let home = env.home(tenant).await;
@@ -1640,7 +1713,7 @@ async fn pd_7_explain_shows_shards_nodes_and_push_down() {
     };
     let mut last_units = BTreeSet::new();
     let mut checked = 0;
-    let (mut trees, mut flags) = (0, 0);
+    let (mut trees, mut flags, mut consts) = (0, 0, 0);
     for n in [1u64, 2, 3] {
         let mut ok = false;
         for attempt in 0..3 {
@@ -1750,7 +1823,16 @@ async fn pd_7_explain_shows_shards_nodes_and_push_down() {
                     let fine = if maria {
                         maria_flag_changes_nothing(&env, n, db).await
                     } else {
-                        tree_notes_remote_reads(&env, n, db, &want).await
+                        let point_on = leaders[&units_of(std::slice::from_ref(&one))
+                            .into_iter()
+                            .next()
+                            .unwrap()];
+                        let point = point_on == n || {
+                            let ok = const_read_noted(&env, n, db, point_on, &one).await;
+                            consts += u32::from(ok);
+                            ok
+                        };
+                        point && tree_notes_remote_reads(&env, n, db, &want).await
                     };
                     if !fine {
                         moved = true;
@@ -1801,6 +1883,8 @@ async fn pd_7_explain_shows_shards_nodes_and_push_down() {
         "pd7: {checked} JSON checks; {trees} tree-note checks (3306), {flags} flag checks (3307); push-down off checked: {seen_off}; leaders {leaders:?}"
     );
     assert!(trees >= 3, "{trees} tree-note checks");
+    assert!(flags >= 3, "{flags} flag checks (3307)");
+    assert!(consts >= 1, "{consts} const-read note checks");
     assert!(
         seen_off,
         "no gateway read a shard elsewhere with push-down off"

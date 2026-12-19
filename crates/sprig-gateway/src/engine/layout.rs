@@ -398,6 +398,40 @@ impl LayoutRecord {
         Some(p)
     }
 
+    /// Whether row generation `g` is in use: the table's rows, a range on
+    /// its garbage list, the next generation a rewrite builds, or a pending
+    /// change's copy. A change that took it would write over live keys, or
+    /// list them as garbage (SE2710).
+    pub(crate) fn gen_taken(&self, g: u16) -> bool {
+        use sprig_engine::keys::kind;
+        g == self.row_gen
+            || self
+                .garbage
+                .iter()
+                .any(|&(k, id)| k == kind::PRIMARY && id == g)
+            || self.building.as_ref().is_some_and(|b| b.generation == g)
+            || self.pending.as_ref().is_some_and(|p| p.copied == Some(g))
+    }
+
+    /// Whether key index number `id` is in use besides the index record's
+    /// own entries: a range on the garbage list, a rewrite's build, or a
+    /// pending change's (SE2710).
+    pub(crate) fn index_taken(&self, id: u16) -> bool {
+        use sprig_engine::keys::kind;
+        self.garbage
+            .iter()
+            .any(|&(k, i)| k != kind::PRIMARY && i == id)
+            || self.building.as_ref().is_some_and(|b| {
+                b.indexes.entries.iter().any(|e| e.id == id)
+                    || b.dropped.iter().any(|&(i, _)| i == id)
+            })
+            || self.pending.as_ref().is_some_and(|p| {
+                p.indexes.entries.iter().any(|e| e.id == id)
+                    || p.built.iter().any(|&(i, _)| i == id)
+                    || p.dropped.iter().any(|&(i, _)| i == id)
+            })
+    }
+
     /// Drops the pending change unapplied: what it wrote becomes garbage.
     pub(crate) fn discard(&mut self) {
         use sprig_engine::keys::kind;

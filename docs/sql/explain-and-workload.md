@@ -25,7 +25,7 @@ The plans are SprigDB's own planner's. SprigDB shapes them like the persona's se
 | `EXPLAIN` (traditional) | MySQL 8.4's columns: one row per table access, in the order the tables are read | MariaDB's columns |
 | `EXPLAIN FORMAT=JSON` | The plan as MySQL's JSON document | The plan as MariaDB's JSON document |
 | `EXPLAIN ANALYZE` | Runs the statement and shows the plan with what it measured | Use `ANALYZE` |
-| `EXPLAIN FORMAT=TREE` | Not on the storage engine yet: 39960 `ER_SPRIG_NOT_ON_ENGINE` | Not available, as in MariaDB |
+| `EXPLAIN FORMAT=TREE` | MySQL 8.4's tree, drawn from the same plan as `FORMAT=JSON` (so a write fails with 39960, as there) | Not available, as in MariaDB |
 | Any other `FORMAT` name, such as `SPRIG` | 1791, `Unknown EXPLAIN format name` | 1791, `Unknown EXPLAIN/ANALYZE format name` |
 | `EXPLAIN UPDATE`, `DELETE`, `INSERT`, `REPLACE` of one table | The plan of what the statement reads, its row labelled as MySQL labels it (`UPDATE`, `DELETE`) | The same plan, labelled as MariaDB labels it (`SIMPLE`) |
 
@@ -44,6 +44,30 @@ EXPLAIN ANALYZE SELECT COUNT(*) FROM orders WHERE total > 20;
 ```
 
 `EXPLAIN ANALYZE` and `ANALYZE` run the statement, so they read and write as the statement would. `EXPLAIN` of a multi-table `UPDATE` or `DELETE`, and `FORMAT=JSON`, `EXPLAIN ANALYZE` or `ANALYZE` of any write, fail with 39960 `ER_SPRIG_NOT_ON_ENGINE`.
+
+### @sprig_explain_remote
+
+```sql
+SET @sprig_explain_remote = {1 | 0 | ON | OFF | TRUE | FALSE}
+```
+
+Adds SprigDB's remote-read note to the MySQL persona's tree forms, `EXPLAIN FORMAT=TREE` and `EXPLAIN ANALYZE`, for this session. Under each table read that reads shards on their leaders on other nodes (see [EXPLAIN of split tables](#explain-of-split-tables)), the tree gets one line per node, from the `remote` member of the `FORMAT=JSON` plan:
+
+```text
+-> Filter: (big.k = 7)  (cost=0.0028 rows=3)
+    -> Table scan on big  (cost=0.0028 rows=3)
+        -> Remote read on node 2: shard3, shard5 (pushed: condition)
+```
+
+`pushed` is what travels with those reads, as `pushed_down` lists it (`none` when nothing does). A read of one row by its whole primary key or another unique key on another node shows its line under `Rows fetched before execution`. While it is off, the default, both forms are MySQL 8.4's text, unchanged.
+
+SprigDB keeps the variable itself, as it does `@sprig_show_auto_indexes`: it must be set on its own, not together with other variables in one `SET`, and to one of the values shown; otherwise the statement fails with 39051. A `SET` that only reads it (`SET @saved = @sprig_explain_remote`) is an ordinary `SET`, and reads `NULL`. It goes back to off when the connection is reset (`COM_RESET_CONNECTION`, which connection pools send) or its user is changed (`COM_CHANGE_USER`), and a new connection starts with it off. On the MariaDB persona (3307) it is accepted and does nothing: MariaDB has no tree form, and its `FORMAT=JSON` and `ANALYZE FORMAT=JSON` already carry `remote`.
+
+```sql
+SET @sprig_explain_remote = ON;
+EXPLAIN FORMAT=TREE SELECT id FROM big WHERE k = 7;
+SET @sprig_explain_remote = OFF;
+```
 
 ### EXPLAIN of full-text searches
 

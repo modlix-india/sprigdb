@@ -2994,3 +2994,60 @@ fn a_stopped_clock_ends_the_dc_permit_at_once() {
     assert!(fence.counts().stops >= 1);
     c.net.isolate(1, false);
 }
+
+/// SE2705: a leader that removes itself while later writes are still being
+/// synced (its own syncs held 300 ms, one at a time): the writes it
+/// finishes after the removal touch nothing of the group. raft-rs would
+/// look up the leader's own progress on them, gone with the change, and
+/// panic the driver (found by `sim_raft` with m10f's apply-ahead limit on,
+/// seed 182 of `raft_gates_refuse_snapshots_from_before_a_removal`; fails
+/// the same way here without it). The old leader's driver must go on
+/// running, and the group on its other members.
+fn leader_removes_itself_with_writes_in_flight(cfg: RaftConfig) {
+    let c = Cluster::with_stores(&[1, 2, 3], cfg, |s| s.set_sync_pipeline(1));
+    c.create(46, &[1, 2, 3]);
+    c.put(46, 0, 1);
+    let l = c.leader(46);
+    until("the leader to apply its term's entries", || {
+        let st = c.node(l).status(46)?;
+        (st.applied >= st.last_index).then_some(())
+    });
+    c.members[&l]
+        .store
+        .set_sync_delay(|| Duration::from_millis(300));
+    let mut cc = ConfChangeV2::default();
+    let mut s = ConfChangeSingle::default();
+    s.set_change_type(ConfChangeType::RemoveNode);
+    s.node_id = l;
+    cc.mut_changes().push(s);
+    let change = c.node(l).change_membership(46, cc).expect("change");
+    // Writes behind the change, each in a write of its own on the leader.
+    let later: Vec<_> = (1..=4)
+        .filter_map(|i| {
+            std::thread::sleep(Duration::from_millis(20));
+            c.node(l)
+                .propose(46, toy::put(i, i), Durability::Strict)
+                .ok()
+        })
+        .collect();
+    assert!(matches!(change.wait_timeout(WAIT), Some(Ok(_))));
+    for p in later {
+        let _ = p.wait_timeout(WAIT);
+    }
+    c.members[&l].store.set_sync_delay(|| Duration::ZERO);
+    std::thread::sleep(Duration::from_millis(700));
+    let before = c.node(l).stats().turns;
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        c.node(l).stats().turns > before,
+        "the old leader's driver stopped after it removed itself"
+    );
+    assert!(c.node(l).status(46).is_none(), "the group left node {l}");
+    c.put(46, 9, 9);
+    assert_eq!(c.get(46, 9), Some(9));
+}
+
+#[test]
+fn a_leader_that_removes_itself_with_writes_in_flight_leaves_cleanly() {
+    leader_removes_itself_with_writes_in_flight(threaded());
+}

@@ -2341,6 +2341,7 @@ mod ddl;
 mod drain;
 mod embedwrite;
 mod fk;
+mod genlimit;
 mod hidden;
 mod kvfilter_differential;
 mod lockrows;

@@ -251,6 +251,58 @@ fn a_transfer_across_nodes_commits_on_both() {
     );
 }
 
+/// A share finished on its participant puts its versions into that node's
+/// overlay, and the node's commit sequence moves before the share's locks
+/// go (SE2706). A locking scan there reads rows, then locks them, and reads
+/// a row again only if it waited or the sequence moved: one that read a row
+/// while the share was prepared and took its lock the moment the share's
+/// locks went must find the sequence moved. Before: only a commit this node
+/// coordinated moved it, so such a scan kept the row's old value and a
+/// SERIALIZABLE transaction's two sums differed (SE2659).
+#[test]
+fn a_share_finished_on_its_participant_moves_that_nodes_commit_sequence_before_its_locks_go() {
+    let pr = pair();
+    let (a, x) = (key_in(0, "a"), key_in(2, "x"));
+    seed(&pr.c, &[(a.clone(), "100")]);
+    seed(&pr.p, &[(x.clone(), "5")]);
+    let mut t = pr.c.begin(TxnOptions::mariadb()).unwrap();
+    t.lock_get_blocking(&a, LockRequest::for_update()).unwrap();
+    t.lock_get_blocking(&x, LockRequest::for_update()).unwrap();
+    t.put(a.to_vec(), b("90")).unwrap();
+    t.put(x.to_vec(), b("15")).unwrap();
+    let before = pr.p.txn_shared().commit_seq();
+    // P's commit sequence at each moment a finished commit's locks are
+    // about to go there.
+    let at_release = Arc::new(Mutex::new(Vec::new()));
+    let (seen, weak) = (Arc::clone(&at_release), pr.p.downgrade());
+    pr.p.txn_shared()
+        .set_cross_unit_faults(Some(Arc::new(move |s: CrossStage| {
+            if s == CrossStage::Release
+                && let Some(p) = weak.upgrade()
+            {
+                seen.lock().unwrap().push(p.txn_shared().commit_seq());
+            }
+            CrossFault::Go
+        })));
+    let ticket = t.commit().unwrap();
+    ticket.wait().unwrap();
+    settle_all(&pr);
+    let seqs = at_release.lock().unwrap().clone();
+    assert!(!seqs.is_empty(), "the share's locks never went on P");
+    assert!(
+        seqs.iter().all(|&q| q > before),
+        "the share's locks went before P's commit sequence moved (sequence {seqs:?} at the releases, {before} before)"
+    );
+    // A row locked once they went is read as it is now.
+    let mut r = pr.p.begin(TxnOptions::mariadb()).unwrap();
+    assert_eq!(
+        r.lock_get_blocking(&x, LockRequest::for_share()).unwrap(),
+        Locked::Row(Some(b("15")))
+    );
+    r.rollback();
+    assert_eq!(latest(&pr.p, &x), Some(b("15")));
+}
+
 /// Counts the entries of `unit` that finish a share (delete its prepare
 /// record), as they are applied.
 struct Finishes {

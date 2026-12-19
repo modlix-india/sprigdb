@@ -391,3 +391,70 @@ fn statistics_hides_automatic_indexes_unless_shown() {
     assert!(sql(HIDDEN).contains("LEFT(`INDEX_NAME`, 11) <> 'sprig_auto_'"));
     assert!(!sql(SHOWN).contains("sprig_auto_"));
 }
+
+/// review20 L12: a `SET` that only reads a flag is an ordinary `SET`; one
+/// that sets it together with others still answers 39051. The same for
+/// both of SprigDB's flags.
+#[test]
+fn a_set_that_only_reads_a_flag_is_an_ordinary_set() {
+    for var in [SHOW_AUTO_INDEXES_VAR, "sprig_explain_remote"] {
+        let f = |s: &str| flag_named(s.as_bytes(), &opts(), var);
+        for sql in [
+            format!("SET @saved = @{var}"),
+            format!("SET @x = IF(@{var}, 1, 0)"),
+            format!("SET @x = 1, @y = @{var}"),
+            format!("SET @x := @{var} + 1"),
+        ] {
+            assert!(f(&sql).is_none(), "{sql}: {:?}", f(&sql));
+        }
+        for sql in [
+            format!("SET @a = 1, @{var} = 1"),
+            format!("SET @{var} = 1, @a = 2"),
+            format!("SET @{var} = @x"),
+        ] {
+            assert_eq!(f(&sql).unwrap().unwrap_err().errno(), 39051, "{sql}");
+        }
+        for (sql, v) in [
+            (format!("  \n\tSET @{var} = ON"), true),
+            (format!("/* c */ SET @{var} = 1"), true),
+            (format!("-- c\nSET @{var} = 0"), false),
+            (format!("SET@{var}=1"), true),
+        ] {
+            assert_eq!(f(&sql).unwrap().unwrap(), v, "{sql}");
+        }
+        for sql in ["SETTLE", "SELECT 1", "  select @x"] {
+            assert!(f(sql).is_none(), "{sql}");
+        }
+    }
+}
+
+/// review20 L9: a statement that can't be a `SET` (here a 4 MB multi-row
+/// `INSERT` naming the flag) isn't lexed by the flag intercepts, which every
+/// statement off the fast path reaches with the flags set or not.
+#[test]
+fn a_statement_that_cant_be_a_set_isnt_lexed_for_the_flags() {
+    use std::fmt::Write as _;
+    let mut sql = String::from("INSERT INTO t (a, b) VALUES ");
+    let mut i = 0u64;
+    while sql.len() < 4 << 20 {
+        if i > 0 {
+            sql.push_str(", ");
+        }
+        let _ = write!(sql, "({i}, 'row {i} @sprig_explain_remote')");
+        i += 1;
+    }
+    let o = opts();
+    for var in [SHOW_AUTO_INDEXES_VAR, "sprig_explain_remote"] {
+        let t0 = std::time::Instant::now();
+        assert!(flag_named(sql.as_bytes(), &o, var).is_none());
+        let took = t0.elapsed();
+        println!(
+            "flag intercept for @{var} on a {} byte INSERT: {took:?}",
+            sql.len()
+        );
+        assert!(
+            took < std::time::Duration::from_millis(1),
+            "@{var}: {took:?} for a statement that can't be a SET"
+        );
+    }
+}

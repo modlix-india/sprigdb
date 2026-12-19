@@ -57,7 +57,7 @@ A reference to an internal object fails as if it didn't exist (1146), and to an 
 SET @sprig_show_auto_indexes = {1 | 0 | ON | OFF | TRUE | FALSE}
 ```
 
-Shows or hides the indexes SprigDB's automatic indexing created, for this session. SprigDB keeps the variable itself. It must be set on its own, not together with other variables in one `SET`, and to one of the values shown; otherwise the statement fails with 39051. While it is on, you may `DROP INDEX` an automatic index; otherwise that fails with 39050. See [Automatic indexing](../performance/automatic-indexing.md).
+Shows or hides the indexes SprigDB's automatic indexing created, for this session. SprigDB keeps the variable itself. It must be set on its own, not together with other variables in one `SET`, and to one of the values shown; otherwise the statement fails with 39051. A `SET` that only reads it (`SET @saved = @sprig_show_auto_indexes`) is an ordinary `SET`, and reads `NULL`. While it is on, you may `DROP INDEX` an automatic index; otherwise that fails with 39050. See [Automatic indexing](../performance/automatic-indexing.md).
 
 ```sql test
 SET @sprig_show_auto_indexes = 1;
@@ -81,7 +81,7 @@ Shows every internal object, read-only, for diagnosis. Only users holding `ALL` 
 | Columns starting with `_sprig_` | Can't be created | 39050 |
 | Indexes starting with `sprig_auto_` (any case) | Can't be created, renamed to or altered; dropped only with `@sprig_show_auto_indexes = 1` | 39050 |
 | Databases named `t<digits>_…`, or `information_schema`, `performance_schema`, `sys`, `mysql` | Reserved for physical and system schemas | 39050 |
-| User variables starting with `@sprig_` | Belong to the gateway (`@sprig_show_auto_indexes`, `@sprig_show_internal`, `@sprig_space`, `@sprig_inheritance`); `@sprig_rls` can't be named at all | 39050 or 39051 |
+| User variables starting with `@sprig_` | Belong to the gateway (`@sprig_show_auto_indexes`, `@sprig_show_internal`, `@sprig_explain_remote`, `@sprig_space`, `@sprig_inheritance`); `@sprig_rls` can't be named at all | 39050 or 39051 |
 | `sprig.…` | SprigDB's own procedures, such as `sprig.commit_offset` and `sprig.mq_publish` | |
 
 ```sql test-error

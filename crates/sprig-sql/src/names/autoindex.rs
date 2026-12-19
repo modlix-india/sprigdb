@@ -395,6 +395,12 @@ pub fn session_flag(text: &[u8], opts: &LexOptions) -> Option<Result<bool, NameE
 /// quoted or not).
 #[must_use]
 pub fn flag_named(text: &[u8], opts: &LexOptions, var: &str) -> Option<Result<bool, NameError>> {
+    // Every statement that reaches the intercept comes here, with the
+    // flags set or not: one that can't be a `SET` isn't lexed (review20
+    // L9). A leading comment can hide the keyword, so that text is lexed.
+    if !may_be_set(text) {
+        return None;
+    }
     let toks: Vec<Token> = lex::lex(text, opts)
         .ok()?
         .into_iter()
@@ -413,7 +419,18 @@ pub fn flag_named(text: &[u8], opts: &LexOptions, var: &str) -> Option<Result<bo
                 || unquote_single(raw).is_some_and(|s| s.eq_ignore_ascii_case(var))
         }
     };
-    let at = w.toks.iter().position(is_flag)?;
+    // Set, not read: the name's `@` at the start of an assignment (first, or
+    // after a `,`) followed by `=` or `:=`. A `SET` that only reads the flag
+    // (`SET @saved = @sprig_explain_remote`) is an ordinary `SET` (review20
+    // L12).
+    let assigned = |i: usize| {
+        is_flag(&w.toks[i])
+            && (i == 1 || w.toks[i - 1].bytes(text) == b",")
+            && w.toks
+                .get(i + 1)
+                .is_some_and(|t| matches!(t.bytes(text), b"=" | b":="))
+    };
+    let at = (1..w.toks.len()).find(|&i| assigned(i))?;
     let unsupported = || {
         Some(Err(NameError::Unsupported(format!(
             "set @{var} alone, to 1 or 0"
@@ -439,6 +456,19 @@ pub fn flag_named(text: &[u8], opts: &LexOptions, var: &str) -> Option<Result<bo
         Some("0" | "OFF" | "FALSE") => Some(Ok(false)),
         _ => unsupported(),
     }
+}
+
+/// Whether `text` may be a `SET`: after leading whitespace it starts with
+/// the word `SET` (any case) or with a comment, which may hide it.
+fn may_be_set(text: &[u8]) -> bool {
+    let t = text.trim_ascii_start();
+    if t.starts_with(b"/*") || t.starts_with(b"--") || t.starts_with(b"#") {
+        return true;
+    }
+    t.len() >= 3
+        && t[..3].eq_ignore_ascii_case(b"SET")
+        && t.get(3)
+            .is_none_or(|&c| !(c.is_ascii_alphanumeric() || c == b'_' || c == b'$'))
 }
 
 fn unquote_single(raw: &[u8]) -> Option<String> {

@@ -120,6 +120,13 @@ pub enum CrossStage {
     CommitPoint,
     /// About to resolve the participant unit.
     Resolve(u64),
+    /// A finished commit's locks are about to go on this node, the
+    /// coordinator's or a participant's, at once or once its entries are
+    /// durable. The fault's answer is ignored: a test reads the node's
+    /// state here (SE2706). Only in this crate's unit tests: it costs
+    /// nothing elsewhere.
+    #[cfg(test)]
+    Release,
 }
 
 /// What a test makes happen at a [`CrossStage`].
@@ -1138,6 +1145,8 @@ impl TxnShared {
     /// released them, a writer took a row, and the branch's next `XA
     /// COMMIT` wrote its older value over that writer's.
     fn release_cross(&self, c: &Cross) {
+        #[cfg(test)]
+        let _ = self.fault(CrossStage::Release);
         let keep = |t: TxnId| c.outcome == Outcome::Aborted && self.xa_listed_owner(t);
         if !keep(c.txn) {
             self.locks.release_all(c.txn);
@@ -1152,6 +1161,8 @@ impl TxnShared {
 
     /// Releases every lock owner of `c` once `ticket` is durable.
     fn hold_cross(&self, ticket: &DurableTicket, c: &Cross) {
+        #[cfg(test)]
+        let _ = self.fault(CrossStage::Release);
         self.hold_until_durable(ticket.clone(), c.txn);
         for t in &c.also {
             self.hold_until_durable(ticket.clone(), *t);
@@ -1737,6 +1748,12 @@ impl TxnShared {
                 t.index(),
                 share.writes.iter().map(|(k, _)| k.clone()).collect(),
             ));
+            // A commit entered the overlay: a locking scan here that read
+            // these rows before and locks them once the share's locks go
+            // (after this returns) reads them again (SE2706). Before, only a
+            // commit this node coordinated moved the sequence, so on a
+            // participant such a scan kept the old values (SE2659).
+            self.commit_seq.fetch_add(1, Ordering::AcqRel);
         }
         Ok(t)
     }

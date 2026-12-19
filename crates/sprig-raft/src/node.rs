@@ -7168,6 +7168,13 @@ impl Node {
         writes: &mut Vec<GroupWrite>,
         dirty: &mut BTreeSet<GroupId>,
     ) -> Result<(), RaftError> {
+        // The group left this node while this write was in flight (a later
+        // write's finish applied its removal, SE2705): nothing of it is
+        // left to mark persisted. raft-rs would look up a removed leader's
+        // own progress, gone with the change, and panic the driver.
+        if lock(&c.cell.g).gone {
+            return Ok(());
+        }
         if c.snapshot_index.is_some() {
             {
                 let mut g = lock(&c.cell.g);

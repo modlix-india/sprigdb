@@ -312,6 +312,20 @@ fn fetched_before() -> Node {
     Node::new("Rows fetched before execution  (cost=0..0 rows=1)")
 }
 
+/// [`fetched_before`] for const tables `tables`, with SprigDB's
+/// remote-read lines of each under it when the note is drawn: a point read
+/// on another node is a remote read as a scan is, and `FORMAT=JSON` names it
+/// (review20 L8).
+fn fetched_before_noted<'a>(tables: impl Iterator<Item = &'a serde_json::Value>, d: Draw) -> Node {
+    let mut node = fetched_before();
+    if d.remote {
+        for t in tables {
+            node.children.extend(remote_reads(t));
+        }
+    }
+    node
+}
+
 /// How a tree is drawn: `EXPLAIN ANALYZE`'s numbers, and SprigDB's
 /// remote-read note ([`tree_noted`]).
 #[derive(Clone, Copy)]
@@ -520,7 +534,7 @@ fn nested(v: &serde_json::Value, d: Draw) -> Node {
                 .is_some_and(|a| a == "const" || a == "system")
         });
     if all_const {
-        return fetched_before();
+        return fetched_before_noted(items.iter().filter_map(|i| i.get("table")), d);
     }
     let mut acc: Option<Node> = None;
     for item in &items {
@@ -591,7 +605,7 @@ fn block(qb: &serde_json::Value, d: Draw) -> Node {
     } else if let Some(t) = qb.get("table") {
         // MySQL's JSON form names one table without a `nested_loop`.
         if st(t, "access_type").is_some_and(|a| a == "const" || a == "system") {
-            fetched_before()
+            fetched_before_noted(std::iter::once(t), d)
         } else {
             table_node(t, d)
         }
@@ -878,6 +892,36 @@ mod tests {
         assert_eq!(
             tree_noted(placed, true, None, false).unwrap(),
             tree(bare, true, None).unwrap()
+        );
+    }
+
+    /// review20 L8: a point read on a unique key (`const`) on another node
+    /// is noted as a scan is, one level under "Rows fetched before
+    /// execution", as `FORMAT=JSON` names it; an all-const join notes each
+    /// table's reads. With the note off, MySQL's tree.
+    #[test]
+    fn a_const_read_elsewhere_is_noted_under_the_rows_fetched_before() {
+        let one = br#"{"query_block":{"select_id":1,"table":{"table_name":"big","partitions":["shard3"],"access_type":"const","key":"PRIMARY","rows":1,"cost":0,"filtered":100,"remote":{"reads":[{"node":2,"partitions":["shard3"]}]}}}}"#;
+        assert_eq!(
+            tree_noted(one, false, None, true).unwrap(),
+            "-> Rows fetched before execution  (cost=0..0 rows=1)\n    -> Remote read on node 2: shard3 (pushed: none)\n"
+        );
+        assert_eq!(
+            tree_noted(one, false, None, false).unwrap(),
+            tree(one, false, None).unwrap()
+        );
+        assert_eq!(
+            tree(one, false, None).unwrap(),
+            "-> Rows fetched before execution  (cost=0..0 rows=1)\n"
+        );
+        let join = br#"{"query_block":{"select_id":1,"nested_loop":[{"table":{"table_name":"big","partitions":["shard3"],"access_type":"const","rows":1,"cost":0,"remote":{"reads":[{"node":2,"partitions":["shard3"]}]}}},{"table":{"table_name":"small","access_type":"const","rows":1,"cost":0}},{"table":{"table_name":"h","partitions":["shard5"],"access_type":"system","rows":1,"cost":0,"remote":{"reads":[{"node":3,"partitions":["shard5"]}]}}}]}}"#;
+        assert_eq!(
+            tree_noted(join, false, None, true).unwrap(),
+            "-> Rows fetched before execution  (cost=0..0 rows=1)\n    -> Remote read on node 2: shard3 (pushed: none)\n    -> Remote read on node 3: shard5 (pushed: none)\n"
+        );
+        assert_eq!(
+            tree_noted(join, false, None, false).unwrap(),
+            tree(join, false, None).unwrap()
         );
     }
 

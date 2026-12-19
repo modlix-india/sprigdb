@@ -921,8 +921,29 @@ impl Engine {
             })?,
             None => Record::default(),
         };
-        drop(tx);
         let (ids, fresh, next) = record.assign(wanted);
+        // New numbers the table still uses would share their keys with a
+        // live index (SE2710): refused before anything is written. The
+        // layout record is read in the same transaction as the index
+        // record, so both are of one moment.
+        if !fresh.is_empty() {
+            let rec = match tx.get(&keys::layout_key(tenant, object))? {
+                Some(raw) => layout::LayoutRecord::decode(&raw).ok_or_else(|| {
+                    SprigError::internal("engine: a table's layout record doesn't decode")
+                })?,
+                None => layout::LayoutRecord::first(def),
+            };
+            let new: Vec<u16> = fresh.iter().map(|&p| ids[p]).collect();
+            for (i, id) in new.iter().enumerate() {
+                if record.entries.iter().any(|e| e.id == *id)
+                    || rec.index_taken(*id)
+                    || new[..i].contains(id)
+                {
+                    return Err(ddl::unnumbered_index());
+                }
+            }
+        }
+        drop(tx);
         // The same numbers of the same definition stay the same shared
         // list: the statements and transactions holding it stay counted as
         // the table's users. An entry of an older definition is retired

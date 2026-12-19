@@ -480,6 +480,43 @@ fn lock_wait_timeout() -> SprigError {
     )
 }
 
+/// A change that would take a row generation or key index number the
+/// table still uses (SE2710): the counters are 16-bit and stop at 65,535,
+/// so the next number would be a live one. Refused before anything is
+/// written.
+pub(crate) fn used_up(what: &str) -> SprigError {
+    not_on_engine(&format!(
+        "this table has used every {what} the engine can give it (65,535); recreate it: \
+         CREATE TABLE ... LIKE, INSERT ... SELECT, then RENAME TABLE"
+    ))
+}
+
+/// [`used_up`] for a keyspace build: its definition names an index the
+/// index record lacks, and no free number is left for it. Every statement
+/// on that definition (reads included) gets it, so the text says so.
+pub(crate) fn unnumbered_index() -> SprigError {
+    not_on_engine(
+        "this table's definition names an index the engine can't number: the table has used every key index \
+         number the engine can give it (65,535). Its rows are kept as they were, but statements on this \
+         definition can't run until the engine can number the index",
+    )
+}
+
+/// [`used_up`] when one of `fresh` (new key index numbers, in order) is
+/// in use: an entry of the index record `irec` the change starts from, one
+/// of the layout record's ranges, or an earlier one of `fresh`.
+fn fresh_ids_free(rec: &LayoutRecord, irec: &Record, fresh: &[u16]) -> Result<()> {
+    for (i, id) in fresh.iter().enumerate() {
+        if irec.entries.iter().any(|e| e.id == *id)
+            || rec.index_taken(*id)
+            || fresh[..i].contains(id)
+        {
+            return Err(used_up("key index number"));
+        }
+    }
+    Ok(())
+}
+
 /// 1205 for a change that waited too long for a split or merge of its
 /// table (SE1660: a definition change doesn't start under one).
 pub(crate) fn split_wait_timeout() -> SprigError {
@@ -1511,6 +1548,19 @@ impl Engine {
             .map(|(id, x)| (*id, x.unique))
             .collect();
         let new_gen = copy.then_some(rec.next_gen);
+        // A number the table still uses would put the change's keys over
+        // live ones, or list live keys as garbage (SE2710). A rewrite's
+        // switch takes none: it uses the numbers its prepare took.
+        let switching = REWRITE
+            .try_with(|rw| rw.lock().unwrap_or_else(PoisonError::into_inner).switch)
+            .unwrap_or(false);
+        if !switching {
+            if new_gen.is_some_and(|g| rec.gen_taken(g)) {
+                return Err(used_up("row generation"));
+            }
+            let fresh_ids: Vec<u16> = built.iter().map(|&(id, _)| id).collect();
+            fresh_ids_free(&rec, &irec, &fresh_ids)?;
+        }
         // A change that copies the rows under the same primary key, or only
         // checks them against new constraints, does so without holding the
         // table: writes go on, and the rows they change are copied again
@@ -3173,6 +3223,11 @@ impl Engine {
             .read_layout(tenant, object)?
             .unwrap_or_else(|| LayoutRecord::first(def));
         rec.discard();
+        // A number the table still uses would name its live keys as
+        // garbage (SE2710): refused before anything is written.
+        if rec.gen_taken(rec.next_gen) {
+            return Err(used_up("row generation"));
+        }
         // A new generation and new key index numbers: the old ones are
         // garbage from the moment the record says so.
         rec.garbage.push((kind::PRIMARY, rec.row_gen));
@@ -3189,7 +3244,18 @@ impl Engine {
             None => Record::default(),
         };
         irec.next = irec.next.max(1);
-        for e in &mut irec.entries {
+        // The new numbers, worked out once: checked (SE2710), then given.
+        let fresh_ids: Vec<u16> = irec
+            .entries
+            .iter()
+            .scan(irec.next, |next, _| {
+                let id = *next;
+                *next = next.saturating_add(1);
+                Some(id)
+            })
+            .collect();
+        fresh_ids_free(&rec, &irec, &fresh_ids)?;
+        for (e, id) in irec.entries.iter_mut().zip(&fresh_ids) {
             rec.garbage.push((
                 if e.sig.unique {
                     kind::UNIQUE
@@ -3198,8 +3264,10 @@ impl Engine {
                 },
                 e.id,
             ));
-            e.id = irec.next;
-            irec.next = irec.next.saturating_add(1);
+            e.id = *id;
+        }
+        if let Some(last) = fresh_ids.last() {
+            irec.next = last.saturating_add(1);
         }
         tx.put_new(Bytes::from(keys::layout_key(tenant, object)), rec.encode())
             .await?;

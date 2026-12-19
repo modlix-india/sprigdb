@@ -17,7 +17,7 @@ Before a statement runs, SprigDB's planner chooses how to read each table: which
 | `EXPLAIN FORMAT=JSON <statement>` | The same plan as the server's JSON document |
 | `ANALYZE <statement>` (3307), `EXPLAIN ANALYZE <statement>` (3306) | Runs the statement and shows the plan with what it measured |
 
-`EXPLAIN FORMAT=TREE` isn't on the storage engine yet (39960). `EXPLAIN` runs through the same path as the statement: row-level security policies are added first, so the plan you see is the plan of what really runs.
+On the MySQL persona, `EXPLAIN FORMAT=TREE` draws MySQL's tree from the same plan ([`@sprig_explain_remote`](../sql/explain-and-workload.md#sprig_explain_remote) adds which shards are read on which node). `EXPLAIN` runs through the same path as the statement: row-level security policies are added first, so the plan you see is the plan of what really runs.
 
 ```sql test
 CREATE TABLE orders (id BIGINT PRIMARY KEY, customer_id BIGINT NOT NULL, status VARCHAR(20), total DECIMAL(10,2), KEY (customer_id));
